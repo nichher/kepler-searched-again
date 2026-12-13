@@ -37,13 +37,18 @@ make quick                         # stride 600
 | 2 | Phase search masks peaks without wrapping around phase 0/P; peak-centering can land on a masked zero | `locate_strongest_statistics.m` | Same transit returned up to 3 times; search stops early and skips real signals at that period | `test_phase_search` |
 | 3 | Appending missing required durations concatenates a row with a column | `compute_trial_transit_durations.m` | Crash when 2+ required durations are missing and given as a row (not triggered by DR25 settings) | `test_duration_list` |
 | 4 | Single-event path converts a 1-based index to time; the rest of TPS uses 0-based phase | `fold_statistics_and_apply_vetoes.m` | Single-event epochs 9.81 minutes late | `test_epoch_offset` |
-| 5 | Transit count stored as `int8` | `collect_results_for_dawg_file.m` | Diagnostics record 127 for any candidate with more transits (periods under ~11 days) | `test_int8_counts` |
+| 5 | Transit count and search-loop count stored as `int8` | `collect_results_for_dawg_file.m` | Diagnostics record 127 for any candidate with more transits (periods under ~11 days) or more search loops (up to 1000) | `test_int8_counts` |
+| 6 | MES histogram divides by the number of nonzero MES values without checking for zero | `fold_time_series_algorithm.h` | All-NaN histogram for a star with no valid phase at a duration (heavy gaps). Minor; kfold returns zeros | `test_api_edges` |
 
 ## Results so far
 
 - Kernel equivalence across all 14 DR25 pulse durations (~70,000 trial periods at
   stride 60): zero unexplained differences in best period or phase; MES within 5e-7.
 - With identical inputs, the only kernel differences are NASA's phase-count misfires (bug 1).
+- Secondary outputs (min-MES lag, mean MES estimate, valid-phase fraction) also match,
+  except at periods where NASA's running-sum lag ran a different number of phases.
+- kfold rejects bad inputs (period/step <= 0, negative lag, n over 4,194,304 samples, bad
+  histogram spec) instead of looping forever or overflowing; checked under ASan + UBSan.
 - Fixed-point positions need at least 28 fractional bits to match NASA; 40 are used.
 
 ## License
