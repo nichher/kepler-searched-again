@@ -56,6 +56,8 @@ grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /ro
 echo "CPU allowance $Q (cgroup $(cat /sys/fs/cgroup/cpu.max 2>/dev/null), pod vCPU $VCPU, nproc $(nproc)) -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
 free -g | head -2
 export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context)
+export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-2}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
 one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record

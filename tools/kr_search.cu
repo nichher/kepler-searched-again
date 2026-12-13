@@ -28,6 +28,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <time.h>
 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
@@ -161,6 +164,29 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
 
 static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
 
+/* GPU slots: with KR_GPU_LOCK_DIR set, hold one of KR_GPU_SLOTS (default 2) lock files while folding,
+   so that only that many processes use the GPU (and hold a CUDA context) at a time. Returns the
+   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting. */
+static int gpu_slot_acquire(double *wait_s) {
+  const char *dir = getenv("KR_GPU_LOCK_DIR");
+  *wait_s = 0;
+  if (!dir || !*dir) return -1;
+  int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
+  if (n < 1) n = 1;
+  double t0 = now_s();
+  char p[1024];
+  for (;;) {
+    for (int i = 0; i < n; i++) {
+      snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
+      int fd = open(p, O_RDWR | O_CREAT, 0644);
+      if (fd < 0) continue;
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
+      close(fd);
+    }
+    usleep(200000);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
   const char *dir = argv[1];
@@ -275,6 +301,8 @@ int main(int argc, char **argv) {
      strongest detection; if its MES reaches the threshold, zero-weight its transits (two transit
      durations wide, centred on each transit) in every duration's inputs and search again. */
   int maxpass = getenv("KR_PASSES") ? atoi(getenv("KR_PASSES")) : 8;
+  double gpu_wait = 0;
+  int gpu_fd = getenv("KR_NO_FOLD") ? -1 : gpu_slot_acquire(&gpu_wait);
   double peak_min = getenv("KR_PEAK_MIN") ? atof(getenv("KR_PEAK_MIN")) : thr;
   if (getenv("KR_NO_FOLD")) maxpass = 0;
   for (int pass = 1; pass <= maxpass; pass++) {
@@ -360,12 +388,14 @@ int main(int argc, char **argv) {
       }
     }
   }
+  if (gpu_fd >= 0) close(gpu_fd);   /* releases the slot */
   for (long k = 0; k < ndur; k++) { free(cfs[k]); free(nfs[k]); }
   free(cfs); free(nfs);
   const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations"
                      : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
   printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
-         " nonfinite_stats %d\n", kic, status, now_s() - tw0 - fold_s, fold_s, maxdrop, maxflare, n_invalid, n_stat_nonfinite);
+         " nonfinite_stats %d gpu_wait_s %.1f\n", kic, status, now_s() - tw0 - fold_s - gpu_wait, fold_s, maxdrop, maxflare,
+         n_invalid, n_stat_nonfinite, gpu_wait);
   return 0;
 }

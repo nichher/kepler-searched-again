@@ -3,7 +3,7 @@
 # Splits LIST (canonical decimal KICs, each once) over PODS pods named kepler-pilot-STAGE-k and
 # starts scripts/pilot_pod_run.sh on each. Guards:
 #   - refuses a STAGE that already has pods (no double launch of a shard);
-#   - hourly price at most MAX_RATE; every pod is reserved at rate x HOURS in res/ledger.csv
+#   - hourly price at most MAX_RATE; every started pod is reserved at rate x HOURS in res/ledger.csv
 #     (branch pilot-results) and no pod is created once the reservations under BUDGET_TAG would
 #     exceed BUDGET (stopAt makes rate x HOURS the most a pod can cost);
 #   - a pod counts as launched only when it answered, CUDA works on it, the code + its shard arrived intact
@@ -26,9 +26,10 @@ mkdir -p shards; rm -f shards/*
 grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
 CMD='s=$(date +%s); while [ ! -f /root/collected ]; do now=$(date +%s); if [ ! -f /root/started ] && [ $((now - s)) -gt 1800 ]; then break; fi; if [ -f /root/done ]; then lim=7200; [ "$(cat /root/exit_status 2>/dev/null)" = 0 ] || lim=1800; [ $((now - $(stat -c %Y /root/done))) -gt $lim ] && break; fi; sleep 60; done'
 ARGS=$(jq -cn --arg c "$CMD" '{entrypoint:["/bin/bash","-c"], cmd:[$c]}')
-SPECS=("COMMUNITY|NVIDIA RTX A4000" "COMMUNITY|NVIDIA RTX A4500" "COMMUNITY|NVIDIA GeForce RTX 3090"
-       "COMMUNITY|NVIDIA RTX A5000" "COMMUNITY|NVIDIA GeForce RTX 4090" "SECURE|NVIDIA RTX A4000"
-       "SECURE|NVIDIA RTX A5000" "SECURE|NVIDIA GeForce RTX 4090")
+# offers in order of preference: the fold is GPU-bound, so the most GPU per dollar first
+SPECS=("COMMUNITY|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA GeForce RTX 4090" "COMMUNITY|NVIDIA RTX A5000"
+       "COMMUNITY|NVIDIA RTX A4500" "SECURE|NVIDIA GeForce RTX 3090" "SECURE|NVIDIA RTX A5000"
+       "COMMUNITY|NVIDIA RTX A4000" "SECURE|NVIDIA RTX A4000")
 launched=0
 for k in $(seq 0 $((PODS - 1))); do
   [ -s "shards/$k" ] || continue
@@ -54,8 +55,8 @@ for k in $(seq 0 $((PODS - 1))); do
       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
         echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
       fi
-      echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$HOURS,$(echo "$rate * $HOURS" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
-      res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"
+      ledger() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
+                 res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
       started=0
       if rp_ready "$id"; then   # answers, and a CUDA allocation works
         rp_ex "$id" 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
@@ -64,8 +65,9 @@ for k in $(seq 0 $((PODS - 1))); do
           echo "$r" | jq -r .stdout; echo "$r" | jq -r .stdout | grep -qx started && started=1
         else echo "  upload failed"; fi
       else echo "  pod never answered, or CUDA does not work on it"; fi
-      if [ "$started" = 1 ]; then ok=1; launched=$((launched + 1)); break 2; fi
+      if [ "$started" = 1 ]; then ledger "$HOURS"; ok=1; launched=$((launched + 1)); break 2; fi
       echo "  not started: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"
+      ledger 0.25   # what a pod that never started may have cost (a quarter hour at most)
     done
   done
   [ "$ok" = 1 ] || echo "pod $name: not launched"
