@@ -54,11 +54,18 @@ int main(int argc, char **argv) {
         double tc = omp_get_wtime() - t0, gms = 0;
         if (kfg_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[4], l[2], a[5], l[3], a[6], a[7], &hs, hb, &gms)) { printf("GPU error\n"); return 1; }
         double dm = 0, dh = 0; int ld = 0, ld_bad = 0;
+        const char *fname[4] = {"max_mes", "min_mes", "mean_mes_est", "valid_frac"}; double wv[4] = {0}; int wi[4] = {-1, -1, -1, -1};
         for (int i = 0; i < np && !gpu_only; i++) {
-            double r1 = fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), r2 = fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i]));
-            double r3 = fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])), r4 = fabs(a[7][i] - a[3][i]);
-            dm = fmax(dm, fmax(fmax(r1, r2), fmax(r3, r4)));
-            if (l[2][i] != l[0][i]) { ld++; if (r1 > 1e-4) ld_bad++; }      /* near-ties may pick a different phase */
+            double r[4] = {fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i])),
+                           fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])), fabs(a[7][i] - a[3][i])};
+            for (int f = 0; f < 4; f++) if (r[f] > wv[f] || r[f] != r[f]) { wv[f] = r[f] == r[f] ? r[f] : 1e30; wi[f] = i; }
+            if (l[2][i] != l[0][i]) { ld++; if (r[0] > 1e-4) ld_bad++; }      /* near-ties may pick a different phase */
+        }
+        for (int f = 0; f < 4; f++) {
+            dm = fmax(dm, wv[f]);
+            if (wv[f] > 1e-5 && wi[f] >= 0) { int i = wi[f]; float *cv = f == 0 ? a[0] : f == 1 ? a[1] : f == 2 ? a[2] : a[3], *gv = f == 0 ? a[4] : f == 1 ? a[5] : f == 2 ? a[6] : a[7];
+                printf("    worst %-12s P=%.6f cad  cpu %.9g  gpu %.9g  (lags cpu %.4f/%.4f gpu %.4f/%.4f, valid cpu %.6f gpu %.6f)\n", fname[f], per[i], cv[i], gv[i],
+                       kf_from_q(l[0][i]), kf_from_q(l[1][i]), kf_from_q(l[2][i]), kf_from_q(l[3][i]), a[3][i], a[7][i]); }
         }
         for (int b = 0; b < 300 && !gpu_only; b++) dh = fmax(dh, fabs(ha[b] - hb[b]));
         printf("%-6.1f %9d %10.2f %10.1f %10.0fx %12.2e %5d/%-3d %6.0e\n", durs[di], np, tc, gms, tc / (gms / 1e3), dm, ld, ld_bad, dh);
