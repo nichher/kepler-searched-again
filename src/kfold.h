@@ -15,6 +15,12 @@
 #ifndef KFOLD_H
 #define KFOLD_H
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#ifdef __cplusplus
+}
+#endif
+#endif
 
 #define KF_SHIFT 40
 #define KF_ONE   ((int64_t)1 << KF_SHIFT)
@@ -72,4 +78,7 @@ int64_t kf_find_ses(const float *corr, const float *norm2, int32_t n,
                     kf_q period, kf_q lag, int32_t *idx, float *ses, int64_t cap,
                     double *mes_out);
 
+#ifdef __cplusplus
+}
+#endif
 #endif
