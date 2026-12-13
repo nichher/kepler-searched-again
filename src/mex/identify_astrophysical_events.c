@@ -49,7 +49,10 @@ static int run_c(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
 
 static long cmp_arrays(const mxArray *a, const mxArray *b) {
   size_t na = mxGetNumberOfElements(a), nb = mxGetNumberOfElements(b);
-  if (na != nb) return -1;
+  if (na != nb || mxGetClassID(a) != mxGetClassID(b) || mxGetNumberOfDimensions(a) != mxGetNumberOfDimensions(b)
+      || mxIsComplex(a) || mxIsComplex(b) || mxIsSparse(a) || mxIsSparse(b)) return -1;
+  for (mwSize d = 0; d < mxGetNumberOfDimensions(a); d++) if (mxGetDimensions(a)[d] != mxGetDimensions(b)[d]) return -1;
+  if (!mxIsDouble(a)) return memcmp(mxGetData(a), mxGetData(b), na * mxGetElementSize(a)) != 0;
   long nd = 0;
   for (size_t i = 0; i < na; i++) {
     double x = mxGetPr(a)[i], y = mxGetPr(b)[i];

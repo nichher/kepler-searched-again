@@ -479,6 +479,8 @@ void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const d
 /* spline.m (not-a-knot, Octave 8.4) followed by ppval at xi, extrapolating with the end pieces */
 int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni, double *yi) {
   if (n < 2) return -1;
+  /* spline.m repairs NaN ordinates first (not ported): unsupported, so the caller falls back */
+  for (int i = 0; i < n; i++) if (isnan(y[i])) return -1;
   if (n == 2) {
     double b = (y[1] - y[0]) / (x[1] - x[0]);
     for (int k = 0; k < ni; k++) yi[k] = b * (xi[k] - x[0]) + y[0];

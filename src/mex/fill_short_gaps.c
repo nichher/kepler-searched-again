@@ -120,7 +120,11 @@ static void call_orig(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) 
 static long cmp_arrays(const mxArray *a, const mxArray *b, double *maxd) {
   *maxd = 0;
   size_t na = mxGetNumberOfElements(a), nb = mxGetNumberOfElements(b);
-  if (na != nb) return -1;
+  /* the same class, shape and realness first: a row for a column, or double for logical, can change
+     what later code does with the value even when the numbers agree */
+  if (na != nb || mxGetClassID(a) != mxGetClassID(b) || mxGetNumberOfDimensions(a) != mxGetNumberOfDimensions(b)
+      || mxIsComplex(a) || mxIsComplex(b) || mxIsSparse(a) || mxIsSparse(b)) return -1;
+  for (mwSize d = 0; d < mxGetNumberOfDimensions(a); d++) if (mxGetDimensions(a)[d] != mxGetDimensions(b)[d]) return -1;
   long nd = 0;
   for (size_t i = 0; i < na; i++) {
     double x = mxIsLogical(a) ? mxGetLogicals(a)[i] : mxGetPr(a)[i];
