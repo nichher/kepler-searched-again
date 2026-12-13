@@ -13,9 +13,11 @@ rp_pods() {
 }
 # rp_balance -> "balance $X spend/hr $Y" (GraphQL; empty when unavailable)
 rp_balance() {
-  curl -s -m 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" \
-    -d '{"query":"query { myself { clientBalance currentSpendPerHr } }"}' https://api.runpod.io/graphql \
-    | jq -r '.data.myself // empty | "balance $\(.clientBalance) spend/hr $\(.currentSpendPerHr)"' 2>/dev/null
+  local q='{"query":"query { myself { clientBalance currentSpendPerHr } }"}' r
+  r=$(curl -s -m 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" -d "$q" https://api.runpod.io/graphql)
+  echo "$r" | jq -e '.data.myself' >/dev/null 2>&1 \
+    || r=$(curl -s -m 30 -H 'Content-Type: application/json' -d "$q" "https://api.runpod.io/graphql?api_key=$KEY")
+  echo "$r" | jq -r '.data.myself // empty | "balance $\(.clientBalance) spend/hr $\(.currentSpendPerHr)"' 2>/dev/null
 }
 # rp_get ID REMOTE LOCAL -> 0 when LOCAL is a verified copy of REMOTE (base64 chunks of 60 kB through
 # exec, each checked for its exit status and length, then sha256 of the whole file)
