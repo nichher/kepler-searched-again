@@ -12,9 +12,10 @@ start() {  # name, expected (pass|fail), command...  [MUST_MATCH=regex: a fail o
   local name="$1" expect="$2"; shift 2
   NAMES+=("$name"); EXPECT+=("$expect")
   (
+    t0=$(date +%s)
     if "$@" >"$LOG/$name.log" 2>&1; then got=pass; else got=fail; fi
     if [ "$got" = fail ] && [ -n "${MUST_MATCH:-}" ] && ! grep -Eq "$MUST_MATCH" "$LOG/$name.log"; then got="fail-for-another-reason"; fi
-    echo "$got" > "$LOG/$name.res"
+    echo "$got $(( $(date +%s) - t0 ))" > "$LOG/$name.res"
   ) &
   PIDS+=($!)
   [ "${SERIAL:-0}" = 1 ] && wait $!
@@ -28,12 +29,12 @@ start kernel_equivalence      pass env OMP_NUM_THREADS="${OMP_NUM_THREADS:-$NCPU
 wait "${PIDS[@]}"
 bad=0
 for i in "${!NAMES[@]}"; do
-  name=${NAMES[$i]}; expect=${EXPECT[$i]}; got=$(cat "$LOG/$name.res" 2>/dev/null || echo missing)
+  name=${NAMES[$i]}; expect=${EXPECT[$i]}; read -r got secs < "$LOG/$name.res" 2>/dev/null || { got=missing; secs=?; }
   res=OK; [ "$got" = "$expect" ] || res=PROBLEM
   if [ "$name" = asan_nasa_overflow_demo ] && ! grep -q 'fold_time_series_algorithm.h:190' "$LOG/$name.log"; then
     res=PROBLEM; got="$got (overflow not at the expected NASA line)"
   fi
-  printf '%-34s %-6s (expected %s) %s\n' "$name" "$got" "$expect" "$res"
+  printf '%-34s %-6s (expected %s) %-7s %5ss\n' "$name" "$got" "$expect" "$res" "$secs"
   [ $res = OK ] || bad=$((bad+1))
 done
 echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer" "$LOG"/*.log | sed 's/^/  /'
