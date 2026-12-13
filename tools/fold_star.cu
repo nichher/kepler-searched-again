@@ -3,7 +3,9 @@
  * its period / epoch (NASA's first-pass fold, no vetoes), plus the number of trial periods whose
  * max MES reaches the 7.1 threshold.
  * Usage: fold_star <dump dir> [threshold]      Build with -DFOLD_CPU to use the CPU kfold instead.
- * Output lines:  fold <kic> <dur_h> <mes> <period_d> <epoch_mjd> <min_mes> <n_periods> <n_above> <rmscdpp> <gpu_ms> */
+ * Output lines:  fold <kic> <dur_h> <mes> <period_d> <epoch_mjd> <min_mes> <n_periods> <n_above> <rmscdpp> <gpu_ms>
+ *               peak <kic> <dur_h> <rank> <mes> <period_d> <epoch_mjd>   (5 strongest local maxima)
+ *               best <kic> <dur_h> <mes> <period_d> <epoch_mjd> */
 #include "../src/kfold.h"
 #ifndef FOLD_CPU
 #include "../src/kfold_cuda.h"
@@ -103,6 +105,23 @@ int main(int argc, char **argv) {
     double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
     printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, durs[k], mx[bi], pd, ep, minm, np, nab,
            cdpp[k], ms);
+    /* strongest local maxima of MES(period), at least 0.5 % apart in period: lets later analysis see
+       a known signal that is not the overall maximum (multi-planet systems, harmonics) */
+    enum { K = 5 };
+    int32_t pk[K]; int npk = 0;
+    for (int r = 0; r < K; r++) {
+      int32_t b = -1;
+      for (int32_t i = 0; i < np; i++) {
+        if (mx[i] <= 0 || (i > 0 && mx[i - 1] > mx[i]) || (i + 1 < np && mx[i + 1] > mx[i])) continue;
+        int near = 0;
+        for (int q = 0; q < npk && !near; q++) near = fabs(per[i] / per[pk[q]] - 1.0) < 0.005;
+        if (!near && (b < 0 || mx[i] > mx[b])) b = i;
+      }
+      if (b < 0) break;
+      pk[npk++] = b;
+      printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, durs[k], r + 1, mx[b], per[b] / (sr * cpd),
+             t0 + (kf_from_q(lx[b]) / sr) / cpd);
+    }
     if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = durs[k]; }
     free(c); free(w); free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
   }
