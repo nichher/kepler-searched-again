@@ -23,7 +23,8 @@ if [ "$MODEL" = free ]; then
 fi
 echo "job $JOB: model(s) $CANDIDATES"
 body=llm/out/$JOB.input.txt
-cat "$PROMPT" > "$body"
+# a line {{COMMON}} in the prompt is replaced by llm/prompts/_review_common.md
+awk '/^\{\{COMMON\}\}$/ { while ((getline l < "llm/prompts/_review_common.md") > 0) print l; next } { print }' "$PROMPT" > "$body"
 for f in $FILES; do
   path=$f
   [[ $f == NASA:* ]] && path=third_party/kepler-pipeline/source-code/matlab/${f#NASA:}
