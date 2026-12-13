@@ -20,9 +20,18 @@ function [y, delta] = polyconf(p, x, S, varargin)
   n = numel(p);
   A = ones(numel(xs), n);
   for j = n-1:-1:1, A(:, j) = xs(:) .* A(:, j+1); end
-  R = S.R;
-  if isfield(S, 'df'), df = S.df; else, df = S.normr; end
-  E = A / R;
+  if ~isfield(S, 'df'), error('polyconf: S from polyfit has no df field'); end
+  df = S.df;
+  if isfield(S, 'X') && size(S.X, 2) == n
+    % Octave's polyfit pivots its QR, so its S.R belongs to permuted columns and A / S.R would be
+    % wrong (so is its S.C beyond a single swap: it applies the permutation instead of its inverse).
+    % Refactor the fit's design matrix without pivoting, as MATLAB's polyfit does, and use
+    % MATLAB's formula on that R.
+    [~, R0] = qr(S.X, 0);
+  else
+    R0 = S.R;
+  end
+  E = A / R0;
   e = sqrt(sum(E .* E, 2));
   if strcmp(predopt, 'observation'), e = sqrt(1 + e.^2); end
   s = S.normr / sqrt(df);
@@ -30,8 +39,17 @@ function [y, delta] = polyconf(p, x, S, varargin)
     k = n + strcmp(predopt, 'observation');
     crit = sqrt(k * finv(1 - alpha, k, df));
   else
-    crit = tinv(1 - alpha/2, df);
+    crit = tinv_cached(1 - alpha/2, df);
   end
   delta = reshape(crit * s * e, size(x));
   if df == 0, delta(:) = Inf; end
+end
+
+function t = tinv_cached(p, df)
+% tinv is slow under Octave (iterative betainv) and NASA's fit_trend calls polyconf thousands of
+% times per star with few distinct (p, df); memoizing returns exactly what tinv returns.
+  persistent cache
+  if isempty(cache), cache = containers.Map('KeyType', 'char', 'ValueType', 'double'); end
+  key = sprintf('%.17g|%.17g', p, df);
+  if isKey(cache, key), t = cache(key); else, t = tinv(p, df); cache(key) = t; end
 end
