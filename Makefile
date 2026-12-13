@@ -44,8 +44,8 @@ $(B)/asan_overflow_demo: tests/asan/asan_overflow_demo.c | $(B)
 mex: | $(B)
 	@command -v mkoctfile >/dev/null || { echo "mkoctfile missing (apt install octave-dev)"; exit 1; }
 	@mkdir -p $(B)/mex
-	cd $(B)/mex && for f in fold_phases find_ses_in_mes; do \
-	  [ -f $$f.mex ] || mkoctfile --mex -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
+	cd $(B)/mex && for f in fold_phases find_ses_in_mes fold_periods median_filter moving_max; do \
+	  [ -f $$f.mex ] || mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
 
 fixed: | $(B)
 	@mkdir -p $(B)/fixed/matlab $(B)/fixed/original
