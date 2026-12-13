@@ -37,7 +37,9 @@ extern "C" {
 extern const double wh_daub12[WH_FILTER_LEN];     /* daubcqf(12, 'min') as used by TPS */
 extern const double wh_master_pulse[WH_POLYFIT_LEN];
 
-/* Filter banks and FFT plans for one extended length F (shared, read-only once built). */
+/* Filter banks and FFT plans for one extended length F (a power of two >= the filter length).
+ * Shared and read-only once built; build contexts from one thread (FFTW's planner is not
+ * thread-safe), then use them from any number of threads. */
 typedef struct wh_ctx wh_ctx;
 wh_ctx *wh_ctx_new(int F, const double *h0, int filter_len);
 void    wh_ctx_free(wh_ctx *c);
@@ -85,19 +87,21 @@ int wh_whitening_coefficients(const wh_star *s, int variance_window, double *w);
 /* set_trial_transit_pulse (polyfit model, factor 3): p holds 3 pulses of stride width + 1. */
 int wh_trial_pulses(int width, double *p, int *plen);
 
-/* compute_statistics_time_series for one pulse; corr and norm have n_cad entries. */
+/* compute_statistics_time_series for one pulse; corr and norm have n_cad entries. Returns 1 when an
+ * output is not finite (a normalization sum below zero: MATLAB's sqrt would turn it complex and
+ * compute_cdpp_time_series would mark the duration invalid), so callers should do the same. */
 int wh_statistics(const wh_star *s, const double *w, const double *pulse, int plen, int shift,
                   double *corr, double *norm);
 
 /* set_hires_statistics_time_series for pulse width `width` (cadences): corr_hr and norm_hr have
- * 3*n_cad entries, interleaved as NASA's (cadence-major). */
+ * 3*n_cad entries, interleaved as NASA's (cadence-major). Returns 1 on non-finite output, as above. */
 int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, double *norm_hr);
 
 /* apply_whitening_to_time_series on the star's extended flux; out has n_cad entries. */
 int wh_whitened_flux(const wh_star *s, const double *w, double *out);
 
 /* identify_positive_outliers; idx_out (capacity n_cad) gets 0-based cadence indices, ascending.
- * Returns the count, or -1. */
+ * Returns the count (0 for empty input), or -1. */
 int wh_positive_outliers(const double *whitened, const double *flux, int n_cad, double threshold,
                          int *idx_out);
 
@@ -108,6 +112,7 @@ int wh_variance_window(int pulse_width, double multiplier);
 /* Test hooks. moving_circular_mad(x, navg, 1, subtract, scale) on any vector (out has n entries);
  * fill_missing_quarters_via_reflection of col[len..F-1] (overwritten) from col[0..len-1]. */
 int wh_moving_circular_mad(const double *x, int n, int navg, int subtract, int scale, double *out);
+int wh_owt(const wh_ctx *c, const double *x, double *out);   /* overcomplete_wavelet_transform, F*nb */
 int wh_reflect_fill(double *col, int len, int F);
 
 /* NASA's median_filter.c intends to make even windows odd (`windowSize = windowSize--;`), but that

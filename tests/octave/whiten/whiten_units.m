@@ -53,5 +53,16 @@ for w = [1:40 61 62 100]
   fw(fullfile(out, sprintf('pu%03d.f64', w)), P);
   fprintf(man, 'pulse %d %d %d\n', w, size(P, 1), size(P, 2));
 end
+k = 0;                                               % overcomplete wavelet transform, small lengths too
+for F = [16 32 64 256 1024]
+  k = k + 1;
+  x = randn(F, 1);
+  wo = waveletClass(h0);
+  wo = set_outlier_vectors(wo, false(F, 1), [], struct('unused', 1));
+  wo = set_extended_flux(wo, x);                   % no per-quarter noise estimation: no extension
+  c = overcomplete_wavelet_transform(wo);
+  fw(fullfile(out, sprintf('ow%03d_x.f64', k)), x); fw(fullfile(out, sprintf('ow%03d_y.f64', k)), c);
+  fprintf(man, 'owt %d %d %d\n', k, F, size(c, 2));
+end
 fclose(man);
 disp('UNITS WRITTEN');
