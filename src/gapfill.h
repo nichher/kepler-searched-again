@@ -56,7 +56,8 @@ int gf_identify_giant_transits(const double *ts, const unsigned char *gaps, int 
                                double maxDutyCycle, const double *trend_in, gf_ivec *gt, gf_ivec *normal,
                                double *trend_out, int *trend_valid);
 int gf_identify_astrophysical_events(const double *flux, const unsigned char *gaps, int n,
-                                     const gf_params *p, gf_ivec *astro, double *trend, int *trend_valid);
+                                     const gf_params *p, double maxDutyCycle, gf_ivec *astro, double *trend,
+                                     int *trend_valid);
 int gf_fit_trend(const int *steps, int nsteps, const int *avail, int navail, const double *ts,
                  double maxOrder, gf_rng *rng, double *trend, int *order, double *pcoef, double *mu);
 double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err);

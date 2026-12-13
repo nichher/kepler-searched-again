@@ -155,7 +155,7 @@ static void unit_impl(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]
     int e;
     if (!strcmp(name, "giant"))
       e = gf_identify_giant_transits(dv(prhs[1]), g, n, &p, mxGetScalar(prhs[4]), nrhs > 5 && !mxIsEmpty(prhs[5]) ? dv(prhs[5]) : NULL, &a, &b, tr, &tv);
-    else e = gf_identify_astrophysical_events(dv(prhs[1]), g, n, &p, &a, tr, &tv);
+    else e = gf_identify_astrophysical_events(dv(prhs[1]), g, n, &p, nrhs > 4 ? mxGetScalar(prhs[4]) : 0.2, &a, tr, &tv);
     free(g);
     if (e) { free(tr); mexErrMsgTxt("giant/astro failed"); }
     double *t = malloc((size_t)(a.n + b.n + 1) * sizeof(double));

@@ -530,7 +530,7 @@ done:
 }
 
 int gf_identify_astrophysical_events(const double *flux_in, const unsigned char *gaps, int n, const gf_params *p,
-                                     gf_ivec *astro, double *trend, int *trend_valid) {
+                                     double maxDutyCycle, gf_ivec *astro, double *trend, int *trend_valid) {
   int rc = 0, navail = 0;
   double *flux = NULL, *zeros = NULL, *tr2 = NULL;
   gf_ivec gt = {0}, nm = {0}, micro = {0}, nm2 = {0};
@@ -539,7 +539,7 @@ int gf_identify_astrophysical_events(const double *flux_in, const unsigned char 
   for (int i = 0; i < n; i++) navail += !gaps[i];
   if (navail == 0) return 0;
   ALLOC(flux, n); ALLOC(zeros, n); ALLOC(tr2, n);
-  TRY(gf_identify_giant_transits(flux_in, gaps, n, p, 0.2, NULL, &gt, &nm, trend, trend_valid));
+  TRY(gf_identify_giant_transits(flux_in, gaps, n, p, maxDutyCycle, NULL, &gt, &nm, trend, trend_valid));
   if (!*trend_valid) goto done;
   for (int i = 0; i < n; i++) flux[i] = flux_in[i] - trend[i];
   {
@@ -549,7 +549,7 @@ int gf_identify_astrophysical_events(const double *flux_in, const unsigned char 
     for (int i = 0; i < n; i++) if (!gaps[i]) flux[i] = 2 * meanFlux - flux[i];
   }
   int tv2;
-  TRY(gf_identify_giant_transits(flux, gaps, n, p, 0.2, zeros, &micro, &nm2, tr2, &tv2));
+  TRY(gf_identify_giant_transits(flux, gaps, n, p, maxDutyCycle, zeros, &micro, &nm2, tr2, &tv2));
   TRY(iv_set(astro, gt.v, gt.n));
   for (int i = 0; i < micro.n; i++) TRY(iv_push(astro, micro.v[i]));
   iv_sort_unique(astro);
@@ -899,7 +899,7 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
   if (astro_compute) {
     gf_ivec ae = {0};
     int tv = 0;
-    TRY(gf_identify_astrophysical_events(ts_in, gaps, n, p, &ae, trend, &tv));
+    TRY(gf_identify_astrophysical_events(ts_in, gaps, n, p, 0.2, &ae, trend, &tv));
     *trend_valid = tv;
     iv_to_mask(ae.v, ae.n, astro, n, 1);
     gf_iv_free(&ae);

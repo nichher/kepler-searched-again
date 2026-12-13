@@ -75,7 +75,11 @@ gapfill-mex: | $(B)
 	sed '0,/fittedTrend\] = fill_short_gaps(/s//fittedTrend] = fill_short_gaps_orig(/' \
 	  $(KEPLER_PIPELINE)/source-code/matlab/tps/search/mfiles/fill_short_gaps.m > $(B)/mex_gapfill/fill_short_gaps_orig.m
 	grep -q 'fill_short_gaps_orig(' $(B)/mex_gapfill/fill_short_gaps_orig.m
-	cd $(B)/mex_gapfill && for m in fill_short_gaps gapfill_unit; do \
+	sed '0,/^identify_astrophysical_events(/s//identify_astrophysical_events_orig(/' \
+	  $(KEPLER_PIPELINE)/source-code/matlab/dv/validate/mfiles/cotrending/identify_astrophysical_events.m \
+	  > $(B)/mex_gapfill/identify_astrophysical_events_orig.m
+	grep -q '^identify_astrophysical_events_orig(' $(B)/mex_gapfill/identify_astrophysical_events_orig.m
+	cd $(B)/mex_gapfill && for m in fill_short_gaps gapfill_unit identify_astrophysical_events; do \
 	  CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o $$m.mex $(abspath src/mex/$$m.c) \
 	    $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas || exit 1; done
 
