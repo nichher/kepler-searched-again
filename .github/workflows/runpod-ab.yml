@@ -1,0 +1,34 @@
+name: GPU kernel A/B on Runpod (spends money)
+# Baseline kernel (main) vs candidate (this branch) on one rented GPU; ~10 minutes, ~$0.06.
+on:
+  push:
+    branches: [gpu-ab]
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      KEY: ${{ secrets.RUNPOD_API_KEY }}
+      API: https://api.runpod.io/v2
+    steps:
+      - uses: actions/checkout@v4
+      - name: A/B
+        run: |
+          source scripts/runpod_lib.sh
+          tar czf src.tgz src tools/ab_gpu.cu tools/kfold_cuda_baseline.cu tools/test_gpu_edges.cu tools/make_synth.c tests/c/synth.h scripts/gpu_ab_run.sh
+          for spec in "COMMUNITY|NVIDIA GeForce RTX 4090|old" "COMMUNITY|NVIDIA GeForce RTX 4090|any" "COMMUNITY|NVIDIA GeForce RTX 4090|any" "SECURE|NVIDIA GeForce RTX 4090|any"; do
+            IFS='|' read -r cloud gpu cf <<< "$spec"
+            pod=$(rp_create "$cloud" "$gpu" "$cf"); id=$(echo "$pod" | jq -r '.id // empty')
+            [ -n "$id" ] || { echo "$cloud $gpu: $(echo "$pod" | jq -r '.detail // .')"; continue; }
+            echo "$id" >> pods.txt; echo "pod $id ($cloud) \$$(echo "$pod" | jq -r .cost)/hr CUDA $(echo "$pod" | jq -r .cudaVersion)"
+            if rp_ready "$id" && rp_upload "$id" src.tgz; then
+              rp_run "$id" "bash /root/kepler/scripts/gpu_ab_run.sh" 900; rp_del "$id"; exit 0
+            fi
+            echo "unhealthy; next"; rp_del "$id"
+          done
+          exit 1
+      - name: Delete pods (always)
+        if: always()
+        run: |
+          source scripts/runpod_lib.sh
+          [ -f pods.txt ] && while read -r id; do rp_del "$id"; done < pods.txt || true
