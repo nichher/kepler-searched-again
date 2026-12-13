@@ -1,0 +1,2257 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+## Under review: the search (fold) and the plan for judging the pilot (files below)
+`src/kfold.c` (CPU reference) and `src/kfold_cuda.cu` (GPU) reproduce NASA's fold mex
+(`fold_periods.c` + `fold_time_series_algorithm.h`): fixed-point positions (40 fractional bits),
+MES = sum(corr) / sqrt(sum(norm^2)), minSesInMesCount 3. `tools/kr_search.cu` builds the fold inputs
+(whitening via `src/whiten.c`, NASA's de-emphasis weights, the pixel-dropout statistics), folds every
+DR25 duration over NASA's period grid (`compute_search_periods.m`; DR25: 14 durations, rho 0.95,
+superResolutionFactor 3, minimum period 0.5 d), and then runs repeated search passes: after a
+detection with MES >= 7.1, every fold-input sample whose pulse overlaps a window of 1.5 x the
+detected duration around each of its transits gets zero weight in every duration, and the search
+repeats (an approximation of DR25's DV multiple-planet search, which removed the transits from the
+flux, filled them and whitened again). Each pass prints a `tce` line with the number of events, the
+largest single-event statistic and the MES without the largest event. NASA's TPS vetoes are not
+ported. `tests/octave/pilot/stitch_dump.m` runs NASA's TPS through stitching and writes the inputs.
+`FREEZE.md` fixes, before any result, what the 10,000-star pilot runs and how it will be judged;
+`tools/analysis/pilot_recovery.py` implements its recovery rules against the DR25 TCE table.
+
+## What to check
+1. Fold equivalence with NASA's mex: positions, rounding, phase count, lag range, min-SES rule,
+   float32 Kahan sums on the GPU vs NASA's arithmetic, ties, the period grid, epoch conversion.
+2. The search passes: the masking window (in super-resolution samples, per duration), events before
+   the first lag, the last partial period, interaction with de-emphasis zeros, stopping rule,
+   whether a junk detection can block real ones, and anything that makes later passes report a
+   signal that is an artefact of the masking itself.
+3. The GPU code: races, integer overflow, block/grid limits, error handling, memory use when several
+   processes share a GPU, and anything that makes it slow (it is the bottleneck: one block per
+   trial period, ~1.8 million periods per star and pass).
+4. FREEZE.md and pilot_recovery.py: is the recovery rule sound (period 0.1 %, transit windows
+   overlapping, BKJD->MJD), does the script implement it exactly, and is anything in the plan
+   ambiguous or open to choosing the analysis after seeing results?
+End with the three issues you would fix first.
+
+
+===== FILE: tools/kr_search.cu (401 lines) =====
+     1	/* kr_search: the per-star search after NASA's quarter stitching, in C/CUDA.
+     2	 * Input: a directory written by tests/octave/pilot/stitch_dump.m (post-haircut flux, whitening and
+     3	 * de-emphasis inputs). Steps, each mirroring NASA's TPS (DR25 configuration):
+     4	 *   1. whitening + hi-res correlation/normalization for every trial duration (src/whiten.c, the
+     5	 *      port of compute_cdpp_time_series' per-duration work);
+     6	 *   2. detect_pixel_sensitivity_dropouts' dropout / flare statistics (step pulses through the same
+     7	 *      whitening). DR25's pixelSensitivityDropoutThreshold is 1e6, so a dropout or flare can only
+     8	 *      be flagged where a statistic exceeds 1e6; the star is then reported (status "dropout-check")
+     9	 *      for NASA's Octave path instead of porting the rest of that routine;
+    10	 *   3. initialize_deemphasis_weights -> populate_deemphasis_weight -> apply_deemphasis_weights;
+    11	 *   4. the fold over NASA's period grid (GPU kfold), as tools/fold_star.cu.
+    12	 * Usage: kr_search <dump dir> [threshold]   env KR_DUMP_FOLD=dir: also write the fold inputs.
+    13	 * Output lines: fold / peak / best as tools/fold_star.cu (first pass), then
+    14	 *   tce <kic> <pass> <dur_h> <mes> <period_d> <epoch_mjd> <n_events> <max_ses> <mes_without_max_event>
+    15	 *     strongest detection of each search pass
+    16	 *     (after each pass with MES >= threshold, that signal's transits are zero-weighted; KR_PASSES, default 8)
+    17	 *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> invalid_durations <k>
+    18	 *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
+    19	 *     needed) | unsupported-zero-crossing. Only "ok" results are final.
+    20	 * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold). */
+    21	#include "../src/kfold.h"
+    22	#include "../src/whiten.h"
+    23	#ifndef FOLD_CPU
+    24	#include "../src/kfold_cuda.h"
+    25	#endif
+    26	#include <math.h>
+    27	#include <stdio.h>
+    28	#include <stdlib.h>
+    29	#include <string.h>
+    30	#include <sys/stat.h>
+    31	#include <sys/file.h>
+    32	#include <fcntl.h>
+    33	#include <unistd.h>
+    34	#include <time.h>
+    35	
+    36	static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+    37	
+    38	static double *read_f64(const char *dir, const char *name, long *n) {
+    39	  char p[1024];
+    40	  snprintf(p, sizeof p, "%s/%s", dir, name);
+    41	  FILE *f = fopen(p, "rb");
+    42	  if (!f) { fprintf(stderr, "missing %s\n", p); exit(2); }
+    43	  fseek(f, 0, SEEK_END); long b = ftell(f); rewind(f);
+    44	  *n = b / 8;
+    45	  double *x = (double *)malloc((size_t)(*n > 0 ? *n : 1) * sizeof(double));
+    46	  if (*n && fread(x, 8, *n, f) != (size_t)*n) { fprintf(stderr, "short read %s\n", p); exit(2); }
+    47	  fclose(f);
+    48	  return x;
+    49	}
+    50	
+    51	/* compute_search_periods.m with DR25 parameters (as tools/bench_gpu.cu; validated in gate 3a) */
+    52	static double *grid(double dur_h, double cph, int32_t sr, double rho, int32_t n_lc, int32_t n_sr, double *step,
+    53	                    int32_t *np) {
+    54	  const double cpd = cph * 24.0, dur_cad = dur_h * cph * sr;
+    55	  double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
+    56	  double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
+    57	  double maxSep = 4.0 * (1.0 - rho) * dur_cad;
+    58	  *step = fmin((1.0 - rho) * dur_cad, 1.0);
+    59	  int32_t cap = 1 << 21, k = 0;
+    60	  double *p = (double *)malloc(cap * sizeof(double));
+    61	  for (double P = minP; P <= maxP && k < cap;) {
+    62	    p[k++] = P;
+    63	    double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
+    64	    if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+    65	  }
+    66	  *np = k;
+    67	  return p;
+    68	}
+    69	
+    70	/* ---------------------------------------------------------------- de-emphasis (NASA TPS m-files) */
+    71	
+    72	/* set_deemphasis_parameter(locations, K, n): locations as [start end] rows (1-based) */
+    73	static void set_deemphasis_parameter(const int *st, const int *en, int nreg, double K, int n, double *out) {
+    74	  for (int i = 0; i < n; i++) out[i] = 1.0;
+    75	  if (nreg == 0) return;
+    76	  /* deemphasisRampEarly = 1:-stepSize:stepSize as an Octave range: base + i*inc, last clamped */
+    77	  double s = 1 / K, inc = -s;
+    78	  int m = (int)floor((s - 1) / inc + 1 + 3 * 2.220446049250313e-16 * fmax(1, fabs((s - 1) / inc)));
+    79	  if (m < 0) m = 0;
+    80	  double *early = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
+    81	  for (int i = 0; i < m; i++) early[i] = 1 + i * inc;
+    82	  if (m > 1 && early[m - 1] < s) early[m - 1] = s;
+    83	  int Ki = (int)K;
+    84	  for (int r = 0; r < nreg; r++) {
+    85	    int a = st[r], b = en[r];
+    86	    for (int i = a; i <= b; i++) out[i - 1] = 0;                       /* min over regions */
+    87	    int nE = a - 1 < Ki ? a - 1 : Ki;
+    88	    for (int k = 0; k < nE; k++) {                                       /* rampEarly(K-nE+1:end) */
+    89	      double v = early[Ki - nE + k];
+    90	      int c = a - nE + k;
+    91	      if (v < out[c - 1]) out[c - 1] = v;
+    92	    }
+    93	    int nL = n - b < Ki ? n - b : Ki;
+    94	    for (int k = 0; k < nL; k++) {                                       /* rampLate(1:nL) = fliplr */
+    95	      double v = early[m - 1 - k];
+    96	      int c = b + 1 + k;
+    97	      if (v < out[c - 1]) out[c - 1] = v;
+    98	    }
+    99	  }
+   100	  free(early);
+   101	}
+   102	
+   103	
+   104	/* initialize_deemphasis_weights + populate_deemphasis_weight: final low-res parameter dp[n] */
+   105	static void deemphasis(double *dp, int n, const double *gap, long ngap, const double *fill, long nfill,
+   106	                       const double *outl, long nout, const double *pos, long npos, const double *disc, long ndisc,
+   107	                       int disc_rows, double tweakK, double longK, double maxShortGap) {
+   108	  /* collect_cadences_to_deemphasize: dp(unique(all filled)) = 0, then min with the discontinuity ramps */
+   109	  const double *srcs[4] = {gap, fill, outl, pos};
+   110	  long ns[4] = {ngap, nfill, nout, npos};
+   111	  for (int k = 0; k < 4; k++) for (long i = 0; i < ns[k]; i++) { long c = (long)srcs[k][i]; if (c >= 1 && c <= n) dp[c - 1] = 0; }
+   112	  double *tmp = (double *)malloc((size_t)n * sizeof(double));
+   113	  if (ndisc > 0) {
+   114	    /* set_deemphasis_parameter([d d], ...): one row per discontinuity when d is a column; a row
+   115	       vector d makes the single row [d(1) d(2)] (NASA's code, reproduced) */
+   116	    int nr = disc_rows ? (int)ndisc : 1;
+   117	    int *a = (int *)malloc(nr * sizeof(int)), *b = (int *)malloc(nr * sizeof(int));
+   118	    for (int r = 0; r < nr; r++) {
+   119	      if (disc_rows) { a[r] = (int)disc[r]; b[r] = (int)disc[r]; }
+   120	      else { a[r] = (int)disc[0]; b[r] = (int)(ndisc > 1 ? disc[1] : disc[0]); }
+   121	    }
+   122	    set_deemphasis_parameter(a, b, nr, tweakK, n, tmp);
+   123	    for (int i = 0; i < n; i++) if (tmp[i] < dp[i] || isnan(dp[i])) dp[i] = tmp[i];
+   124	    free(a); free(b);
+   125	  } else {
+   126	    /* no discontinuities: set_deemphasis_parameter returns ones, and min(NaN, 1) is 1 in Octave */
+   127	    for (int i = 0; i < n; i++) if (isnan(dp[i]) || dp[i] > 1) dp[i] = 1;
+   128	  }
+   129	  /* update_deemphasis_parameter_for_long_gaps */
+   130	  int *gs = (int *)malloc((size_t)n * sizeof(int)), *ge = (int *)malloc((size_t)n * sizeof(int)), ng = 0;
+   131	  for (int i = 0; i < n;) {
+   132	    if (dp[i] != 0) { i++; continue; }
+   133	    int j = i;
+   134	    while (j + 1 < n && dp[j + 1] == 0) j++;
+   135	    if (j - i + 1 > maxShortGap) { gs[ng] = i + 1; ge[ng] = j + 1; ng++; }
+   136	    i = j + 1;
+   137	  }
+   138	  if (ng > 0) {
+   139	    int Kl = (int)longK;
+   140	    double *dummy = (double *)malloc((size_t)(Kl + 2) * sizeof(double));
+   141	    int da = Kl + 1, db = Kl + 2;
+   142	    set_deemphasis_parameter(&da, &db, 1, longK, Kl + 2, dummy);
+   143	    double mn = INFINITY;
+   144	    for (int i = 0; i < Kl + 2; i++) if (dummy[i] != 0 && dummy[i] < mn) mn = dummy[i];
+   145	    free(dummy);
+   146	    int *ka = (int *)malloc(ng * sizeof(int)), *kb = (int *)malloc(ng * sizeof(int)), nk = 0;
+   147	    for (int g = 0; g < ng; g++) {
+   148	      int s0 = gs[g], e0 = ge[g], need = 0;
+   149	      if (!(s0 == 1 && e0 == n)) {
+   150	        if (s0 == 1) need = dp[e0] > mn;
+   151	        else if (e0 == n) need = dp[s0 - 2] > mn;
+   152	        else need = (dp[e0] > mn) | (dp[s0 - 2] > mn);
+   153	      }
+   154	      if (need) { ka[nk] = s0; kb[nk] = e0; nk++; }
+   155	    }
+   156	    if (nk) {
+   157	      set_deemphasis_parameter(ka, kb, nk, longK, n, tmp);
+   158	      for (int i = 0; i < n; i++) if (tmp[i] < dp[i] || isnan(dp[i])) dp[i] = tmp[i];
+   159	    }
+   160	    free(ka); free(kb);
+   161	  }
+   162	  free(gs); free(ge); free(tmp);
+   163	}
+   164	
+   165	static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
+   166	
+   167	/* GPU slots: with KR_GPU_LOCK_DIR set, hold one of KR_GPU_SLOTS (default 2) lock files while folding,
+   168	   so that only that many processes use the GPU (and hold a CUDA context) at a time. Returns the
+   169	   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting. */
+   170	static int gpu_slot_acquire(double *wait_s) {
+   171	  const char *dir = getenv("KR_GPU_LOCK_DIR");
+   172	  *wait_s = 0;
+   173	  if (!dir || !*dir) return -1;
+   174	  int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
+   175	  if (n < 1) n = 1;
+   176	  double t0 = now_s();
+   177	  char p[1024];
+   178	  for (;;) {
+   179	    for (int i = 0; i < n; i++) {
+   180	      snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
+   181	      int fd = open(p, O_RDWR | O_CREAT, 0644);
+   182	      if (fd < 0) continue;
+   183	      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
+   184	      close(fd);
+   185	    }
+   186	    usleep(200000);
+   187	  }
+   188	}
+   189	
+   190	int main(int argc, char **argv) {
+   191	  if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
+   192	  const char *dir = argv[1];
+   193	  double thr = argc > 2 ? atof(argv[2]) : 7.1;
+   194	  char path[1024], key[64], line[512];
+   195	  snprintf(path, sizeof path, "%s/meta.txt", dir);
+   196	  FILE *m = fopen(path, "r");
+   197	  if (!m) { perror(path); return 2; }
+   198	  long kic = 0; int ncad = 0, sr = 3, minses = 3, disc_r = 0, disc_c = 0, zero_cross = -1;
+   199	  double cph = 0, cpd = 0, t0 = 0, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7;
+   200	  while (fgets(line, sizeof line, m)) {
+   201	    if (sscanf(line, "%63s", key) != 1) continue;
+   202	    if (!strcmp(key, "kic")) sscanf(line, "%*s %ld", &kic);
+   203	    else if (!strcmp(key, "ncad")) sscanf(line, "%*s %d", &ncad);
+   204	    else if (!strcmp(key, "sr")) sscanf(line, "%*s %d", &sr);
+   205	    else if (!strcmp(key, "cph")) sscanf(line, "%*s %lf", &cph);
+   206	    else if (!strcmp(key, "cpd")) sscanf(line, "%*s %lf", &cpd);
+   207	    else if (!strcmp(key, "t0mjd")) sscanf(line, "%*s %lf", &t0);
+   208	    else if (!strcmp(key, "minses")) sscanf(line, "%*s %d", &minses);
+   209	    else if (!strcmp(key, "rho")) sscanf(line, "%*s %lf", &rho);
+   210	    else if (!strcmp(key, "tweak_cad")) sscanf(line, "%*s %lf", &tweak);
+   211	    else if (!strcmp(key, "safemode_days")) sscanf(line, "%*s %lf", &safemode);
+   212	    else if (!strcmp(key, "max_ar_order")) sscanf(line, "%*s %lf", &maxar);
+   213	    else if (!strcmp(key, "max_corr_win_x")) sscanf(line, "%*s %lf", &corrx);
+   214	    else if (!strcmp(key, "dropout_thr")) sscanf(line, "%*s %lf", &dthr);
+   215	    else if (!strcmp(key, "var_win_x")) sscanf(line, "%*s %lf", &varx);
+   216	    else if (!strcmp(key, "disc_shape")) sscanf(line, "%*s %d %d", &disc_r, &disc_c);
+   217	    else if (!strcmp(key, "zero_cross")) sscanf(line, "%*s %d", &zero_cross);
+   218	  }
+   219	  fclose(m);
+   220	  if (sr != 3 || !ncad || !cph) { fprintf(stderr, "%ld: unsupported meta\n", kic); return 2; }
+   221	  /* reaction-wheel zero-crossing de-weighting (off in DR25) is not ported: refuse rather than ignore it */
+   222	  if (zero_cross != 0) { printf("star %ld unsupported-zero-crossing\n", kic); return 3; }
+   223	  long n, nl, no, nf, np_, ng, nfi, nou, nd, ndp, ndur;
+   224	  double *flux = read_f64(dir, "flux.f64", &n), *qlab = read_f64(dir, "qlabel.f64", &nl);
+   225	  double *oind = read_f64(dir, "outind.f64", &no), *ofill = read_f64(dir, "outfill.f64", &nf);
+   226	  double *pos = read_f64(dir, "posout.f64", &np_), *gap = read_f64(dir, "gapidx.f64", &ng);
+   227	  double *fill = read_f64(dir, "fillidx.f64", &nfi), *outl = read_f64(dir, "outidx.f64", &nou);
+   228	  double *disc = read_f64(dir, "discidx.f64", &nd), *dp0 = read_f64(dir, "deemph0.f64", &ndp);
+   229	  double *durs = read_f64(dir, "durations.f64", &ndur);
+   230	  if (n != ncad || nl != n || no != n || ndp != n) { fprintf(stderr, "%ld: inconsistent inputs\n", kic); return 2; }
+   231	  int *lab = (int *)malloc(n * sizeof(int));
+   232	  unsigned char *out = (unsigned char *)malloc(n);
+   233	  for (long i = 0; i < n; i++) { lab[i] = (int)qlab[i]; out[i] = oind[i] != 0; }
+   234	  double tw0 = now_s();
+   235	  wh_layout lay;
+   236	  if (wh_layout_init(&lay, lab, (int)n)) { fprintf(stderr, "%ld: layout failed\n", kic); return 1; }
+   237	  wh_ctx *ctx = wh_ctx_new(lay.F, wh_daub12, WH_FILTER_LEN);
+   238	  wh_star st;
+   239	  if (!ctx || wh_star_init(&st, ctx, flux, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: whitening init failed\n", kic); return 1; }
+   240	  int nb = wh_ctx_nbands(ctx), nq = lay.nq, F = lay.F;
+   241	  /* de-emphasis weights (independent of the trial duration with DR25's inputs) */
+   242	  double *dp = (double *)malloc(n * sizeof(double));
+   243	  memcpy(dp, dp0, n * sizeof(double));
+   244	  deemphasis(dp, (int)n, gap, ng, fill, nfi, outl, nou, pos, np_, disc, nd, disc_c == 1 || nd <= 1, tweak,
+   245	             round(cpd * safemode), corrx * maxar);
+   246	  double *wsr_d = (double *)malloc((size_t)3 * n * sizeof(double));
+   247	  for (long i = 0; i < n; i++) { double w = to_weight(dp[i]); for (int j = 0; j < 3; j++) wsr_d[3 * i + j] = w; }
+   248	  double *w = (double *)malloc((size_t)F * nb * nq * sizeof(double));
+   249	  double *ch = (double *)malloc((size_t)3 * n * sizeof(double)), *nh = (double *)malloc((size_t)3 * n * sizeof(double));
+   250	  double *c1 = (double *)malloc(n * sizeof(double)), *n1 = (double *)malloc(n * sizeof(double));
+   251	  double *pulse = (double *)malloc(4096 * sizeof(double));
+   252	  float *cf = (float *)malloc((size_t)3 * n * sizeof(float)), *nf2 = (float *)malloc((size_t)3 * n * sizeof(float));
+   253	  double maxdrop = 0, maxflare = 0, best_mes = -1, best_p = 0, best_e = 0, best_d = 0, fold_s = 0;
+   254	  int status_ok = 1, n_invalid = 0, n_stat_nonfinite = 0, n_valid = 0;
+   255	  const char *dumpdir = getenv("KR_DUMP_FOLD");
+   256	  float **cfs = (float **)calloc((size_t)ndur, sizeof(float *)), **nfs = (float **)calloc((size_t)ndur, sizeof(float *));
+   257	  for (long k = 0; k < ndur; k++) {
+   258	    double dur = durs[k];
+   259	    int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, varx);
+   260	    if (wh_whitening_coefficients(&st, vw, w)) { fprintf(stderr, "%ld: whitening failed\n", kic); return 1; }
+   261	    int bad = wh_hires(&st, w, width, ch, nh);
+   262	    /* dropout (+) and flare (-) step statistics, max over the three sub-cadence phases */
+   263	    int L = width, half = L / 2, shift = L / 2 + 1;
+   264	    if (L + 1 > 4096) { fprintf(stderr, "%ld: pulse too long\n", kic); return 1; }
+   265	    for (int sign = 1; sign >= -1; sign -= 2) {
+   266	      for (int j = 0; j < 3; j++) {
+   267	        double mid = j == 0 ? 0.0 : (j == 1 ? 1.0 / 3 : 2 * (1.0 / 3));
+   268	        for (int i = 0; i < L; i++) pulse[i] = i < half ? 1.0 : (i == half ? mid : 0.0);
+   269	        if (sign < 0) for (int i = 0; i < L; i++) pulse[i] = -1. * pulse[i];
+   270	        int src = wh_statistics(&st, w, pulse, L, shift, c1, n1);
+   271	        if (src < 0) { fprintf(stderr, "%ld: dropout statistics failed\n", kic); return 1; }
+   272	        n_stat_nonfinite += src;   /* non-finite values: NaN counts as 0, +Inf exceeds any threshold */
+   273	        for (long i = 0; i < n; i++) {
+   274	          double v = c1[i] / n1[i];
+   275	          if (isnan(v)) v = 0;
+   276	          if (sign > 0) { if (v > maxdrop) maxdrop = v; } else { if (v > maxflare) maxflare = v; }
+   277	        }
+   278	      }
+   279	    }
+   280	    if (bad) { n_invalid++; printf("fold %ld %.2f invalid\n", kic, dur); continue; }
+   281	    /* apply_deemphasis_weights, then NASA's fold_periods squares the normalization */
+   282	    for (long i = 0; i < 3 * n; i++) {
+   283	      double wv = wsr_d[i];
+   284	      cf[i] = (float)(ch[i] * wv);
+   285	      nf2[i] = wv == 0 ? 0.0f : (float)(nh[i] * nh[i]);
+   286	    }
+   287	    if (dumpdir) {
+   288	      mkdir(dumpdir, 0755);
+   289	      char p[1024];
+   290	      snprintf(p, sizeof p, "%s/d%02ld_corr.f32", dumpdir, k + 1); FILE *f = fopen(p, "wb"); fwrite(cf, 4, 3 * n, f); fclose(f);
+   291	      snprintf(p, sizeof p, "%s/d%02ld_norm.f32", dumpdir, k + 1); f = fopen(p, "wb"); fwrite(nf2, 4, 3 * n, f); fclose(f);
+   292	    }
+   293	    /* keep this duration's fold inputs for the search passes below */
+   294	    cfs[k] = (float *)malloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)malloc((size_t)3 * n * sizeof(float));
+   295	    memcpy(cfs[k], cf, (size_t)3 * n * sizeof(float)); memcpy(nfs[k], nf2, (size_t)3 * n * sizeof(float));
+   296	    int64_t badin = kf_check_inputs(cf, nf2, (int32_t)(3 * n));
+   297	    if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
+   298	    else n_valid++;
+   299	  }
+   300	  /* Search passes (as DV's multiple-planet search, simplified): fold every duration; report the
+   301	     strongest detection; if its MES reaches the threshold, zero-weight its transits (two transit
+   302	     durations wide, centred on each transit) in every duration's inputs and search again. */
+   303	  int maxpass = getenv("KR_PASSES") ? atoi(getenv("KR_PASSES")) : 8;
+   304	  double gpu_wait = 0;
+   305	  int gpu_fd = getenv("KR_NO_FOLD") ? -1 : gpu_slot_acquire(&gpu_wait);
+   306	  double peak_min = getenv("KR_PEAK_MIN") ? atof(getenv("KR_PEAK_MIN")) : thr;
+   307	  if (getenv("KR_NO_FOLD")) maxpass = 0;
+   308	  for (int pass = 1; pass <= maxpass; pass++) {
+   309	    double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
+   310	    long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
+   311	    for (long k = 0; k < ndur; k++) {
+   312	      if (!cfs[k]) continue;
+   313	      double dur = durs[k], step; int32_t np;
+   314	      double *per = grid(dur, cph, sr, rho, (int32_t)n, (int32_t)(3 * n), &step, &np);
+   315	      kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
+   316	      for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
+   317	      float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
+   318	      float *me = (float *)malloc((size_t)np * 4), *vf = (float *)malloc((size_t)np * 4);
+   319	      kf_q *lx = (kf_q *)malloc((size_t)np * 8), *ln = (kf_q *)malloc((size_t)np * 8);
+   320	      double ms = 0, tf = now_s();
+   321	#ifdef FOLD_CPU
+   322	      int rc = kf_fold_periods(cfs[k], nfs[k], (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL);
+   323	#else
+   324	      int rc = kfg_fold_periods(cfs[k], nfs[k], (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL, &ms);
+   325	#endif
+   326	      fold_s += now_s() - tf;
+   327	      if (rc) { fprintf(stderr, "%ld %.2f: fold failed\n", kic, dur); return 1; }
+   328	      int32_t bi = 0, nab = 0; float minm = 0;
+   329	      for (int32_t i = 0; i < np; i++) {
+   330	        if (mx[i] > mx[bi]) bi = i;
+   331	        if (mx[i] >= thr) nab++;
+   332	        if (mn[i] < minm) minm = mn[i];
+   333	      }
+   334	      double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
+   335	      if (pass == 1) {
+   336	        printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, dur, mx[bi], pd, ep, minm, np, nab, 0.0, ms);
+   337	        enum { K = 5 };
+   338	        int32_t pk[K]; int npk = 0;
+   339	        for (int r = 0; r < K; r++) {
+   340	          int32_t b = -1;
+   341	          for (int32_t i = 0; i < np; i++) {
+   342	            if (mx[i] <= 0 || (i > 0 && mx[i - 1] > mx[i]) || (i + 1 < np && mx[i + 1] > mx[i])) continue;
+   343	            int near = 0;
+   344	            for (int q = 0; q < npk && !near; q++) near = fabs(per[i] / per[pk[q]] - 1.0) < 0.005;
+   345	            if (!near && (b < 0 || mx[i] > mx[b])) b = i;
+   346	          }
+   347	          if (b < 0 || mx[b] < peak_min) break;
+   348	          pk[npk++] = b;
+   349	          printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), t0 + (kf_from_q(lx[b]) / sr) / cpd);
+   350	        }
+   351	        if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
+   352	      }
+   353	      if (mx[bi] > pb_mes) { pb_mes = mx[bi]; pb_p = pd; pb_e = ep; pb_d = dur; pb_pc = per[bi]; pb_lag = kf_from_q(lx[bi]);
+   354	                             pb_k = k; pb_pq = pq[bi]; pb_lq = lx[bi]; }
+   355	      free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
+   356	    }
+   357	    if (pb_mes < 0) break;
+   358	    /* the detection's single events: how many count, the largest SES, and the MES without the
+   359	       largest event (one strong event, or two, can carry a junk detection) */
+   360	    int64_t cap = (int64_t)(3.0 * n / pb_pc) + 3, nev = 0;
+   361	    int32_t *eidx = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+   362	    float *eses = (float *)malloc((size_t)cap * sizeof(float));
+   363	    double mes_chk = 0, sesmax = 0, num = 0, den = 0, cmax = 0, nmax = 0;
+   364	    int64_t ne = kf_find_ses(cfs[pb_k], nfs[pb_k], (int32_t)(3 * n), pb_pq, pb_lq, eidx, eses, cap, &mes_chk);
+   365	    for (int64_t j = 0; j < ne; j++) {
+   366	      int32_t i = eidx[j];
+   367	      num += cfs[pb_k][i]; den += nfs[pb_k][i];
+   368	      if (nfs[pb_k][i] > 0) { nev++; if (eses[j] > sesmax) { sesmax = eses[j]; cmax = cfs[pb_k][i]; nmax = nfs[pb_k][i]; } }
+   369	    }
+   370	    double mes_wo = den - nmax > 0 ? (num - cmax) / sqrt(den - nmax) : 0;
+   371	    free(eidx); free(eses);
+   372	    printf("tce %ld %d %.2f %.4f %.8f %.6f %ld %.4f %.4f\n", kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo);
+   373	    if (pb_mes < thr || pass == maxpass) break;
+   374	    /* mask this signal: for trial duration d, zero every super-resolution sample whose pulse
+   375	       overlaps a transit window of 1.5 x the detected duration D (pulse centre within
+   376	       (1.5 D + d)/2 of a transit centre), in every duration's fold inputs */
+   377	    long nsr = 3 * n;
+   378	    for (long k = 0; k < ndur; k++) {
+   379	      if (!cfs[k]) continue;
+   380	      double half = 0.5 * (1.5 * pb_d + durs[k]) * cph * sr;
+   381	      double c0 = pb_lag;
+   382	      while (c0 - pb_pc + half > 0) c0 -= pb_pc;
+   383	      for (double c = c0; c < nsr + half; c += pb_pc) {
+   384	        long a = (long)floor(c - half), b = (long)ceil(c + half);
+   385	        if (a < 0) a = 0;
+   386	        if (b > nsr - 1) b = nsr - 1;
+   387	        for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+   388	      }
+   389	    }
+   390	  }
+   391	  if (gpu_fd >= 0) close(gpu_fd);   /* releases the slot */
+   392	  for (long k = 0; k < ndur; k++) { free(cfs[k]); free(nfs[k]); }
+   393	  free(cfs); free(nfs);
+   394	  const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations"
+   395	                     : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : "ok";
+   396	  printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
+   397	  printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
+   398	         " nonfinite_stats %d gpu_wait_s %.1f\n", kic, status, now_s() - tw0 - fold_s - gpu_wait, fold_s, maxdrop, maxflare,
+   399	         n_invalid, n_stat_nonfinite, gpu_wait);
+   400	  return 0;
+   401	}
+
+
+===== FILE: src/kfold.h (81 lines) =====
+     1	/* kfold: reference transit-search folding kernels for the Kepler TPS rewrite.
+     2	 *
+     3	 * Positions (periods, phase lags, transit times) are int64 fixed point with
+     4	 * KF_SHIFT fractional bits, measured in super-resolution cadences. Data are float32.
+     5	 * Semantics follow NASA's fold_time_series_algorithm.h (SOC 9.3 / DR25):
+     6	 *   - a sample index is round-half-up of the position: (q + KF_HALF) >> KF_SHIFT
+     7	 *   - a phase lag is folded over positions lag, lag+P, ... while position <= n-1
+     8	 *   - MES = sum(corr) / sqrt(sum(norm2)); MES = 0 when fewer than minSes samples count
+     9	 *   - a sample counts when norm2 > 0 (NASA tests corr != 0 || norm != 0; identical
+    10	 *     for valid inputs, where corr == 0 wherever norm2 == 0 -- see kf_check_inputs)
+    11	 * Differences from NASA, by design:
+    12	 *   - phase lags are lag_i = i * step (exact), not a running sum, so the number of
+    13	 *     phases is exactly ceil(P / step) and can never overrun the output buffer.
+    14	 */
+    15	#ifndef KFOLD_H
+    16	#define KFOLD_H
+    17	#include <stdint.h>
+    18	#ifdef __cplusplus
+    19	extern "C" {
+    20	#endif
+    21	
+    22	#define KF_SHIFT 40
+    23	#define KF_ONE   ((int64_t)1 << KF_SHIFT)
+    24	#define KF_HALF  ((int64_t)1 << (KF_SHIFT - 1))
+    25	/* Input limits. Positions must stay far below INT64_MAX: (n-1) << KF_SHIFT plus one
+    26	 * period plus KF_HALF. Kepler needs n <= ~215k (3x super-resolution); TESS 20 s ~ 3.5M.
+    27	 * Calls outside these limits do nothing and report failure (see each function). */
+    28	#define KF_MAX_N      ((int32_t)1 << 22)           /* 4,194,304 samples */
+    29	#define KF_MAX_PERIOD ((kf_q)KF_MAX_N << KF_SHIFT) /* in cadences, same bound */
+    30	
+    31	typedef int64_t kf_q;                        /* fixed-point position */
+    32	
+    33	kf_q   kf_to_q(double x);                    /* nearest fixed-point value */
+    34	double kf_from_q(kf_q q);
+    35	int64_t kf_num_phases(kf_q period, kf_q step);   /* ceil(period / step), exact */
+    36	
+    37	/* Returns 0 if inputs are valid for kfold semantics, else the first bad index + 1:
+    38	 * norm2 must be >= 0 and finite; corr must be 0 wherever norm2 == 0. */
+    39	int64_t kf_check_inputs(const float *corr, const float *norm2, int32_t n);
+    40	
+    41	/* 1 if (n, period, step) are inside the limits above and positive, else 0. */
+    42	int kf_params_ok(int32_t n, kf_q period, kf_q step);
+    43	
+    44	/* All periods, all phases (NASA FOLD_ALL_PERIODS_ALL_PHASES / fold_periods.c).
+    45	 * Outputs per period: max/min MES and their lags (lags = -1 when none), mean of
+    46	 * sqrt(sum norm2) over valid phases, valid-phase fraction. Histogram of all nonzero
+    47	 * MES values (normalised to fractions) when hist != NULL; all-zero (NASA: NaN) when no
+    48	 * phase has a nonzero MES. Returns 0 on success; -1 on bad parameters or allocation
+    49	 * failure, in which case outputs are untouched. Periods outside the limits are skipped
+    50	 * (outputs: MES 0, lags -1, valid fraction -1). */
+    51	typedef struct {
+    52	    double hist_min, hist_max, hist_bin;     /* histogram binning, as NASA */
+    53	    int32_t n_bins;
+    54	} kf_hist_spec;
+    55	
+    56	int kf_fold_periods(const float *corr, const float *norm2, int32_t n,
+    57	                     const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
+    58	                     float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
+    59	                     float *mean_mes_est, float *valid_frac,
+    60	                     const kf_hist_spec *hs, double *hist);
+    61	
+    62	/* One period, all phases (NASA FOLD_ONE_PERIOD_ALL_PHASES / fold_phases.c).
+    63	 * Writes kf_num_phases(period, step) values; returns that count, or -1 if it exceeds cap
+    64	 * or the parameters are outside the limits. */
+    65	int64_t kf_fold_phases(const float *corr, const float *norm2, int32_t n,
+    66	                       kf_q period, kf_q step, int32_t min_ses,
+    67	                       float *mes, kf_q *lags, int64_t cap);
+    68	
+    69	/* One period, one phase (NASA FOLD_ONE_PERIOD_ONE_PHASE / find_ses_in_mes.c).
+    70	 * Writes 0-based sample index and SES (0 for samples that don't count) for every
+    71	 * transit position; returns the number of positions, or -1 if it exceeds cap or
+    72	 * the parameters are bad (period/lag outside the limits, lag < 0).
+    73	 * *mes_out receives the MES of this fold (no minSes cut, as NASA's find_ses_in_mes). */
+    74	int64_t kf_find_ses(const float *corr, const float *norm2, int32_t n,
+    75	                    kf_q period, kf_q lag, int32_t *idx, float *ses, int64_t cap,
+    76	                    double *mes_out);
+    77	
+    78	#ifdef __cplusplus
+    79	}
+    80	#endif
+    81	#endif
+
+
+===== FILE: src/kfold.c (173 lines) =====
+     1	/* kfold reference kernels -- see kfold.h for semantics. */
+     2	#include "kfold.h"
+     3	#include <math.h>
+     4	#include <stdlib.h>
+     5	#include <string.h>
+     6	#ifdef _OPENMP
+     7	#include <omp.h>
+     8	#endif
+     9	
+    10	kf_q kf_to_q(double x)
+    11	{
+    12	    const double lim = (double)KF_MAX_PERIOD;             /* clamp: llround is undefined out of range */
+    13	    double v = x * (double)KF_ONE;
+    14	    if (!(v == v)) return 0;
+    15	    if (v >  lim) v =  lim;
+    16	    if (v < -lim) v = -lim;
+    17	    return (kf_q)llround(v);
+    18	}
+    19	
+    20	int kf_params_ok(int32_t n, kf_q period, kf_q step)
+    21	{
+    22	    return n > 0 && n <= KF_MAX_N && period > 0 && period <= KF_MAX_PERIOD
+    23	        && step > 0 && step <= KF_MAX_PERIOD;
+    24	}
+    25	double kf_from_q(kf_q q) { return (double)q / (double)KF_ONE; }
+    26	
+    27	int64_t kf_num_phases(kf_q period, kf_q step)
+    28	{
+    29	    if (period <= 0 || step <= 0) return 0;
+    30	    return (period + step - 1) / step;          /* lags 0, step, ... strictly below period */
+    31	}
+    32	
+    33	int64_t kf_check_inputs(const float *corr, const float *norm2, int32_t n)
+    34	{
+    35	    for (int32_t i = 0; i < n; i++) {
+    36	        if (!(norm2[i] >= 0.0f) || !isfinite(norm2[i]) || !isfinite(corr[i])) return (int64_t)i + 1;
+    37	        if (norm2[i] == 0.0f && corr[i] != 0.0f) return (int64_t)i + 1;
+    38	    }
+    39	    return 0;
+    40	}
+    41	
+    42	/* Fold one phase lag: returns sums over positions lag, lag+P, ... <= last. */
+    43	static inline void fold_one(const float *corr, const float *norm2, kf_q lag, kf_q period,
+    44	                            kf_q last, double *num_out, double *den_out, int32_t *ns_out)
+    45	{
+    46	    double num = 0.0, den = 0.0;
+    47	    int32_t ns = 0;
+    48	    for (kf_q c = lag; c <= last; c += period) {
+    49	        int32_t k = (int32_t)((c + KF_HALF) >> KF_SHIFT);
+    50	        float nk = norm2[k];
+    51	        num += corr[k];
+    52	        den += nk;
+    53	        ns  += (nk > 0.0f);
+    54	    }
+    55	    *num_out = num; *den_out = den; *ns_out = ns;
+    56	}
+    57	
+    58	int kf_fold_periods(const float *corr, const float *norm2, int32_t n,
+    59	                    const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
+    60	                    float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
+    61	                    float *mean_mes_est, float *valid_frac,
+    62	                    const kf_hist_spec *hs, double *hist)
+    63	{
+    64	    if (!kf_params_ok(n, 1, step) || n_periods < 0) return -1;
+    65	    if (hs && hist && !(hs->n_bins > 0 && hs->hist_bin > 0.0 && hs->hist_bin == hs->hist_bin
+    66	                        && hs->hist_min == hs->hist_min)) return -1;
+    67	    const kf_q last = (kf_q)(n - 1) << KF_SHIFT;
+    68	    const int32_t nb = (hs && hist) ? hs->n_bins : 0;
+    69	    uint64_t *counts = nb ? calloc((size_t)nb, sizeof *counts) : NULL;
+    70	    if (nb && !counts) return -1;
+    71	    uint64_t n_hist = 0;
+    72	    int alloc_fail = 0;
+    73	
+    74	#pragma omp parallel
+    75	    {
+    76	        uint64_t *local = nb ? calloc((size_t)nb, sizeof *local) : NULL;
+    77	        uint64_t local_n = 0;
+    78	        int have_local = !nb || local;
+    79	        if (!have_local) {
+    80	#pragma omp atomic write
+    81	            alloc_fail = 1;
+    82	        }
+    83	#pragma omp for schedule(dynamic, 16)
+    84	        for (int32_t p = 0; p < n_periods; p++) {
+    85	            const kf_q P = periods[p];
+    86	            const int64_t nph = kf_params_ok(n, P, step) ? kf_num_phases(P, step) : 0;
+    87	            double best = -INFINITY, worst = INFINITY, mean_acc = 0.0;   /* NASA: -/+1e7 */
+    88	            kf_q best_lag = -1, worst_lag = -1;
+    89	            int64_t n_valid = 0;
+    90	            for (int64_t i = 0; i < nph; i++) {
+    91	                const kf_q lag = i * step;
+    92	                double num, den; int32_t ns;
+    93	                fold_one(corr, norm2, lag, P, last, &num, &den, &ns);
+    94	                den = sqrt(den);
+    95	                double mes = num / den;                  /* NaN/inf only when den == 0 */
+    96	                if (ns < min_ses) mes = 0.0;
+    97	                if (mes != 0.0) {                        /* NASA: histogram and validity first */
+    98	                    if (nb && have_local) {
+    99	                        double x = (mes - hs->hist_min) / hs->hist_bin;       /* truncation, as NASA */
+   100	                        if (x > -1.0 && x < (double)nb) {                       /* range check before the cast */
+   101	                            int hi = (int)x;
+   102	                            if (hi >= 0) local[hi]++;
+   103	                        }
+   104	                    }
+   105	                    local_n++;
+   106	                    n_valid++;
+   107	                    mean_acc += den;
+   108	                }
+   109	                if (den == 0.0) mes = 0.0;
+   110	                if (mes > best)  { best = mes;  best_lag = lag; }
+   111	                if (mes < worst) { worst = mes; worst_lag = lag; }
+   112	            }
+   113	            if (nph == 0) { best = 0.0; worst = 0.0; }   /* skipped period: lags stay -1 */
+   114	            if (max_mes) max_mes[p] = (float)best;
+   115	            if (max_lag) max_lag[p] = best_lag;
+   116	            if (min_mes) min_mes[p] = (float)worst;
+   117	            if (min_lag) min_lag[p] = worst_lag;
+   118	            if (mean_mes_est) mean_mes_est[p] = n_valid ? (float)(mean_acc / (double)n_valid) : 0.0f;
+   119	            if (valid_frac) valid_frac[p] = nph ? (float)((double)n_valid / (double)nph) : -1.0f;
+   120	        }
+   121	#pragma omp critical
+   122	        {
+   123	            if (local) for (int32_t b = 0; b < nb; b++) counts[b] += local[b];
+   124	            n_hist += local_n;
+   125	        }
+   126	        free(local);
+   127	    }
+   128	    if (nb && !alloc_fail)    /* NASA divides by zero here (NaN histogram) when nothing is valid */
+   129	        for (int32_t b = 0; b < nb; b++) hist[b] = n_hist ? (double)counts[b] / (double)n_hist : 0.0;
+   130	    free(counts);
+   131	    return alloc_fail ? -1 : 0;
+   132	}
+   133	
+   134	int64_t kf_fold_phases(const float *corr, const float *norm2, int32_t n,
+   135	                       kf_q period, kf_q step, int32_t min_ses,
+   136	                       float *mes, kf_q *lags, int64_t cap)
+   137	{
+   138	    if (!kf_params_ok(n, period, step)) return -1;
+   139	    const kf_q last = (kf_q)(n - 1) << KF_SHIFT;
+   140	    const int64_t nph = kf_num_phases(period, step);
+   141	    if (nph > cap) return -1;
+   142	    for (int64_t i = 0; i < nph; i++) {
+   143	        const kf_q lag = i * step;
+   144	        double num, den; int32_t ns;
+   145	        fold_one(corr, norm2, lag, period, last, &num, &den, &ns);
+   146	        double m = num / sqrt(den);
+   147	        if (ns < min_ses) m = 0.0;
+   148	        mes[i] = (float)m;
+   149	        if (lags) lags[i] = lag;
+   150	    }
+   151	    return nph;
+   152	}
+   153	
+   154	int64_t kf_find_ses(const float *corr, const float *norm2, int32_t n,
+   155	                    kf_q period, kf_q lag, int32_t *idx, float *ses, int64_t cap,
+   156	                    double *mes_out)
+   157	{
+   158	    if (!kf_params_ok(n, period, 1) || lag < 0 || lag > KF_MAX_PERIOD) return -1;   /* period <= 0 looped forever */
+   159	    const kf_q last = (kf_q)(n - 1) << KF_SHIFT;
+   160	    double num = 0.0, den = 0.0;
+   161	    int64_t j = 0;
+   162	    for (kf_q c = lag; c <= last; c += period, j++) {
+   163	        int32_t k = (int32_t)((c + KF_HALF) >> KF_SHIFT);
+   164	        if (j < cap) {
+   165	            idx[j] = k;
+   166	            ses[j] = (norm2[k] > 0.0f) ? (float)(corr[k] / sqrt((double)norm2[k])) : 0.0f;
+   167	        }
+   168	        num += corr[k];
+   169	        den += norm2[k];
+   170	    }
+   171	    if (mes_out) *mes_out = num / sqrt(den);
+   172	    return (j <= cap) ? j : -1;
+   173	}
+
+
+===== FILE: src/kfold_cuda.cu (185 lines) =====
+     1	/* kfold_cuda: GPU version of kf_fold_periods (all periods, all phases).
+     2	 *
+     3	 * Same semantics as src/kfold.c (and so as NASA's fold kernel, see kfold.h):
+     4	 *   positions are int64 fixed point (KF_SHIFT fractional bits); sample index = (c + KF_HALF) >> KF_SHIFT;
+     5	 *   phase lags are i * step, i = 0 .. ceil(P/step) - 1; MES = sum(corr) / sqrt(sum(norm2));
+     6	 *   MES = 0 if fewer than min_ses samples have norm2 > 0; histogram of nonzero MES with truncation binning.
+     7	 * Differences from the CPU reference, by design:
+     8	 *   - sums are float32 with Kahan compensation (consumer GPUs are slow at float64). Inputs are SES
+     9	 *     terms (|corr|, norm2 of order 1..1e4); float32 range is ample for them, but values near
+    10	 *     FLT_MAX would overflow where the CPU's double sums would not -- not a supported input;
+    11	 *   - histograms are limited to MAX_BINS (1024) bins (shared memory); more returns -1;
+    12	 *   - ties in max/min MES are broken by the smaller lag (CPU: first in phase order -- the same thing);
+    13	 *   - a phase counts as valid (histogram, valid fraction, mean MES estimate) when it has at least
+    14	 *     min_ses counting samples, not when MES != 0 as in NASA/kfold. In float32 a phase whose signal
+    15	 *     cancels to |MES| ~ 1e-8 can round to exactly 0; NASA's rule would then drop it. The two rules
+    16	 *     differ only for such phases (about 1 in 10^7 on real-size grids) and never for a detectable MES.
+    17	 * Layout: one thread block per trial period; threads take consecutive phases, so for a given
+    18	 * transit k neighbouring threads read neighbouring samples (coalesced). corr and norm2 are
+    19	 * interleaved as float2 so one load fetches both.
+    20	 */
+    21	#include "kfold_cuda.h"
+    22	#include <cuda_runtime.h>
+    23	#include <math.h>
+    24	#include <stdio.h>
+    25	#include <stdlib.h>
+    26	#include <string.h>
+    27	
+    28	#define THREADS 256
+    29	#define MAX_BINS 1024
+    30	
+    31	struct kahan { float s, c; };
+    32	__device__ __forceinline__ void kadd(kahan &k, float x) { float y = x - k.c; float t = k.s + y; k.c = (t - k.s) - y; k.s = t; }
+    33	
+    34	/* Reduction record for max/min with deterministic tie-break on lag. */
+    35	struct ext { float v; long long lag; };
+    36	__device__ __forceinline__ bool better_max(const ext &a, const ext &b) { return a.v > b.v || (a.v == b.v && a.lag >= 0 && (b.lag < 0 || a.lag < b.lag)); }
+    37	__device__ __forceinline__ bool better_min(const ext &a, const ext &b) { return a.v < b.v || (a.v == b.v && a.lag >= 0 && (b.lag < 0 || a.lag < b.lag)); }
+    38	
+    39	__global__ void fold_periods_kernel(const float2 *__restrict__ data, int n, const long long *__restrict__ periods,
+    40	                                    long long step, int min_ses,
+    41	                                    float *max_mes, long long *max_lag, float *min_mes, long long *min_lag,
+    42	                                    float *mean_mes_est, float *valid_frac,
+    43	                                    double hist_min, double hist_bin, int n_bins,
+    44	                                    unsigned long long *hist_counts, unsigned long long *hist_total)
+    45	{
+    46	    __shared__ ext s_max[THREADS], s_min[THREADS];
+    47	    __shared__ float s_mean[THREADS];
+    48	    __shared__ long long s_valid[THREADS];
+    49	    __shared__ unsigned long long s_hist[MAX_BINS];
+    50	    __shared__ unsigned long long s_hist_n;
+    51	
+    52	    const int p = blockIdx.x, t = threadIdx.x;
+    53	    const long long P = periods[p];
+    54	    const long long last = (long long)(n - 1) << KF_SHIFT;
+    55	    /* periods outside (0, KF_MAX_PERIOD] are skipped, as in the CPU reference: MES 0, lags -1, valid fraction -1 */
+    56	    const long long nph = (P > 0 && P <= KF_MAX_PERIOD && step > 0) ? (P + step - 1) / step : 0;
+    57	
+    58	    for (int b = t; b < n_bins; b += THREADS) s_hist[b] = 0;
+    59	    if (t == 0) s_hist_n = 0;
+    60	    __syncthreads();
+    61	
+    62	    ext bmax = {-INFINITY, -1}, bmin = {INFINITY, -1};
+    63	    float mean_acc = 0.0f; long long n_valid = 0;
+    64	    for (long long i = t; i < nph; i += THREADS) {
+    65	        const long long lag = i * step;
+    66	        kahan num = {0.f, 0.f}, den = {0.f, 0.f};
+    67	        int ns = 0;
+    68	        for (long long c = lag; c <= last; c += P) {
+    69	            const int k = (int)((c + KF_HALF) >> KF_SHIFT);
+    70	            const float2 d = __ldg(&data[k]);
+    71	            kadd(num, d.x); kadd(den, d.y);
+    72	            ns += (d.y > 0.0f);
+    73	        }
+    74	        const float sden = sqrtf(den.s);
+    75	        float mes = num.s / sden;
+    76	        const bool valid = ns >= min_ses && den.s > 0.0f;
+    77	        if (!valid) mes = 0.0f;
+    78	        if (valid) {
+    79	            if (n_bins > 0) {
+    80	                const double x = ((double)mes - hist_min) / hist_bin;
+    81	                if (x > -1.0 && x < (double)n_bins) { int hi = (int)x; if (hi >= 0) atomicAdd(&s_hist[hi], 1ull); }
+    82	            }
+    83	            atomicAdd(&s_hist_n, 1ull);
+    84	            n_valid++; mean_acc += sden;
+    85	        }
+    86	        if (den.s == 0.0f) mes = 0.0f;
+    87	        ext cand = {mes, lag};
+    88	        if (better_max(cand, bmax)) bmax = cand;
+    89	        if (better_min(cand, bmin)) bmin = cand;
+    90	    }
+    91	    s_max[t] = bmax; s_min[t] = bmin; s_mean[t] = mean_acc; s_valid[t] = n_valid;
+    92	    __syncthreads();
+    93	    for (int w = THREADS / 2; w > 0; w >>= 1) {
+    94	        if (t < w) {
+    95	            if (better_max(s_max[t + w], s_max[t])) s_max[t] = s_max[t + w];
+    96	            if (better_min(s_min[t + w], s_min[t])) s_min[t] = s_min[t + w];
+    97	            s_mean[t] += s_mean[t + w]; s_valid[t] += s_valid[t + w];
+    98	        }
+    99	        __syncthreads();
+   100	    }
+   101	    for (int b = t; b < n_bins; b += THREADS) if (s_hist[b]) atomicAdd(&hist_counts[b], s_hist[b]);
+   102	    if (t == 0) {
+   103	        if (s_hist_n) atomicAdd(hist_total, s_hist_n);
+   104	        const bool none = nph == 0;
+   105	        if (max_mes) max_mes[p] = none ? 0.0f : s_max[0].v;
+   106	        if (max_lag) max_lag[p] = s_max[0].lag;
+   107	        if (min_mes) min_mes[p] = none ? 0.0f : s_min[0].v;
+   108	        if (min_lag) min_lag[p] = s_min[0].lag;
+   109	        if (mean_mes_est) mean_mes_est[p] = s_valid[0] ? (float)((double)s_mean[0] / (double)s_valid[0]) : 0.0f;
+   110	        if (valid_frac) valid_frac[p] = nph ? (float)((double)s_valid[0] / (double)nph) : -1.0f;
+   111	    }
+   112	}
+   113	
+   114	extern "C" int kfg_fold_periods(const float *corr, const float *norm2, int32_t n,
+   115	                                const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
+   116	                                float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
+   117	                                float *mean_mes_est, float *valid_frac,
+   118	                                const kf_hist_spec *hs, double *hist, double *kernel_ms)
+   119	{
+   120	    /* Validation identical to kf_fold_periods, plus one GPU limit: n_bins <= MAX_BINS (shared memory). */
+   121	    if (!kf_params_ok(n, 1, step) || n_periods < 0) return -1;
+   122	    if (hs && hist && !(hs->n_bins > 0 && hs->hist_bin > 0.0 && hs->hist_bin == hs->hist_bin
+   123	                        && hs->hist_min == hs->hist_min)) return -1;
+   124	    const int nb = (hs && hist) ? hs->n_bins : 0;
+   125	    if (nb > MAX_BINS) return -1;
+   126	    if (kernel_ms) *kernel_ms = 0.0;
+   127	    if (n_periods == 0) {                                /* no work: touch neither the data nor the GPU */
+   128	        for (int b = 0; b < nb; b++) hist[b] = 0.0;
+   129	        return 0;
+   130	    }
+   131	
+   132	    int rc = -1;
+   133	    const size_t np = (size_t)n_periods, nbz = (size_t)(nb > 0 ? nb : 1);
+   134	    float2 *hd = NULL, *dd = NULL; long long *dp = NULL, *dlx = NULL, *dln = NULL;
+   135	    float *dmx = NULL, *dmn = NULL, *dme = NULL, *dvf = NULL; unsigned long long *dh = NULL, *dht = NULL, *hc = NULL, tot = 0;
+   136	    float *o_mx = NULL, *o_mn = NULL, *o_me = NULL, *o_vf = NULL; long long *o_lx = NULL, *o_ln = NULL;
+   137	    cudaEvent_t e0 = NULL, e1 = NULL; float ms = 0;
+   138	#define CKG(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+   139	    fprintf(stderr, "CUDA %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); goto done; } } while (0)
+   140	
+   141	    hd = (float2 *)malloc((size_t)n * sizeof(float2));
+   142	    o_mx = (float *)malloc(np * 4); o_mn = (float *)malloc(np * 4); o_me = (float *)malloc(np * 4); o_vf = (float *)malloc(np * 4);
+   143	    o_lx = (long long *)malloc(np * 8); o_ln = (long long *)malloc(np * 8); hc = (unsigned long long *)malloc(nbz * 8);
+   144	    if (!hd || !o_mx || !o_mn || !o_me || !o_vf || !o_lx || !o_ln || !hc) goto done;
+   145	    for (int32_t i = 0; i < n; i++) { hd[i].x = corr[i]; hd[i].y = norm2[i]; }
+   146	
+   147	    CKG(cudaMalloc(&dd, (size_t)n * sizeof(float2)));
+   148	    CKG(cudaMalloc(&dp, np * 8));
+   149	    CKG(cudaMalloc(&dmx, np * 4)); CKG(cudaMalloc(&dmn, np * 4)); CKG(cudaMalloc(&dme, np * 4)); CKG(cudaMalloc(&dvf, np * 4));
+   150	    CKG(cudaMalloc(&dlx, np * 8)); CKG(cudaMalloc(&dln, np * 8));
+   151	    CKG(cudaMalloc(&dh, nbz * 8)); CKG(cudaMalloc(&dht, 8));
+   152	    CKG(cudaMemcpy(dd, hd, (size_t)n * sizeof(float2), cudaMemcpyHostToDevice));
+   153	    CKG(cudaMemcpy(dp, periods, np * 8, cudaMemcpyHostToDevice));
+   154	    CKG(cudaMemset(dh, 0, nbz * 8)); CKG(cudaMemset(dht, 0, 8));
+   155	    CKG(cudaEventCreate(&e0)); CKG(cudaEventCreate(&e1));
+   156	    CKG(cudaEventRecord(e0));
+   157	    fold_periods_kernel<<<n_periods, THREADS>>>(dd, n, dp, step, min_ses, dmx, dlx, dmn, dln, dme, dvf,
+   158	                                                nb ? hs->hist_min : 0.0, nb ? hs->hist_bin : 1.0, nb, dh, dht);
+   159	    CKG(cudaGetLastError());
+   160	    CKG(cudaEventRecord(e1)); CKG(cudaEventSynchronize(e1));
+   161	    CKG(cudaEventElapsedTime(&ms, e0, e1));
+   162	    /* stage every result first, so a failed copy never leaves the caller's outputs half-written */
+   163	    CKG(cudaMemcpy(o_mx, dmx, np * 4, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_mn, dmn, np * 4, cudaMemcpyDeviceToHost));
+   164	    CKG(cudaMemcpy(o_me, dme, np * 4, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_vf, dvf, np * 4, cudaMemcpyDeviceToHost));
+   165	    CKG(cudaMemcpy(o_lx, dlx, np * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_ln, dln, np * 8, cudaMemcpyDeviceToHost));
+   166	    CKG(cudaMemcpy(hc, dh, nbz * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(&tot, dht, 8, cudaMemcpyDeviceToHost));
+   167	
+   168	    if (max_mes) memcpy(max_mes, o_mx, np * 4);
+   169	    if (min_mes) memcpy(min_mes, o_mn, np * 4);
+   170	    if (mean_mes_est) memcpy(mean_mes_est, o_me, np * 4);
+   171	    if (valid_frac) memcpy(valid_frac, o_vf, np * 4);
+   172	    if (max_lag) memcpy(max_lag, o_lx, np * 8);
+   173	    if (min_lag) memcpy(min_lag, o_ln, np * 8);
+   174	    for (int b = 0; b < nb; b++) hist[b] = tot ? (double)hc[b] / (double)tot : 0.0;
+   175	    if (kernel_ms) *kernel_ms = ms;
+   176	    rc = 0;
+   177	done:
+   178	#undef CKG
+   179	    free(hd); free(o_mx); free(o_mn); free(o_me); free(o_vf); free(o_lx); free(o_ln); free(hc);
+   180	    cudaFree(dd); cudaFree(dp); cudaFree(dmx); cudaFree(dmn); cudaFree(dme); cudaFree(dvf);
+   181	    cudaFree(dlx); cudaFree(dln); cudaFree(dh); cudaFree(dht);
+   182	    if (e0) cudaEventDestroy(e0);
+   183	    if (e1) cudaEventDestroy(e1);
+   184	    return rc;
+   185	}
+
+
+===== FILE: tests/octave/pilot/stitch_dump.m (65 lines) =====
+     1	function stitch_dump(table_txt, kic, out_dir)
+     2	% Front end for the C search (tools/kr_search.cu): NASA's TPS (unmodified, under Octave, with the
+     3	% C gap-filling mex when KR_GAPFILL_MEX=1) through quarter stitching and the positive-outlier
+     4	% haircut of the first trial duration, i.e. everything compute_cdpp_time_series does before the
+     5	% per-duration whitening; dumps the whitening and de-emphasis inputs as float64 files + meta.txt.
+     6	  t0 = tic;
+     7	  here = fileparts(mfilename('fullpath'));
+     8	  octdir = fileparts(here); root = fileparts(fileparts(octdir));
+     9	  addpath(fullfile(octdir, 'gate3b')); addpath(octdir); kr_paths('original');
+    10	  nasa = getenv('KEPLER_PIPELINE');
+    11	  if isempty(nasa), nasa = fullfile(root, 'third_party', 'kepler-pipeline'); end
+    12	  m = fullfile(nasa, 'source-code', 'matlab');
+    13	  for extra = {'pdc', 'dv'}
+    14	    d = fullfile(m, extra{1}); if ~exist(d, 'dir'), continue, end
+    15	    ps = strsplit(genpath(d), pathsep);
+    16	    ps = ps(~cellfun(@isempty, regexp(ps, '[/\\]mfiles')) & cellfun(@isempty, regexp(ps, '[/\\](test|@)')));
+    17	    addpath(strjoin(ps, pathsep), '-end');
+    18	  end
+    19	  addpath(fullfile(octdir, 'gate3b', 'shims'), '-begin');
+    20	  addpath(fullfile(root, 'build', 'prefold_shims'), '-begin');   % compute_trial_transit_durations_orig
+    21	  addpath(fullfile(here, 'shims'), '-begin');                      % compute_trial_transit_durations
+    22	  pkg load statistics
+    23	  pkg load signal
+    24	  if ~exist(out_dir, 'dir'), mkdir(out_dir); end
+    25	  params = fullfile(nasa, 'parameters', 'tps_dv', 'Q01-to-Q17_TPS_PID_12605_pipeline_report.txt');
+    26	  s = make_tps_input(table_txt, params, kic);
+    27	  s = validate_tps_input_structure(s);
+    28	  obj = tpsClass(s);
+    29	  [obj, harmonicAll, trendAll] = perform_quarter_stitching(obj);
+    30	  t_stitch = toc(t0);
+    31	  setenv('KR_FIRST_DURATION_ONLY', '1');
+    32	  unwind_protect
+    33	    [r, alerts] = compute_cdpp_time_series(obj, harmonicAll, trendAll); %#ok<ASGLU>
+    34	  unwind_protect_cleanup
+    35	    setenv('KR_FIRST_DURATION_ONLY', '0');
+    36	  end_unwind_protect
+    37	  t_cdpp1 = toc(t0);
+    38	  o = struct(obj);
+    39	  P = o.tpsModuleParameters; T = o.tpsTargets(1); ct = o.cadenceTimes; gfp = o.gapFillParameters;
+    40	  durs = compute_trial_transit_durations(P);
+    41	  lab = get_intra_quarter_cadence_labels(ct.quarters, T.fillIndices);
+    42	  w = @(name, x) write_f64(fullfile(out_dir, name), x);
+    43	  w('flux.f64', r(1).detrendedFluxTimeSeries); w('qlabel.f64', lab);
+    44	  w('outind.f64', double(T.outlierIndicators)); w('outfill.f64', T.outlierFillValues);
+    45	  w('posout.f64', r(1).positiveOutlierIndices); w('gapidx.f64', T.gapIndices); w('fillidx.f64', T.fillIndices);
+    46	  w('outidx.f64', T.outlierIndices); w('discidx.f64', T.discontinuityIndices);
+    47	  w('deemph0.f64', ct.deemphasisParameter); w('durations.f64', durs);
+    48	  fid = fopen(fullfile(out_dir, 'meta.txt'), 'w');
+    49	  fprintf(fid, 'kic %d\nncad %d\nsr %d\ncph %.17g\ncpd %.17g\nt0mjd %.10f\nminses %d\nrho %.17g\n', ...
+    50	    kic, numel(r(1).detrendedFluxTimeSeries), P.superResolutionFactor, P.cadencesPerHour, P.cadencesPerDay, ...
+    51	    ct.midTimestamps(1), P.minSesInMesCount, P.searchPeriodStepControlFactor);
+    52	  fprintf(fid, 'tweak_cad %.17g\nsafemode_days %.17g\nmax_ar_order %.17g\nmax_corr_win_x %.17g\n', ...
+    53	    P.deemphasizePeriodAfterTweakInCadences, P.deemphasizePeriodAfterSafeModeInDays, gfp.maxArOrderLimit, ...
+    54	    gfp.maxCorrelationWindowXFactor);
+    55	  fprintf(fid, 'dropout_thr %.17g\ntransit_thr %.17g\nvar_win_x %.17g\nzero_cross %d\n', ...
+    56	    P.pixelSensitivityDropoutThreshold, P.searchTransitThreshold, P.varianceWindowLengthMultiplier, ...
+    57	    P.deweightReactionWheelZeroCrossingCadences);
+    58	  fprintf(fid, 'disc_shape %d %d\nrmscdpp1 %.10g\n', size(T.discontinuityIndices, 1), size(T.discontinuityIndices, 2), r(1).rmsCdpp);
+    59	  fprintf(fid, 'seconds stitch %.1f cdpp1 %.1f total %.1f\n', t_stitch, t_cdpp1 - t_stitch, toc(t0));
+    60	  fclose(fid);
+    61	end
+    62	
+    63	function write_f64(f, x)
+    64	  fid = fopen(f, 'w'); fwrite(fid, double(x(:)), 'double', 0, 'ieee-le'); fclose(fid);
+    65	end
+
+
+===== FILE: tests/octave/pilot/shims/compute_trial_transit_durations.m (8 lines) =====
+     1	function d = compute_trial_transit_durations(tpsModuleParameters)
+     2	% Shim: NASA's list of trial durations (renamed copy compute_trial_transit_durations_orig.m,
+     3	% generated by `make prefold-shims`), truncated to the first duration when KR_FIRST_DURATION_ONLY=1.
+     4	% stitch_dump.m uses that to run compute_cdpp_time_series for the first duration only: the
+     5	% positive-outlier haircut happens there, and the C whitening does every duration afterwards.
+     6	  d = compute_trial_transit_durations_orig(tpsModuleParameters);
+     7	  if strcmp(getenv('KR_FIRST_DURATION_ONLY'), '1'), d = d(1); end
+     8	end
+
+
+===== FILE: tests/octave/gate3b/shims/local_max.m (9 lines) =====
+     1	function idx = local_max(x)
+     2	% Stand-in for NASA's local_max, which is called by TPS (compute_cdpp_time_series) but is
+     3	% NOT in NASA's open-source release. Assumed semantics: indices of interior local maxima,
+     4	% x(i) > x(i-1) and x(i) >= x(i+1) (first sample of a plateau), as a column vector.
+     5	% It only affects the positive-outlier haircut; the assumption is flagged in gate 3b results.
+     6	  x = x(:);
+     7	  if numel(x) < 3, idx = zeros(0, 1); return, end
+     8	  idx = find(x(2:end-1) > x(1:end-2) & x(2:end-1) >= x(3:end)) + 1;
+     9	end
+
+
+===== FILE: FREEZE.md (66 lines) =====
+     1	# FREEZE: what the 10,000-star pilot and later stages run, and how they will be judged
+     2	
+     3	Written 2026-12-13, before any pilot result exists. Changes after this point are listed at the end
+     4	with their date and reason; results are reported against the plan below, not a plan chosen later.
+     5	
+     6	## Code and data
+     7	- This repository at the commit that adds this file, or a later commit listed under "Changes".
+     8	  Every pod records the commit it runs (`KR_COMMIT` in its run log; `commit` column of
+     9	  `ledger.csv` on branch `pilot-results`).
+    10	- NASA kepler-pipeline at f58b21df2c82969d8bd3e26a269bd7f5b9a770e1, run unmodified under GNU Octave
+    11	  8.4 (Ubuntu 24.04 packages, with the statistics and signal packages), except: the fill_outliers
+    12	  argument fix, the shims listed in the Makefile, and two C mex files (`fill_short_gaps`,
+    13	  `identify_astrophysical_events`) that are bit-identical to NASA's m-files, including their use of
+    14	  the random number generators (checked on every pod before it searches).
+    15	- Light curves: MAST Kepler long-cadence files (PDCSAP flux, the final DR25 processing), cadences
+    16	  1105-72531 (Q1-Q17), every file's KEPLERID checked.
+    17	- Star lists (branch `data`, seed 20261213): `data/lists/pilot10k.txt` (10,000 random DR25 targets;
+    18	  860 host 1,696 DR25 TCEs). Later stages draw further stars from the same shuffled order.
+    19	
+    20	## Pipeline (v2)
+    21	1. NASA TPS m-files through quarter stitching and the first trial duration's positive-outlier
+    22	   haircut (`tests/octave/pilot/stitch_dump.m`).
+    23	2. `tools/kr_search.cu`: NASA's wavelet whitening (C port, `src/whiten.c`), pixel-dropout and flare
+    24	   statistics, de-emphasis weights, GPU fold (`src/kfold_cuda.cu`) over DR25's period grid for the
+    25	   14 DR25 durations, then repeated search passes.
+    26	3. DR25 parameters: durations {1.5, 2, 2.5, 3, 3.5, 4.5, 5, 6, 7.5, 9, 10.5, 12, 12.5, 15} h,
+    27	   super-resolution 3, rho 0.95, minSesInMesCount 3, detection threshold 7.1 sigma,
+    28	   pixelSensitivityDropoutThreshold 1e6, de-emphasis 12 cadences after tweaks and 2 days after
+    29	   safe modes (the full list is in `stitch_dump.m`'s meta output).
+    30	4. Search passes: after a detection with MES >= 7.1, every fold input sample whose pulse overlaps a
+    31	   window of 1.5 x the detected duration around each of its transits gets zero weight, in every
+    32	   duration; then the search repeats. At most 6 passes (`KR_PASSES=6`).
+    33	5. Outputs per star: the best MES per duration, peaks with MES >= 7.1, one `tce` line per pass
+    34	   (period, epoch, duration, MES, number of events, largest single-event statistic, MES without the
+    35	   largest event), and a status: ok, fallback (needs a NASA code path that is not ported) or fail.
+    36	
+    37	## Known differences from DR25 (by design, for now)
+    38	- NASA's TPS vetoes (chi-square tests, robust statistic and others) are not ported. Detections that
+    39	  DR25 vetoed are therefore reported too.
+    40	- DR25 found second and later TCEs of a star with DV's repeated search, which removes the found
+    41	  transits from the flux, fills them and whitens again; here the found transits get zero weight in
+    42	  the fold inputs instead.
+    43	- Stars needing NASA's pixel-dropout path (a dropout or flare statistic above 1e6) are marked
+    44	  fallback and not searched further.
+    45	- NASA's `local_max` is missing from the release; a stand-in is used.
+    46	
+    47	## How the pilot will be judged (decided now)
+    48	- Recovery (goal 2): a DR25 TCE (table q1_q17_dr25_tce) of a pilot star counts as recovered when a
+    49	  `tce` line of that star with MES >= 7.1 has a period within 0.1 % of the TCE's and its transit
+    50	  window overlaps the TCE's (epoch difference modulo the period, under half the sum of the two
+    51	  durations). Matches only at 1/3, 1/2, 2 or 3 times the period, and period-only matches, are
+    52	  reported separately and do not count. Reported: overall, for each star's first TCE, for later
+    53	  TCEs, and by MES bins (7.1-10, 10-20, > 20).
+    54	- Every missed TCE gets one category: star failed or fallback; not detected (no MES >= 7.1 at the
+    55	  period); detected only as a harmonic; period found, epoch wrong; passes used up by other
+    56	  detections.
+    57	- Exactness (goal 1): the pod unit check must pass bit-identically; the number of gap-filling
+    58	  calls declined by the C port is reported (expected: 0).
+    59	- Throughput and cost (goal 5): stars per pod-hour, dollars per 1,000 stars (from the ledger rates
+    60	  and pod run times), peak memory per star, GPU use, failures by stage, and the projection for the
+    61	  full ~200,000 stars. The full run starts only if the projection fits the $200 budget.
+    62	- Not judged in the pilot: false alarm rates (inverted and scrambled light curves come later),
+    63	  occurrence rates, and any planet claim.
+    64	
+    65	## Changes
+    66	(none yet)
+
+
+===== FILE: tools/analysis/pilot_recovery.py (58 lines) =====
+     1	"""Recovery of DR25 TCEs as defined in FREEZE.md ("How the pilot will be judged").
+     2	Usage: pilot_recovery.py dr25_tce.csv UNPACKED_DIR [--passes N] [--list]
+     3	UNPACKED_DIR holds status.txt and fold.txt from tools/analysis/unpack_results.sh.
+     4	A TCE is recovered when a tce line of its star (MES >= 7.1) has a period within 0.1 % of the TCE's and
+     5	the two transit windows overlap (epoch difference modulo the period < half the sum of the durations).
+     6	Misses get one category: failed/fallback, harmonic only, epoch wrong, passes used up, not detected."""
+     7	import csv, sys, collections, argparse
+     8	ap = argparse.ArgumentParser()
+     9	ap.add_argument('tce_csv'); ap.add_argument('dir')
+    10	ap.add_argument('--passes', type=int, default=6, help='KR_PASSES of the run')
+    11	ap.add_argument('--thr', type=float, default=7.1)
+    12	ap.add_argument('--list', action='store_true', help='print every TCE')
+    13	a = ap.parse_args()
+    14	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    15	tces = collections.defaultdict(list)
+    16	for r in csv.DictReader(open(a.tce_csv)):
+    17	    tces[int(r['kepid'])].append(dict(n=int(r['tce_plnt_num']), P=float(r['tce_period']), E=float(r['tce_time0bk']) + BKJD_TO_MJD,
+    18	                                      dur=float(r['tce_duration']), mes=float(r['tce_max_mult_ev'])))
+    19	status = {}
+    20	for line in open(f'{a.dir}/status.txt'):
+    21	    f = line.split()
+    22	    if f: status[int(f[0])] = f[1] + ('' if f[1] != 'fallback' else ' ' + f[2])
+    23	det = collections.defaultdict(list)      # kic -> [(pass, dur, mes, P, E, nev, sesmax, mes_wo)]
+    24	for line in open(f'{a.dir}/fold.txt'):
+    25	    f = line.split()
+    26	    if f and f[0] == 'tce':
+    27	        det[int(f[1])].append((int(f[2]), float(f[3]), float(f[4]), float(f[5]), float(f[6]),
+    28	                               int(f[7]) if len(f) > 7 else -1, float(f[8]) if len(f) > 8 else 0, float(f[9]) if len(f) > 9 else 0))
+    29	def per_close(p, q): return abs(p / q - 1) < 1e-3
+    30	def overlap(t, d):
+    31	    dt = ((d[4] - t['E']) / t['P'] + 0.5) % 1.0 - 0.5
+    32	    return abs(dt * t['P'] * 24) < 0.5 * (t['dur'] + d[1])
+    33	rows, cat = [], collections.Counter()
+    34	by = collections.defaultdict(lambda: [0, 0])
+    35	def mes_bin(m): return '7.1-10' if m < 10 else ('10-20' if m < 20 else '>20')
+    36	for k in sorted(status):
+    37	    for t in sorted(tces.get(k, []), key=lambda t: t['n']):
+    38	        ds = [d for d in det[k] if d[2] >= a.thr]
+    39	        hit = [d for d in ds if per_close(d[3], t['P']) and overlap(t, d)]
+    40	        if hit: c = f'pass {min(d[0] for d in hit)}'
+    41	        elif not status[k].startswith('ok'): c = 'failed/fallback'
+    42	        elif any(per_close(d[3], t['P']) for d in ds): c = 'epoch wrong'
+    43	        elif any(per_close(d[3], t['P'] * m) for d in ds for m in (1 / 3, 0.5, 2, 3)): c = 'harmonic only'
+    44	        elif sum(1 for d in det[k] if d[2] >= a.thr) >= a.passes: c = 'passes used up'
+    45	        else: c = 'not detected'
+    46	        rec = c.startswith('pass')
+    47	        cat['recovered' if rec else c] += 1
+    48	        for key in ('all', 'first TCE' if t['n'] == 1 else 'later TCEs', 'MES ' + mes_bin(t['mes'])):
+    49	            by[key][0] += 1; by[key][1] += rec
+    50	        rows.append(f"{k:>9} {t['n']:>2} P={t['P']:>11.5f} d dur={t['dur']:5.2f} h MES={t['mes']:>8.2f} | {c}")
+    51	if a.list: print('\n'.join(rows))
+    52	nst = len(status); nok = sum(1 for s in status.values() if s.startswith('ok'))
+    53	print(f"stars {nst}: ok {nok}, fallback {sum(1 for s in status.values() if s.startswith('fallback'))}, "
+    54	      f"failed {sum(1 for s in status.values() if s.startswith('fail'))}; with DR25 TCEs {sum(1 for k in status if k in tces)}")
+    55	for key in ['all', 'first TCE', 'later TCEs', 'MES 7.1-10', 'MES 10-20', 'MES >20']:
+    56	    n, r = by[key]
+    57	    if n: print(f"  {key:<11} {r:>5} of {n:>5} recovered ({100 * r / n:.1f} %)")
+    58	print('  outcomes: ' + ', '.join(f'{k} {v}' for k, v in cat.most_common()))
+
+
+===== FILE: tps/search/mex/fold_periods.c (137 lines) =====
+     1	/*
+     2	 * Copyright 2017 United States Government as represented by the
+     3	 * Administrator of the National Aeronautics and Space Administration.
+     4	 * All Rights Reserved.
+     5	 * 
+     6	 * NASA acknowledges the SETI Institute's primary role in authoring and
+     7	 * producing the Kepler Data Processing Pipeline under Cooperative
+     8	 * Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+     9	 * NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    10	 * 
+    11	 * This file is available under the terms of the NASA Open Source Agreement
+    12	 * (NOSA). You should have received a copy of this agreement with the
+    13	 * Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    14	 * 
+    15	 * No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    16	 * WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    17	 * INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    18	 * WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    19	 * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    20	 * INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    21	 * FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    22	 * TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    23	 * CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    24	 * OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    25	 * OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    26	 * FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    27	 * REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    28	 * AND DISTRIBUTES IT "AS IS."
+    29	 *
+    30	 * Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    31	 * AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    32	 * SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    33	 * THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    34	 * EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    35	 * PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    36	 * SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    37	 * STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    38	 * PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    39	 * REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    40	 * TERMINATION OF THIS AGREEMENT.
+    41	 */
+    42	
+    43	/*  fold_periods_2.c  */
+    44	#include "mex.h"
+    45	#include <math.h>
+    46	#ifdef __linux__
+    47	#include <omp.h>
+    48	#endif
+    49	#include <stdio.h>
+    50	#include "fold_time_series.h"
+    51	#define FOLD_ALL_PERIODS_ALL_PHASES
+    52	#include "fold_time_series_algorithm.h"
+    53	
+    54	
+    55	
+    56	void mexFunction( int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[] )
+    57	{
+    58	    double *correlationTimeSeries, *normalizationTimeSeries, *mesHistogram ;
+    59	    double *meanMesEstimate, *validPhaseSpaceFraction ;
+    60	    double *trialPeriodsInCadences, deltaLagInCadences, minSesCount ;
+    61	    double nCadences, mesHistogramMinBin, mesHistogramMaxBin, mesHistogramBinSize ;
+    62	
+    63	    double *maxStatistic, *minStatistic ;
+    64	    double *maxStatisticPhaseLagCadences, *minStatisticPhaseLagCadences ;
+    65	
+    66	    int nPeriods, mexReturn, nBins ;
+    67	
+    68	/*  arguments for the squaring of the normalization  */
+    69		
+    70	    mxArray *normSquaredArray[1] ;
+    71	    mxArray *squaringRhs[2] ;
+    72		
+    73	/*  dimensions check  */
+    74	
+    75	    if (nrhs != 8) {
+    76		    mexErrMsgTxt( "Eight inputs required." ) ;
+    77		}
+    78	    if (nlhs != 7) {
+    79		    mexErrMsgTxt( "Five outputs required." ) ;
+    80		}
+    81	
+    82	/*  unpack as needed  */
+    83	
+    84	    trialPeriodsInCadences = mxGetPr( prhs[0] ) ;
+    85	    nPeriods = (int)(mxGetM( prhs[0] )*mxGetN( prhs[0] )) ;
+    86	    nCadences = (int)(mxGetM( prhs[1] ) * mxGetN( prhs[1] )) ;
+    87	    correlationTimeSeries = mxGetPr( prhs[1] ) ;
+    88	    deltaLagInCadences = mxGetScalar( prhs[3] ) ;
+    89	    minSesCount = mxGetScalar( prhs[4] ) ;
+    90	    mesHistogramMinBin = mxGetScalar( prhs[5] ) ;
+    91	    mesHistogramMaxBin = mxGetScalar( prhs[6] ) ;
+    92	    mesHistogramBinSize = mxGetScalar( prhs[7] ) ;
+    93	
+    94	/*  compute nBins for histogram construction */
+    95	
+    96	    nBins = floor( (mesHistogramMaxBin - mesHistogramMinBin) / mesHistogramBinSize ) ;
+    97		
+    98	/*  vector-square the normalization time series (which is arg 2)  */
+    99	
+   100	    squaringRhs[0] = prhs[2] ;
+   101	    squaringRhs[1] = mxCreateDoubleScalar(2.0) ;
+   102	    mexReturn = mexCallMATLAB(1,normSquaredArray,2,squaringRhs,"power") ;
+   103	    normalizationTimeSeries = mxGetPr(normSquaredArray[0]) ;
+   104		
+   105	/*  construct return variables  */
+   106	
+   107	    plhs[0] = mxCreateDoubleMatrix( nPeriods, 1, mxREAL ) ;
+   108	    plhs[1] = mxCreateDoubleMatrix( nPeriods, 1, mxREAL ) ;
+   109	    plhs[2] = mxCreateDoubleMatrix( nPeriods, 1, mxREAL ) ;
+   110	    plhs[3] = mxCreateDoubleMatrix( nPeriods, 1, mxREAL ) ;
+   111	    plhs[4] = mxCreateDoubleMatrix( nPeriods, 1, mxREAL ) ;
+   112	    plhs[5] = mxCreateDoubleMatrix( nPeriods, 1, mxREAL ) ;
+   113	    plhs[6] = mxCreateDoubleMatrix( nBins, 1, mxREAL ) ;
+   114	  
+   115	/*  perform assignments of double pointers  */
+   116	
+   117	    maxStatistic = mxGetPr( plhs[0] ) ;
+   118	    minStatistic = mxGetPr( plhs[1] ) ;
+   119	    maxStatisticPhaseLagCadences = mxGetPr( plhs[2] ) ;
+   120	    minStatisticPhaseLagCadences = mxGetPr( plhs[3] ) ;
+   121	    meanMesEstimate = mxGetPr( plhs[4] ) ;
+   122	    validPhaseSpaceFraction = mxGetPr( plhs[5] ) ;
+   123	    mesHistogram = mxGetPr( plhs[6] ) ;
+   124	
+   125	/*  perform the call to fold across all periods  */
+   126	
+   127	fold_time_series( 
+   128					  correlationTimeSeries, normalizationTimeSeries, nCadences, 
+   129					  trialPeriodsInCadences, nPeriods, deltaLagInCadences, 
+   130					  minSesCount, mesHistogramMinBin, mesHistogramMaxBin, mesHistogramBinSize, nBins,
+   131					  NULL, maxStatistic, minStatistic, 
+   132					  maxStatisticPhaseLagCadences, minStatisticPhaseLagCadences, 
+   133					  NULL, NULL, NULL, NULL, NULL, meanMesEstimate, 
+   134	                  validPhaseSpaceFraction, mesHistogram ) ;
+   135				  
+   136	
+   137	} /* end gateway function */
+
+
+===== FILE: tps/search/mex/fold_time_series_algorithm.h (386 lines) =====
+     1	/*
+     2	 * Copyright 2017 United States Government as represented by the
+     3	 * Administrator of the National Aeronautics and Space Administration.
+     4	 * All Rights Reserved.
+     5	 * 
+     6	 * NASA acknowledges the SETI Institute's primary role in authoring and
+     7	 * producing the Kepler Data Processing Pipeline under Cooperative
+     8	 * Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+     9	 * NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    10	 * 
+    11	 * This file is available under the terms of the NASA Open Source Agreement
+    12	 * (NOSA). You should have received a copy of this agreement with the
+    13	 * Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    14	 * 
+    15	 * No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    16	 * WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    17	 * INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    18	 * WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    19	 * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    20	 * INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    21	 * FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    22	 * TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    23	 * CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    24	 * OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    25	 * OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    26	 * FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    27	 * REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    28	 * AND DISTRIBUTES IT "AS IS."
+    29	 *
+    30	 * Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    31	 * AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    32	 * SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    33	 * THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    34	 * EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    35	 * PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    36	 * SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    37	 * STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    38	 * PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    39	 * REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    40	 * TERMINATION OF THIS AGREEMENT.
+    41	 */
+    42	
+    43	/*	all-in-one function which is tailored, via conditional compilation, 
+    44		to operate in several different use-cases with acceptable maintainability
+    45		and performance */
+    46	
+    47	
+    48	
+    49	void fold_time_series( 
+    50	/*	input parameters */
+    51		double* correlationTimeSeries, double* normalizationTimeSeries, int nCadences, 
+    52		double* periodInCadences, int nPeriods, double phaseLagOrStepInCadences, 
+    53		int minSesCount, double mesHistogramMinBin, double mesHistogramMaxBin, 
+    54	        double mesHistogramBinSize, int nBins,
+    55	/*	output parameters */
+    56		double* multipleEventStatistic, double* maxMes, double* minMes, 
+    57		double* maxMesPhaseLagCadences, double* minMesPhaseLagCadences, 
+    58		double* phaseLagCadences, int* nTransits, int* numSesInMes, 
+    59		double* indexOfSesInMes, double* sesCombinedToYieldMes, 
+    60	    double* meanMesEstimate, double* validPhaseSpaceFraction, double* mesHistogram)
+    61	{
+    62	/*	local variables */
+    63		int iPeriod, nPhases, nValidPhases ;
+    64		double fPeriod, currentPhaseLag ;
+    65		double mesForMinMax, mes ;
+    66		int kk, iLag, nTransitsLocal, nSesLocal ;
+    67		double num, den, cadenceNumber ;
+    68		double initialPhaseInCadences, phaseStepInCadences ;
+    69	
+    70	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+    71	        
+    72	    unsigned long long int *mesHistogramCounts ;
+    73		unsigned long long int nHistPoints ;
+    74		int histIndex, iHist ;
+    75	
+    76	    nHistPoints = 0;
+    77		histIndex = 0;
+    78		iHist = 0;
+    79	
+    80	 /* allocate mesHistogramCounts */
+    81	
+    82		mesHistogramCounts = calloc(nBins, sizeof(unsigned long long int));
+    83		if(mesHistogramCounts == NULL)
+    84		{
+    85		  printf("\t Unable to allocate memory for mesHistogramCounts.\n");
+    86		  return;
+    87		}
+    88	
+    89		for(iHist = 0; iHist < nBins; iHist++)
+    90		{
+    91		    mesHistogramCounts[iHist] = 0 ;
+    92		}
+    93	
+    94	#endif
+    95		
+    96	/*	define the variables which are shared and private to each thread; as a general matter,
+    97	 * 	argument variables are shared, local variables private */
+    98	
+    99	/*	we only want to parallelize the folding across all periods, all phases; we can do that
+   100	 * 	with an ifdef around each of the OMP pragmas */
+   101	
+   102	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   103	
+   104	#pragma omp parallel shared(correlationTimeSeries, normalizationTimeSeries, nCadences, \
+   105	periodInCadences, nPeriods, phaseLagOrStepInCadences, minSesCount, \
+   106	multipleEventStatistic, maxMes, minMes, maxMesPhaseLagCadences, minMesPhaseLagCadences, \
+   107	phaseLagCadences, nTransits, numSesInMes, indexOfSesInMes, sesCombinedToYieldMes, mesHistogramCounts, \
+   108	mesHistogramMinBin, mesHistogramBinSize, nBins, meanMesEstimate, validPhaseSpaceFraction) \
+   109	private(iPeriod, fPeriod, currentPhaseLag, mesForMinMax, mes, kk, num, den, cadenceNumber, \
+   110	iLag, nTransitsLocal, nSesLocal, initialPhaseInCadences, phaseStepInCadences, histIndex, nPhases, nValidPhases) \
+   111	reduction(+:nHistPoints)
+   112	
+   113	#endif
+   114	
+   115		{
+   116			
+   117	/*		depending on what kind of folding we are doing, we will want to initialize the
+   118	 * 		variables for the initial phase and the phase step differently.  For all-periods,
+   119	 * 		all-phases or one-period, all-phases, we want to go from an initial phase of 0
+   120	 * 		in steps of the caller-specified phase step. */
+   121			
+   122	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   123				initialPhaseInCadences = 0.0 ;
+   124				phaseStepInCadences    = phaseLagOrStepInCadences ;
+   125	#endif
+   126				
+   127	#ifdef FOLD_ONE_PERIOD_ALL_PHASES
+   128				initialPhaseInCadences = 0.0 ;
+   129				phaseStepInCadences    = phaseLagOrStepInCadences ;
+   130	#endif
+   131				
+   132	/*		if we are doing one-period, one-phase folding, then the initial phase should be
+   133	 * 		the user-specifed phase, and the step should be large compared to the period so 
+   134	 * 		that when the loop "advances" the phase step, the second step is already past the
+   135	 * 		limits of the loop. */
+   136				
+   137	#ifdef FOLD_ONE_PERIOD_ONE_PHASE
+   138				initialPhaseInCadences = phaseLagOrStepInCadences ;
+   139				phaseStepInCadences    = periodInCadences[0] + 1.0 ;
+   140	#endif
+   141		
+   142	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   143				
+   144		#pragma omp for
+   145				
+   146	#endif
+   147	
+   148		for (iPeriod=0 ; iPeriod <nPeriods ; iPeriod++)
+   149		{
+   150	/*		if we are doing all phases across all periods, then we want to capture the max
+   151	 * 		and min MES at each period; so in this case initialize the variables which will
+   152	 * 		be used for that capture */
+   153	
+   154	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   155	
+   156	/*		for all-periods, all-phases, initialize the this-period accumulators of max and
+   157	 * 		min MES, and the corresponding lag values */
+   158	
+   159			maxMes[iPeriod] = -10000000.0 ;
+   160			minMes[iPeriod] =  10000000.0 ;
+   161			maxMesPhaseLagCadences[iPeriod] = -1.0 ;
+   162			minMesPhaseLagCadences[iPeriod] = -1.0 ;
+   163	        meanMesEstimate[iPeriod] = 0;
+   164	        validPhaseSpaceFraction[iPeriod] = -1.0;
+   165	        nPhases = 0;
+   166	        nValidPhases = 0;
+   167	#endif
+   168			
+   169	#ifdef FOLD_ONE_PERIOD_ALL_PHASES
+   170			
+   171	/*		if we are doing one-period, all-phases, initialize the lag counter to zero, since
+   172	 * 		we need to return MES vs lag # and phase vs lag # */
+   173			
+   174			iLag = 0 ;
+   175	#endif
+   176			fPeriod = periodInCadences[iPeriod] ; 
+   177			
+   178	/*		loop over phase lags.  Note that, if we are doing one phase at one period, then
+   179	 * 		after the increment by period+1, currentPhaseLag will exceed fPeriod and thus
+   180	 * 		this "loop" will execute only once */
+   181			
+   182			for (currentPhaseLag = initialPhaseInCadences ;
+   183				 currentPhaseLag < fPeriod ;
+   184				 currentPhaseLag += phaseStepInCadences)
+   185			{
+   186	#ifdef FOLD_ONE_PERIOD_ALL_PHASES
+   187	
+   188	/*			for one-period, all-phases, set the current phase lag into the accumulator */
+   189	
+   190				phaseLagCadences[iLag] = currentPhaseLag ;
+   191	#endif
+   192				num            = 0.0 ;
+   193				den            = 0.0 ;
+   194				nSesLocal      = 0 ;
+   195				nTransitsLocal = 0 ;
+   196				
+   197				for (cadenceNumber = currentPhaseLag ;
+   198					 cadenceNumber <= (nCadences - 1) ;
+   199					 cadenceNumber += fPeriod)
+   200				{
+   201					
+   202	/*				set the index pointer into the arrays to the nearest whole number of
+   203	 * 				cadences */
+   204					
+   205					kk = (int)(cadenceNumber+0.5) ;
+   206					
+   207	/*				if we are returning the vectors of SES values and locations, then 
+   208	 * 				initialize the current location to -1 */
+   209	
+   210	#ifdef FOLD_ONE_PERIOD_ONE_PHASE
+   211	
+   212	/*				for one-period, one-phase, initialize the index of the SES value */
+   213	
+   214					if (indexOfSesInMes != NULL)
+   215					{
+   216						indexOfSesInMes[nTransitsLocal] = -1.0 ; 
+   217					}
+   218	#endif
+   219					
+   220	/*				increment the numerator and denominator components of the MES */
+   221	
+   222					num += correlationTimeSeries[kk] ;
+   223					den += normalizationTimeSeries[kk] ;
+   224					
+   225	/*				if this cadence isn't gapped, filled, or otherwise excused from the
+   226	 * 				MES, set the SES value in the vector provided (if necessary), and
+   227	 * 				increment the # SES in MES counter */
+   228	
+   229					if (correlationTimeSeries[kk] != 0 || normalizationTimeSeries[kk] != 0)
+   230					{
+   231	#ifdef FOLD_ONE_PERIOD_ONE_PHASE
+   232	
+   233	/*					for one-period, one-phase folding, capture the location of the current
+   234	 * 					SES-in-MES, and its value */
+   235	
+   236						if (indexOfSesInMes != NULL)
+   237						{
+   238							indexOfSesInMes[nTransitsLocal] = (double)(kk) ;
+   239							/*sesCombinedToYieldMes[nSesLocal] = 
+   240							correlationTimeSeries[kk] / sqrt( normalizationTimeSeries[kk] ) ; */
+   241	                        sesCombinedToYieldMes[nTransitsLocal] = 
+   242							correlationTimeSeries[kk] / sqrt( normalizationTimeSeries[kk] ) ; 
+   243						}
+   244	#endif
+   245						nSesLocal++ ; 
+   246					}
+   247	                
+   248	#ifdef FOLD_ONE_PERIOD_ONE_PHASE                
+   249	                if (correlationTimeSeries[kk] == 0 && normalizationTimeSeries[kk] == 0)
+   250					{
+   251	
+   252	/*					for one-period, one-phase folding, capture the location of the current
+   253	 * 					SES-in-MES, and its value */
+   254	
+   255						if (indexOfSesInMes != NULL)
+   256						{
+   257							indexOfSesInMes[nTransitsLocal] = (double)(kk) ;
+   258							/*sesCombinedToYieldMes[nSesLocal] = 
+   259							correlationTimeSeries[kk] / sqrt( normalizationTimeSeries[kk] ) ; */
+   260	                        sesCombinedToYieldMes[nTransitsLocal] = 0;
+   261						}
+   262					}
+   263	#endif
+   264	                
+   265	#ifdef FOLD_ONE_PERIOD_ONE_PHASE
+   266	
+   267	/*				for one-period, one-phase folding, increment the index into the array of
+   268	 * 				transit locations */
+   269	
+   270					nTransitsLocal++ ;
+   271	#endif
+   272					
+   273				} /* end of loop over cadences */
+   274	            
+   275				den = sqrt(den) ;
+   276				mes = num / den ;
+   277				
+   278	/*			if there are too few transits, we want MES -> 0 for both the all-periods
+   279	 * 			all-phases and one-period all-phases cases */
+   280	
+   281				if (nSesLocal < minSesCount) 
+   282				{
+   283					mes = 0 ;
+   284				} 
+   285	
+   286	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   287	
+   288	/*                      capture the mes for the histogram if it was not set to zero */
+   289	
+   290	            if ( mes != 0 )
+   291				{
+   292				    histIndex = (int) ( (mes - mesHistogramMinBin) / mesHistogramBinSize ) ;
+   293				    nHistPoints++ ;
+   294	
+   295				    if ( histIndex >= 0 && histIndex < nBins )
+   296				    {
+   297				        #pragma omp atomic
+   298				        mesHistogramCounts[histIndex]++ ;
+   299				    }
+   300	                
+   301	                nValidPhases++ ;
+   302	                meanMesEstimate[iPeriod] += den ;
+   303				}
+   304	
+   305	/*			for all-periods, all-phases folding, latch the current MES value and its
+   306	 * 			phase if this is a min or max value.  Note that for this purpose we want
+   307	 * 			to use MES == 0 instead of MES == NaN */
+   308	
+   309				if (den == 0)
+   310				{
+   311					mes = 0 ;
+   312				}
+   313				if (mes > maxMes[iPeriod])
+   314				{
+   315					maxMes[iPeriod] = mes ;
+   316					maxMesPhaseLagCadences[iPeriod] = currentPhaseLag ;
+   317				}
+   318				if (mes < minMes[iPeriod])
+   319				{
+   320					minMes[iPeriod] = mes ;
+   321					minMesPhaseLagCadences[iPeriod] = currentPhaseLag ;
+   322				}
+   323	            
+   324	            nPhases++ ;
+   325	
+   326	#endif
+   327	
+   328	#ifdef FOLD_ONE_PERIOD_ALL_PHASES
+   329	
+   330	/*			for one-period, all-phases, capture the value of MES at this phase */
+   331	
+   332				multipleEventStatistic[iLag] = mes ; 
+   333	
+   334	/*			for one-period, all-phases folding, increment the phase counter */
+   335	
+   336				iLag ++ ; 
+   337	#endif
+   338	
+   339			} /* end of loop over phases */
+   340	        
+   341	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   342	
+   343	        if( nValidPhases != 0 )
+   344	        {
+   345	            meanMesEstimate[iPeriod] = meanMesEstimate[iPeriod] / nValidPhases ;
+   346	        }
+   347	        if( nPhases != 0 )
+   348	        {
+   349	            validPhaseSpaceFraction[iPeriod] = (double) nValidPhases / nPhases ;
+   350	        }
+   351	        
+   352	#endif
+   353	                
+   354			
+   355		} /* end of loop over periods */
+   356			
+   357		} /* end of parallel block */
+   358	
+   359	
+   360	/*      get the normalized histogram */
+   361	
+   362	#ifdef FOLD_ALL_PERIODS_ALL_PHASES
+   363	
+   364		for( iHist = 0; iHist < nBins; iHist++ )
+   365		{
+   366		  mesHistogram[iHist] = ((double)mesHistogramCounts[iHist]) / nHistPoints ;
+   367		}
+   368	
+   369	        free(mesHistogramCounts) ;
+   370	
+   371	#endif
+   372		
+   373	#ifdef FOLD_ONE_PERIOD_ONE_PHASE
+   374	
+   375	/*	if we are doing one period, one phase, then we can now set the return variables
+   376	 *	 */
+   377		
+   378		*multipleEventStatistic = mes ;
+   379		*nTransits              = nTransitsLocal ;
+   380		*numSesInMes            = nSesLocal ;
+   381	#endif	 
+   382		
+   383		
+   384	} /* end of function */
+   385						
+   386						
+
+
+===== FILE: tps/search/mfiles/compute_search_periods.m (160 lines) =====
+     1	function possiblePeriodsInCadences = compute_search_periods( ...
+     2	    tpsModuleParameters, trialTransitPulseInHours, nCadences )
+     3	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     4	% possiblePeriodsInCadences = compute_search_periods( tpsModuleParameters)
+     5	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     6	% Compute the search periods given the tpsModuleParameters and the pulse
+     7	% duration
+     8	%
+     9	% Inputs: tpsModuleParameters: validated set of module parameters
+    10	%         trialTransitPulseInHours: pulse duration
+    11	%         nCadences: number of cadences in the original flux time series
+    12	%
+    13	% Outputs: possiblePeriodsInCadences: vector of the periods to search
+    14	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    15	% 
+    16	% Copyright 2017 United States Government as represented by the
+    17	% Administrator of the National Aeronautics and Space Administration.
+    18	% All Rights Reserved.
+    19	% 
+    20	% NASA acknowledges the SETI Institute's primary role in authoring and
+    21	% producing the Kepler Data Processing Pipeline under Cooperative
+    22	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    23	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    24	% 
+    25	% This file is available under the terms of the NASA Open Source Agreement
+    26	% (NOSA). You should have received a copy of this agreement with the
+    27	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    28	% 
+    29	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    30	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    31	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    32	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    33	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    34	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    35	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    36	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    37	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    38	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    39	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    40	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    41	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    42	% AND DISTRIBUTES IT "AS IS."
+    43	% 
+    44	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    45	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    46	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    47	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    48	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    49	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    50	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    51	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    52	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    53	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    54	% TERMINATION OF THIS AGREEMENT.
+    55	%
+    56	
+    57	% Unpack
+    58	cadencesPerDay = tpsModuleParameters.cadencesPerDay;
+    59	cadencesPerHour = tpsModuleParameters.cadencesPerHour;
+    60	superResolutionFactor = tpsModuleParameters.superResolutionFactor;
+    61	maxFoldingsInPeriodSearch = tpsModuleParameters.maxFoldingsInPeriodSearch;
+    62	rho = tpsModuleParameters.searchPeriodStepControlFactor;
+    63	
+    64	% get the min and max periods
+    65	minimumSearchPeriodInDays = get_min_search_period_days( tpsModuleParameters, ...
+    66	    trialTransitPulseInHours ) ;
+    67	maximumSearchPeriodInDays = get_max_search_period_days( tpsModuleParameters, ...
+    68	    trialTransitPulseInHours ) ;
+    69	
+    70	% convert to superResolution cadences
+    71	minSearchPeriodInCadences = minimumSearchPeriodInDays * cadencesPerDay * ...
+    72	    superResolutionFactor;
+    73	maxSearchPeriodInCadences = maximumSearchPeriodInDays * cadencesPerDay * ...
+    74	    superResolutionFactor;
+    75	transitDurationInCadences = trialTransitPulseInHours * cadencesPerHour * ...
+    76	    superResolutionFactor;
+    77	nCadences = nCadences * superResolutionFactor;
+    78	
+    79	% At this time we dynamically set min and max search durations, which means that until
+    80	% this moment we do not know whether we will have min period > max period.  If this
+    81	% happens it is an unrecoverable situation and we need to start signalling up the call
+    82	% chain that no search is possible and that the search must be exited ASAP.  
+    83	
+    84	if maxSearchPeriodInCadences < minSearchPeriodInCadences
+    85	    error('TPS:computeSearchPeriods:noFoldingPossible', ...
+    86	        'compute_search_periods:  min folding period exceeds max period') ;
+    87	end
+    88	
+    89	% If the trial periods are small, then fractional sampling intervals are
+    90	% required --> single event statistics need to be interpolated which is
+    91	% time consuming; instead segment the full length time series and combine
+    92	% the results
+    93	
+    94	maxSeparationInCadences = 4 * (1-rho) * transitDurationInCadences; % rho correlation
+    95	
+    96	% count the number of periods
+    97	
+    98	nPeriodsInSearch = compute_periods( minSearchPeriodInCadences, ...
+    99	    maxSearchPeriodInCadences, maxFoldingsInPeriodSearch, maxSeparationInCadences, ...
+   100	    nCadences ) ;
+   101	
+   102	% now go back and construct the actual period vector
+   103	
+   104	[~,possiblePeriodsInCadences] = compute_periods( minSearchPeriodInCadences, ...
+   105	    maxSearchPeriodInCadences, maxFoldingsInPeriodSearch, maxSeparationInCadences, ...
+   106	    nCadences, nPeriodsInSearch ) ;
+   107	
+   108	return
+   109	
+   110	%=========================================================================================
+   111	
+   112	% subfunction which either counts or else fills in values of the desired periods to search
+   113	% in cadences
+   114	
+   115	function [nPeriods,possiblePeriodsInCadences] = compute_periods( ...
+   116	    minSearchPeriodInCadences, maxSearchPeriodInCadences, maxFoldingsInPeriodSearch, ...
+   117	    maxSeparationInCadences, nCadences, nPeriods ) 
+   118	
+   119	% two use cases -- either we know the number of periods or else we don't
+   120	
+   121	  if ~exist( 'nPeriods', 'var' ) || isempty( nPeriods )
+   122	      possiblePeriodsInCadences = [] ;
+   123	  else
+   124	      possiblePeriodsInCadences = zeros(nPeriods,1) ;
+   125	  end
+   126	  
+   127	  periodStepCount =1;
+   128	  periodInCadences = minSearchPeriodInCadences;
+   129	
+   130	  while (periodInCadences <= maxSearchPeriodInCadences)	% step over period range with variable step size (deltaT)
+   131	      if ~isempty( possiblePeriodsInCadences )
+   132	         possiblePeriodsInCadences(periodStepCount) = periodInCadences;   
+   133	      end
+   134	
+   135	%     period step small enough s.t. shift is <= TransitDuration_in_Days/4
+   136	%     there is rho% correlation between successive signals at T, T+dT
+   137	
+   138	      if maxFoldingsInPeriodSearch ~= -1
+   139	          nTransits = min(ceil(nCadences/periodInCadences),maxFoldingsInPeriodSearch);
+   140	      else
+   141	          nTransits = ceil(nCadences/periodInCadences);
+   142	      end
+   143	
+   144	      deltaPeriodInCadences = min(maxSeparationInCadences/nTransits,1) ; % rho% correlation
+   145	
+   146	%     when we get to the point of stepping the period in one-cadence intervals, round the
+   147	%     period to the nearest cadence in the interest of prissiness
+   148	      
+   149	      if deltaPeriodInCadences == 1 && periodInCadences < ceil(periodInCadences)
+   150	          periodInCadences = ceil(periodInCadences) ;
+   151	      else  
+   152	          periodInCadences = periodInCadences + deltaPeriodInCadences;
+   153	     end
+   154	
+   155	      periodStepCount = periodStepCount+1;
+   156	
+   157	  end
+   158	  
+   159	  nPeriods = periodStepCount - 1 ;
+   160	  
+   161	return
+
+===== FILE: tps/search/mfiles/fold_statistics_at_trial_periods.m (123 lines) =====
+     1	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     2	% function [maxStatistic, phaseLagInCadences, possiblePeriodsInCadences] =
+     3	% fold_statistics_at_trial_periods(tpsResults, tpsModuleParameters)
+     4	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     5	% find the period that gives the maximum detection statistic by folding the
+     6	% single event detection statistic for all possible periods
+     7	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     8	% 
+     9	% Copyright 2017 United States Government as represented by the
+    10	% Administrator of the National Aeronautics and Space Administration.
+    11	% All Rights Reserved.
+    12	% 
+    13	% NASA acknowledges the SETI Institute's primary role in authoring and
+    14	% producing the Kepler Data Processing Pipeline under Cooperative
+    15	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    16	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    17	% 
+    18	% This file is available under the terms of the NASA Open Source Agreement
+    19	% (NOSA). You should have received a copy of this agreement with the
+    20	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    21	% 
+    22	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    23	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    24	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    25	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    26	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    27	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    28	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    29	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    30	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    31	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    32	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    33	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    34	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    35	% AND DISTRIBUTES IT "AS IS."
+    36	% 
+    37	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    38	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    39	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    40	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    41	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    42	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    43	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    44	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    45	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    46	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    47	% TERMINATION OF THIS AGREEMENT.
+    48	%
+    49	
+    50	function [maxStatistic, phaseLagForMaxStatisticInCadences, possiblePeriodsInCadences, ...
+    51	    minStatistic, phaseLagForMinStatisticInCadences, meanMesEstimate, ...
+    52	    validPhaseSpaceFraction, mesHistogram] ...
+    53	    = fold_statistics_at_trial_periods(tpsResults, tpsModuleParameters, ...
+    54	    possiblePeriodsInCadences, diagnosticsDecimationFactor )
+    55	
+    56	% possiblePeriodsInCadences is optional
+    57	
+    58	if ~exist( 'possiblePeriodsInCadences', 'var' )
+    59	    possiblePeriodsInCadences = [] ;
+    60	end
+    61	
+    62	if ( ~exist( 'diagnosticsDecimationFactor', 'var' ) || isempty(diagnosticsDecimationFactor) )
+    63	    diagnosticsDecimationFactor = 30 ; % may add this to the module parameters
+    64	end
+    65	
+    66	% unpack
+    67	
+    68	cadencesPerHour = tpsModuleParameters.cadencesPerHour;
+    69	superResolutionFactor = tpsModuleParameters.superResolutionFactor;
+    70	rho = tpsModuleParameters.searchPeriodStepControlFactor;
+    71	nCadences = length(tpsResults.correlationTimeSeries);
+    72	minSesCount = tpsModuleParameters.minSesInMesCount ;
+    73	mesHistogramMinMes = tpsModuleParameters.mesHistogramMinMes ;
+    74	mesHistogramMaxMes = tpsModuleParameters.mesHistogramMaxMes ;
+    75	mesHistogramBinSize = tpsModuleParameters.mesHistogramBinSize ;
+    76	trialTransitPulseInHours = tpsResults.trialTransitPulseInHours ;
+    77	deemphasisWeightSuperResolution = tpsResults.deemphasisWeightSuperResolution ;
+    78	deemphasisWeight = tpsResults.deemphasisWeight ;
+    79	correlationTimeSeries = tpsResults.correlationTimeSeriesHiRes;
+    80	normalizationTimeSeries = tpsResults.normalizationTimeSeriesHiRes;
+    81	
+    82	% compute the period search space
+    83	
+    84	if isempty(possiblePeriodsInCadences)
+    85	    possiblePeriodsInCadences = compute_search_periods( tpsModuleParameters, ...
+    86	        trialTransitPulseInHours, nCadences );
+    87	end
+    88	
+    89	% compute the phase lag
+    90	
+    91	deltaLagInCadences = compute_phase_lag_in_cadences( trialTransitPulseInHours, ...
+    92	    cadencesPerHour, superResolutionFactor, rho ) ;
+    93	
+    94	% apply the deemphasis weights.  Note that there needs to be one factor for both
+    95	% data and signal in the correlation and normalization time series.  This
+    96	% allows the weight factor to operate correctly when weight -> zero, and also when there
+    97	% is only 1 event, with a non-zero, non-unity weight, in the sum.
+    98	
+    99	[correlationTimeSeries, normalizationTimeSeries] = ...
+   100	    apply_deemphasis_weights( correlationTimeSeries, ...
+   101	    normalizationTimeSeries, deemphasisWeightSuperResolution ) ;
+   102	
+   103	% do the folding
+   104	
+   105	[maxStatistic, minStatistic,  phaseLagForMaxStatisticInCadences, ...
+   106	    phaseLagForMinStatisticInCadences, meanMesEstimate, ...
+   107	    validPhaseSpaceFraction, mesHistogram] = ...
+   108	    fold_periods(possiblePeriodsInCadences, correlationTimeSeries, ...
+   109	    normalizationTimeSeries,deltaLagInCadences, minSesCount, mesHistogramMinMes, ...
+   110	    mesHistogramMaxMes, mesHistogramBinSize) ;
+   111	
+   112	% get the duty cycle
+   113	
+   114	[~, ~, dutyCycle] = compute_duty_cycle( deemphasisWeight );
+   115	diagnosticsDecimationFactor = diagnosticsDecimationFactor * dutyCycle ;
+   116	
+   117	% decimate the period space diagnostics
+   118	
+   119	[meanMesEstimate, validPhaseSpaceFraction] = decimate_period_space_diagnostics( ...
+   120	    meanMesEstimate, validPhaseSpaceFraction, possiblePeriodsInCadences, ...
+   121	    nCadences, diagnosticsDecimationFactor ) ;
+   122	
+   123	return
+
+
+===== FILE: tps/search/mfiles/@tpsClass/compute_multiple_event_statistic.m (315 lines) =====
+     1	function [tpsResults, alerts] = compute_multiple_event_statistic(tpsObject, ...
+     2	    tpsResults, alerts)
+     3	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     4	% function [tpsResults, alerts] =
+     5	% compute_multiple_event_statistic(tpsObject,tpsResults, alerts, extendedFlux)
+     6	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     7	% Decription:
+     8	% This function computes the multiple events statistic by calling the
+     9	% period and phase folding functions.  A model transit pulse train is
+    10	% robustly fit to the data and a robust detection statistic is computed.
+    11	% The robust detection statistic is the windowed robust fitted depth
+    12	% divided by the error in the windowed robust fitted depth.
+    13	% If a robust detection is not made then the robust weights are used to gap
+    14	% data and the data is refolded.  This process is repeated until either a
+    15	% robust detection is made or there are no linear detection
+    16	% statistics above threshold or until there are no cadences below the 
+    17	% gapping threshold.
+    18	%
+    19	% Inputs:
+    20	%
+    21	% Outputs:
+    22	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    23	% 
+    24	% Copyright 2017 United States Government as represented by the
+    25	% Administrator of the National Aeronautics and Space Administration.
+    26	% All Rights Reserved.
+    27	% 
+    28	% NASA acknowledges the SETI Institute's primary role in authoring and
+    29	% producing the Kepler Data Processing Pipeline under Cooperative
+    30	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    31	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    32	% 
+    33	% This file is available under the terms of the NASA Open Source Agreement
+    34	% (NOSA). You should have received a copy of this agreement with the
+    35	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    36	% 
+    37	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    38	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    39	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    40	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    41	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    42	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    43	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    44	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    45	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    46	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    47	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    48	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    49	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    50	% AND DISTRIBUTES IT "AS IS."
+    51	% 
+    52	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    53	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    54	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    55	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    56	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    57	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    58	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    59	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    60	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    61	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    62	% TERMINATION OF THIS AGREEMENT.
+    63	%
+    64	
+    65	
+    66	%-------------------------------------------------------------------------
+    67	% preliminaries
+    68	%-------------------------------------------------------------------------
+    69	tic
+    70	
+    71	debugLevel                     = tpsObject.tpsModuleParameters.debugLevel ;
+    72	tpsModuleParameters            = tpsObject.tpsModuleParameters ;
+    73	tpsTargets                     = tpsObject.tpsTargets ;
+    74	randStreams                    = tpsObject.randStreams ;
+    75	cadenceTimes                   = tpsObject.cadenceTimes ;
+    76	bootstrapParameters            = tpsObject.bootstrapParameters ;
+    77	gapFillParameters              = tpsObject.gapFillParameters;
+    78	cadencesPerHour                = tpsModuleParameters.cadencesPerHour ;
+    79	searchTransitThreshold         = tpsModuleParameters.searchTransitThreshold ;
+    80	transitPulseDurationInHours = unique([tpsResults.trialTransitPulseInHours]) ;
+    81	
+    82	startFoldingTime = clock ;
+    83	
+    84	% check for bootstrap diagnostic collection - this never got added as a
+    85	% module parameter but it is useful to be able to turn it off for runs
+    86	if ~isfield(tpsModuleParameters,'collectBootstrapDiagnostics')
+    87	    collectBootstrapDiagnostics = false;
+    88	else
+    89	    collectBootstrapDiagnostics = tpsModuleParameters.collectBootstrapDiagnostics;
+    90	end
+    91	
+    92	% Temporary Fix:  Load the list of cadences associated with reaction wheel
+    93	% zero crossing events - these have notoriously aweful cosmic ray cleaning.
+    94	% After the fix is implemented and all the data is reprocessed past that
+    95	% point in PA then this code should be scrubbed from TPS
+    96	
+    97	zeroCrossingIndices = [] ;
+    98	if tpsModuleParameters.deweightReactionWheelZeroCrossingCadences
+    99	    zeroCrossingCadences = load_zero_crossing_cadence_list() ;
+   100	    zeroCrossingIndices = find(ismember(cadenceTimes.cadenceNumbers, zeroCrossingCadences)) ;
+   101	end
+   102	
+   103	% perform detection of sudden pixel sensitivity dropouts, and return a set of
+   104	% logicals which indicate the cadences which are to be ignored in the folding
+   105	
+   106	dropoutCadences = detect_pixel_sensitivity_dropouts( tpsObject, tpsResults) ;
+   107	
+   108	debugFlag = debugLevel > 1 ;
+   109	nStars = length(tpsTargets) ;
+   110	nCadences = length(cat(1, cadenceTimes.midTimestamps)) ;
+   111	maxMesAcrossAllPulses = zeros(nStars,1) ;
+   112	periodOfMaxMesCadences = zeros(nStars,1) ;
+   113	
+   114	% set up a separate search transit threshold for each target star
+   115	
+   116	searchTransitThreshold = repmat(searchTransitThreshold,nStars,1) ;
+   117	
+   118	% set the max time permitted for each pulse
+   119	
+   120	tpsModuleParameters.maxHrsLoopingPerPulse = tpsObject.taskTimeoutSecs * ...
+   121	    get_unit_conversion('sec2hour') * tpsModuleParameters.looperMaxWallTimeFraction ...
+   122	    / nStars / length(transitPulseDurationInHours) / tpsObject.tasksPerCore;
+   123	maxLoopingHours = tpsModuleParameters.maxHrsLoopingPerPulse * ...
+   124	    length(transitPulseDurationInHours) * nStars ;
+   125	
+   126	% search for transits with all trial pulses for each target
+   127	
+   128	totalTimeoutExceeded = false ;
+   129	
+   130	%for kPulse = 1:length(transitPulseDurationInHours)
+   131	for kPulse=length(transitPulseDurationInHours):-1:1
+   132	    
+   133	    if (totalTimeoutExceeded)
+   134	        break ;
+   135	    end
+   136	     
+   137	    minPeriodDays = get_min_search_period_days( tpsModuleParameters, ...
+   138	        transitPulseDurationInHours(kPulse) ) ;
+   139	    maxPeriodDays = get_max_search_period_days( tpsModuleParameters, ...
+   140	        transitPulseDurationInHours(kPulse) ) ;
+   141	    
+   142	%   if a search is even possible, do it now; otherwise move onto the next pulse duration 
+   143	    
+   144	    if minPeriodDays <= tpsModuleParameters.maximumSearchPeriodInDays && ...
+   145	         maxPeriodDays >= tpsModuleParameters.minimumSearchPeriodInDays
+   146	         if debugLevel >= 0
+   147	           fprintf('    searching for transits with trial transit pulse duration of  %f hours\n', ...
+   148	               transitPulseDurationInHours(kPulse)) ;
+   149	         end
+   150	    else
+   151	         if debugLevel >= 0
+   152	           disp(['    No valid search periods for ', ...
+   153	               num2str(transitPulseDurationInHours(kPulse)),' hour transits, skipping']) ;
+   154	         end
+   155	         continue ;
+   156	    end
+   157	        
+   158	%   we need to initialize the start time slightly differently for trial transit pulses
+   159	%   depending on whether they are odd- or even-cadence length:
+   160	
+   161	    cadence1Timestamp = initialize_search_start_cadence_timestamp( ...
+   162	        transitPulseDurationInHours(kPulse), tpsModuleParameters.cadencesPerHour, ...
+   163	        tpsObject.cadenceTimes) ;
+   164	    
+   165	%   initialize possiblePeriodsInCadences to empty; for each pulse duration, the period
+   166	%   vector will be set when the first star gets period-folded, and that vector will be
+   167	%   reused for all subsequent stars
+   168	    
+   169	    possiblePeriodsInCadences = [] ;
+   170	    
+   171	    for jStar = 1:nStars
+   172	        
+   173	        if totalTimeoutExceeded
+   174	            break ;
+   175	        end
+   176	        
+   177	        % initialize rand seed
+   178	        randStreams.set_default( tpsTargets(jStar).keplerId ) ;
+   179	        
+   180	        currentStarIndex = (kPulse-1) * nStars + jStar ;
+   181	        tpsResultsForThisStar = tpsResults(currentStarIndex) ;
+   182	        tpsResultsForThisStar.nSpsd = length( identify_contiguous_integer_values( ...
+   183	            find( dropoutCadences(:,jStar) ) ) ) ;
+   184	        tpsResultsForThisStar.spsdIndices = find( dropoutCadences(:,jStar) );
+   185	        startTime = clock ;
+   186	        tpsModuleParameters.searchTransitThreshold = searchTransitThreshold(jStar) ;
+   187	        
+   188	%       if the cdppTimeSeries is voided because of the presence of NaN,
+   189	%       then skip this star
+   190	   
+   191	        if(all(tpsResultsForThisStar.cdppTimeSeries == -1)) % iinvalid cdpp time series is filled with -1
+   192	                        
+   193	            disp( ...
+   194	                ['        fold_detection_statistics_time_series: correlation/normalization/CDPP time series not available for \ntarget ' num2str(jStar) ' Kepler Id ' ...
+   195	                num2str(tpsTargets(jStar).keplerId) ' for trial transit pulse of ' num2str(transitPulseDurationInHours(kPulse)) ' hours;\nhence not folding statistics']) ;
+   196	            
+   197	%           add alert
+   198	
+   199	            alerts = add_alert(alerts, 'warning', ...
+   200	                ['fold_detection_statistics_time_series: correlation/normalization/CDPP time series not available for \ntarget ' num2str(jStar) ' Kepler Id ' ...
+   201	                num2str(tpsTargets(jStar).keplerId) ' for trial transit pulse of ' num2str(transitPulseDurationInHours(kPulse)) ' hours;\nhence not folding statistics']) ;
+   202	            disp(alerts(end).message) ;
+   203	            continue ;
+   204	        end
+   205	        
+   206	        % re-initialize the deemphasis weights to add in the new indices.
+   207	        % The deemphasisParameter must be updated as well since this is
+   208	        % what gets used in the search to build the weights
+   209	        deemphasisParameter = cadenceTimes.deemphasisParameter ;
+   210	        
+   211	        [deemphasisWeightSuperResolution, deemphasisWeight, deemphasisParameter] = ...
+   212	            initialize_deemphasis_weights( tpsTargets(jStar), deemphasisParameter, tpsModuleParameters, gapFillParameters, ...
+   213	            tpsResultsForThisStar.positiveOutlierIndices, find(dropoutCadences(:,jStar)), zeroCrossingIndices(:) ) ;
+   214	        
+   215	        tpsResultsForThisStar.deemphasisWeightSuperResolution = deemphasisWeightSuperResolution;
+   216	        tpsResultsForThisStar.deemphasisWeight = deemphasisWeight;    
+   217	        
+   218	%       execute robust statistic algorithm to require robust detection
+   219	                    
+   220	%       execute loop as long as the MES is above threshold and the
+   221	%       RS/MES is below threshold and as long as we still have cadences
+   222	%       with robust weights below threshold that can be gapped and as
+   223	%       long as change in the fitted depth from one iteration to the
+   224	%       next is larger than a small percentage of the noise in the
+   225	%       fitted depth
+   226	
+   227	%       do the folding to either improve the current transit or
+   228	%       find an entirely different transit
+   229	
+   230	%       build a struct for carrying folding-related parameters around
+   231	
+   232	        foldingParameterStruct.trialTransitDurationInCadences = ...
+   233	             round(cadencesPerHour * ...
+   234	             tpsResultsForThisStar.trialTransitPulseInHours);
+   235	         foldingParameterStruct.nCadences = nCadences ;
+   236	         foldingParameterStruct.cadence1Timestamp = cadence1Timestamp ;
+   237	         foldingParameterStruct.quarters = cadenceTimes.quarters ; 
+   238	
+   239	%       execute folding! 
+   240	
+   241	        [tpsResultsForThisStar, possiblePeriodsInCadences] = ...
+   242	            fold_statistics_and_apply_vetoes(tpsResultsForThisStar, ...
+   243	            tpsModuleParameters, bootstrapParameters, possiblePeriodsInCadences, ...
+   244	            foldingParameterStruct, deemphasisParameter ) ;
+   245	        
+   246	%       if appropriate, latch the current period and MES for this star; also raise the
+   247	%       detection threshold for this star in that case
+   248	
+   249	        if tpsResultsForThisStar.maxMultipleEventStatistic > ...
+   250	                maxMesAcrossAllPulses(jStar)              && ...
+   251	                tpsResultsForThisStar.isPlanetACandidate  
+   252	            maxMesAcrossAllPulses(jStar) = tpsResultsForThisStar.maxMultipleEventStatistic ;
+   253	            periodOfMaxMesCadences(jStar) = tpsResultsForThisStar.bestOrbitalPeriodInCadences ;
+   254	            searchTransitThreshold(jStar) = maxMesAcrossAllPulses(jStar) ;
+   255	        end
+   256	        
+   257	%       Collect bootstrap diagnostics     
+   258	        
+   259	        if (isequal(nStars,1) && tpsModuleParameters.debugLevel >= 0 && collectBootstrapDiagnostics)
+   260	            tpsResultsForThisStar = collect_bootstrap_diagnostics( tpsResultsForThisStar, ...
+   261	                tpsModuleParameters, bootstrapParameters, foldingParameterStruct ) ;
+   262	        end
+   263	        
+   264	%       Record data span and the number of valid cadences for completeness study
+   265	
+   266	        [numValidCadences, dataSpanInCadences] = compute_duty_cycle( ...
+   267	            tpsResultsForThisStar.deemphasisWeight ) ;
+   268	        tpsResultsForThisStar.numValidCadences = numValidCadences ;
+   269	        tpsResultsForThisStar.dataSpanInCadences = dataSpanInCadences ;
+   270	
+   271	        tpsResultsForThisStar.foldingWallTimeHours = etime( clock, startTime ) * ...
+   272	            get_unit_conversion( 'sec2hour' ) ;
+   273	        tpsResults(currentStarIndex) = tpsResultsForThisStar ;  
+   274	        
+   275	        if(debugFlag)
+   276	            if(tpsResultsForThisStar.maxMultipleEventStatistic >= searchTransitThreshold)
+   277	                fprintf('Detected Period = %5.2f\n',...
+   278	                    tpsResultsForThisStar.detectedOrbitalPeriodInDays) ;
+   279	                fprintf('Detected Phase = %5.2f\n',...
+   280	                    tpsResultsForThisStar.timeToFirstTransitInDays) ;
+   281	                fprintf('Maximum multiple event detection statistic = %5.2f\n', ...
+   282	                    tpsResultsForThisStar.maxMultipleEventStatistic) ;
+   283	                fprintf('Maximum single event detection statistic = %5.2f\n', ...
+   284	                    tpsResultsForThisStar.maxSingleEventStatistic) ;
+   285	                tps_construct_transit_detection_plots(tpsResults(currentStarIndex), ...
+   286	                    tpsModuleParameters,possiblePeriodsInCadences) ;
+   287	                close all ;
+   288	            end
+   289	        end
+   290	        
+   291	%       check against total timeout
+   292	
+   293	        if etime(clock, startFoldingTime) * get_unit_conversion('sec2hour') > ...
+   294	                maxLoopingHours
+   295	            disp(['    TPS total folding time exceeded on target ', num2str(jStar), ...
+   296	                ', pulse duration ', num2str(tpsResultsForThisStar.trialTransitPulseInHours), ...
+   297	                ' hours, ending fold/search process']) ;
+   298	            totalTimeoutExceeded = true ;
+   299	        end
+   300	        
+   301	    end
+   302	end
+   303	
+   304	randStreams.restore_default() ;
+   305	
+   306	timeTakenToFoldTimeSeries = toc ;
+   307	
+   308	% issue a warning with the # of MES time series which contained NaNs
+   309	
+   310	if debugLevel >= 0
+   311	   fprintf('... transit search took %f seconds\n',  timeTakenToFoldTimeSeries) ;
+   312	end
+   313	
+   314	return
+   315	
