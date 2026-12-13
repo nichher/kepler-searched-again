@@ -38,17 +38,22 @@ jobs:
         run: |
           tar czf src.tgz src tools/bench_gpu.cu tools/make_synth.c tests/c/synth.h scripts/gpu_pod_run.sh
           base64 -w0 src.tgz | fold -w 3800 > chunks.txt; echo "$(wc -l < chunks.txt) chunks"
-          ex() { curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
+          ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
           ex 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
-          while read -r ch; do ex "printf %s '$ch' >> /root/src.b64" | jq -c '{exitCode}'; done < chunks.txt
-          ex 'cd /root/kepler && base64 -d /root/src.b64 | tar xz && ls -R | head -20' | jq -r '.stdout, .stderr'
+          while read -r ch || [ -n "$ch" ]; do ex "printf %s '$ch' >> /root/src.b64" | jq -c '{exitCode}'; done < chunks.txt
+          want=$(sha256sum src.tgz | cut -d' ' -f1)
+          r=$(ex "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz | cut -d' ' -f1 && tar xzf /root/src.tgz && ls scripts")
+          echo "$r" | jq -r '.stdout, .stderr'
+          echo "$r" | jq -e --arg w "$want" '.exitCode == 0 and (.stdout | startswith($w))' >/dev/null || { echo "upload check failed (want $want)"; exit 1; }
       - name: Run benchmark (detached on the pod, polled)
         run: |
-          ex() { curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
+          ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
           ex 'nohup bash /root/kepler/scripts/gpu_pod_run.sh > /root/run.log 2>&1 &' | jq -c '{exitCode}'
           for i in $(seq 120); do
             sleep 15
             if ex 'test -f /root/done' | jq -e '.exitCode == 0' >/dev/null; then break; fi
+            # stop early (and save money) if the run script is no longer running and never finished
+            if ex 'pgrep -f gpu_pod_run.sh >/dev/null' | jq -e '.exitCode == 1' >/dev/null; then echo "run script exited without finishing"; break; fi
             echo "$i: $(ex 'tail -n 1 /root/run.log' | jq -r .stdout)"
           done
           echo "================ RESULTS ($GPU)"; ex 'cat /root/run.log' | jq -r .stdout
