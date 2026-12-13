@@ -29,7 +29,7 @@ with their date and reason; results are reported against the plan below, not a p
    safe modes (the full list is in `stitch_dump.m`'s meta output).
 4. Search passes: after a detection with MES >= 7.1, every fold input sample whose pulse overlaps a
    window of 1.5 x the detected duration around each of its transits gets zero weight, in every
-   duration; then the search repeats. At most 6 passes (`KR_PASSES=6`).
+   duration; then the search repeats. At most 6 passes (`KR_PASSES=6`). (Details as changed below.)
 5. Outputs per star: the best MES per duration, peaks with MES >= 7.1, one `tce` line per pass
    (period, epoch, duration, MES, number of events, largest single-event statistic, MES without the
    largest event), and a status: ok, fallback (needs a NASA code path that is not ported) or fail.
@@ -63,4 +63,35 @@ with their date and reason; results are reported against the plan below, not a p
   occurrence rates, and any planet claim.
 
 ## Changes
-(none yet)
+- 2026-12-13, about 21:00-21:40 UTC: a first pilot launch ran for about 40 minutes and was stopped
+  before any of its recovery results were looked at (only timings were read). Its results are kept
+  as `results/p10k` but are not the pilot. Reason: a second independent review (GPT-6.3 Astra, of
+  the search, the GPU fold and this plan) found errors in the recovery script and in the search
+  passes. Changes, all made before any pilot recovery number was computed:
+  - Recovery script: "passes used up" was counted as recovered (`startswith('pass')`); failed and
+    fallback stars could count; the denominator was the stars that returned results. Now the
+    denominator is the frozen star list (a star without a result counts as missing), and a star's
+    status takes precedence.
+  - Primary recovery rule replaced by an ephemeris match, because "period within 0.1 % plus one
+    overlapping window" accepts transit trains that drift apart over four years at short periods:
+    period within 1 % and the detection's predicted transits covering at least 75 % of the TCE's
+    predicted transit centres in MJD 54964.0-56423.6 (covered: nearest predicted transit within half
+    the sum of the durations). The original rule is still reported, as the secondary rule.
+    Categories and their order: missing / failed / fallback; recovered (earliest matching pass);
+    ephemeris wrong (period within 1 %); harmonic only (1/3, 1/2, 2, 3 within 1 %); pass limit
+    reached without match; no matching detection. DR25 MES bins [7.1,10), [10,20), >= 20 (field
+    tce_max_mult_ev). A star found in several result sets: the later (retry) result wins.
+  - A detection is a pass the search acted on (`det 1` in the `tce` line, the program's own float
+    MES vs threshold decision), not a value re-read from 4-decimal text.
+  - Search: epochs and cross-duration masks use NASA's time origin per duration (start of the first
+    cadence for even pulse widths, its middle for odd ones; `initialize_search_start_cadence_timestamp`);
+    mask bounds rounded inwards (only samples strictly inside the window); ties between durations
+    go to the longer one, as NASA's descending loop; empty period grids skipped instead of read; a
+    grid over its cap is an error; `KR_PASSES` defaults to 6.
+  - Each `tce` line also reports the winner's MES and events on the original, unmasked inputs and
+    the fraction of its duration's usable samples removed by earlier masks; the pilot report gives
+    the number of later-pass recoveries that need the masks (MES below 7.1 without them). These
+    are reported, not used to reject anything.
+  - GPU fold: the search uses a kernel variant without the histogram and mean-MES bookkeeping (a
+    shared atomic per phase); every pod checks the GPU fold against the CPU reference, including
+    exact ties, before searching. Same results by construction; faster.

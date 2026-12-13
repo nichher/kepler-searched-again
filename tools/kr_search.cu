@@ -12,8 +12,9 @@
  * Usage: kr_search <dump dir> [threshold]   env KR_DUMP_FOLD=dir: also write the fold inputs.
  * Output lines: fold / peak / best as tools/fold_star.cu (first pass), then
  *   tce <kic> <pass> <dur_h> <mes> <period_d> <epoch_mjd> <n_events> <max_ses> <mes_without_max_event>
+ *       det <0|1> mes_unmasked <x> events_unmasked <k> masked_frac <x>
  *     strongest detection of each search pass
- *     (after each pass with MES >= threshold, that signal's transits are zero-weighted; KR_PASSES, default 8)
+ *     (after each pass with MES >= threshold, that signal's transits are zero-weighted; KR_PASSES, default 6)
  *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> invalid_durations <k>
  *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
  *     needed) | unsupported-zero-crossing. Only "ok" results are final.
@@ -29,6 +30,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
@@ -49,9 +51,9 @@ static double *read_f64(const char *dir, const char *name, long *n) {
 }
 
 /* compute_search_periods.m with DR25 parameters (as tools/bench_gpu.cu; validated in gate 3a) */
-static double *grid(double dur_h, double cph, int32_t sr, double rho, int32_t n_lc, int32_t n_sr, double *step,
-                    int32_t *np) {
-  const double cpd = cph * 24.0, dur_cad = dur_h * cph * sr;
+static double *grid(double dur_h, double cph, double cpd, int32_t sr, double rho, int32_t n_lc, int32_t n_sr,
+                    double *step, int32_t *np) {
+  const double dur_cad = dur_h * cph * sr;
   double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
   double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
   double maxSep = 4.0 * (1.0 - rho) * dur_cad;
@@ -64,6 +66,7 @@ static double *grid(double dur_h, double cph, int32_t sr, double rho, int32_t n_
     if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
   }
   *np = k;
+  if (k == cap) { free(p); *np = -1; return NULL; }   /* grid longer than the cap: refuse, never truncate */
   return p;
 }
 
@@ -179,9 +182,10 @@ static int gpu_slot_acquire(double *wait_s) {
     for (int i = 0; i < n; i++) {
       snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
       int fd = open(p, O_RDWR | O_CREAT, 0644);
-      if (fd < 0) continue;
+      if (fd < 0) { perror(p); exit(2); }                      /* missing or unwritable lock directory */
       if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
-      close(fd);
+      int e = errno; close(fd);
+      if (e != EWOULDBLOCK && e != EAGAIN) { errno = e; perror(p); exit(2); }
     }
     usleep(200000);
   }
@@ -196,7 +200,7 @@ int main(int argc, char **argv) {
   FILE *m = fopen(path, "r");
   if (!m) { perror(path); return 2; }
   long kic = 0; int ncad = 0, sr = 3, minses = 3, disc_r = 0, disc_c = 0, zero_cross = -1;
-  double cph = 0, cpd = 0, t0 = 0, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7;
+  double cph = 0, cpd = 0, t0 = 0, t0s = NAN, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7;
   while (fgets(line, sizeof line, m)) {
     if (sscanf(line, "%63s", key) != 1) continue;
     if (!strcmp(key, "kic")) sscanf(line, "%*s %ld", &kic);
@@ -205,6 +209,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(key, "cph")) sscanf(line, "%*s %lf", &cph);
     else if (!strcmp(key, "cpd")) sscanf(line, "%*s %lf", &cpd);
     else if (!strcmp(key, "t0mjd")) sscanf(line, "%*s %lf", &t0);
+    else if (!strcmp(key, "t0start_mjd")) sscanf(line, "%*s %lf", &t0s);
     else if (!strcmp(key, "minses")) sscanf(line, "%*s %d", &minses);
     else if (!strcmp(key, "rho")) sscanf(line, "%*s %lf", &rho);
     else if (!strcmp(key, "tweak_cad")) sscanf(line, "%*s %lf", &tweak);
@@ -297,41 +302,64 @@ int main(int argc, char **argv) {
     if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
     else n_valid++;
   }
-  /* Search passes (as DV's multiple-planet search, simplified): fold every duration; report the
-     strongest detection; if its MES reaches the threshold, zero-weight its transits (two transit
-     durations wide, centred on each transit) in every duration's inputs and search again. */
-  int maxpass = getenv("KR_PASSES") ? atoi(getenv("KR_PASSES")) : 8;
+  /* Time origin of lag 0 for each duration, as NASA's initialize_search_start_cadence_timestamp:
+     the middle of the first cadence for an odd pulse width in cadences, its start for an even width
+     (older dumps without t0start_mjd: start = middle - half a cadence). */
+  if (isnan(t0s)) t0s = t0 - 0.5 / cpd;
+  double *orig = (double *)malloc((size_t)ndur * sizeof(double));
+  for (long k = 0; k < ndur; k++) orig[k] = ((long)lround(durs[k] * cph) % 2) ? t0 : t0s;
+  /* Search passes (DV's multiple-planet search, approximated): fold every duration and take the
+     strongest detection; when its MES reaches the threshold, every fold-input sample whose pulse
+     overlaps a window of 1.5 x the detected duration around one of its transits gets zero weight,
+     in every duration, and the search repeats. The original inputs are kept, so that each pass's
+     winner is also evaluated without the masks of earlier passes. */
+  int maxpass = getenv("KR_PASSES") ? atoi(getenv("KR_PASSES")) : 6;
+  int no_fold = getenv("KR_NO_FOLD") != NULL;
   double gpu_wait = 0;
-  int gpu_fd = getenv("KR_NO_FOLD") ? -1 : gpu_slot_acquire(&gpu_wait);
+  int gpu_fd = no_fold ? -1 : gpu_slot_acquire(&gpu_wait);
   double peak_min = getenv("KR_PEAK_MIN") ? atof(getenv("KR_PEAK_MIN")) : thr;
-  if (getenv("KR_NO_FOLD")) maxpass = 0;
+  if (no_fold) maxpass = 0;
+  long nsr = 3 * n;
+  float **cfs0 = (float **)calloc((size_t)ndur, sizeof(float *)), **nfs0 = (float **)calloc((size_t)ndur, sizeof(float *));
+  long *npos0 = (long *)calloc((size_t)ndur, sizeof(long));
+  for (long k = 0; k < ndur; k++) {
+    if (!cfs[k]) continue;
+    cfs0[k] = (float *)malloc((size_t)nsr * sizeof(float)); nfs0[k] = (float *)malloc((size_t)nsr * sizeof(float));
+    memcpy(cfs0[k], cfs[k], (size_t)nsr * sizeof(float)); memcpy(nfs0[k], nfs[k], (size_t)nsr * sizeof(float));
+    for (long i = 0; i < nsr; i++) npos0[k] += nfs[k][i] > 0;
+  }
+  int grid_fail = 0;
   for (int pass = 1; pass <= maxpass; pass++) {
     double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
     long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
     for (long k = 0; k < ndur; k++) {
       if (!cfs[k]) continue;
       double dur = durs[k], step; int32_t np;
-      double *per = grid(dur, cph, sr, rho, (int32_t)n, (int32_t)(3 * n), &step, &np);
+      double *per = grid(dur, cph, cpd, sr, rho, (int32_t)n, (int32_t)nsr, &step, &np);
+      if (np < 0) { fprintf(stderr, "%ld %.2f: period grid over its cap\n", kic, dur); grid_fail = 1; continue; }
+      if (np == 0) {                      /* no trial period fits this duration and data span (NASA skips it too) */
+        if (pass == 1) printf("fold %ld %.2f no-periods\n", kic, dur);
+        free(per); continue;
+      }
       kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
       for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
       float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
-      float *me = (float *)malloc((size_t)np * 4), *vf = (float *)malloc((size_t)np * 4);
-      kf_q *lx = (kf_q *)malloc((size_t)np * 8), *ln = (kf_q *)malloc((size_t)np * 8);
+      kf_q *lx = (kf_q *)malloc((size_t)np * 8);
       double ms = 0, tf = now_s();
 #ifdef FOLD_CPU
-      int rc = kf_fold_periods(cfs[k], nfs[k], (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL);
+      int rc = kf_fold_periods(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL);
 #else
-      int rc = kfg_fold_periods(cfs[k], nfs[k], (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL, &ms);
+      int rc = kfg_fold_periods(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL, &ms);
 #endif
       fold_s += now_s() - tf;
       if (rc) { fprintf(stderr, "%ld %.2f: fold failed\n", kic, dur); return 1; }
       int32_t bi = 0, nab = 0; float minm = 0;
       for (int32_t i = 0; i < np; i++) {
-        if (mx[i] > mx[bi]) bi = i;
+        if (mx[i] > mx[bi]) bi = i;          /* first (shortest) period on ties, as MATLAB's max */
         if (mx[i] >= thr) nab++;
         if (mn[i] < minm) minm = mn[i];
       }
-      double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
+      double pd = per[bi] / (sr * cpd), ep = orig[k] + (kf_from_q(lx[bi]) / sr) / cpd;
       if (pass == 1) {
         printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, dur, mx[bi], pd, ep, minm, np, nab, 0.0, ms);
         enum { K = 5 };
@@ -346,53 +374,67 @@ int main(int argc, char **argv) {
           }
           if (b < 0 || mx[b] < peak_min) break;
           pk[npk++] = b;
-          printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), t0 + (kf_from_q(lx[b]) / sr) / cpd);
+          printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), orig[k] + (kf_from_q(lx[b]) / sr) / cpd);
         }
-        if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
+        /* across durations the longer one wins ties: NASA loops over durations from the longest
+           down with a strict improvement test */
+        if (mx[bi] > best_mes || (mx[bi] == best_mes && dur > best_d)) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
       }
-      if (mx[bi] > pb_mes) { pb_mes = mx[bi]; pb_p = pd; pb_e = ep; pb_d = dur; pb_pc = per[bi]; pb_lag = kf_from_q(lx[bi]);
-                             pb_k = k; pb_pq = pq[bi]; pb_lq = lx[bi]; }
-      free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
+      if (mx[bi] > pb_mes || (mx[bi] == pb_mes && dur > pb_d)) {
+        pb_mes = mx[bi]; pb_p = pd; pb_e = ep; pb_d = dur; pb_pc = per[bi]; pb_lag = kf_from_q(lx[bi]);
+        pb_k = k; pb_pq = pq[bi]; pb_lq = lx[bi];
+      }
+      free(per); free(pq); free(mx); free(mn); free(lx);
     }
     if (pb_mes < 0) break;
-    /* the detection's single events: how many count, the largest SES, and the MES without the
-       largest event (one strong event, or two, can carry a junk detection) */
-    int64_t cap = (int64_t)(3.0 * n / pb_pc) + 3, nev = 0;
+    /* the winner's single events, now and on the original (unmasked) inputs: number counting,
+       largest SES, MES without the largest event, MES and events without earlier masks, and the
+       fraction of its duration's usable samples removed by earlier masks */
+    int64_t cap = (int64_t)(3.0 * n / pb_pc) + 3, nev = 0, nev0 = 0;
     int32_t *eidx = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
     float *eses = (float *)malloc((size_t)cap * sizeof(float));
-    double mes_chk = 0, sesmax = 0, num = 0, den = 0, cmax = 0, nmax = 0;
-    int64_t ne = kf_find_ses(cfs[pb_k], nfs[pb_k], (int32_t)(3 * n), pb_pq, pb_lq, eidx, eses, cap, &mes_chk);
+    double mes_chk = 0, sesmax = 0, num = 0, den = 0, cmax = 0, nmax = 0, mes0 = 0;
+    int64_t ne = kf_find_ses(cfs[pb_k], nfs[pb_k], (int32_t)nsr, pb_pq, pb_lq, eidx, eses, cap, &mes_chk);
     for (int64_t j = 0; j < ne; j++) {
       int32_t i = eidx[j];
       num += cfs[pb_k][i]; den += nfs[pb_k][i];
       if (nfs[pb_k][i] > 0) { nev++; if (eses[j] > sesmax) { sesmax = eses[j]; cmax = cfs[pb_k][i]; nmax = nfs[pb_k][i]; } }
     }
     double mes_wo = den - nmax > 0 ? (num - cmax) / sqrt(den - nmax) : 0;
+    int64_t ne0 = kf_find_ses(cfs0[pb_k], nfs0[pb_k], (int32_t)nsr, pb_pq, pb_lq, eidx, eses, cap, &mes0);
+    for (int64_t j = 0; j < ne0; j++) nev0 += nfs0[pb_k][eidx[j]] > 0;
+    if (!(mes0 == mes0)) mes0 = 0;   /* no usable event at all */
+    long npos = 0;
+    for (long i = 0; i < nsr; i++) npos += nfs[pb_k][i] > 0;
+    double masked = npos0[pb_k] > 0 ? 1.0 - (double)npos / (double)npos0[pb_k] : 0;
     free(eidx); free(eses);
-    printf("tce %ld %d %.2f %.4f %.8f %.6f %ld %.4f %.4f\n", kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo);
-    if (pb_mes < thr || pass == maxpass) break;
-    /* mask this signal: for trial duration d, zero every super-resolution sample whose pulse
-       overlaps a transit window of 1.5 x the detected duration D (pulse centre within
-       (1.5 D + d)/2 of a transit centre), in every duration's fold inputs */
-    long nsr = 3 * n;
+    int det = pb_mes >= thr;               /* the decision this program acts on (float MES vs double threshold) */
+    printf("tce %ld %d %.2f %.6f %.8f %.6f %ld %.4f %.4f det %d mes_unmasked %.4f events_unmasked %ld masked_frac %.4f\n",
+           kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo, det, mes0, (long)nev0, masked);
+    if (!det || pass == maxpass) break;
+    /* mask: for trial duration d (origin o_d), a sample i is removed when its pulse centre lies
+       strictly inside (1.5 D + d)/2 of a transit centre of the detection (duration D, origin o_D):
+       centre in d's samples = lag + j P + (o_D - o_d) cpd sr */
     for (long k = 0; k < ndur; k++) {
       if (!cfs[k]) continue;
       double half = 0.5 * (1.5 * pb_d + durs[k]) * cph * sr;
-      double c0 = pb_lag;
+      double c0 = pb_lag + (orig[pb_k] - orig[k]) * cpd * sr;
       while (c0 - pb_pc + half > 0) c0 -= pb_pc;
       for (double c = c0; c < nsr + half; c += pb_pc) {
-        long a = (long)floor(c - half), b = (long)ceil(c + half);
+        long a = (long)floor(c - half) + 1, b = (long)ceil(c + half) - 1;
         if (a < 0) a = 0;
         if (b > nsr - 1) b = nsr - 1;
         for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
       }
     }
   }
+  for (long k = 0; k < ndur; k++) { free(cfs0[k]); free(nfs0[k]); }
+  free(cfs0); free(nfs0); free(npos0); free(orig);
   if (gpu_fd >= 0) close(gpu_fd);   /* releases the slot */
   for (long k = 0; k < ndur; k++) { free(cfs[k]); free(nfs[k]); }
   free(cfs); free(nfs);
-  const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations"
-                     : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : "ok";
+  const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations" : grid_fail ? "grid-cap"
+                     : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : no_fold ? "no-fold" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
   printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
          " nonfinite_stats %d gpu_wait_s %.1f\n", kic, status, now_s() - tw0 - fold_s - gpu_wait, fold_s, maxdrop, maxflare,
