@@ -9,7 +9,9 @@ DIR=${2:-$OUT/fits}
 if [ ! -d "$DIR" ] || [ -z "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ]; then
   mkdir -p "$DIR"
   url=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
-  wget -q -r -np -nd -A '*_llc.fits' -P "$DIR" "$url" || true
+  for f in $(curl -fsSL "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u); do
+    curl -fsSL -o "$DIR/$f" "$url$f"
+  done
   [ -n "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ] || { echo "no light curves from $url"; exit 1; }
 fi
 echo "$(ls "$DIR"/*_llc.fits | wc -l) light-curve files"
