@@ -32,14 +32,21 @@ int main(void)
 {
     kf_q step = kf_to_q(0.5), P[NP] = {kf_to_q(37.0), kf_to_q(100.0), kf_to_q(512.25), kf_to_q(7.5), kf_to_q(250.0)};
     kf_hist_spec hs = {-5, 20, 0.5, 40};
-    /* unique extremum: one strong event every 100 samples, plus a deterministic ripple */
-    for (int i = 0; i < N; i++) { w2[i] = 1.0f; corr[i] = (i % 100 == 17 ? 8.0f : 0.0f) + 0.01f * (float)((i * 7919) % 13 - 6); }
+    /* unique extremum: one strong event every 100 samples on pseudo-random noise. (Values on a coarse
+       grid such as multiples of 0.01 would make sums cancel exactly and create exact ties far more often
+       than real data does; those are the documented float32 differences, not what this case tests.) */
+    unsigned long long x = 88172645463325252ull;
+    for (int i = 0; i < N; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        float u = (float)((x >> 11) * (1.0 / 9007199254740992.0)) * 2.0f - 1.0f;
+        w2[i] = 0.8f + 0.4f * fabsf(u); corr[i] = (i % 100 == 17 ? 8.0f : 0.0f) + 0.3f * u;
+    }
     both("unique extremum", P, NP, step, &hs, 0);
     for (int i = 0; i < N; i++) corr[i] = 1.0f;                       /* exact ties everywhere: lags must both be 0 */
     both("exact ties", P, NP, step, &hs, 0);
     for (int i = 0; i < N; i++) { corr[i] = 0.0f; w2[i] = 0.0f; }     /* all gaps */
     both("all gaps", P, NP, step, &hs, 0);
-    for (int i = 0; i < N; i++) { corr[i] = (i % 37 == 3) ? 5.0f : 0.1f; w2[i] = (i % 400 < 300) ? 1.0f : 0.0f; }
+    for (int i = 0; i < N; i++) { corr[i] = (i % 37 == 3) ? 5.0f : 0.1f + 1e-3f * (float)i / N; w2[i] = (i % 400 < 300) ? 1.0f : 0.0f; }
     kf_q mixed[NP] = {kf_to_q(37.0), 0, -kf_to_q(5.0), KF_MAX_PERIOD + 1, kf_to_q(3.0)};
     both("mixed valid/invalid periods", mixed, NP, step, &hs, 0);
     both("empty request", P, 0, step, &hs, 0);
