@@ -1,110 +1,143 @@
-/* octnum.c - numerical routines reproducing Octave (with this project's MATLAB stand-ins) for the
- * C ports of NASA's gap filling. See octnum.h. */
+/* octnum.c - Octave-faithful numerical primitives for the C ports of NASA's gap filling.
+ * See octnum.h for the rules each function follows. */
 #include <complex.h>
 #include <fftw3.h>
 #include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "octnum.h"
 
-/* LAPACK / BLAS (Fortran interface; the same libraries Octave links) */
+/* ------------------------------------------------------------------ BLAS / LAPACK prototypes */
+typedef size_t flen; /* hidden Fortran string lengths (gfortran) */
+
+extern double ddot_(const int *n, const double *x, const int *incx, const double *y, const int *incy);
+extern void dgemv_(const char *trans, const int *m, const int *n, const double *alpha, const double *a,
+                   const int *lda, const double *x, const int *incx, const double *beta, double *y,
+                   const int *incy, flen);
+extern void dgemm_(const char *ta, const char *tb, const int *m, const int *n, const int *k,
+                   const double *alpha, const double *a, const int *lda, const double *b, const int *ldb,
+                   const double *beta, double *c, const int *ldc, flen, flen);
+extern void dsyrk_(const char *uplo, const char *trans, const int *n, const int *k, const double *alpha,
+                   const double *a, const int *lda, const double *beta, double *c, const int *ldc, flen,
+                   flen);
 extern void dgeqp3_(const int *m, const int *n, double *a, const int *lda, int *jpvt, double *tau,
                     double *work, const int *lwork, int *info);
 extern void dgeqrf_(const int *m, const int *n, double *a, const int *lda, double *tau, double *work,
                     const int *lwork, int *info);
-extern void dorgqr_(const int *m, const int *n, const int *k, double *a, const int *lda,
-                    const double *tau, double *work, const int *lwork, int *info);
-extern void dtrtrs_(const char *uplo, const char *trans, const char *diag, const int *n,
-                    const int *nrhs, const double *a, const int *lda, double *b, const int *ldb,
-                    int *info);
-extern void dgemv_(const char *trans, const int *m, const int *n, const double *alpha,
-                   const double *a, const int *lda, const double *x, const int *incx,
-                   const double *beta, double *y, const int *incy);
-extern void dgemm_(const char *ta, const char *tb, const int *m, const int *n, const int *k,
-                   const double *alpha, const double *a, const int *lda, const double *b,
-                   const int *ldb, const double *beta, double *c, const int *ldc);
-extern double ddot_(const int *n, const double *x, const int *incx, const double *y, const int *incy);
+extern void dorgqr_(const int *m, const int *n, const int *k, double *a, const int *lda, const double *tau,
+                    double *work, const int *lwork, int *info);
+extern void dtrtrs_(const char *uplo, const char *trans, const char *diag, const int *n, const int *nrhs,
+                    const double *a, const int *lda, double *b, const int *ldb, int *info, flen, flen, flen);
 extern void dgetrf_(const int *m, const int *n, double *a, const int *lda, int *ipiv, int *info);
 extern void dgetrs_(const char *t, const int *n, const int *nrhs, const double *a, const int *lda,
-                    const int *ipiv, double *b, const int *ldb, int *info);
-extern void dgecon_(const char *norm, const int *n, const double *a, const int *lda,
-                    const double *anorm, double *rcond, double *work, int *iwork, int *info);
-extern double dlange_(const char *norm, const int *m, const int *n, const double *a, const int *lda,
-                      double *work);
-extern void dpotrf_(const char *uplo, const int *n, double *a, const int *lda, int *info);
+                    const int *ipiv, double *b, const int *ldb, int *info, flen);
+extern void dpotrf_(const char *uplo, const int *n, double *a, const int *lda, int *info, flen);
 extern void dpotrs_(const char *uplo, const int *n, const int *nrhs, const double *a, const int *lda,
-                    double *b, const int *ldb, int *info);
-extern void dpocon_(const char *uplo, const int *n, const double *a, const int *lda,
-                    const double *anorm, double *rcond, double *work, int *iwork, int *info);
-extern double dlansy_(const char *norm, const char *uplo, const int *n, const double *a,
-                      const int *lda, double *work);
+                    double *b, const int *ldb, int *info, flen);
 extern void dgelsd_(const int *m, const int *n, const int *nrhs, double *a, const int *lda, double *b,
                     const int *ldb, double *s, const double *rcond, int *rank, double *work,
                     const int *lwork, int *iwork, int *info);
 extern void dgesvd_(const char *jobu, const char *jobvt, const int *m, const int *n, double *a,
                     const int *lda, double *s, double *u, const int *ldu, double *vt, const int *ldvt,
-                    double *work, const int *lwork, int *info);
+                    double *work, const int *lwork, int *info, flen, flen);
 extern void dgtsv_(const int *n, const int *nrhs, double *dl, double *d, double *du, double *b,
                    const int *ldb, int *info);
+extern void dptsv_(const int *n, const int *nrhs, double *d, double *e, double *b, const int *ldb,
+                   int *info);
 
-static const int ONE = 1;
+static const int I1 = 1;
 static const double D1 = 1.0, D0 = 0.0;
 
-/* ------------------------------------------------------------------ statistics */
+/* ------------------------------------------------------------------ sorting & statistics */
 
-static int cmp_dbl(const void *a, const void *b) {
+static int cmp_asc(const void *a, const void *b) {
   double x = *(const double *)a, y = *(const double *)b;
+  int nx = isnan(x), ny = isnan(y);
+  if (nx || ny) return nx - ny;          /* NaN last */
   return (x > y) - (x < y);
 }
 
-double on_sumsq(const double *x, int n) {
+static int cmp_desc(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  int nx = isnan(x), ny = isnan(y);
+  if (nx || ny) return ny - nx;          /* NaN first */
+  return (x < y) - (x > y);
+}
+
+void on_sort(double *x, int n) { if (n > 1) qsort(x, (size_t)n, sizeof(double), cmp_asc); }
+void on_sort_descend(double *x, int n) { if (n > 1) qsort(x, (size_t)n, sizeof(double), cmp_desc); }
+
+double on_sum(const double *x, int n) {
   double s = 0.0;
-  for (int i = 0; i < n; i++) s += x[i] * x[i];
+  for (int i = 0; i < n; i++) s += x[i];
   return s;
 }
 
-double on_mean(const double *x, int n) {
-  if (n <= 0) return NAN;
-  double s = 0.0;
-  for (int i = 0; i < n; i++) s += x[i];
-  return s / n;
-}
+double on_mean(const double *x, int n) { return n > 0 ? on_sum(x, n) / n : NAN; }
 
-double on_var(const double *x, int n) {   /* var.m: sumsq(x - mean(x)) / (n - 1) */
+double on_var(const double *x, int n) {
   if (n <= 0) return NAN;
   if (n == 1) return isfinite(x[0]) ? 0.0 : NAN;
-  double m = on_mean(x, n), s = 0.0;
+  double m = on_sum(x, n) / n, s = 0.0;
   for (int i = 0; i < n; i++) { double d = x[i] - m; s += d * d; }
   return s / (n - 1);
 }
 
 double on_std(const double *x, int n) { return sqrt(on_var(x, n)); }
 
+double on_pow2(double x) { return pow(x, 2.0); }
+
 double on_median(const double *x, int n) {
-  if (n <= 0) return NAN;   /* MATLAB; Octave 8 errors on empty input */
+  if (n <= 0) return NAN;
+  if (n == 1) return x[0];
   double *s = malloc((size_t)n * sizeof(double));
   if (!s) return NAN;
-  for (int i = 0; i < n; i++) { if (isnan(x[i])) { free(s); return NAN; } s[i] = x[i]; }
-  qsort(s, (size_t)n, sizeof(double), cmp_dbl);
-  double m = (n % 2) ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+  for (int i = 0; i < n; i++) {
+    if (isnan(x[i])) { free(s); return NAN; }
+    s[i] = x[i];
+  }
+  on_sort(s, n);
+  int k = (n + 1) / 2;                  /* 1-based */
+  double m = s[k - 1];
+  if (n % 2 == 0) m += (s[k] - m) / 2;
   free(s);
   return m;
 }
 
 double on_mad1(const double *x, int n) {
   if (n <= 0) return NAN;
-  double med = on_median(x, n);
-  double *d = malloc((size_t)n * sizeof(double));
-  if (!d) return NAN;
-  for (int i = 0; i < n; i++) d[i] = fabs(x[i] - med);
-  double m = on_median(d, n);
-  free(d);
+  int allnan = 1, allinf = 1;
+  for (int i = 0; i < n; i++) { allnan = allnan && isnan(x[i]); allinf = allinf && isinf(x[i]); }
+  if (allnan || allinf) return NAN;
+  if (n == 1) return 0.0;
+  double *s = malloc((size_t)n * sizeof(double)), *v = malloc((size_t)n * sizeof(double));
+  if (!s || !v) { free(s); free(v); return NAN; }
+  int nn = 0, anyinf = 0;
+  for (int i = 0; i < n; i++)
+    if (!isnan(x[i])) { s[nn++] = x[i]; anyinf = anyinf || isinf(x[i]); }
+  on_sort(s, nn);
+  int k = (nn + 1) / 2;
+  double c, m;
+  if (nn % 2) {
+    c = s[k - 1];
+    for (int i = 0; i < nn; i++) v[i] = fabs(s[i] - c);
+    on_sort(v, nn);
+    m = v[k - 1];
+  } else {
+    c = (s[k - 1] + s[k]) / 2;
+    for (int i = 0; i < nn; i++) v[i] = fabs(s[i] - c);
+    on_sort(v, nn);
+    m = (v[k - 1] + v[k]) / 2;
+  }
+  if (anyinf) m = INFINITY;
+  free(s); free(v);
   return m;
 }
 
-double on_norm2(const double *x, int n) {   /* liboctave oct-norm.cc norm_accumulator_2 */
+double on_norm2(const double *x, int n) { /* liboctave oct-norm.cc, norm_accumulator_2 */
   double scl = 0.0, sum = 1.0;
   for (int i = 0; i < n; i++) {
     double t = fabs(x[i]);
@@ -115,7 +148,201 @@ double on_norm2(const double *x, int n) {   /* liboctave oct-norm.cc norm_accumu
   return scl * sqrt(sum);
 }
 
-/* ------------------------------------------------------------------ polynomial fits */
+/* ------------------------------------------------------------------ products with Octave's dispatch */
+
+void on_mtv(const double *A, int m, int k, const double *y, double *out) {
+  if (k <= 0) return;
+  if (m <= 0) { for (int j = 0; j < k; j++) out[j] = 0.0; return; }
+  if (k == 1) { out[0] = m == 1 ? A[0] * y[0] : ddot_(&m, A, &I1, y, &I1); return; }
+  dgemv_("T", &m, &k, &D1, A, &m, y, &I1, &D0, out, &I1, 1);
+}
+
+void on_mv(const double *A, int m, int k, const double *x, double *out) {
+  if (m <= 0) return;
+  if (k <= 0) { for (int i = 0; i < m; i++) out[i] = 0.0; return; }
+  if (k == 1) { for (int i = 0; i < m; i++) out[i] = A[i] * x[0]; return; }   /* matrix * scalar */
+  if (m == 1) { out[0] = ddot_(&k, A, &I1, x, &I1); return; }
+  dgemv_("N", &m, &k, &D1, A, &m, x, &I1, &D0, out, &I1, 1);
+}
+
+double on_dot_same(const double *x, int n) {
+  if (n <= 0) return 0.0;
+  if (n == 1) return x[0] * x[0];
+  double c = 0.0;
+  dsyrk_("U", "T", &I1, &n, &D1, x, &n, &D0, &c, &I1, 1, 1);
+  return c;
+}
+
+/* Octave's MatrixType probe for a full square matrix (MatrixType.cc, matrix_real_probe) */
+enum { MT_FULL, MT_UPPER, MT_LOWER, MT_HERM };
+static int probe_type(const double *A, int n) {
+  int upper = 1, lower = 1, herm = 1;
+  double *dg = malloc((size_t)n * sizeof(double));
+  if (!dg) return MT_FULL;
+  for (int j = 0; j < n && upper; j++) {
+    double d = A[(size_t)j * n + j];
+    upper = upper && (d != 0);
+    lower = lower && (d != 0);
+    herm = herm && (d > 0);
+    dg[j] = d;
+  }
+  for (int j = 0; j < n && (upper || lower || herm); j++)
+    for (int i = 0; i < j; i++) {
+      double aij = A[(size_t)j * n + i], aji = A[(size_t)i * n + j];
+      lower = lower && (aij == 0);
+      upper = upper && (aji == 0);
+      herm = herm && (aij == aji && aij * aij < dg[i] * dg[j]);
+    }
+  free(dg);
+  return upper ? MT_UPPER : lower ? MT_LOWER : herm ? MT_HERM : MT_FULL;
+}
+
+static double norm1(const double *A, int m, int n) {
+  double best = 0.0;
+  for (int j = 0; j < n; j++) {
+    double s = 0.0;
+    for (int i = 0; i < m; i++) s += fabs(A[(size_t)j * m + i]);
+    if (isnan(s)) return NAN;
+    if (s > best) best = s;
+  }
+  return best;
+}
+
+/* Matrix::lssolve (dgelsd, rcond = -1), square case, B (n x nrhs) in place */
+static int lssolve_sq(const double *Ain, int n, double *B, int nrhs) {
+  double anorm = norm1(Ain, n, n);
+  if (isinf(anorm)) { for (int i = 0; i < n * nrhs; i++) B[i] = 0.0; return 0; }
+  if (isnan(anorm)) { for (int i = 0; i < n * nrhs; i++) B[i] = NAN; return 0; }
+  int smlsiz = 25, nlvl = (int)log2((double)n / (smlsiz + 1)) + 1, info = 0, rank = 0, lwork = -1;
+  if (nlvl < 0) nlvl = 0;
+  int liwork = 3 * n * nlvl + 11 * n + 64;
+  double *A = malloc((size_t)n * n * sizeof(double)), *s = malloc((size_t)n * sizeof(double));
+  int *iw = malloc((size_t)liwork * sizeof(int));
+  double rc = -1.0, wq = 0.0;
+  int rcd = -1;
+  if (A && s && iw) {
+    memcpy(A, Ain, (size_t)n * n * sizeof(double));
+    dgelsd_(&n, &n, &nrhs, A, &n, B, &n, s, &rc, &rank, &wq, &lwork, iw, &info);
+    lwork = (int)wq;
+    double *w = malloc((size_t)(lwork > 1 ? lwork : 1) * sizeof(double));
+    if (w) {
+      memcpy(A, Ain, (size_t)n * n * sizeof(double));
+      dgelsd_(&n, &n, &nrhs, A, &n, B, &n, s, &rc, &rank, w, &lwork, iw, &info);
+      rcd = info ? -1 : 0;
+      free(w);
+    }
+  }
+  free(A); free(s); free(iw);
+  return rcd;
+}
+
+int on_mldivide(const double *A, int n, double *B, int nrhs, int *singular) {
+  if (singular) *singular = 0;
+  if (n <= 0 || nrhs <= 0) return 0;
+  if (n == 1) { for (int j = 0; j < nrhs; j++) B[j] = B[j] / A[0]; return 0; }
+  int type = probe_type(A, n), info = 0;
+  if (type == MT_UPPER || type == MT_LOWER) {
+    dtrtrs_(type == MT_UPPER ? "U" : "L", "N", "N", &n, &nrhs, A, &n, B, &n, &info, 1, 1, 1);
+    return info < 0 ? -1 : 0;
+  }
+  double *W = malloc((size_t)n * n * sizeof(double));
+  if (!W) return -1;
+  memcpy(W, A, (size_t)n * n * sizeof(double));
+  if (type == MT_HERM) {
+    dpotrf_("L", &n, W, &n, &info, 1);
+    if (info == 0) {
+      dpotrs_("L", &n, &nrhs, W, &n, B, &n, &info, 1);
+      free(W);
+      return info ? -1 : 0;
+    }
+    memcpy(W, A, (size_t)n * n * sizeof(double));   /* not positive definite: full LU */
+  }
+  int *ipiv = malloc((size_t)n * sizeof(int));
+  if (!ipiv) { free(W); return -1; }
+  dgetrf_(&n, &n, W, &n, ipiv, &info);
+  int rc;
+  if (info != 0) {                                   /* exactly singular: least squares */
+    if (singular) *singular = 1;
+    rc = lssolve_sq(A, n, B, nrhs);
+  } else {
+    dgetrs_("N", &n, &nrhs, W, &n, ipiv, B, &n, &info, 1);
+    rc = info ? -1 : 0;
+  }
+  free(ipiv); free(W);
+  return rc;
+}
+
+int on_mrdivide(const double *A, int m, int n, const double *R, double *E) {
+  if (m <= 0 || n <= 0) return 0;
+  if (n == 1) { for (int i = 0; i < m; i++) E[i] = A[i] / R[0]; return 0; }
+  double *At = malloc((size_t)n * m * sizeof(double));
+  if (!At) return -1;
+  for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) At[(size_t)i * n + j] = A[(size_t)j * m + i];
+  int type = probe_type(R, n), info = 0, rc = 0;
+  if (type == MT_UPPER || type == MT_LOWER) {
+    dtrtrs_(type == MT_UPPER ? "U" : "L", "T", "N", &n, &m, R, &n, At, &n, &info, 1, 1, 1);
+    rc = info < 0 ? -1 : 0;
+  } else {
+    double *Rt = malloc((size_t)n * n * sizeof(double));
+    if (!Rt) { free(At); return -1; }
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) Rt[(size_t)i * n + j] = R[(size_t)j * n + i];
+    rc = on_mldivide(Rt, n, At, m, NULL);
+    free(Rt);
+  }
+  for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) E[(size_t)j * m + i] = At[(size_t)i * n + j];
+  free(At);
+  return rc;
+}
+
+void on_qr_free(on_qr_t *q) {
+  if (!q) return;
+  free(q->Q); free(q->R); free(q->perm);
+  memset(q, 0, sizeof *q);
+}
+
+int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *out) {
+  memset(out, 0, sizeof *out);
+  if (m < n || n < 1) return -1;
+  out->m = m; out->n = n;
+  double *A = malloc((size_t)m * n * sizeof(double)), *tau = malloc((size_t)n * sizeof(double));
+  int *jpvt = pivot ? calloc((size_t)n, sizeof(int)) : NULL;
+  out->R = calloc((size_t)n * n, sizeof(double));
+  int info = 0, lwork = -1, rc = -1;
+  double wq = 0.0, *work = NULL;
+  if (!A || !tau || !out->R || (pivot && !jpvt)) goto done;
+  memcpy(A, X, (size_t)m * n * sizeof(double));
+  if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, &wq, &lwork, &info);
+  else dgeqrf_(&m, &n, A, &m, tau, &wq, &lwork, &info);
+  lwork = (int)wq; if (lwork < 1) lwork = 1;
+  work = malloc((size_t)lwork * sizeof(double));
+  if (!work) goto done;
+  if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, work, &lwork, &info);
+  else dgeqrf_(&m, &n, A, &m, tau, work, &lwork, &info);
+  if (info) goto done;
+  for (int j = 0; j < n; j++) for (int i = 0; i <= j; i++) out->R[(size_t)j * n + i] = A[(size_t)j * m + i];
+  if (want_q) {
+    free(work); work = NULL;
+    lwork = -1;
+    dorgqr_(&m, &n, &n, A, &m, tau, &wq, &lwork, &info);
+    lwork = (int)wq; if (lwork < 1) lwork = 1;
+    work = malloc((size_t)lwork * sizeof(double));
+    if (!work) goto done;
+    dorgqr_(&m, &n, &n, A, &m, tau, work, &lwork, &info);
+    if (info) goto done;
+    out->Q = A; A = NULL;
+  }
+  if (pivot) {
+    for (int j = 0; j < n; j++) jpvt[j] -= 1;
+    out->perm = jpvt; jpvt = NULL;
+  }
+  rc = 0;
+done:
+  free(A); free(tau); free(jpvt); free(work);
+  if (rc) on_qr_free(out);
+  return rc;
+}
+
+/* ------------------------------------------------------------------ polynomials */
 
 void on_polyfit_free(on_polyfit_s *S) {
   if (!S) return;
@@ -123,52 +350,41 @@ void on_polyfit_free(on_polyfit_s *S) {
   memset(S, 0, sizeof *S);
 }
 
-/* [p, S, mu] = polyfit(x, y, order): mu = [mean(x), std(x)]; X = vander(xs, order+1) by repeated
- * multiplication; [q, r, k] = qr(X, 0) (dgeqp3, dorgqr); p = r \ (q' * y); p(k) = p. */
-int on_polyfit(const double *x, const double *y, int nx, int order, double *p, on_polyfit_s *S) {
+int on_polyfit(const double *x, const double *y, int nx, int order, int use_mu, double *p,
+               on_polyfit_s *S) {
   memset(S, 0, sizeof *S);
   int nc = order + 1;
-  if (!x || !y || !p || nx < 1 || order < 0 || nc > nx) return -1;
-  S->nx = nx; S->nc = nc;
-  S->mu[0] = on_mean(x, nx); S->mu[1] = on_std(x, nx);
+  if (nx < 1 || order < 0 || order >= nx) return -1;  /* Octave's rank-deficient branch not needed */
+  S->nx = nx; S->nc = nc; S->use_mu = use_mu;
   double *xs = malloc((size_t)nx * sizeof(double)), *d = malloc((size_t)nx * sizeof(double));
-  double *A = malloc((size_t)nx * nc * sizeof(double)), *tau = malloc((size_t)nc * sizeof(double));
   double *qty = malloc((size_t)nc * sizeof(double)), *yf = malloc((size_t)nx * sizeof(double));
-  int *jpvt = calloc((size_t)nc, sizeof(int));
   S->X = malloc((size_t)nx * nc * sizeof(double));
-  S->R = calloc((size_t)nc * nc, sizeof(double));
-  int rc = -1, info, lwork = -1;
-  double wq;
-  if (!xs || !d || !A || !tau || !qty || !yf || !jpvt || !S->X || !S->R) goto done;
-  for (int i = 0; i < nx; i++) xs[i] = (x[i] - S->mu[0]) / S->mu[1];
-  for (int i = 0; i < nx; i++) d[i] = 1.0;
-  for (int j = nc - 1; j >= 0; j--) {                    /* vander.m */
+  on_qr_t qr;
+  memset(&qr, 0, sizeof qr);
+  int rc = -1;
+  if (!xs || !d || !qty || !yf || !S->X) goto done;
+  if (use_mu) {
+    S->mu[0] = on_mean(x, nx); S->mu[1] = on_std(x, nx);
+    for (int i = 0; i < nx; i++) xs[i] = (x[i] - S->mu[0]) / S->mu[1];
+  } else memcpy(xs, x, (size_t)nx * sizeof(double));
+  for (int i = 0; i < nx; i++) d[i] = 1.0;              /* vander.m: d = 1; d .*= c */
+  for (int j = nc - 1; j >= 0; j--) {
     memcpy(S->X + (size_t)j * nx, d, (size_t)nx * sizeof(double));
-    if (j == nc - 1) memcpy(d, xs, (size_t)nx * sizeof(double));
-    else for (int i = 0; i < nx; i++) d[i] *= xs[i];
+    for (int i = 0; i < nx; i++) d[i] *= xs[i];
   }
-  memcpy(A, S->X, (size_t)nx * nc * sizeof(double));
-  dgeqp3_(&nx, &nc, A, &nx, jpvt, tau, &wq, &lwork, &info);
-  lwork = (int)wq;
-  double *work = malloc((size_t)(lwork > 1 ? lwork : 1) * sizeof(double));
-  if (!work) goto done;
-  dgeqp3_(&nx, &nc, A, &nx, jpvt, tau, work, &lwork, &info);
-  if (info) { free(work); goto done; }
-  for (int j = 0; j < nc; j++) for (int i = 0; i <= j; i++) S->R[(size_t)j * nc + i] = A[(size_t)j * nx + i];
-  dorgqr_(&nx, &nc, &nc, A, &nx, tau, work, &lwork, &info);   /* A <- Q (nx x nc) */
-  free(work);
-  if (info) goto done;
-  dgemv_("T", &nx, &nc, &D1, A, &nx, y, &ONE, &D0, qty, &ONE);
-  dtrtrs_("U", "N", "N", &nc, &ONE, S->R, &nc, qty, &nc, &info);
-  if (info < 0) goto done;
-  for (int j = 0; j < nc; j++) p[jpvt[j] - 1] = qty[j];
-  dgemv_("N", &nx, &nc, &D1, S->X, &nx, p, &ONE, &D0, yf, &ONE);
+  if (on_qr_econ(S->X, nx, nc, 1, 1, &qr)) goto done;
+  on_mtv(qr.Q, nx, nc, y, qty);                         /* q' * y */
+  if (on_mldivide(qr.R, nc, qty, 1, NULL)) goto done;   /* r \ (q' * y) */
+  for (int j = 0; j < nc; j++) p[qr.perm[j]] = qty[j];  /* p(k) = p */
+  S->R = qr.R; qr.R = NULL;
+  on_mv(S->X, nx, nc, p, yf);                           /* yf = v * p */
   for (int i = 0; i < nx; i++) yf[i] = yf[i] - y[i];
   S->normr = on_norm2(yf, nx);
   S->df = nx - nc > 0 ? nx - nc : 0;
   rc = 0;
 done:
-  free(xs); free(d); free(A); free(tau); free(qty); free(yf); free(jpvt);
+  free(xs); free(d); free(qty); free(yf);
+  on_qr_free(&qr);
   if (rc) on_polyfit_free(S);
   return rc;
 }
@@ -182,1124 +398,65 @@ void on_polyval(const double *p, int nc, const double *x, int n, const double *m
   }
 }
 
-static const double tinv975_table[4096] = {
-  12.706204736174687, 4.3026527297494619, 3.1824463052837091, 2.7764451051977934,
-  2.5705818356363141, 2.4469118511449697, 2.3646242515927849, 2.3060041352041662,
-  2.2621571627982053, 2.2281388519862735, 2.2009851600916388, 2.178812829667228,
-  2.1603686564627917, 2.1447866879178035, 2.1314495455597742, 2.1199052992212541,
-  2.109815577833317, 2.1009220402410378, 2.0930240544083096, 2.0859634472658626,
-  2.0796138447276826, 2.0738730679040227, 2.0686576104190504, 2.0638985616280268,
-  2.0595385527532963, 2.0555294386428717, 2.0518305164802841, 2.0484071417952459,
-  2.0452296421327034, 2.0422724563012395, 2.0395134463964082, 2.0369333434601011,
-  2.0345152974493415, 2.0322445093177173, 2.030107928250342, 2.0280940009804485,
-  2.0261924630291088, 2.024394163911968, 2.022690920036764, 2.0210753903062715,
-  2.0195409704413767, 2.0180817028184439, 2.0166921992278271, 2.0153675744437578,
-  2.0141033888808484, 2.0128955989194299, 2.0117405137297641, 2.0106347576242314,
-  2.0095752371292361, 2.0085591121007633, 2.0075837703158403, 2.006646805061683,
-  2.0057459953178727, 2.0048792881880577, 2.0040447832891424, 2.0032407188478758,
-  2.0024654592910096, 2.0017174841452352, 2.0009953780882688, 2.0002978220142542,
-  1.9996235849949473, 1.9989715170333724, 1.9983405425207448, 1.9977296543176954,
-  1.9971379083920013, 1.9965644189523195, 1.9960083540253, 1.9954689314298462,
-  1.9949454151072239, 1.9944371117711854, 1.9939433678456266, 1.9934635666618719,
-  1.9929971258898567, 1.992543495180934, 1.9921021540022406, 1.9916726096446664,
-  1.9912543953883719, 1.9908470688116964, 1.9904502102301329, 1.990063421254443,
-  1.9896863234569129, 1.9893185571365615, 1.9889597801751682, 1.9886096669757145,
-  1.9882679074772109, 1.987934206239018, 1.9876082815890699, 1.987289864831177,
-  1.9869786995062753, 1.986674540703772, 1.9863771544186202, 1.9860863169511194,
-  1.9858018143458216, 1.9855234418666112, 1.985251003505508, 1.9849843115224455,
-  1.9847231860139838, 1.9844674545084953, 1.9842169515863943, 1.9839715185235667,
-  1.983731002955599, 1.9834952585628811, 1.9832641447734662, 1.9830375264837234,
-  1.9828152737950524, 1.9825972617654992, 1.982383370175683, 1.982173483307734,
-  1.9819674897364858, 1.9817652821323488, 1.981566757074926, 1.9813718148762904,
-  1.9811803594146686, 1.9809922979758467, 1.9808075411038975, 1.9806260024591029,
-  1.9804475986834102, 1.9802722492729716, 1.980099876456916, 1.9799304050824684,
-  1.9797637625053852, 1.9795998784866469, 1.9794386850932981, 1.9792801166048448,
-  1.9791241094238063, 1.9789706019906126, 1.9788195347028401, 1.9786708498378494,
-  1.9785244914792532, 1.978380405447044, 1.9782385392303612, 1.978098841924135,
-  1.9779612641677313, 1.9778257580871246, 1.9776922772392573, 1.9775607765589338,
-  1.977431212308167, 1.9773035420276392, 1.9771777244903628, 1.9770537196570803,
-  1.9769314886342577, 1.976810993632842, 1.9766921979298062, 1.9765750658304413,
-  1.9764595626329233, 1.9763456545938074, 1.9762333088953536, 1.9761224936137185,
-  1.9760131776891792, 1.9759053308966281, 1.9757989238179452, 1.9756939278152725,
-  1.9755903150052554, 1.975488058234331, 1.975387131055125, 1.9752875077034675,
-  1.9751891630765606, 1.9750920727120791, 1.9749962127674556, 1.9749015600008339,
-  1.974808091751808, 1.9747157859237716, 1.9746246209663743, 1.9745345758584383,
-  1.9744456300924378, 1.9743577636580343, 1.9742709570280337, 1.9741851911433166,
-  1.9741004473989796, 1.9740167076309778, 1.9739339541030856, 1.9738521694945386,
-  1.9737713368875143, 1.9736914397560745, 1.9736124619543709, 1.9735343877060945,
-  1.9734572015938039, 1.9733808885488298, 1.9733054338414706, 1.9732308230715674,
-  1.9731570421591393, 1.9730840773359308, 1.9730119151362655, 1.9729405423893529,
-  1.9728699462109054, 1.9728001139954414, 1.9727310334088928, 1.9726626923813055,
-  1.9725950790996507, 1.9725281820013127, 1.972461989767224, 1.9723964913155716,
-  1.9723316757957599, 1.9722675325821368, 1.972204051268446, 1.9721412216620409,
-  1.9720790337784906, 1.972017477836296, 1.9719565442518001, 1.9718962236338868,
-  1.97183650677987, 1.971777384669986, 1.9717188484634411, 1.9716608894937824,
-  1.971603499264494, 1.9715466694452035, 1.9714903918673408, 1.971434658520252,
-  1.9713794615475126, 1.9713247932433651, 1.9712706460485729, 1.971217012547767,
-  1.9711638854652282, 1.9711112576623084, 1.9710591221336842, 1.9710074720044495,
-  1.9709563005273876, 1.9709056010795061, 1.9708553671594995, 1.9708055923848879,
-  1.9707562704894488, 1.9707073953204128, 1.9706589608358136, 1.9706109611023637,
-  1.9705633902927158, 1.970516242683134, 1.9704695126514891, 1.9704231946745392,
-  1.9703772833261353, 1.9703317732750527, 1.9702866592828139, 1.9702419362015864,
-  1.9701975989725276, 1.9701536426236761, 1.9701100622681187, 1.9700668531021106,
-  1.9700240104035653, 1.9699815295299372, 1.9699394059169131, 1.9698976350767055,
-  1.9698562125961361, 1.9698151341354024, 1.969774395426779, 1.9697339922723673,
-  1.9696939205435271, 1.9696541761789466, 1.9696147551832792, 1.9695756536260605,
-  1.9695368676403777, 1.9694983934211758, 1.969460227224531, 1.9694223653662744,
-  1.9693848042205651, 1.9693475402192269, 1.9693105698498501, 1.9692738896557134,
-  1.9692374962336638, 1.9692013862339364, 1.969165556358341, 1.9691300033602086,
-  1.9690947240421739, 1.9690597152565683, 1.9690249739032482, 1.9689904969297063,
-  1.9689562813294974, 1.9689223241414708, 1.9688886224492697, 1.9688551733802748,
-  1.9688219741044877, 1.9687890218342288, 1.9687563138232598, 1.9687238473655504,
-  1.9686916197953008, 1.9686596284854778, 1.9686278708474594, 1.968596344330638,
-  1.9685650464208382, 1.9685339746407773, 1.9685031265484159, 1.9684724997370897,
-  1.9684420918340346, 1.9684119005009988, 1.9683819234323239, 1.9683521583551125,
-  1.9683226030287471, 1.9682932552438095, 1.9682641128217997, 1.968235173614846,
-  1.9682064355044793, 1.9681778964022467, 1.9681495542477907, 1.9681214070096387,
-  1.9680934526837373, 1.9680656892940227, 1.968038114890476, 1.9680107275502952,
-  1.967983525376185, 1.967956506496835, 1.9679296690656334, 1.9679030112610358,
-  1.9678765312857842, 1.9678502273659939, 1.9678240977520816, 1.9677981407170204,
-  1.9677723545568029, 1.9677467375894575, 1.9677212881555197, 1.9676960046166361,
-  1.967670885355997, 1.9676459287778103, 1.9676211333067566, 1.9675964973877313,
-  1.9675720194858124, 1.9675476980855129, 1.9675235316905921, 1.967499518823987,
-  1.967475658027543, 1.9674519478608443, 1.9674283869024098, 1.967404973747896,
-  1.967381707011117, 1.9673585853226623, 1.9673356073305315, 1.9673127716991992,
-  1.9672900771099016, 1.9672675222597713, 1.9672451058622706, 1.9672228266464002,
-  1.9672006833568914, 1.9671786747533571, 1.9671567996109058, 1.9671350567190078,
-  1.9671134448823073, 1.9670919629189674, 1.9670706096624238, 1.9670493839588208,
-  1.9670282846692713, 1.9670073106672301, 1.9669864608404388, 1.9669657340893116,
-  1.9669451293272251, 1.9669246454804259, 1.9669042814876916, 1.9668840363001798,
-  1.9668639088812052, 1.9668438982060275, 1.9668240032622126, 1.9668042230481713,
-  1.966784556574924, 1.966765002863647, 1.9667455609475939, 1.9667262298708248,
-  1.9667070086879861, 1.9666878964648358, 1.9666688922771676, 1.9666499952119094,
-  1.9666312043657939, 1.9666125188454757, 1.9665939377682466, 1.9665754602606973,
-  1.9665570854591918, 1.9665388125098626, 1.9665206405684332, 1.9665025687993565,
-  1.9664845963769013, 1.9664667224836625, 1.9664489463121086, 1.9664312670627928,
-  1.9664136839452047, 1.9663961961774208, 1.9663788029858928, 1.9663615036055084,
-  1.9663442972792626, 1.966327183258531, 1.9663101608024331, 1.9662932291779995,
-  1.9662763876603273, 1.9662596355318336, 1.9662429720829102, 1.9662263966111726,
-  1.9662099084217803, 1.9661935068269334, 1.9661771911466528, 1.9661609607072099,
-  1.9661448148425116, 1.9661287528934024, 1.9661127742070104, 1.9660968781378085,
-  1.9660810640467155, 1.9660653313010841, 1.9660496792749445, 1.9660341073487908,
-  1.9660186149090499, 1.9660032013488926, 1.9659878660673173, 1.9659726084695428,
-  1.9659574279668504, 1.9659423239762794, 1.9659272959208247, 1.9659123432295182,
-  1.9658974653364927, 1.9658826616822982, 1.965867931712173, 1.9658532748777835,
-  1.9658386906356176, 1.965824178447795, 1.9658097377813675, 1.9657953681093767,
-  1.965781068909134, 1.9657668396636925, 1.9657526798609086, 1.9657385889938006,
-  1.965724566559941, 1.9657106120623031, 1.9656967250080477, 1.9656829049096125,
-  1.9656691512840248, 1.9656554636525545, 1.9656418415416448, 1.9656282844817456,
-  1.9656147920082301, 1.965601363660306, 1.9655879989821206, 1.9655746975221449,
-  1.965561458832493, 1.9655482824700288, 1.9655351679956021, 1.9655221149744082,
-  1.9655091229752109, 1.9654961915714535, 1.9654833203397066, 1.9654705088614213,
-  1.9654577567212146, 1.9654450635078611, 1.9654324288139333, 1.9654198522354986,
-  1.9654073333726432, 1.965394871829, 1.9653824672117157, 1.9653701191315318,
-  1.965357827202965, 1.9653455910439135, 1.9653334102755577, 1.9653212845225878,
-  1.9653092134132599, 1.9652971965789547, 1.9652852336544431, 1.965273324277909,
-  1.9652614680903482, 1.9652496647364939, 1.9652379138637808, 1.9652262151230684,
-  1.9652145681682642, 1.9652029726560096, 1.9651914282465854, 1.9651799346026604,
-  1.965168491390185, 1.9651570982780775, 1.9651457549378499, 1.9651344610441119,
-  1.9651232162743755, 1.9651120203087569, 1.9651008728301158, 1.9650897735243353,
-  1.9650787220796344, 1.96506771818751, 1.9650567615409804, 1.965045851837228,
-  1.9650349887745089, 1.9650241720549535, 1.9650134013823843, 1.9650026764630524,
-  1.9649919970066858, 1.9649813627243575, 1.9649707733303075, 1.964960228540767,
-  1.964949728074403, 1.9649392716525944, 1.9649288589986764, 1.9649184898384429,
-  1.9649081638999408, 1.9648978809136113, 1.9648876406115543, 1.9648774427292679,
-  1.9648672870029682, 1.9648571731724191, 1.9648471009787614, 1.964837070165153,
-  1.9648270804771979, 1.9648171316623837, 1.9648072234708447, 1.9647973556539708,
-  1.9647875279653964, 1.9647777401609168, 1.9647679919982419, 1.9647582832370878,
-  1.9647486136388823, 1.9647389829672903, 1.964729390987682, 1.9647198374673649,
-  1.9647103221754612, 1.9647008448829613, 1.9646914053628484, 1.964682003389691,
-  1.9646726387395308, 1.9646633111911518, 1.9646540205242562, 1.9646447665203299,
-  1.9646355489631302, 1.9646263676375515, 1.9646172223303993, 1.9646081128301756,
-  1.9645990389270545, 1.9645900004126695, 1.9645809970804706, 1.9645720287254329,
-  1.9645630951441027, 1.9645541961346042, 1.9645453314969028, 1.9645365010316214,
-  1.964527704542399, 1.9645189418327211, 1.9645102127087981, 1.9645015169779056,
-  1.9644928544488098, 1.9644842249314176, 1.9644756282377573, 1.9644670641808186,
-  1.964458532574719, 1.9644500332360373, 1.9644415659815275, 1.9644331306301026,
-  1.9644247270017068, 1.964416354917681, 1.9644080142008575, 1.9643997046752637,
-  1.9643914261661821, 1.9643831785005785, 1.9643749615057353, 1.9643667750116252,
-  1.9643586188480529, 1.9643504928475233, 1.9643423968426528, 1.9643343306672401,
-  1.964326294157507, 1.964318287149498, 1.9643103094815542, 1.9643023609921111,
-  1.9642944415220061, 1.9642865509120584, 1.9642786890051744, 1.9642708556448614,
-  1.9642630506759808, 1.9642552739443568, 1.9642475252972946, 1.9642398045825105,
-  1.9642321116496357, 1.9642244463488117, 1.964216808531299, 1.9642091980500367,
-  1.9642016147576473, 1.9641940585097017, 1.9641865291611538, 1.9641790265687376,
-  1.9641715505901114, 1.9641641010840576, 1.9641566779100514, 1.9641492809286401,
-  1.9641419100017377, 1.9641345649916455, 1.9641272457620427, 1.9641199521775419,
-  1.9641126841032837, 1.9641054414058707, 1.9640982239527616, 1.9640910316117679,
-  1.9640838642526479, 1.9640767217450354, 1.964069603959961, 1.9640625107694349,
-  1.9640554420459755, 1.964048397663523, 1.964041377496373, 1.9640343814199241,
-  1.9640274093101926, 1.9640204610444636, 1.9640135365006024, 1.9640066355573731,
-  1.963999758094173, 1.9639929039913513, 1.9639860731302765, 1.9639792653928858,
-  1.9639724806618852, 1.9639657188208652, 1.9639589797540984, 1.9639522633470614,
-  1.9639455694852226, 1.9639388980554051, 1.9639322489453532, 1.9639256220426664,
-  1.9639190172367664, 1.963912434417294, 1.9639058734739061, 1.9638993342988893,
-  1.9638928167833221, 1.9638863208198949, 1.963879846302109, 1.9638733931236239,
-  1.9638669611794073, 1.9638605503644686, 1.9638541605753304, 1.963847791708349,
-  1.9638414436609528, 1.9638351163314891, 1.9638288096186038, 1.9638225234215765,
-  1.963816257640332, 1.963810012175788, 1.9638037869294913, 1.963797581802925,
-  1.9637913966991452, 1.9637852315212583, 1.9637790861730877, 1.9637729605588488,
-  1.963766854584043, 1.9637607681545448, 1.9637547011759147, 1.9637486535558888,
-  1.9637426252011929, 1.9637366160206147, 1.9637306259223171, 1.9637246548157945,
-  1.9637187026106504, 1.9637127692176823, 1.9637068545476686, 1.9637009585115328,
-  1.9636950810224825, 1.9636892219922744, 1.9636833813343362, 1.9636775589624189,
-  1.9636717547908213, 1.9636659687341687, 1.9636602007081629, 1.9636544506279607,
-  1.9636487184106837, 1.9636430039728665, 1.9636373072318927, 1.9636316281059707,
-  1.9636259665129601, 1.963620322372412, 1.9636146956031659, 1.9636090861258164,
-  1.9636034938603564, 1.9635979187275245, 1.963592360649304, 1.9635868195469304,
-  1.9635812953429967, 1.9635757879604427, 1.9635702973223832, 1.9635648233527461,
-  1.9635593659753765, 1.9635539251153316, 1.96354850069774, 1.9635430926479978,
-  1.9635377008918784, 1.9635323253564285, 1.9635269659686374, 1.9635216226548036,
-  1.9635162953436707, 1.9635109839634841, 1.9635056884423892, 1.9635004087097745,
-  1.9634951446949194, 1.9634898963280589, 1.963484663539198, 1.9634794462592795,
-  1.963474244419515, 1.9634690579511642, 1.9634638867864551, 1.9634587308575437,
-  1.9634535900977319, 1.9634484644392518, 1.9634433538164735, 1.9634382581631742,
-  1.9634331774131863, 1.9634281115018197, 1.9634230603639484, 1.9634180239349528,
-  1.9634130021506884, 1.963407994947487, 1.9634030022619173, 1.9633980240308091,
-  1.9633930601917422, 1.9633881106819246, 1.9633831754400788, 1.9633782544039708,
-  1.9633733475125614, 1.9633684547051311, 1.9633635759209036, 1.9633587110998492,
-  1.9633538601818623, 1.9633490231078712, 1.9633441998180883, 1.9633393902543019,
-  1.9633345943573557, 1.9633298120698313, 1.9633250433331508, 1.9633202880902942,
-  1.9633155462838026, 1.9633108178569301, 1.9633061027533538, 1.9633014009161092,
-  1.9632967122902214, 1.9632920368192555, 1.9632873744487462, 1.9632827251228095,
-  1.9632780887875709, 1.9632734653883246, 1.9632688548706483, 1.9632642571813994,
-  1.9632596722666977, 1.9632551000739267, 1.9632505405494967, 1.9632459936409625,
-  1.9632414592966547, 1.9632369374639056, 1.9632324280913258, 1.9632279311272673,
-  1.9632234465206579, 1.9632189742208488, 1.9632145141769166, 1.9632100663387375,
-  1.9632056306566128, 1.9632012070798071, 1.9631967955599343, 1.9631923960468334,
-  1.9631880084925308, 1.9631836328473451, 1.9631792690636027, 1.9631749170925989,
-  1.9631705768868113, 1.9631662483985157, 1.9631619315799447, 1.9631576263847867,
-  1.963153332765311, 1.9631490506753317, 1.9631447800685431, 1.9631405208983175,
-  1.9631362731193187, 1.9631320366858602, 1.963127811552198, 1.9631235976733312,
-  1.9631193950045731, 1.9631152035008563, 1.963111023118292, 1.9631068538120613,
-  1.9631026955386097, 1.9630985482541252, 1.9630944119148468, 1.9630902864781015,
-  1.9630861719001182, 1.963082068138519, 1.9630779751507255, 1.9630738928940774,
-  1.9630698213267286, 1.9630657604065944, 1.9630617100920253, 1.9630576703415248,
-  1.9630536411135917, 1.9630496223674303, 1.9630456140623531, 1.9630416161573501,
-  1.9630376286120512, 1.9630336513865096, 1.9630296844403241, 1.9630257277339871,
-  1.9630217812278696, 1.963017844882645, 1.9630139186588769, 1.963010002517702,
-  1.9630060964203686, 1.9630022003280763, 1.9629983142029626, 1.9629944380064346,
-  1.962990571700326, 1.9629867152470806, 1.9629828686092232, 1.9629790317490903,
-  1.9629752046293147, 1.9629713872133103, 1.9629675794637893, 1.9629637813441765,
-  1.9629599928185073, 1.96295621384948, 1.9629524444017965, 1.9629486844393118,
-  1.9629449339260379, 1.9629411928265172, 1.9629374611056121, 1.9629337387278798,
-  1.962930025658074, 1.9629263218616479, 1.9629226273039848, 1.962918941950031,
-  1.9629152657657896, 1.9629115987174974, 1.9629079407704291, 1.9629042918909785,
-  1.9629006520452763, 1.9628970212006358, 1.9628933993228315, 1.9628897863788666,
-  1.9628861823358497, 1.962882587161243, 1.9628790008218173, 1.962875423285229,
-  1.9628718545193409, 1.9628682944911662, 1.9628647431699719, 1.9628612005226547,
-  1.9628576665177677, 1.9628541411244564, 1.9628506243106902, 1.96284711604455,
-  1.9628436162961806, 1.9628401250335861, 1.9628366422266699, 1.9628331678441873,
-  1.9628297018559222, 1.9628262442316389, 1.9628227949403063, 1.9628193539530789,
-  1.9628159212386647, 1.962812496768469, 1.9628090805120433, 1.9628056724402556,
-  1.9628022725233201, 1.9627988807325552, 1.962795497038498, 1.962792121412424,
-  1.962788753824642, 1.9627853942482973, 1.9627820426529494, 1.9627786990109446,
-  1.9627753632945582, 1.9627720354748366, 1.9627687155238815, 1.9627654034142188,
-  1.9627620991179715, 1.9627588026069374, 1.9627555138545905, 1.9627522328331803,
-  1.9627489595149568, 1.9627456938735466, 1.9627424358815682, 1.9627391855124354,
-  1.9627359427393658, 1.962732707535735, 1.9627294798743646, 1.9627262597304027,
-  1.9627230470763333, 1.9627198418867491, 1.9627166441353943, 1.9627134537963391,
-  1.9627102708436939, 1.9627070952526888, 1.9627039269966915, 1.9627007660511719,
-  1.9626976123901743, 1.9626944659890606, 1.9626913268227393, 1.9626881948660497,
-  1.9626850700943963, 1.9626819524826034, 1.9626788420073751, 1.9626757386421883,
-  1.9626726423647005, 1.9626695531494565, 1.9626664709726747, 1.9626633958103448,
-  1.9626603276386048, 1.9626572664332178, 1.9626542121712953, 1.9626511648284772,
-  1.9626481243816993, 1.9626450908070658, 1.9626420640824236, 1.9626390441836221,
-  1.9626360310871831, 1.9626330247715287, 1.9626300252129218, 1.9626270323882931,
-  1.9626240462762634, 1.9626210668528663, 1.9626180940962981, 1.9626151279846062,
-  1.9626121684948812, 1.9626092156046258, 1.9626062692930824, 1.9626033295369154,
-  1.9626003963158545, 1.9625974696060757, 1.9625945493878412, 1.9625916356384088,
-  1.9625887283370265, 1.9625858274612467, 1.9625829329912168, 1.962580044904497,
-  1.9625771631810223, 1.9625742877988814, 1.9625714187381582, 1.9625685559764914,
-  1.962565699494931, 1.9625628492715819, 1.9625600052868457, 1.9625571675190117,
-  1.9625543359490976, 1.9625515105556499, 1.9625486913192813, 1.9625458782198459,
-  1.9625430712366176, 1.9625402703507113, 1.9625374755410423, 1.9625346867890419,
-  1.9625319040744014, 1.9625291273777536, 1.9625263566791773, 1.9625235919598902,
-  1.9625208332003814, 1.9625180803811058, 1.9625153334829204, 1.9625125924872051,
-  1.9625098573745574, 1.9625071281256992, 1.9625044047229672, 1.9625016871461478,
-  1.9624989753781437, 1.9624962693988415, 1.9624935691902543, 1.9624908747348355,
-  1.9624881859965884, 1.9624855029907262, 1.9624828256820011, 1.9624801540530055,
-  1.9624774880852365, 1.9624748277609061, 1.9624721730620869, 1.962469523970493,
-  1.9624668804693526, 1.9624642425401317, 1.9624616101658552, 1.9624589833284138,
-  1.9624563620108146, 1.9624537461952338, 1.9624511358650565, 1.9624485310020034,
-  1.9624459315901184, 1.9624433376116461, 1.962440749049235, 1.962438165886629,
-  1.9624355881068085, 1.9624330156927325, 1.9624304486274828, 1.9624278868949014,
-  1.9624253304783175, 1.9624227793606897, 1.9624202335265504, 1.9624176929577213,
-  1.9624151576401823, 1.9624126275558376, 1.9624101026893357, 1.9624075830246486,
-  1.9624050685451508, 1.9624025592352428, 1.9624000550790563, 1.962397556060316,
-  1.9623950621639075, 1.962392573373031, 1.9623900896734807, 1.9623876110486349,
-  1.9623851374826842, 1.9623826689612678, 1.9623802054680521, 1.9623777469880817,
-  1.962375293505908, 1.962372845006443, 1.9623704014743069, 1.9623679628948489,
-  1.9623655292525444, 1.9623631005326845, 1.9623606767199369, 1.9623582578002077,
-  1.9623558437580202, 1.9623534345789357, 1.9623510302483906, 1.9623486307512521,
-  1.9623462360735189, 1.9623438462005278, 1.9623414611174108, 1.9623390808102901,
-  1.9623367052650418, 1.9623343344666224, 1.9623319684014513, 1.9623296070549801,
-  1.9623272504134548, 1.962324898462499, 1.9623225511880253, 1.9623202085769227,
-  1.9623178706142073, 1.9623155372868426, 1.962313208580889, 1.9623108844822414,
-  1.9623085649778884, 1.9623062500534481, 1.9623039396959718, 1.9623016338919363,
-  1.9622993326272928, 1.9622970358895913, 1.9622947436646383, 1.9622924559397139,
-  1.9622901727013189, 1.9622878939364352, 1.9622856196311309, 1.9622833497737338,
-  1.9622810843499021, 1.9622788233477688, 1.9622765667535262, 1.9622743145547206,
-  1.9622720667385578, 1.9622698232918305, 1.9622675842021873, 1.9622653494571283,
-  1.962263119043524, 1.9622608929490588, 1.9622586711612235, 1.9622564536675324,
-  1.9622542404553898, 1.9622520315124818, 1.9622498268265252, 1.9622476263856012,
-  1.9622454301763128, 1.9622432381876476, 1.9622410504071925, 1.9622388668221695,
-  1.9622366874218358, 1.9622345121923221, 1.9622323411230524, 1.9622301742023487,
-  1.9622280114170443, 1.9622258527564929, 1.962223698207977, 1.9622215477602425,
-  1.9622194014018719, 1.9622172591205398, 1.9622151209053702, 1.9622129867439273,
-  1.962210856625529, 1.9622087305382925, 1.9622066084707772, 1.9622044904117171,
-  1.9622023763497498, 1.962200266273266, 1.9621981601715182, 1.9621960580330882,
-  1.9621939598464537, 1.9621918656012207, 1.9621897752854391, 1.9621876888885825,
-  1.9621856063995238, 1.9621835278073438, 1.962181453101056, 1.9621793822698101,
-  1.9621773153031008, 1.9621752521887241, 1.9621731929180866, 1.9621711374785114,
-  1.9621690858607976, 1.9621670380527929, 1.9621649940456889, 1.9621629538270913,
-  1.962160917387874, 1.9621588847168265, 1.9621568558039111, 1.9621548306382024,
-  1.9621528092096816, 1.962150791507846, 1.962148777522585, 1.962146767243707,
-  1.9621447606607094, 1.9621427577635333, 1.962140758541965, 1.9621387629863916,
-  1.9621367710855304, 1.9621347828309565, 1.9621327982110566, 1.9621308172171685,
-  1.9621288398389527, 1.9621268660659514, 1.9621248958890927, 1.9621229292981575,
-  1.9621209662837804, 1.9621190068354062, 1.9621170509439805, 1.9621150985996556,
-  1.9621131497931723, 1.9621112045138709, 1.9621092627530763, 1.9621073245015461,
-  1.962105389748535, 1.9621034584856916, 1.9621015307031158, 1.9620996063916252,
-  1.9620976855413177, 1.9620957681435278, 1.9620938541888215, 1.9620919436676298,
-  1.962090036570886, 1.9620881328893371, 1.9620862326143726, 1.9620843357357494,
-  1.962082442244951, 1.9620805521332951, 1.9620786653911106, 1.9620767820102156,
-  1.962074901980746, 1.962073025293634, 1.9620711519411886, 1.9620692819134016,
-  1.9620674152020914, 1.9620655517979704, 1.9620636916922418, 1.9620618348769221,
-  1.9620599813419604, 1.9620581310803613, 1.9620562840822267, 1.9620544403388551,
-  1.9620525998425526, 1.9620507625839325, 1.9620489285551912, 1.9620470977466311,
-  1.9620452701513622, 1.9620434457594966, 1.9620416245638221, 1.9620398065551516,
-  1.9620379917250308, 1.9620361800654778, 1.9620343715687214, 1.962032566225314,
-  1.9620307640281485, 1.9620289649681053, 1.9620271690374234, 1.9620253762277444,
-  1.9620235865314748, 1.9620217999396923, 1.9620200164455313, 1.9620182360394101,
-  1.9620164587143798, 1.9620146844617377, 1.9620129132745523, 1.9620111451442501,
-  1.9620093800623073, 1.9620076180222139, 1.9620058590150629, 1.9620041030330222,
-  1.9620023500691304, 1.9620006001149164, 1.9619988531628898, 1.9619971092053468,
-  1.9619953682341569, 1.9619936302423417, 1.9619918952216799, 1.9619901631652112,
-  1.9619884340645084, 1.961986707912647, 1.9619849847020716, 1.9619832644245796,
-  1.9619815470738369, 1.9619798326413704, 1.9619781211196834, 1.9619764125028436,
-  1.9619747067817987, 1.9619730039500334, 1.9619713039995479, 1.9619696069242534,
-  1.9619679127152707, 1.9619662213668083, 1.961964532870651, 1.9619628472198307,
-  1.9619611644076733, 1.9619594844262331, 1.9619578072690349, 1.9619561329282948,
-  1.9619544613978019, 1.96195279266946, 1.9619511267369125, 1.961949463593095,
-  1.961947803231094, 1.9619461456433147, 1.9619444908235624, 1.9619428387641757,
-  1.9619411894589922, 1.9619395429008841, 1.9619378990824157, 1.9619362579977968,
-  1.9619346196394591, 1.9619329840004849, 1.9619313510747922, 1.9619297208554085,
-  1.9619280933353336, 1.9619264685077233, 1.9619248463664158, 1.9619232269048827,
-  1.9619216101156551, 1.9619199959925646, 1.9619183845296926, 1.9619167757193525,
-  1.9619151695555028, 1.9619135660314539, 1.9619119651415657, 1.9619103668781213,
-  1.9619087712351622, 1.9619071782061193, 1.9619055877850309, 1.9619039999652728,
-  1.9619024147405002, 1.9619008321036511, 1.9618992520494867, 1.9618976745710976,
-  1.9618960996618167, 1.9618945273169346, 1.9618929575280368, 1.9618913902903516,
-  1.9618898255976436, 1.9618882634426686, 1.961886703819937, 1.9618851467242928,
-  1.9618835921474582, 1.9618820400848553, 1.961880490530546, 1.9618789434769854,
-  1.961877398920042, 1.9618758568518138, 1.961874317267476, 1.9618727801610392,
-  1.9618712455255962, 1.9618697133566021, 1.9618681836466307, 1.9618666563905578,
-  1.9618651315826419, 1.9618636092167725, 1.9618620892866501, 1.9618605717871693,
-  1.9618590567122662, 1.9618575440556609, 1.9618560338121747, 1.9618545259759952,
-  1.9618530205409259, 1.9618515175015616, 1.961850016852118, 1.9618485185870382,
-  1.9618470226999618, 1.9618455291868289, 1.9618440380402087, 1.9618425492551899,
-  1.9618410628261331, 1.961839578748354, 1.9618380970142908, 1.9618366176202036,
-  1.9618351405597627, 1.9618336658277391, 1.9618321934181764, 1.9618307233260777,
-  1.9618292555457899, 1.9618277900717564, 1.961826326898555, 1.961824866021292,
-  1.9618234074336192, 1.9618219511313768, 1.9618204971076445, 1.9618190453583428,
-  1.9618175958777837, 1.9618161486607313, 1.9618147037018558, 1.9618132609950425,
-  1.9618118205361847, 1.9618103823200976, 1.9618089463405473, 1.9618075125925392,
-  1.961806081072067, 1.9618046517722054, 1.9618032246892712, 1.9618017998171644,
-  1.9618003771509052, 1.9617989566857199, 1.9617975384164865, 1.9617961223376947,
-  1.9617947084450906, 1.961793296731895, 1.9617918871952207, 1.9617904798289112,
-  1.961789074627609, 1.9617876715874536, 1.9617862707023592, 1.9617848719680953,
-  1.9617834753790779, 1.9617820809309072, 1.9617806886189244, 1.9617792984372064,
-  1.9617779103814068, 1.9617765244474576, 1.9617751406290804, 1.9617737589223365,
-  1.9617723793216546, 1.9617710018237959, 1.9617696264220152, 1.961768253112631,
-  1.9617668818905953, 1.961765512751235, 1.9617641456899835, 1.9617627807015903,
-  1.9617614177816427, 1.9617600569260003, 1.9617586981286543, 1.9617573413862459,
-  1.9617559866933054, 1.9617546340461021, 1.9617532834380977, 1.9617519348673316,
-  1.9617505883271378, 1.9617492438136857, 1.9617479013224026, 1.9617465608486777,
-  1.9617452223877403, 1.9617438859359697, 1.9617425514873779, 1.961741219038619,
-  1.9617398885850916, 1.9617385601211901, 1.9617372336442687, 1.9617359091483106,
-  1.9617345866297857, 1.9617332660838152, 1.9617319475060924, 1.9617306308926865,
-  1.9617293162382414, 1.9617280035392757, 1.9617266927911652, 1.9617253839891586,
-  1.9617240771300835, 1.9617227722076402, 1.961721469219454, 1.9617201681599974,
-  1.961718869026043, 1.9617175718124067, 1.9617162765148035, 1.9617149831301086,
-  1.9617136916526228, 1.9617124020790089, 1.9617111144054795, 1.9617098286264372,
-  1.9617085447387277, 1.9617072627386702, 1.9617059826203826, 1.9617047043812028,
-  1.9617034280163954, 1.9617021535222616, 1.9617008808939245, 1.9616996101284467,
-  1.9616983412206008, 1.9616970741666844, 1.9616958089630003, 1.9616945456052581,
-  1.9616932840893746, 1.9616920244113432, 1.9616907665666359, 1.9616895105526402,
-  1.9616882563640134, 1.9616870039973771, 1.9616857534484602, 1.9616845047137594,
-  1.9616832577890035, 1.9616820126701897, 1.9616807693535314, 1.9616795278354822,
-  1.9616782881111916, 1.9616770501779761, 1.9616758140307187, 1.9616745796665966,
-  1.9616733470812606, 1.9616721162709763, 1.9616708872320203, 1.9616696599600725,
-  1.9616684344516551, 1.9616672107035287, 1.9616659887108987, 1.9616647684708299,
-  1.961663549978639, 1.9616623332317873, 1.9616611182253978, 1.9616599049565477,
-  1.9616586934207292, 1.9616574836148815, 1.9616562755354323, 1.9616550691777623,
-  1.9616538645394836, 1.961652661615535, 1.9616514604034501, 1.9616502608989266,
-  1.9616490630979928, 1.9616478669982287, 1.961646672594719, 1.9616454798849412,
-  1.9616442888645562, 1.9616430995299845, 1.9616419118780291, 1.9616407259050161,
-  1.9616395416072963, 1.9616383589811841, 1.9616371780238633, 1.9616359987305165,
-  1.9616348210989234, 1.961633645124661, 1.9616324708050639, 1.9616312981357036,
-  1.9616301271135486, 1.9616289577353752, 1.9616277899974639, 1.9616266238966695,
-  1.9616254594287426, 1.9616242965910189, 1.9616231353801752, 1.9616219757920856,
-  1.9616208178237042, 1.9616196614720325, 1.9616185067330034, 1.9616173536037715,
-  1.9616162020807044, 1.9616150521605387, 1.9616139038402374, 1.9616127571153803,
-  1.9616116119841751, 1.9616104684423428, 1.9616093264861518, 1.9616081861138261,
-  1.9616070473206662, 1.9616059101037204, 1.9616047744602563, 1.9616036403868768,
-  1.961602507879701, 1.9616013769359413, 1.9616002475522818, 1.9615991197257188,
-  1.961597993452262, 1.9615968687302439, 1.9615957455545798, 1.961594623923367,
-  1.9615935038335446, 1.9615923852807411, 1.961591268262592, 1.9615901527761199,
-  1.9615890388175032, 1.961587926384738, 1.9615868154732734, 1.961585706081159,
-  1.9615845982045106, 1.9615834918405075, 1.9615823869862525, 1.9615812836382069,
-  1.9615801817940348, 1.9615790814495471, 1.9615779826026238, 1.9615768852497417,
-  1.9615757893884855, 1.9615746950150676, 1.9615736021269281, 1.9615725107200819,
-  1.9615714207936463, 1.9615703323415028, 1.9615692453640987, 1.9615681598565919,
-  1.9615670758142147, 1.9615659932384972, 1.9615649121225325, 1.961563832465328,
-  1.9615627542626806, 1.9615616775130693, 1.961560602212463, 1.9615595283587073,
-  1.9615584559475867, 1.9615573849782313, 1.9615563154452951, 1.9615552473485853,
-  1.9615541806833769, 1.9615531154462489, 1.9615520516371348, 1.9615509892495273,
-  1.9615499282830993, 1.9615488687350897, 1.9615478106003983, 1.9615467538790627,
-  1.9615456985663526, 1.9615446446596554, 1.9615435921571371, 1.9615425410544414,
-  1.9615414913506586, 1.9615404430409376, 1.961539396124079, 1.9615383505970996,
-  1.9615373064564383, 1.9615362637002765, 1.9615352223254805, 1.9615341823280397,
-  1.9615331437079604, 1.9615321064605531, 1.9615310705832927, 1.9615300360736942,
-  1.9615290029295007, 1.9615279711464639, 1.9615269407241132, 1.9615259116581265,
-  1.9615248839467019, 1.9615238575863598, 1.9615228325750556, 1.9615218089100421,
-  1.9615207865883995, 1.9615197656082584, 1.9615187459654473, 1.961517727658862,
-  1.9615167106857281, 1.9615156950423915, 1.9615146807266681, 1.9615136677367357,
-  1.9615126560687202, 1.9615116457213038, 1.9615106366914041, 1.961509628976269,
-  1.9615086225732294, 1.9615076174796282, 1.9615066136930066, 1.9615056112121652,
-  1.961504610032996, 1.9615036101526746, 1.9615026115706393, 1.9615016142815345,
-  1.9615006182856123, 1.9614996235779165, 1.9614986301588724, 1.9614976380232785,
-  1.9614966471698576, 1.9614956575960198, 1.9614946692991877, 1.961493682276195,
-  1.9614926965261987, 1.9614917120458619, 1.9614907288322634, 1.961489746883881,
-  1.961488766196819, 1.9614877867709, 1.9614868086016575, 1.9614858316871353,
-  1.9614848560261418, 1.9614838816147278, 1.9614829084508798, 1.961481936533211,
-  1.9614809658577868, 1.9614799964236256, 1.9614790282275756, 1.9614780612668068,
-  1.9614770955403329, 1.9614761310446762, 1.9614751677777844, 1.9614742057372681,
-  1.9614732449213026, 1.9614722853271271, 1.9614713269515003, 1.9614703697936542,
-  1.9614694138506734, 1.9614684591203582, 1.961467505599809, 1.9614665532872249,
-  1.9614656021805774, 1.9614646522769046, 1.9614637035745608, 1.9614627560699147,
-  1.9614618097632777, 1.961460864650667, 1.9614599207291958, 1.961458977997806,
-  1.9614580364536893, 1.9614570960951727, 1.9614561569190321, 1.9614552189247345,
-  1.961454282107876, 1.961453346467309, 1.961452412001913, 1.961451478707446,
-  1.9614505465831431, 1.9614496156259518, 1.9614486858339741, 1.961447757205758,
-  1.9614468297379535, 1.9614459034293978, 1.9614449782766901, 1.9614440542782778,
-  1.9614431314332954, 1.9614422097370308, 1.9614412891901125, 1.9614403697878879,
-  1.9614394515297076, 1.9614385344125689, 1.9614376184359545, 1.961436703596283,
-  1.9614357898911114, 1.961434877319058, 1.9614339658789932, 1.9614330555666679,
-  1.9614321463812121, 1.9614312383215844, 1.9614303313827339, 1.9614294255656843,
-  1.9614285208670128, 1.9614276172841707, 1.961426714815957, 1.9614258134594995,
-  1.9614249132133867, 1.9614240140760277, 1.9614231160439104, 1.9614222191167681,
-  1.961421323290591, 1.9614204285646382, 1.9614195349375791, 1.9614186424052868,
-  1.9614177509677704, 1.9614168606213376, 1.9614159713650712, 1.9614150831972363,
-  1.9614141961148253, 1.9614133101163442, 1.961412425199788, 1.961411541363576,
-  1.9614106586047066, 1.9614097769225729, 1.9614088963137721, 1.9614080167774115,
-  1.9614071383110281, 1.9614062609131107, 1.9614053845810606, 1.9614045093133436,
-  1.9614036351079174, 1.9614027619637324, 1.9614018898763537, 1.9614010188467492,
-  1.9614001488718671, 1.9613992799492184, 1.9613984120771719, 1.9613975452550583,
-  1.9613966794787749, 1.9613958147482935, 1.9613949510603559, 1.9613940884153342,
-  1.9613932268078489, 1.9613923662386143, 1.9613915067058065, 1.9613906482058181,
-  1.9613897907387288, 1.9613889343007813, 1.9613880788916451, 1.961387224508865,
-  1.961386371150226, 1.9613855188149918, 1.961384667500514, 1.9613838172050742,
-  1.961382967926002, 1.9613821196630923, 1.9613812724138813, 1.9613804261759256,
-  1.9613795809482353, 1.9613787367291025, 1.9613778935151571, 1.9613770513066979,
-  1.9613762101005736, 1.9613753698955152, 1.9613745306895771, 1.9613736924815737,
-  1.9613728552685161, 1.9613720190486685, 1.961371183822898, 1.9613703495853267,
-  1.9613695163371845, 1.9613686840763143, 1.9613678527995646, 1.9613670225068174,
-  1.9613661931953517, 1.9613653648632967, 1.96136453750993, 1.9613637111330016,
-  1.9613628857296992, 1.9613620613004021, 1.9613612378413918, 1.9613604153521598,
-  1.9613595938314787, 1.9613587732751929, 1.9613579536843151, 1.9613571350567547,
-  1.9613563173881861, 1.9613555006803547, 1.9613546849299917, 1.9613538701346074,
-  1.9613530562944377, 1.9613522434062647, 1.9613514314687412, 1.9613506204810489,
-  1.9613498104405789, 1.9613490013456529, 1.9613481931957273, 1.9613473859871307,
-  1.9613465797205463, 1.9613457743926699, 1.9613449700028218, 1.9613441665482907,
-  1.961343364028425, 1.9613425624416274, 1.9613417617859432, 1.9613409620591657,
-  1.9613401632602101, 1.9613393653883429, 1.9613385684403555, 1.9613377724157497,
-  1.9613369773125431, 1.9613361831286458, 1.9613353898644137, 1.9613345975147218,
-  1.9613338060817105, 1.9613330155619533, 1.961332225953424, 1.9613314372551129,
-  1.9613306494668425, 1.9613298625842586, 1.9613290766080795, 1.9613282915355494,
-  1.9613275073657566, 1.9613267240969852, 1.9613259417274092, 1.96132516025599,
-  1.9613243796797186, 1.9613235999999434, 1.9613228212118083, 1.961322043316315,
-  1.9613212663105437, 1.9613204901930004, 1.9613197149637256, 1.961318940618952,
-  1.9613181671586413, 1.9613173945805453, 1.9613166228838825, 1.9613158520666654,
-  1.9613150821272951, 1.9613143130648694, 1.9613135448768, 1.9613127775623043,
-  1.9613120111209201, 1.9613112455485253, 1.9613104808467148, 1.96130971701134,
-  1.9613089540424926, 1.9613081919383228, 1.9613074306975433, 1.9613066703183362,
-  1.9613059107989594, 1.9613051521390554, 1.9613043943355537, 1.9613036373891874,
-  1.9613028812961828, 1.9613021260570889, 1.9613013716685579, 1.96130061813068,
-  1.9612998654412661, 1.9612991135993705, 1.9612983626034883, 1.9612976124511581,
-  1.9612968631423933, 1.9612961146746519, 1.9612953670482864, 1.9612946202588835,
-  1.9612938743078665, 1.9612931291932181, 1.9612923849112964, 1.9612916414641257,
-  1.9612908988477724, 1.9612901570620616, 1.96128941610512, 1.9612886759757111,
-  1.9612879366722271, 1.9612871981938127, 1.9612864605390519, 1.9612857237052614,
-  1.9612849876925624, 1.9612842525001291, 1.961283518123951, 1.9612827845649827,
-  1.9612820518217224, 1.9612813198915353, 1.9612805887739244, 1.961279858466662,
-  1.9612791289711031, 1.9612784002821844, 1.9612776724004812, 1.9612769453256806,
-  1.9612762190538191, 1.9612754935862955, 1.9612747689197427, 1.9612740450532011,
-  1.9612733219864888, 1.9612725997170264, 1.9612718782443579, 1.9612711575661523,
-  1.961270437682423, 1.9612697185901868, 1.9612690002905686, 1.9612682827799575,
-  1.9612675660576269, 1.9612668501229658, 1.9612661349741412, 1.9612654206106832,
-  1.9612647070293627, 1.9612639942310106, 1.9612632822127789, 1.9612625709748619,
-  1.9612618605141958, 1.9612611508314988, 1.9612604419240327, 1.9612597337910944,
-  1.9612590264311234, 1.9612583198432612, 1.9612576140259053, 1.961256908977856,
-  1.9612562046979074, 1.9612555011851651, 1.9612547984379072, 1.9612540964541092,
-  1.9612533952341575, 1.9612526947762752, 1.9612519950793363, 1.9612512961407877,
-  1.9612505979606181, 1.961249900537505, 1.9612492038704892, 1.9612485079573068,
-  1.9612478127981605, 1.9612471183895521, 1.9612464247337091, 1.9612457318255001,
-  1.9612450396667911, 1.9612443482549256, 1.9612436575894376, 1.9612429676675462,
-  1.9612422784903563, 1.9612415900551958, 1.9612409023605581, 1.9612402154068467,
-  1.9612395291911187, 1.9612388437131945, 1.9612381589714518, 1.961237474965255,
-  1.9612367916922162, 1.9612361091529513, 1.9612354273446448, 1.9612347462674973,
-  1.9612340659190246, 1.961233386298926, 1.9612327074051761, 1.9612320292381582,
-  1.9612313517954809, 1.9612306750757942, 1.9612299990789044, 1.9612293238022771,
-  1.9612286492468805, 1.9612279754096515, 1.961227302290085, 1.9612266298869463,
-  1.9612259581995526, 1.9612252872267135, 1.9612246169658822, 1.9612239474180633,
-  1.9612232785802497, 1.9612226104525716, 1.9612219430336093, 1.9612212763229582,
-  1.9612206103166394, 1.9612199450167238, 1.9612192804205415, 1.9612186165279568,
-  1.9612179533365581, 1.9612172908465886, 1.9612166290554867, 1.9612159679637873,
-  1.9612153075683698, 1.9612146478698653, 1.9612139888671907, 1.9612133305573325,
-  1.9612126729416963, 1.9612120160174018, 1.961211359784063, 1.9612107042406746,
-  1.9612100493853979, 1.9612093952184775, 1.9612087417373942, 1.9612080889418295,
-  1.9612074368307593, 1.9612067854032134, 1.9612061346571976, 1.9612054845929447,
-  1.9612048352084834, 1.9612041865027792, 1.9612035384753088, 1.9612028911249813,
-  1.9612022444498149, 1.9612015984494373, 1.9612009531234647, 1.9612003084694407,
-  1.9611996644870777, 1.9611990211754371, 1.9611983785331502, 1.961197736558749,
-  1.9611970952533937, 1.9611964546125982, 1.961195814638329, 1.961195175327566,
-  1.961194536680702, 1.9611938986953286, 1.9611932613718093, 1.9611926247084772,
-  1.9611919887032767, 1.9611913533575986, 1.9611907186676398, 1.9611900846351338,
-  1.961189451256625, 1.9611888185324542, 1.9611881864613954, 1.9611875550426325,
-  1.9611869242746656, 1.9611862941559735, 1.9611856646872177, 1.9611850358657494,
-  1.9611844076928739, 1.9611837801637275, 1.9611831532809354, 1.961182527042393,
-  1.9611819014461134, 1.961181276492219, 1.9611806521788639, 1.9611800285064336,
-  1.961179405472135, 1.9611787830767429, 1.9611781613185244, 1.9611775401953411,
-  1.9611769197083078, 1.9611762998551554, 1.9611756806348828, 1.961175062047543,
-  1.9611744440914751, 1.9611738267646359, 1.9611732100678261, 1.9611725939996982,
-  1.9611719785592028, 1.9611713637442578, 1.9611707495553123, 1.9611701359907903,
-  1.9611695230500987, 1.9611689107316259, 1.9611682990355341, 1.9611676879598592,
-  1.9611670775036372, 1.9611664676665752, 1.9611658584474929, 1.9611652498453296,
-  1.9611646418590372, 1.9611640344879204, 1.961163427731865, 1.9611628215879808,
-  1.9611622160572151, 1.961161611136288, 1.9611610068279006, 1.9611604031279504,
-  1.9611598000368677, 1.9611591975529972, 1.9611585956768711, 1.9611579944059292,
-  1.9611573937396942, 1.9611567936784295, 1.9611561942191988, 1.9611555953630802,
-  1.9611549971080715, 1.9611543994533758, 1.9611538023979402, 1.9611532059415888,
-  1.9611526100831067, 1.9611520148203545, 1.9611514201540039, 1.9611508260836987,
-  1.9611502326061307, 1.96114963972263, 1.9611490474314677, 1.9611484557311438,
-  1.9611478646216391, 1.9611472741021521, 1.9611466841710994, 1.9611460948288468,
-  1.9611455060719176, 1.9611449179032259, 1.9611443303180953, 1.961143743318138,
-  1.9611431569021589, 1.9611425710676325, 1.9611419858165227, 1.9611414011446826,
-  1.9611408170545173, 1.9611402335427806, 1.9611396506085645, 1.9611390682536527,
-  1.9611384864739483, 1.9611379052711408, 1.9611373246422998, 1.961136744587775,
-  1.961136165106621, 1.9611355861983191, 1.9611350078610597, 1.961134430093924,
-  1.9611338528978095, 1.9611332762699207, 1.9611327002100878, 1.9611321247182449,
-  1.9611315497921336, 1.9611309754317898, 1.9611304016371349, 1.961129828405789,
-  1.9611292557374489, 1.9611286836315915, 1.9611281120866668, 1.9611275411040268,
-  1.9611269706797305, 1.9611264008144782, 1.9611258315083038, 1.9611252627589579,
-  1.9611246945661887, 1.9611241269295492, 1.9611235598472418, 1.9611229933195957,
-  1.961122427344784, 1.961121861922652, 1.9611212970517045, 1.9611207327327076,
-  1.9611201689630027, 1.9611196057430129, 1.9611190430710186, 1.9611184809473456,
-  1.9611179193694828, 1.9611173583383692, 1.9611167978531607, 1.9611162379108786,
-  1.9611156785135262, 1.9611151196585299, 1.9611145613456233, 1.9611140035742856,
-  1.9611134463435087, 1.96111288965262, 1.9611123334999976, 1.9611117778857643,
-  1.9611112228091014, 1.9611106682694208, 1.9611101142650793, 1.9611095607956079,
-  1.9611090078616003, 1.9611084554594349, 1.961107903591488, 1.9611073522541629,
-  1.9611068014490494, 1.9611062511743522, 1.9611057014281805, 1.9611051522126721,
-  1.9611046035241111, 1.9611040553625807, 1.9611035077287926, 1.9611029606205512,
-  1.9611024140368813, 1.9611018679779162, 1.9611013224423037, 1.9611007774306333,
-  1.9611002329396499, 1.9610996889704102, 1.9610991455224973, 1.9610986025929527,
-  1.9610980601840942, 1.9610975182922694, 1.9610969769189934, 1.961096436062183,
-  1.9610958957218494, 1.9610953558960675, 1.9610948165859661, 1.961094277789079,
-  1.9610937395060015, 1.961093201734688, 1.9610926644754492, 1.9610921277267901,
-  1.9610915914894635, 1.9610910557603953, 1.9610905205411471, 1.9610899858292197,
-  1.96108945162521, 1.9610889179279218, 1.9610883847353233, 1.9610878520494477,
-  1.9610873198673153, 1.9610867881893019, 1.9610862570143608, 1.9610857263409791,
-  1.961085196170177, 1.961084666499161, 1.9610841373298347, 1.9610836086592121,
-  1.9610830804870922, 1.9610825528134272, 1.9610820256371222, 1.9610814989580805,
-  1.961080972773479, 1.961080447085227, 1.9610799218919117, 1.9610793971918061,
-  1.9610788729846773, 1.9610783492708295, 1.9610778260480906, 1.9610773033167588,
-  1.9610767810759884, 1.9610762593247553, 1.9610757380622226, 1.9610752172884696,
-  1.9610746970025599, 1.9610741772030271, 1.9610736578899335, 1.9610731390628178,
-  1.9610726207202107, 1.9610721028626683, 1.961071585487197, 1.9610710685962307,
-  1.9610705521864742, 1.9610700362587328, 1.9610695208113613, 1.9610690058445164,
-  1.9610684913568794, 1.961067977349185, 1.9610674638183829, 1.9610669507659166,
-  1.9610664381898142, 1.961065926089925, 1.9610654144657322, 1.9610649033163536,
-  1.9610643926417644, 1.9610638824399917, 1.9610633727116358, 1.9610628634548639,
-  1.9610623546694455, 1.9610618463554106, 1.9610613385124422, 1.9610608311382844,
-  1.9610603242332756, 1.9610598177959426, 1.9610593118274156, 1.9610588063250538,
-  1.9610583012889475, 1.9610577967192251, 1.961057292614333, 1.9610567889734953,
-  1.9610562857974549, 1.9610557830835575, 1.9610552808327637, 1.9610547790433779,
-  1.9610542777153575, 1.9610537768483474, 1.9610532764410638, 1.9610527764927757,
-  1.9610522770038032, 1.9610517779720624, 1.9610512793991191, 1.9610507812812963,
-  1.9610502836216639, 1.961049786415701, 1.9610492896656431, 1.9610487933698464,
-  1.9610482975276156, 1.9610478021379678, 1.961047307201619, 1.9610468127166472,
-  1.961046318682834, 1.9610458251001797, 1.9610453319667946, 1.9610448392834963,
-  1.9610443470477239, 1.9610438552613714, 1.9610433639219627, 1.9610428730294924,
-  1.9610423825834444, 1.9610418925832911, 1.9610414030274981, 1.9610409139173925,
-  1.9610404252498059, 1.9610399370260592, 1.9610394492451024, 1.9610389619061375,
-  1.9610384750089949, 1.9610379885522622, 1.9610375025356603, 1.9610370169594238,
-  1.9610365318214207, 1.9610360471225408, 1.9610355628614369, 1.9610350790366555,
-  1.9610345956505293, 1.9610341126986399, 1.9610336301834983, 1.9610331481026231,
-  1.9610326664564526, 1.9610321852438248, 1.9610317044641163, 1.9610312241176227,
-  1.9610307442030432, 1.9610302647192446, 1.9610297856669021, 1.9610293070444693,
-  1.9610288288523403, 1.9610283510879309, 1.9610278737538862, 1.9610273968460881,
-  1.9610269203667909, 1.9610264443140135, 1.9610259686869729, 1.9610254934865954,
-  1.9610250187104565, 1.9610245443588581, 1.961024070431286, 1.9610235969276795,
-  1.9610231238461504, 1.9610226511871698, 1.9610221789498927, 1.9610217071333009,
-  1.9610212357377292, 1.9610207647623279, 1.9610202942056987, 1.9610198240685668,
-  1.9610193543494603, 1.9610188850480184, 1.9610184161638486, 1.9610179476956373,
-  1.9610174796454856, 1.9610170120088384, 1.9610165447882595, 1.9610160779814432,
-  1.9610156115881054, 1.9610151456096081, 1.9610146800429518, 1.9610142148888303,
-  1.961013750145753, 1.9610132858140095, 1.9610128218940133, 1.9610123583824561,
-  1.9610118952805105, 1.9610114325889647, 1.9610109703042473, 1.9610105084285618,
-  1.9610100469594964, 1.9610095858972134, 1.9610091252421415, 1.9610086649907346,
-  1.9610082051475606, 1.9610077457058819, 1.9610072866704291, 1.9610068280377142,
-  1.9610063698082598, 1.9610059119813239, 1.9610054545564455, 1.9610049975328032,
-  1.9610045409097319, 1.9610040846880179, 1.9610036288660257, 1.9610031734422806,
-  1.9610027184181893, 1.9610022637933859, 1.9610018095641799, 1.96100135573404,
-  1.9610009022996171, 1.9610004492614923, 1.9609999966200364, 1.9609995443728163,
-  1.9609990925204319, 1.9609986410626294, 1.9609981899973914, 1.9609977393270439,
-  1.9609972890470837, 1.9609968391609984, 1.9609963896660967, 1.9609959405611799,
-  1.9609954918483714, 1.960995043524915, 1.9609945955907275, 1.960994148045929,
-  1.9609937008895395, 1.9609932541214377, 1.9609928077405341, 1.9609923617464717,
-  1.9609919161389746, 1.9609914709182421, 1.9609910260825969, 1.9609905816309701,
-  1.9609901375653918, 1.960989693883139, 1.9609892505836746, 1.9609888076682591,
-  1.9609883651352353, 1.9609879229833036, 1.960987481214544, 1.9609870398253639,
-  1.960986598817392, 1.9609861581893424, 1.9609857179405599, 1.9609852780711554,
-  1.9609848385804298, 1.9609843994676635, 1.9609839607318549, 1.9609835223747534,
-  1.9609830843922955, 1.9609826467877862, 1.960982209557663, 1.9609817727033663,
-  1.9609813362232935, 1.9609809001179486, 1.960980464386247, 1.960980029027364,
-  1.9609795940412682, 1.9609791594281947, 1.9609787251866597, 1.9609782913155802,
-  1.9609778578163963, 1.9609774246873761, 1.9609769919271935, 1.9609765595385127,
-  1.9609761275177759, 1.9609756958647555, 1.9609752645805683, 1.9609748336632944,
-  1.9609744031142227, 1.9609739729308071, 1.9609735431138491, 1.9609731136628445,
-  1.9609726845769158, 1.9609722558548119, 1.9609718274983772, 1.9609713995050884,
-  1.9609709718755211, 1.9609705446072156, 1.9609701177033554, 1.9609696911615546,
-  1.9609692649795978, 1.9609688391595859, 1.9609684137005905, 1.9609679886007885,
-  1.9609675638614805, 1.9609671394804007, 1.9609667154593489, 1.9609662917960236,
-  1.9609658684899156, 1.9609654455424486, 1.960965022951211, 1.9609646007154575,
-  1.9609641788379928, 1.9609637573145644, 1.9609633361467571, 1.9609629153333976,
-  1.9609624948741835, 1.9609620747698218, 1.9609616550174531, 1.9609612356184605,
-  1.9609608165724148, 1.9609603978778802, 1.9609599795351131, 1.9609595615430973,
-  1.9609591439023786, 1.9609587266114223, 1.9609583096707994, 1.9609578930790026,
-  1.9609574768356877, 1.9609570609423557, 1.9609566453958598, 1.9609562301978776,
-  1.9609558153461151, 1.9609554008414847, 1.960954986684045, 1.9609545728713729,
-  1.9609541594039877, 1.9609537462825086, 1.9609533335049394, 1.9609529210716918,
-  1.9609525089827382, 1.960952097236659, 1.960951685833227, 1.9609512747719147,
-  1.9609508640533913, 1.9609504536763953, 1.9609500436395024, 1.9609496339450809,
-  1.9609492245896174, 1.9609488155746209, 1.9609484068985823, 1.9609479985614748,
-  1.9609475905643499, 1.9609471829040097, 1.9609467755821608, 1.960946368597219,
-  1.960945961949093, 1.9609455556382307, 1.9609451496626094, 1.9609447440234857,
-  1.9609443387186876, 1.9609439337497396, 1.9609435291147383, 1.960943124813699,
-  1.9609427208466388, 1.9609423172116547, 1.960941913911243, 1.9609415109418611,
-  1.9609411083045067, 1.9609407059995003, 1.9609403040253832, 1.9609399023811198,
-  1.9609395010678896, 1.9609391000850966, 1.9609386994309199, 1.9609382991058966,
-  1.9609378991101698, 1.9609374994421085, 1.9609371001030003, 1.9609367010897365,
-  1.960936302405033, 1.9609359040458278, 1.960935506014061, 1.960935108307414,
-  1.9609347109260862, 1.960934313870585, 1.960933917139235, 1.9609335207323313,
-  1.9609331246495121, 1.9609327288900349, 1.9609323334531941, 1.9609319383395714,
-  1.9609315435484012, 1.9609311490781249, 1.960930754930978, 1.9609303611035422,
-  1.9609299675970306, 1.9609295744121493, 1.9609291815457552, 1.9609287889996252,
-  1.9609283967725248, 1.960928004863689, 1.9609276132736595, 1.9609272220020582,
-  1.9609268310480048, 1.9609264404105355, 1.9609260500902812, 1.960925660086257,
-  1.9609252703983775, 1.9609248810267599, 1.9609244919692079, 1.9609241032286262,
-  1.9609237147998702, 1.9609233266875201, 1.9609229388883869, 1.9609225514020103,
-  1.9609221642288435, 1.9609217773687122, 1.9609213908209555, 1.9609210045844265,
-  1.9609206186595984, 1.9609202330464626, 1.9609198477434029, 1.9609194627511328,
-  1.9609190780689016, 1.9609186936954788, 1.9609183096319696, 1.9609179258777363,
-  1.9609175424313829, 1.9609171592941377, 1.9609167764629489, 1.9609163939399312,
-  1.960916011724896, 1.9609156298153478, 1.9609152482128382, 1.9609148669152021,
-  1.960914485924045, 1.9609141052375378, 1.9609137248564967, 1.9609133447795755,
-  1.9609129650066615, 1.9609125855371801, 1.9609122063716529, 1.9609118275087241,
-  1.9609114489485622, 1.9609110706903106, 1.9609106927350659, 1.9609103150800633,
-  1.9609099377267656, 1.9609095606743363, 1.9609091839223376, 1.9609088074703047,
-  1.9609084313181753, 1.960908055465721, 1.9609076799114098, 1.9609073046569623,
-  1.9609069296999495, 1.9609065550413418, 1.9609061806792409, 1.9609058066161529,
-  1.9609054328494333, 1.9609050593775632, 1.9609046862044357, 1.9609043133259358,
-  1.9609039407427931, 1.9609035684545841, 1.9609031964621642, 1.9609028247630913,
-  1.9609024533586368, 1.9609020822483494, 1.9609017114304852, 1.9609013409060176,
-  1.9609009706744869, 1.9609006007352885, 1.9609002310876749, 1.9608998617324784,
-  1.960899492668094, 1.9608991238944993, 1.9608987554121087, 1.9608983872191865,
-  1.9608980193168792, 1.960897651703466, 1.960897284380688, 1.9608969173452599,
-  1.9608965505998106, 1.9608961841404997, 1.9608958179714264, 1.960895452088778,
-  1.9608950864935144, 1.9608947211853156, 1.9608943561627246, 1.9608939914273362,
-  1.9608936269778776, 1.9608932628129523, 1.9608928989340768, 1.9608925353396118,
-  1.9608921720306913, 1.9608918090045664, 1.9608914462625693, 1.9608910838051927,
-  1.9608907216291902, 1.9608903597375789, 1.9608899981283332, 1.9608896368006186,
-  1.9608892757553766, 1.9608889149911153, 1.960888554508412, 1.9608881943068637,
-  1.9608878343853786, 1.9608874747436298, 1.9608871153829326, 1.9608867563015864,
-  1.9608863974986608, 1.960886038975598, 1.9608856807302437, 1.9608853227634024,
-  1.9608849650754898, 1.9608846076639042, 1.9608842505306159, 1.9608838936738511,
-  1.9608835370934912, 1.9608831807893232, 1.9608828247617733, 1.9608824690098587,
-  1.9608821135333825, 1.9608817583314719, 1.9608814034037498, 1.9608810487520951,
-  1.9608806943734651, 1.9608803402686856, 1.9608799864379123, 1.9608796328790152,
-  1.9608792795947703, 1.9608789265812661, 1.9608785738408221, 1.9608782213727411,
-  1.9608778691753641, 1.9608775172494517, 1.9608771655945112, 1.9608768142102673,
-  1.9608764630962219, 1.9608761122529801, 1.960875761678422, 1.9608754113734483,
-  1.9608750613377095, 1.9608747115709328, 1.9608743620715945, 1.9608740128413484,
-  1.9608736638792725, 1.9608733151833424, 1.9608729667561946, 1.9608726185955256,
-  1.9608722707007393, 1.9608719230732483, 1.9608715757108517, 1.9608712286138024,
-  1.9608708817836271, 1.9608705352174975, 1.9608701889160813, 1.9608698428801388,
-  1.9608694971071097, 1.9608691515989773, 1.9608688063533666, 1.9608684613718563,
-  1.9608681166527062, 1.9608677721972434, 1.9608674280028793, 1.9608670840714357,
-  1.9608667404015623, 1.9608663969926037, 1.9608660538453457, 1.9608657109591885,
-  1.9608653683327406, 1.9608650259678453, 1.9608646838616806, 1.9608643420158549,
-  1.9608640004291011, 1.960863659101902, 1.9608633180330577, 1.9608629772232711,
-  1.9608626366708155, 1.9608622963769173, 1.960861956340074, 1.9608616165617407,
-  1.9608612770391469, 1.960860937773979, 1.960860598765046, 1.9608602600121734,
-  1.9608599215157554, 1.9608595832737568, 1.9608592452880127, 1.9608589075571798,
-  1.9608585700804873, 1.9608582328601416, 1.9608578958911123, 1.960857559178111,
-  1.9608572227175598, 1.960856886510367, 1.9608565505560662, 1.9608562148556747,
-  1.9608558794064257, 1.9608555442092965, 1.9608552092649467, 1.9608548745710026,
-  1.9608545401305026, 1.9608542059375682, 1.9608538719982269, 1.9608535383088335,
-  1.9608532048693508, 1.960852871679428, 1.9608525387380966, 1.960852206048916,
-  1.9608518736065113, 1.9608515414121532, 1.9608512094690751, 1.9608508777720237,
-  1.9608505463237653, 1.9608502151232741, 1.9608498841698223, 1.9608495534625252,
-  1.9608492230039862, 1.9608488927901289, 1.9608485628243133, 1.960848233102763,
-  1.9608479036286883, 1.9608475743983118, 1.9608472454142418, 1.9608469166742237,
-  1.9608465881804193, 1.9608462599287539, 1.9608459319220093, 1.9608456041599294,
-  1.9608452766401308, 1.9608449493649631, 1.9608446223314488, 1.9608442955416527,
-  1.9608439689929202, 1.9608436426877982, 1.9608433166239596, 1.960842990801992,
-  1.9608426652220394, 1.9608423398812018, 1.9608420147828645, 1.9608416899246179,
-  1.960841365306363, 1.9608410409287853, 1.9608407167910575, 1.9608403928920655,
-  1.9608400692320933, 1.9608397458117552, 1.9608394226303067, 1.9608390996868721,
-  1.960838776982442, 1.9608384545138839, 1.9608381322853123, 1.9608378102928767,
-  1.9608374885375182, 1.9608371670202065, 1.9608368457371699, 1.9608365246925152,
-  1.9608362038836071, 1.9608358833104576, 1.9608355629718777, 1.9608352428697939,
-  1.9608349230030842, 1.9608346033694244, 1.9608342839711543, 1.9608339648084914,
-  1.9608336458770541, 1.9608333271822316, 1.9608330087183248, 1.9608326904901852,
-  1.9608323724924983, 1.9608320547301994, 1.9608317371977433, 1.9608314198995325,
-  1.9608311028324266, 1.9608307859964247, 1.9608304693932774, 1.960830153019508,
-  1.9608298368788211, 1.960829520967055, 1.9608292052875456, 1.9608288898354478,
-  1.9608285746155953, 1.9608282596257274, 1.9608279448634751, 1.9608276303314971,
-  1.9608273160279952, 1.9608270019534015, 1.9608266881077361, 1.9608263744898267,
-  1.9608260610988679, 1.9608257479367599, 1.9608254350029672, 1.9608251222938908,
-  1.9608248098137906, 1.9608244975590281, 1.960824185531487, 1.960823873730771,
-  1.9608235621551389, 1.9608232508063488, 1.9608229396807506, 1.9608226287816379,
-  1.960822318108461, 1.9608220076577589, 1.9608216974339656, 1.9608213874331257,
-  1.9608210776573038, 1.9608207681031464, 1.9608204587742681, 1.9608201496685522,
-  1.9608198407848918, 1.9608195321253905, 1.9608192236870434, 1.960818915472887,
-  1.9608186074791176, 1.9608182997070338, 1.9608179921575402, 1.9608176848290995,
-  1.9608173777219815, 1.9608170708351165, 1.9608167641689298, 1.9608164577248721,
-  1.9608161514978533, 1.9608158454924784, 1.9608155397085494, 1.9608152341412135,
-  1.9608149287945376, 1.9608146236662005, 1.960814318756807, 1.9608140140657826,
-  1.9608137095931124, 1.9608134053396589, 1.9608131013025745, 1.9608127974832117,
-  1.9608124938811133, 1.9608121904974949, 1.9608118873289093, 1.9608115843783369,
-  1.9608112816428274, 1.9608109791245945, 1.9608106768226157, 1.960810374735326,
-  1.9608100728637932, 1.9608097712079104, 1.9608094697657599, 1.9608091685409224,
-  1.9608088675286526, 1.9608085667309778, 1.9608082661476396, 1.9608079657775239,
-  1.9608076656234366, 1.9608073656795262, 1.960807065950553, 1.9608067664350091,
-  1.9608064671308492, 1.9608061680407556, 1.960805869161294, 1.9608055704942393,
-  1.9608052720408362, 1.9608049737955664, 1.9608046757649995, 1.9608043779451081,
-  1.9608040803343678, 1.9608037829355212, 1.9608034857461423, 1.9608031887691959,
-  1.9608028920008755, 1.9608025954416468, 1.9608022990933709, 1.9608020029548181,
-  1.9608017070229462, 1.9608014113026859, 1.960801115789941, 1.9608008204855423,
-  1.9608005253899567, 1.9608002305016814, 1.9607999358225427, 1.9607996413488618,
-  1.9607993470843119, 1.9607990530264163, 1.9607987591757128, 1.9607984655320569,
-  1.9607981720942982, 1.9607978788617295, 1.9607975858382807, 1.9607972930180126,
-  1.9607970004042983, 1.9607967079961217, 1.9607964157927547, 1.9607961237947238,
-  1.9607958320015542, 1.9607955404122515, 1.9607952490280514, 1.9607949578483794,
-  1.960794666872306, 1.9607943760978979, 1.960794085530474, 1.9607937951641572,
-  1.9607935050011325, 1.9607932150398331, 1.9607929252851457, 1.9607926357286396,
-  1.9607923463767698, 1.9607920572252644, 1.9607917682759881, 1.96079147952981,
-  1.9607911909840017, 1.960790902638895, 1.9607906144947995, 1.9607903265521651,
-  1.960790038809306, 1.9607897512667911, 1.960789463924681, 1.9607891767826904,
-  1.9607888898410035, 1.9607886030971784, 1.9607883165533153, 1.9607880302084026,
-  1.9607877440635297, 1.9607874581155289, 1.9607871723672521, 1.9607868868169673,
-  1.9607866014639057, 1.9607863163100612, 1.9607860313530032, 1.9607857465927385,
-  1.9607854620313869, 1.9607851776650056, 1.9607848934974921, 1.9607846095256973,
-  1.9607843257495707, 1.9607840421706901, 1.9607837587866934, 1.9607834755993054,
-  1.9607831926079498, 1.9607829098107294, 1.9607826272095135, 1.9607823448028834,
-  1.9607820625912202, 1.960781780574901, 1.9607814987515044, 1.9607812171230414,
-  1.9607809356887271, 1.9607806544485951, 1.9607803734003726, 1.9607800925467225,
-  1.9607798118863571, 1.960779531417657, 1.9607792511434516, 1.9607789710614634,
-  1.960778691171557, 1.9607784114729399, 1.9607781319681212, 1.9607778526530122,
-  1.9607775735304602, 1.9607772946005104, 1.9607770158600741, 1.9607767373118492,
-  1.9607764589524248, 1.9607761807863322, 1.9607759028078557, 1.9607756250222059,
-  1.9607753474251686, 1.960775070018165, 1.9607747928009709, 1.9607745157720453,
-  1.9607742389336691, 1.960773962285318, 1.9607736858234903, 1.9607734095506684,
-  1.9607731334681882, 1.9607728575730814, 1.960772581864217, 1.9607723063461293,
-  1.9607720310132288, 1.9607717558694167, 1.9607714809126238, 1.9607712061434581,
-  1.9607709315598816, 1.9607706571627024, 1.9607703829550804, 1.9607701089308642,
-  1.9607698350942515, 1.960769561442292, 1.9607692879778928, 1.960769014697141,
-  1.9607687416038218, 1.9607684686943965, 1.9607681959705245, 1.9607679234318849,
-  1.9607676510763399, 1.9607673789072924, 1.9607671069204782, 1.9607668351198535,
-  1.960766563500699, 1.9607662920676945, 1.9607660208176778, 1.9607657497491862,
-  1.9607654788668176, 1.9607652081638007, 1.9607649376469725, 1.9607646673119643,
-  1.9607643971571174, 1.960764127187351, 1.9607638573980459, 1.9607635877909937,
-  1.9607633183654993, 1.9607630491219079, 1.9607627800594198, 1.960762511177774,
-  1.9607622424790982, 1.9607619739578126, 1.9607617056193136, 1.9607614374596043,
-  1.960761169482472, 1.9607609016831467, 1.9607606340656596, 1.9607603666264921,
-  1.9607600993660417, 1.9607598322886279, 1.9607595653849346, 1.9607592986652713,
-  1.9607590321212418, 1.9607587657563135, 1.9607584995704486, 1.9607582335631433,
-  1.9607579677319042, 1.9607577020818958, 1.9607574366056313, 1.9607571713110739,
-  1.9607569061913288, 1.9607566412475042, 1.9607563764834686, 1.9607561118956769,
-  1.9607558474830018, 1.9607555832477563, 1.9607553191895863, 1.9607550553063173,
-  1.9607547915992181, 1.9607545280684182, 1.9607542647129064, 1.9607540015327412,
-  1.9607537385270093, 1.9607534756968903, 1.9607532130432763, 1.9607529505621724,
-  1.9607526882569577, 1.9607524261244214, 1.9607521641685617, 1.9607519023847391,
-  1.960751640775015, 1.9607513793396314, 1.9607511180776906, 1.9607508569873253,
-  1.960750596073384, 1.9607503353296707, 1.9607500747602955, 1.9607498143615651,
-  1.9607495541383928, 1.9607492940842921, 1.9607490342051521, 1.960748774496484,
-  1.9607485149589914, 1.9607482555937834, 1.9607479964011734, 1.960747737377937,
-  1.9607474785262247, 1.9607472198460214, 1.9607469613366892, 1.960746702997481,
-  1.9607464448283998, 1.9607461868308873, 1.9607459290011251, 1.9607456713442943,
-  1.9607454138551588, 1.9607451565350791, 1.9607448993863448, 1.9607446424061519,
-  1.9607443855936546, 1.960744128952036, 1.9607438724780053, 1.9607436161729896,
-  1.9607433600357296, 1.9607431040679664, 1.9607428482677183, 1.9607425926344537,
-  1.9607423371699553, 1.9607420818729726, 1.9607418267437076, 1.9607415717801893,
-  1.9607413169853585, 1.9607410623561805, 1.9607408078954005, 1.9607405536003046,
-  1.9607402994711935, 1.9607400455086175, 1.9607397917128575, 1.9607395380823656,
-  1.9607392846179228, 1.9607390313179609, 1.9607387781851511, 1.9607385252177358,
-  1.9607382724138605, 1.9607380197755675, 1.9607377673020294, 1.9607375149944095,
-  1.9607372628494355, 1.960737010869996, 1.9607367590541969, 1.9607365074023111,
-  1.960736255915565, 1.9607360045905702, 1.9607357534295895, 1.9607355024327087,
-  1.9607352515994012, 1.9607350009278306, 1.9607347504192079, 1.9607345000743086,
-  1.9607342498913785, 1.9607339998713658, 1.9607337500126893, 1.9607335003176951,
-  1.9607332507823574, 1.9607330014109468, 1.9607327522010116, 1.9607325031501865,
-  1.9607322542631904, 1.9607320055357393, 1.960731756970812, 1.9607315085648289,
-  1.9607312603216536, 1.9607310122377135, 1.9607307643146072, 1.9607305165510478,
-  1.9607302689479451, 1.9607300215054266, 1.9607297742224874, 1.9607295270975134,
-  1.9607292801339, 1.9607290333281187, 1.960728786682705, 1.9607285401959014,
-  1.9607282938676276, 1.9607280476984288, 1.9607278016878928, 1.9607275558346506,
-  1.9607273101407743, 1.9607270646049162, 1.9607268192254754, 1.9607265740057063,
-  1.960726328942799, 1.9607260840368623, 1.9607258392886364, 1.9607255946973758,
-  1.9607253502642028, 1.9607251059864585, 1.960724861865647, 1.9607246179028479,
-  1.9607243740937683, 1.9607241304432295, 1.9607238869485608, 1.9607236436086091,
-  1.9607234004249789, 1.9607231573974377, 1.9607229145249727, 1.960722671808095,
-  1.9607224292461838, 1.9607221868397886, 1.9607219445870865, 1.960721702491327,
-  1.9607214605482446, 1.9607212187597118, 1.9607209771261167, 1.9607207356470699,
-  1.9607204943212277, 1.9607202531503762, 1.9607200121307287, 1.9607197712683846,
-  1.9607195305558689, 1.9607192899989758, 1.9607190495943672, 1.960718809342374,
-  1.9607185692434426, 1.9607183292992039, 1.9607180895042784, 1.9607178498633775,
-  1.9607176103750938, 1.9607173710381354, 1.9607171318523955, 1.9607168928200271,
-  1.9607166539393754, 1.960716415209081, 1.9607161766318311, 1.9607159382045389,
-  1.960715699927629, 1.9607154618036138, 1.9607152238288688, 1.9607149860054323,
-  1.9607147483326028, 1.9607145108105153, 1.9607142734374576, 1.9607140362152409,
-  1.9607137991434722, 1.960713562221523, 1.9607133254469145, 1.9607130888253617,
-  1.9607128523508675, 1.960712616026707, 1.9607123798503596, 1.9607121438248152,
-  1.9607119079469053, 1.9607116722173581, 1.9607114366370302, 1.9607112012047474,
-  1.9607109659218018, 1.9607107307856553, 1.960710495798216, 1.9607102609577414,
-  1.9607100262663992, 1.960709791721805, 1.9607095573249456, 1.9607093230742352,
-  1.9607090889720045, 1.9607088550163885, 1.9607086212070954, 1.9607083875457711,
-  1.9607081540300419, 1.9607079206616387, 1.9607076874379104, 1.9607074543615781,
-  1.9607072214317036, 1.9607069886462161, 1.9607067560078812, 1.9607065235154406,
-  1.9607062911677706, 1.9607060589647876, 1.9607058269076307, 1.960705594996129,
-  1.9607053632287976, 1.9607051316077331, 1.9607049001279175, 1.9607046687962584,
-  1.9607044376081959, 1.9607042065638418, 1.960703975663993, 1.9607037449063178,
-  1.9607035142951632, 1.96070328382648, 1.9607030535019914, 1.9607028233206545,
-  1.9607025932813851, 1.9607023633868803, 1.9607021336359778, 1.9607019040254725,
-  1.9607016745612242, 1.960701445236489, 1.9607012160559605, 1.9607009870177354,
-  1.9607007581206022, 1.9607005293676878, 1.9607003007542401, 1.960700072285505,
-  1.9606998439559256, 1.9606996157690346, 1.9606993877241325, 1.9606991598201178,
-  1.9606989320573156, 1.9606987044354689, 1.9606984769539204, 1.9606982496141743,
-  1.9606980224156898, 1.9606977953573432, 1.9606975684370604, 1.9606973416604292,
-  1.9606971150220138, 1.960696888524958, 1.9606966621665094, 1.9606964359477326,
-  1.9606962098700313, 1.9606959839311087, 1.9606957581319397, 1.9606955324709001,
-  1.9606953069492732, 1.9606950815673967, 1.9606948563248439, 1.9606946312200553,
-  1.9606944062532821, 1.9606941814265875, 1.9606939567374075, 1.9606937321870155,
-  1.9606935077740799, 1.960693283498347, 1.9606930593617482, 1.9606928353632413,
-  1.9606926115021261, 1.9606923877763849, 1.9606921641913542, 1.9606919407407226,
-  1.9606917174290412, 1.9606914942523463, 1.960691271214775, 1.9606910483130529,
-  1.9606908255472069, 1.9606906029187201, 1.9606903804255404, 1.9606901580696623,
-  1.9606899358493579, 1.9606897137641728, 1.9606894918167788, 1.9606892700048277,
-  1.9606890483270603, 1.9606888267847906, 1.960688605379314, 1.9606883841074558,
-  1.9606881629717707, 1.9606879419714565, 1.9606877211036478, 1.9606875003734447,
-  1.9606872797770172, 1.9606870593142296, 1.9606868389851142, 1.9606866187924759,
-  1.9606863987322229, 1.9606861788067551, 1.9606859590154802, 1.9606857393566723,
-  1.9606855198326851, 1.9606853004415747, 1.9606850811843615, 1.9606848620590696,
-  1.9606846430681812, 1.9606844242093182, 1.9606842054856828, 1.9606839868922552,
-  1.9606837684323981, 1.9606835501049824, 1.9606833319096124, 1.9606831138484961,
-  1.9606828959156068, 1.9606826781183615, 1.9606824604516433, 1.9606822429185495,
-  1.9606820255139361, 1.9606818082427513, 1.9606815911026356, 1.9606813740938389,
-  1.9606811572164144, 1.9606809404705936, 1.9606807238539739, 1.9606805073708924,
-  1.9606802910164911, 1.9606800747926527, 1.9606798587008794, 1.9606796427389115,
-  1.9606794269054191, 1.960679211203384, 1.9606789956327784, 1.9606787801903716,
-  1.9606785648781884, 1.9606783496944882, 1.960678134643167, 1.9606779197194621,
-  1.9606777049248136, 1.9606774902599049, 1.9606772757239084, 1.9606770613165569,
-  1.960676847039464, 1.9606766328895273, 1.9606764188691075, 1.9606762049762256,
-  1.9606759912138041, 1.960675777576649, 1.9606755640705111, 1.9606753506905668,
-  1.9606751374384102, 1.9606749243167705, 1.960674711319681, 1.9606744984521371,
-  1.9606742857102477, 1.960674073098065, 1.9606738606111278, 1.9606736482531122,
-  1.9606734360189864, 1.9606732239154603, 1.9606730119361759, 1.9606728000848175,
-  1.9606725883599545, 1.960672376761295, 1.9606721652887393, 1.9606719539433286,
-  1.9606717427219313, 1.9606715316297718, 1.9606713206599258, 1.9606711098185763,
-  1.960670899100893, 1.9606706885107907, 1.9606704780440145, 1.9606702677044907,
-  1.9606700574896845, 1.9606698473987767, 1.9606696374338097, 1.960669427594167,
-  1.9606692178771417, 1.9606690082878449, 1.9606687988209146, 1.9606685894801434,
-  1.9606683802607514, 1.9606681711690281, 1.9606679621986804, 1.9606677533535359,
-  1.9606675446332327, 1.9606673360355069, 1.9606671275611589, 1.9606669192094694,
-  1.9606667109843179, 1.9606665028804158, 1.9606662949007065, 1.9606660870418315,
-  1.9606658793080962, 1.9606656716959705, 1.9606654642084445, 1.9606652568427745,
-  1.9606650495989089, 1.9606648424771911, 1.9606646354789365, 1.9606644286031725,
-  1.9606642218489372, 1.9606640152166253, 1.9606638087070287, 1.9606636023167285,
-  1.9606633960519222, 1.9606631899059519, 1.9606629838817782, 1.9606627779794958,
-  1.9606625721995989, 1.9606623665387493, 1.9606621609993939, 1.9606619555818812,
-  1.9606617502856125, 1.9606615451094269, 1.9606613400529496, 1.960661135117749,
-  1.9606609303027138, 1.9606607256084843, 1.9606605210347539, 1.9606603165794971,
-  1.9606601122464955, 1.9606599080324083, 1.9606597039371931, 1.9606594999629521,
-  1.9606592961065903, 1.9606590923719882, 1.9606588887555092, 1.9606586852579806,
-  1.9606584818798642, 1.9606582786208684, 1.9606580754813032, 1.9606578724595629,
-  1.9606576695571605, 1.9606574667744694, 1.9606572641082034, 1.9606570615609098,
-  1.9606568591328344, 1.9606566568223056, 1.9606564546305836, 1.9606562525560411,
-  1.96065605059882, 1.9606558487608334, 1.9606556470405239, 1.9606554454365503,
-  1.9606552439522598, 1.9606550425816938, 1.9606548413319442, 1.9606546401986569,
-  1.9606544391804166, 1.9606542382816732, 1.9606540374983386, 1.9606538368310209,
-  1.960653636282889, 1.9606534358497349, 1.9606532355332216, 1.9606530353338709,
-  1.9606528352479411, 1.960652635282641, 1.960652435429405, 1.9606522356943299,
-  1.9606520360741722, 1.9606518365705978, 1.9606516371817861, 1.9606514379096569,
-  1.9606512387514692, 1.9606510397101804, 1.9606508407827157, 1.9606506419718985,
-  1.9606504432758873, 1.9606502446928689, 1.960650046227131, 1.9606498478749641,
-  1.9606496496371935, 1.9606494515156572, 1.9606492535071283, 1.9606490556125282,
-  1.9606488578326147, 1.9606486601685715, 1.9606484626163163, 1.960648265180239,
-  1.9606480678545537, 1.9606478706458792, 1.9606476735498704, 1.9606474765665356,
-  1.9606472796982772, 1.9606470829426179, 1.9606468863006532, 1.9606466897699719,
-  1.9606464933550871, 1.9606462970510989, 1.960646100861017, 1.9606459047833587,
-  1.9606457088192382, 1.9606455129668499, 1.9606453172265919, 1.9606451216000838,
-  1.9606449260846426, 1.9606447306821599, 1.9606445353918025, 1.9606443402127742,
-  1.9606441451458965, 1.9606439501916353, 1.9606437553471343, 1.960643560617483,
-  1.9606433659959479, 1.9606431714884895, 1.9606429770904277, 1.9606427828048372,
-  1.9606425886304804, 1.9606423945663563, 1.9606422006132858, 1.9606420067711416,
-  1.9606418130410264, 1.9606416194195238, 1.9606414259101983, 1.9606412325113023,
-  1.9606410392213269, 1.960640846042973, 1.9606406529750149, 1.9606404600164664,
-  1.9606402671665828, 1.960640074430027, 1.9606398818013717, 1.9606396892817892,
-  1.9606394968720999, 1.9606393045737651, 1.9606391123827196, 1.9606389203011096,
-  1.9606387283307309, 1.9606385364680465, 1.9606383447145435, 1.960638153070559,
-  1.9606379615338849, 1.9606377701081401, 1.9606375787892132, 1.9606373875816154,
-  1.960637196479929, 1.960637005487363, 1.9606368146031818, 1.9606366238284951,
-  1.960636433159465, 1.9606362426006927, 1.9606360521486343, 1.9606358618047905,
-  1.9606356715695119, 1.9606354814405962, 1.9606352914204916, 1.9606351015062924,
-  1.9606349117017474, 1.9606347220030473, 1.960634532412239, 1.9606343429274133,
-  1.9606341535519216, 1.9606339642805459, 1.960633775117943, 1.9606335860612003,
-  1.9606333971114676, 1.9606332082709517, 1.9606330195318706, 1.9606328309027587,
-  1.9606326423785474, 1.9606324539612487, 1.9606322656505184, 1.9606320774444541,
-  1.9606318893458321, 1.9606317013520513, 1.9606315134645873, 1.9606313256829571,
-  1.9606311380059249, 1.9606309504359354, 1.9606307629702491, 1.9606305756116216,
-  1.9606303883552036, 1.9606302012062804, 1.9606300141615225, 1.960629827223707,
-  1.960629640387191, 1.9606294536589004, 1.9606292670339076, 1.9606290805121855,
-  1.9606288940978047, 1.9606287077864069, 1.9606285215797523, 1.9606283354764236,
-  1.9606281494784987, 1.9606279635836636, 1.9606277777939105, 1.9606275921082539,
-  1.9606274065245508, 1.9606272210465896, 1.9606270356723443, 1.9606268503998456,
-  1.9606266652324531, 1.9606264801673026, 1.9606262952064539, 1.960626110349595,
-  1.96062592559424, 1.9606257409426302, 1.9606255563930086, 1.9606253719489586,
-  1.9606251876053897, 1.9606250033641786, 1.9606248192290954, 1.9606246351923822,
-  1.9606244512599653, 1.9606242674297001, 1.9606240837019431, 1.9606239000769106,
-  1.960623716553253, 1.9606235331315141, 1.9606233498127101, 1.9606231665944558,
-  1.9606229834785043, 1.9606228004650432, 1.9606226175522836, 1.9606224347413563,
-  1.9606222520324361, 1.9606220694231087, 1.9606218869173528, 1.9606217045114536,
-  1.9606215222078878, 1.9606213400038848, 1.9606211579010313, 1.9606209758993447,
-  1.9606207939991129, 1.9606206121974166, 1.9606204304991772, 1.9606202488997657,
-  1.960620067402397, 1.9606198860029811, 1.9606197047052787, 1.9606195235082011,
-  1.9606193424092926, 1.9606191614123136, 1.9606189805149437, 1.9606187997167739,
-  1.9606186190186954, 1.960618438421053, 1.9606182579226179, 1.9606180775228448,
-  1.9606178972235178, 1.960617717023615, 1.9606175369213603, 1.9606173569208043,
-  1.9606171770178433, 1.9606169972139953, 1.9606168175087926, 1.9606166379030723,
-  1.9606164583967143, 1.9606162789888451, 1.9606160996780433, 1.9606159204681115,
-  1.9606157413544734, 1.9606155623408701, 1.9606153834249298, 1.9606152046068268,
-  1.9606150258872213, 1.9606148472672591, 1.9606146687423782, 1.9606144903165548,
-  1.960614311989296, 1.9606141337593559, 1.960613955626388, 1.9606137775926005,
-  1.960613599655521, 1.9606134218144038, 1.9606132440729236, 1.9606130664277948,
-  1.9606128888797381, 1.9606127114280998, 1.9606125340745801, 1.960612356818263,
-  1.9606121796578917, 1.960612002593944, 1.9606118256275955, 1.9606116487578185,
-  1.9606114719853203, 1.9606112953067338, 1.9606111187270721, 1.9606109422424982,
-  1.9606107658550669, 1.9606105895631718, 1.9606104133679849, 1.960610237267014,
-  1.9606100612624193, 1.9606098853564411, 1.9606097095434927, 1.9606095338265952,
-  1.9606093582048953, 1.9606091826817837, 1.9606090072490678, 1.9606088319163384,
-  1.9606086566774346, 1.9606084815323155, 1.9606083064828974, 1.9606081315286759,
-  1.9606079566713124, 1.9606077819069165, 1.9606076072377283, 1.9606074326637746,
-  1.9606072581832832, 1.9606070837972787, 1.9606069095077037, 1.9606067353117766,
-  1.9606065612099322, 1.9606063872024779, 1.9606062132889681, 1.9606060394698761,
-  1.9606058657447116, 1.9606056921141144, 1.9606055185765039, 1.9606053451335241,
-  1.9606051717831321, 1.9606049985277689, 1.9606048253651394, 1.9606046522965961,
-  1.9606044793218984, 1.9606043064383727, 1.9606041336514033, 1.960603960955547,
-  1.9606037883523713, 1.9606036158439504, 1.9606034434284538, 1.9606032711037149,
-  1.9606030988754291, 1.960602926735715, 1.9606027546919149, 1.9606025827394713,
-  1.9606024108789608, 1.9606022391125204, 1.9606020674371121, 1.9606018958550482,
-  1.9606017243643061, 1.9606015529665317, 1.960601381660509, 1.9606012104463739,
-  1.960601039324773, 1.9606008682941205, 1.9606006973558729, 1.9606005265092541,
-  1.9606003557550551, 1.9606001850905659, 1.9606000145197122, 1.9605998440391172,
-  1.9605996736492952, 1.9605995033527541, 1.9605993331459606, 1.9605991630299113,
-  1.9605989930063288, 1.9605988230725828, 1.9605986532312134, 1.9605984834785004,
-  1.9605983138180134, 1.9605981442476961, 1.9605979747693967, 1.9605978053795454,
-  1.9605976360816582, 1.9605974668744686, 1.9605972977557393, 1.9605971287286306,
-  1.9605969597915149, 1.9605967909456166, 1.9605966221871569, 1.9605964535211575,
-  1.9605962849438126, 1.960596116456933, 1.9605959480594486, 1.9605957797508076,
-  1.9605956115333172, 1.9605954434061899, 1.9605952753661768, 1.9605951074160828,
-  1.9605949395554025, 1.960594771784578, 1.9605946041037197, 1.9605944365102637,
-  1.9605942690066425, 1.9605941015924013, 1.9605939342673941, 1.960593767028797,
-  1.9605935998811361, 1.9605934328217809, 1.9605932658511838, 1.9605930989690403,
-  1.9605929321749291, 1.9605927654698081, 1.9605925988530233, 1.9605924323238042,
-  1.960592265883188, 1.9605920995303856, 1.9605919332674875, 1.9605917670904769,
-  1.9605916010027109, 1.9605914350012243, 1.9605912690893599, 1.9605911032632777,
-  1.96059093752652, 1.960590771877373, 1.960590606315078, 1.9605904408394046,
-  1.9605902754515092, 1.9605901101522205, 1.960589944939034, 1.9605897798134075,
-  1.9605896147756126, 1.960589449822155, 1.960589284959523, 1.9605891201807706,
-  1.9605889554889364, 1.9605887908854436, 1.9605886263683763, 1.9605884619365641,
-  1.9605882975925963, 1.9605881333350772, 1.9605879691629267, 1.960587805078613,
-  1.9605876410788923, 1.9605874771677323, 1.9605873133395071, 1.96058714959947,
-  1.9605869859460809, 1.9605868223766079, 1.9605866588935985, 1.9605864954979806,
-  1.9605863321860371, 1.960586168961278, 1.9605860058201929, 1.9605858427665033,
-  1.9605856797986358, 1.9605855169136068, 1.9605853541169691, 1.9605851914029222,
-  1.9605850287757176, 1.9605848662321428, 1.960584703776231, 1.9605845414032481,
-  1.9605843791148425, 1.9605842169134207, 1.9605840547945634, 1.9605838927619743,
-  1.9605837308127458, 1.9605835689510149, 1.960583407168448, 1.9605832454754712,
-  1.9605830838643976, 1.9605829223389291, 1.9605827608954958, 1.9605825995380184,
-  1.9605824382655315, 1.9605822770758745, 1.9605821159698182, 1.9605819549475914,
-  1.9605817940110541, 1.9605816331556511, 1.9605814723867241, 1.9605813117001527,
-  1.9605811510969291, 1.9605809905768503, 1.9605808301417831, 1.960580669788913,
-  1.9605805095201099, 1.9605803493336498, 1.960580189231625, 1.9605800292118785,
-  1.9605798692754159, 1.9605797094218278, 1.9605795496523442, 1.9605793899639403,
-  1.960579230359597, 1.9605790708382593, 1.9605789113976724, 1.9605787520413736,
-  1.9605785927679884, 1.9605784335762528, 1.9605782744672022, 1.960578115440454,
-  1.9605779564961761, 1.9605777976331169, 1.960577638854736, 1.9605774801560676,
-  1.9605773215410178, 1.9605771630070363, 1.9605770045536572, 1.9605768461864481,
-  1.9605766878957447, 1.9605765296906339, 1.9605763715665028, 1.9605762135217013,
-  1.9605760555610601, 1.9605758976811847, 1.9605757398820876, 1.9605755821647757,
-  1.9605754245299329, 1.9605752669741832, 1.9605751095017383, 1.960574952108574,
-  1.9605747947971572, 1.9605746375667736, 1.9605744804172642, 1.9605743233479276,
-  1.9605741663605993, 1.9605740094541517, 1.9605738526275718, 1.9605736958812865,
-  1.9605735392156198, 1.9605733826321163, 1.9605732261269264, 1.9605730697040362,
-  1.9605729133589478, 1.9605727570969889, 1.9605726009125726, 1.960572444809721,
-  1.9605722887868358, 1.9605721328442038, 1.9605719769804633, 1.9605718211981287,
-  1.9605716654936451, 1.9605715098710939, 1.9605713543260521, 1.9605711988624004,
-  1.9605710434772816, 1.9605708881721626, 1.9605707329453106, 1.9605705777997635,
-  1.9605704227335872, 1.9605702677440793, 1.9605701128359723, 1.9605699580059202,
-  1.9605698032566834, 1.9605696485844912, 1.960569493991017, 1.9605693394789452,
-  1.9605691850439806, 1.9605690306877201, 1.9605688764103297, 1.9605687222120975,
-  1.9605685680927691, 1.9605684140495436, 1.9605682600875247, 1.9605681062030462,
-  1.9605679523961221, 1.9605677986684473, 1.9605676450187262, 1.9605674914477891,
-  1.9605673379532504, 1.9605671845388621, 1.960567031201373, 1.9605668779416645,
-  1.9605667247609679, 1.9605665716572942, 1.9605664186307858, 1.9605662656823795,
-  1.9605661128115754, 1.960565960018446, 1.9605658073036354, 1.9605656546652344,
-  1.9605655021061485, 1.960565349621145, 1.9605651972156171, 1.9605650448863701,
-  1.9605648926357002, 1.9605647404606639, 1.9605645883626928, 1.9605644363424513,
-  1.9605642844002844, 1.9605641325333061, 1.9605639807421142, 1.9605638290312428,
-  1.9605636773928108, 1.9605635258345213, 1.9605633743514352, 1.9605632229436696,
-  1.9605630716150593, 1.9605629203601478, 1.9605627691839254, 1.9605626180814151,
-  1.960562467057418, 1.9605623161101324, 1.9605621652360863, 1.9605620144397984,
-  1.960561863719853, 1.9605617130749629, 1.960561562507567, 1.9605614120141646,
-  1.9605612615970052, 1.960561111255996, 1.9605609609904995, 1.9605608107997825,
-  1.9605606606863955, 1.9605605106476156, 1.9605603606837778, 1.9605602107953481,
-  1.9605600609827001, 1.9605599112465635, 1.9605597615828394, 1.9605596119972573,
-  1.9605594624828218, 1.9605593130475598, 1.9605591636856408, 1.960559014398136,
-  1.9605588651869275, 1.9605587160481581, 1.9605585669862351, 1.9605584179977917,
-  1.9605582690843393, 1.9605581202472975, 1.9605579714807562, 1.9605578227943197,
-  1.9605576741764599, 1.9605575256361472, 1.960557377169813, 1.9605572287780972,
-  1.9605570804599621, 1.9605569322147298, 1.9605567840454836, 1.96055663595023,
-  1.9605564879282422, 1.9605563399796082, 1.9605561921054595, 1.9605560443059293,
-  1.9605558965799237, 1.9605557489269387, 1.9605556013470591, 1.9605554538409606,
-  1.9605553064094559, 1.9605551590516761, 1.9605550117652966, 1.9605548645544943,
-  1.9605547174172189, 1.9605545703504164, 1.9605544233579946, 1.9605542764401322,
-  1.9605541295935034, 1.9605539828224314, 1.9605538361218136, 1.9605536894951114,
-  1.9605535429400012, 1.9605533964613633, 1.9605532500514502, 1.9605531037163313,
-  1.9605529574537786, 1.9605528112635267, 1.9605526651452201, 1.96055251910024,
-  1.9605523731271397, 1.9605522272280369, 1.9605520813978785, 1.9605519356443164,
-  1.9605517899596048, 1.9605516443475628, 1.9605514988087229, 1.9605513533426144,
-  1.960551207947304, 1.9605510626232863, 1.9605509173721127, 1.9605507721929576,
-  1.9605506270858228, 1.9605504820494768, 1.9605503370853479, 1.9605501921924866,
-  1.9605500473719177, 1.9605499026218269, 1.9605497579451285, 1.9605496133384561,
-  1.9605494688022549, 1.960549324340096, 1.9605491799458237, 1.9605490356265094,
-  1.9605488913746716, 1.9605487471958323, 1.9605486030892261, 1.9605484590512408,
-  1.9605483150866827, 1.9605481711901553, 1.9605480273660632, 1.9605478836120551,
-  1.9605477399305247, 1.9605475963173351, 1.9605474527777011, 1.9605473093066206,
-  1.9605471659049916, 1.9605470225763921, 1.9605468793174026, 1.960546736127972,
-  1.9605465930086561, 1.9605464499617711, 1.9605463069837803, 1.9605461640749828,
-  1.9605460212372077, 1.9605458784710466, 1.9605457357716929, 1.960545593144648,
-  1.9605454505865509, 1.9605453080999629, 1.9605451656801949, 1.9605450233331068,
-  1.9605448810536072, 1.9605447388441508, 1.9605445967061839, 1.9605444546364401,
-  1.960544312634807, 1.9605441707057196, 1.9605440288431084, 1.9605438870514729,
-  1.9605437453285111, 1.9605436036762394, 1.9605434620903317, 1.9605433205756515,
+static const double tinv975_table[9999] = {
+#include "octnum_tinv.inc"
 };
 
 double on_tinv975(int df) {
   if (df < 1) return NAN;
-  if (df <= 4096) return tinv975_table[df - 1];
-  /* Cornish-Fisher expansion about the normal quantile (error ~1/df^4, below 1e-13 here) */
-  const double z = 1.959963984540054;
-  double z2 = z * z, z3 = z2 * z, z5 = z3 * z2, z7 = z5 * z2, v = df;
-  return z + (z3 + z) / (4 * v) + (5 * z5 + 16 * z3 + 3 * z) / (96 * v * v) +
-         (3 * z7 + 19 * z5 + 17 * z3 - 15 * z) / (384 * v * v * v);
+  if (df < 10000) return tinv975_table[df - 1];
+  return 1.9599639845400545;
 }
 
-/* polyconf stand-in: y = polyval(p, xs); A = Vandermonde(xs) built as the stand-in does;
- * [~, R0] = qr(S.X, 0) (unpivoted); E = A / R0, i.e. (R0.' \ A.').'; e = sqrt(1 + sum(E.^2, 2));
- * delta = tinv(0.975, df) * (normr / sqrt(df)) * e */
 int on_polyconf(const double *p, const double *x, int n, const on_polyfit_s *S, double *y, double *delta) {
-  int nc = S->nc, nx = S->nx, info, lwork = -1;
-  double *xs = malloc((size_t)(n > 0 ? n : 1) * sizeof(double));
+  int nc = S->nc;
+  if (n <= 0) return 0;
+  double *xs = malloc((size_t)n * sizeof(double));
   if (!xs) return -1;
-  for (int i = 0; i < n; i++) xs[i] = (x[i] - S->mu[0]) / S->mu[1];
+  for (int i = 0; i < n; i++) xs[i] = S->use_mu ? (x[i] - S->mu[0]) / S->mu[1] : x[i];
   on_polyval(p, nc, xs, n, NULL, y);
   if (!delta) { free(xs); return 0; }
   int rc = -1;
-  double *At = malloc((size_t)nc * (n > 0 ? n : 1) * sizeof(double));   /* A.' (nc x n) */
-  double *Q = malloc((size_t)nx * nc * sizeof(double)), *tau = malloc((size_t)nc * sizeof(double));
-  double *R0t = calloc((size_t)nc * nc, sizeof(double)), wq;
-  if (!At || !Q || !tau || !R0t) goto done;
-  for (int i = 0; i < n; i++) {
-    At[(size_t)i * nc + nc - 1] = 1.0;
-    for (int j = nc - 2; j >= 0; j--) At[(size_t)i * nc + j] = xs[i] * At[(size_t)i * nc + j + 1];
-  }
-  memcpy(Q, S->X, (size_t)nx * nc * sizeof(double));
-  dgeqrf_(&nx, &nc, Q, &nx, tau, &wq, &lwork, &info);
-  lwork = (int)wq;
-  double *work = malloc((size_t)(lwork > 1 ? lwork : 1) * sizeof(double));
-  if (!work) goto done;
-  dgeqrf_(&nx, &nc, Q, &nx, tau, work, &lwork, &info);
-  free(work);
-  if (info) goto done;
-  for (int j = 0; j < nc; j++) for (int i = 0; i <= j; i++) R0t[(size_t)i * nc + j] = Q[(size_t)j * nx + i];
-  if (n > 0) dtrtrs_("L", "N", "N", &nc, &n, R0t, &nc, At, &nc, &info);
+  double *A = malloc((size_t)n * nc * sizeof(double)), *E = malloc((size_t)n * nc * sizeof(double));
+  on_qr_t qr;
+  memset(&qr, 0, sizeof qr);
+  if (!A || !E) goto done;
+  for (int i = 0; i < n; i++) A[(size_t)(nc - 1) * n + i] = 1.0;
+  for (int j = nc - 2; j >= 0; j--)
+    for (int i = 0; i < n; i++) A[(size_t)j * n + i] = xs[i] * A[(size_t)(j + 1) * n + i];
+  if (on_qr_econ(S->X, S->nx, nc, 0, 1, &qr)) goto done;      /* [~, R0] = qr(S.X, 0) */
+  if (on_mrdivide(A, n, nc, qr.R, E)) goto done;               /* E = A / R0 */
   double crit = on_tinv975(S->df), s = S->normr / sqrt((double)S->df), cs = crit * s;
   for (int i = 0; i < n; i++) {
     double e2 = 0.0;
-    for (int j = 0; j < nc; j++) { double v = At[(size_t)i * nc + j]; e2 += v * v; }
+    for (int j = 0; j < nc; j++) { double v = E[(size_t)j * n + i]; e2 += v * v; }
     double e = sqrt(e2);
-    e = sqrt(1 + e * e);
+    e = sqrt(1 + (n == 1 ? pow(e, 2.0) : e * e));
     delta[i] = S->df == 0 ? INFINITY : cs * e;
   }
   rc = 0;
 done:
-  free(xs); free(At); free(Q); free(tau); free(R0t);
+  free(xs); free(A); free(E);
+  on_qr_free(&qr);
   return rc;
-}
-
-double on_cond1_upper(const double *R, int n) {
-  double nr = 0.0, ni = 0.0;
-  double *inv = calloc((size_t)n * n, sizeof(double));
-  if (!inv) return NAN;
-  for (int j = 0; j < n; j++) {                          /* column j of R^-1 by back substitution */
-    if (R[(size_t)j * n + j] == 0) { free(inv); return INFINITY; }
-    inv[(size_t)j * n + j] = 1.0 / R[(size_t)j * n + j];
-    for (int i = j - 1; i >= 0; i--) {
-      double s = 0.0;
-      for (int k = i + 1; k <= j; k++) s += R[(size_t)k * n + i] * inv[(size_t)j * n + k];
-      inv[(size_t)j * n + i] = -s / R[(size_t)i * n + i];
-    }
-  }
-  for (int j = 0; j < n; j++) {
-    double a = 0.0, b = 0.0;
-    for (int i = 0; i <= j; i++) { a += fabs(R[(size_t)j * n + i]); b += fabs(inv[(size_t)j * n + i]); }
-    if (a > nr) nr = a;
-    if (b > ni) ni = b;
-  }
-  free(inv);
-  return nr * ni;
 }
 
 /* ------------------------------------------------------------------ interpolation */
 
-/* lookup(table, v) (Octave): 0 if v < t[0], else the largest i (1-based) with t[i-1] <= v */
-static int lookup_idx(const double *t, int n, double v) {
-  int lo = 0, hi = n;                                    /* count of t[k] <= v */
-  while (lo < hi) { int mid = (lo + hi) / 2; if (t[mid] <= v) lo = mid + 1; else hi = mid; }
+/* number of t[0..n-1] (ascending) that are <= v, i.e. Octave's lookup(t, v) */
+static int lookup_count(const double *t, int n, double v) {
+  int lo = 0, hi = n;
+  while (lo < hi) { int mid = lo + (hi - lo) / 2; if (t[mid] <= v) lo = mid + 1; else hi = mid; }
   return lo;
 }
 
-void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni,
-                       double extrap, double *yi) {
+void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni, double extrap,
+                       double *yi) {
+  double minx = x[0] < x[nx - 1] ? x[0] : x[nx - 1], maxx = x[0] < x[nx - 1] ? x[nx - 1] : x[0];
   for (int k = 0; k < ni; k++) {
     double v = xi[k];
-    if (nx < 2 || isnan(v) || v < x[0] || v > x[nx - 1]) { yi[k] = extrap; continue; }
-    int i = lookup_idx(x, nx, v);                        /* lookup(x, v, "lr") */
+    if (v < minx || !(v <= maxx)) { yi[k] = extrap; continue; }
+    int i = lookup_count(x, nx, v);                     /* lookup(x, v, "lr") */
     if (i < 1) i = 1;
     if (i > nx - 1) i = nx - 1;
     i -= 1;
@@ -1310,62 +467,73 @@ void on_interp1_linear(const double *x, const double *y, int nx, const double *x
 
 void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const double *xi, int ni,
                                double *yi) {
-  if (nx == 1) { for (int k = 0; k < ni; k++) yi[k] = y[0]; return; }
+  if (nx < 2) { for (int k = 0; k < ni; k++) yi[k] = nx == 1 ? y[0] : NAN; return; }
   double *mid = malloc((size_t)(nx - 1) * sizeof(double));
   if (!mid) return;
   for (int i = 0; i < nx - 1; i++) mid[i] = 0.5 * (x[i] + x[i + 1]);
-  for (int k = 0; k < ni; k++) yi[k] = y[lookup_idx(mid, nx - 1, xi[k])];
+  for (int k = 0; k < ni; k++) yi[k] = y[lookup_count(mid, nx - 1, xi[k])];
   free(mid);
 }
 
-/* spline.m (not-a-knot) + ppval, extrapolating with the end pieces */
-int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni,
-                             double *yi) {
+/* spline.m (not-a-knot, Octave 8.4) followed by ppval at xi, extrapolating with the end pieces */
+int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni, double *yi) {
   if (n < 2) return -1;
-  if (n == 2) { on_interp1_linear(x, y, n, xi, ni, NAN, yi);
-    for (int k = 0; k < ni; k++) { double s = (xi[k] - x[0]) / (x[1] - x[0]); yi[k] = s * (y[1] - y[0]) + y[0]; }
-    return 0; }
+  if (n == 2) {
+    double b = (y[1] - y[0]) / (x[1] - x[0]);
+    for (int k = 0; k < ni; k++) yi[k] = b * (xi[k] - x[0]) + y[0];
+    return 0;
+  }
+  if (n == 3) {
+    double c = (y[0] - y[2]) / ((x[2] - x[0]) * (x[1] - x[2])) + (y[1] - y[0]) / ((x[1] - x[0]) * (x[1] - x[2]));
+    double b = (y[1] - y[0]) * (x[2] - x[0]) / ((x[1] - x[0]) * (x[2] - x[1])) +
+               (y[0] - y[2]) * (x[1] - x[0]) / ((x[2] - x[0]) * (x[2] - x[1]));
+    for (int k = 0; k < ni; k++) { double t = xi[k] - x[0]; yi[k] = (c * t + b) * t + y[0]; }
+    return 0;
+  }
+  int rc = -1, m = n - 2, info = 0;
   double *h = malloc((size_t)n * sizeof(double)), *c = calloc((size_t)n, sizeof(double));
   double *b = malloc((size_t)n * sizeof(double)), *dd = malloc((size_t)n * sizeof(double));
   double *g = malloc((size_t)n * sizeof(double)), *dg = malloc((size_t)n * sizeof(double));
   double *ldg = malloc((size_t)n * sizeof(double)), *udg = malloc((size_t)n * sizeof(double));
-  int rc = -1;
   if (!h || !c || !b || !dd || !g || !dg || !ldg || !udg) goto done;
   for (int i = 0; i < n - 1; i++) h[i] = x[i + 1] - x[i];
-  if (n == 3) {                                          /* spline.m, n == 3: the parabola */
-    double dg3 = (y[2] - y[1]) / h[1] - (y[1] - y[0]) / h[0];   /* c(2) for the parabola */
-    c[1] = dg3 / (x[2] - x[0]);
-    c[0] = c[1]; c[2] = c[1];
-  } else {
-    /* g (n-2) */
-    g[0] = 3 / (h[0] + h[1]) * (y[2] - y[1] - h[1] / h[0] * (y[1] - y[0]));
-    g[n - 3] = 3 / (h[n - 2] + h[n - 3]) * (h[n - 3] / h[n - 2] * (y[n - 1] - y[n - 2]) - (y[n - 2] - y[n - 3]));
-    int m = n - 2, info;
-    if (n > 4) {
-      for (int i = 1; i <= n - 4; i++)                   /* g(2:n-3) */
-        g[i] = 3 * (y[i + 2] - y[i + 1]) / h[i + 1] - 3 * (y[i + 1] - y[i]) / h[i];
-      for (int i = 0; i < m; i++) dg[i] = 2 * (h[i] + h[i + 1]);
-      dg[0] = dg[0] - h[0];
-      dg[m - 1] = dg[m - 1] - h[n - 2];
-      for (int i = 0; i < m - 1; i++) { ldg[i] = h[i + 1]; udg[i] = h[i + 1]; }
-      udg[0] = udg[0] - h[0];
-      ldg[m - 2] = ldg[m - 2] - h[n - 2];
-    } else {                                             /* n == 4 */
-      dg[0] = h[0] + 2 * h[1]; dg[1] = 2 * h[1] + h[2];
-      ldg[0] = h[1] - h[2]; udg[0] = h[1] - h[0];
-    }
-    dgtsv_(&m, &ONE, ldg, dg, udg, g, &m, &info);      /* tridiagonal \ g */
+  g[0] = 3 / (h[0] + h[1]) * (y[2] - y[1] - h[1] / h[0] * (y[1] - y[0]));
+  g[n - 3] = 3 / (h[n - 2] + h[n - 3]) * (h[n - 3] / h[n - 2] * (y[n - 1] - y[n - 2]) - (y[n - 2] - y[n - 3]));
+  if (n > 4) {
+    for (int i = 1; i <= n - 4; i++)
+      g[i] = 3 * (y[i + 2] - y[i + 1]) / h[i + 1] - 3 * (y[i + 1] - y[i]) / h[i];
+    for (int i = 0; i < m; i++) dg[i] = 2 * (h[i] + h[i + 1]);
+    dg[0] = dg[0] - h[0];
+    dg[m - 1] = dg[m - 1] - h[n - 2];
+    for (int i = 0; i < m - 1; i++) { ldg[i] = h[i + 1]; udg[i] = h[i + 1]; }
+    udg[0] = udg[0] - h[0];
+    ldg[m - 2] = ldg[m - 2] - h[n - 2];
+    dgtsv_(&m, &I1, ldg, dg, udg, g, &m, &info);         /* sparse tridiagonal \ g */
     if (info) goto done;
-    for (int i = 0; i < m; i++) c[i + 1] = g[i];
-    c[0] = c[1] + h[0] / h[1] * (c[1] - c[2]);
-    c[n - 1] = c[n - 2] + h[n - 2] / h[n - 3] * (c[n - 2] - c[n - 3]);
+  } else {                                               /* n == 4: 2 x 2 sparse solve */
+    double d1 = h[0] + 2 * h[1], d2 = 2 * h[1] + h[2], l = h[1] - h[2], u = h[1] - h[0];
+    if (l == 0 && u == 0) { g[0] = g[0] / d1; g[1] = g[1] / d2; }
+    else if (l == 0) { g[1] = g[1] / d2; g[0] = (g[0] - g[1] * u) / d1; }
+    else if (u == 0) { g[0] = g[0] / d1; g[1] = (g[1] - g[0] * l) / d2; }
+    else if (l == u) {
+      double dv[2] = {d1, d2}, ev[1] = {l};
+      dptsv_(&m, &I1, dv, ev, g, &m, &info);
+      if (info) goto done;
+    } else {
+      double dv[2] = {d1, d2}, lv[1] = {l}, uv[1] = {u};
+      dgtsv_(&m, &I1, lv, dv, uv, g, &m, &info);
+      if (info) goto done;
+    }
   }
+  for (int i = 0; i < m; i++) c[i + 1] = g[i];
+  c[0] = c[1] + h[0] / h[1] * (c[1] - c[2]);
+  c[n - 1] = c[n - 2] + h[n - 2] / h[n - 3] * (c[n - 2] - c[n - 3]);
   for (int i = 0; i < n - 1; i++) {
     b[i] = (y[i + 1] - y[i]) / h[i] - h[i] / 3 * (c[i + 1] + 2 * c[i]);
     dd[i] = (c[i + 1] - c[i]) / (3 * h[i]);
   }
-  for (int k = 0; k < ni; k++) {                         /* ppval: piece by lookup on interior breaks */
-    int i = lookup_idx(x + 1, n - 2, xi[k]);             /* 0 .. n-2 */
+  for (int k = 0; k < ni; k++) {
+    int i = lookup_count(x + 1, n - 2, xi[k]);           /* lookup(breaks, xi, "lr") - 1 */
     double t = xi[k] - x[i];
     yi[k] = ((dd[i] * t + c[i]) * t + b[i]) * t + y[i];
   }
@@ -1377,21 +545,24 @@ done:
 
 /* ------------------------------------------------------------------ Savitzky-Golay */
 
-/* pinv(C) row 1 (m = 0) for C(i, j) = (i - row)^(j-1), i = 1..n, j = 1..p+1 (sgolay.m) */
+/* Row 1 of pinv(C), C(i, j) = (i - row)^(j - 1), i = 1..n, j = 1..p+1 (sgolay.m, m = 0), computed
+ * as Matrix::pseudo_inverse does: economy dgesvd, then (Vr * D) * Ur' through xgemm. */
 static int sgolay_row(int p, int n, int row, double *out) {
-  int m = n, nc = p + 1, mn = m < nc ? m : nc, info, lwork = -1;
+  int m = n, nc = p + 1, mn = m < nc ? m : nc, info = 0, lwork = -1, rc = -1;
   double *C = malloc((size_t)m * nc * sizeof(double)), *s = malloc((size_t)mn * sizeof(double));
   double *U = malloc((size_t)m * mn * sizeof(double)), *VT = malloc((size_t)mn * nc * sizeof(double));
-  double wq;
-  int rc = -1;
+  double *VD = NULL, *Ut = NULL, *P = NULL, wq = 0.0;
   if (!C || !s || !U || !VT) goto done;
-  for (int j = 0; j < nc; j++) for (int i = 0; i < m; i++) C[(size_t)j * m + i] = pow((double)(i + 1 - row), (double)j);
-  dgesvd_("S", "S", &m, &nc, C, &m, s, U, &m, VT, &mn, &wq, &lwork, &info);
-  lwork = (int)wq;
+  for (int j = 0; j < nc; j++)
+    for (int i = 0; i < m; i++) C[(size_t)j * m + i] = pow((double)(i + 1 - row), (double)j);
+  dgesvd_("S", "S", &m, &nc, C, &m, s, U, &m, VT, &mn, &wq, &lwork, &info, 1, 1);
+  lwork = (int)wq; if (lwork < 1) lwork = 1;
   {
-    double *work = malloc((size_t)(lwork > 1 ? lwork : 1) * sizeof(double));
+    double *work = malloc((size_t)lwork * sizeof(double));
     if (!work) goto done;
-    dgesvd_("S", "S", &m, &nc, C, &m, s, U, &m, VT, &mn, work, &lwork, &info);
+    for (int j = 0; j < nc; j++)
+      for (int i = 0; i < m; i++) C[(size_t)j * m + i] = pow((double)(i + 1 - row), (double)j);
+    dgesvd_("S", "S", &m, &nc, C, &m, s, U, &m, VT, &mn, work, &lwork, &info, 1, 1);
     free(work);
   }
   if (info) goto done;
@@ -1399,180 +570,137 @@ static int sgolay_row(int p, int n, int row, double *out) {
   if (tol == 0) tol = 1;
   int r = mn - 1;
   while (r >= 0 && s[r] < tol) r--;
-  /* pinv = Vr * diag(1/s) * Ur.'; its first row: sum_k V(0,k) / s_k * U(:,k).' */
-  for (int i = 0; i < m; i++) out[i] = 0.0;
-  for (int k = 0; k <= r; k++) {
-    double v = VT[(size_t)0 * mn + k] * (1.0 / s[k]);    /* (Vr * D)(0, k) */
-    for (int i = 0; i < m; i++) out[i] += v * U[(size_t)k * m + i];
+  if (r < 0) { for (int i = 0; i < m; i++) out[i] = 0.0; rc = 0; goto done; }
+  int rr = r + 1;
+  VD = malloc((size_t)nc * rr * sizeof(double));         /* Vr * D: nc x rr, V = VT' */
+  Ut = malloc((size_t)rr * m * sizeof(double));          /* Ur': rr x m */
+  P = malloc((size_t)nc * m * sizeof(double));           /* pinv: nc x m */
+  if (!VD || !Ut || !P) goto done;
+  for (int k = 0; k < rr; k++) {
+    double dk = 1.0 / s[k];
+    for (int i = 0; i < nc; i++) VD[(size_t)k * nc + i] = dk * VT[(size_t)i * mn + k];
   }
+  for (int i = 0; i < m; i++) for (int k = 0; k < rr; k++) Ut[(size_t)i * rr + k] = U[(size_t)k * m + i];
+  if (nc == 1) {                                         /* xgemm: a_nr == 1 -> dgemv('T') */
+    dgemv_("T", &rr, &m, &D1, Ut, &rr, VD, &I1, &D0, P, &I1, 1);
+  } else {
+    dgemm_("N", "N", &nc, &m, &rr, &D1, VD, &nc, Ut, &rr, &D0, P, &nc, 1, 1);
+  }
+  for (int i = 0; i < m; i++) out[i] = P[(size_t)i * nc];  /* row 1 */
   rc = 0;
 done:
-  free(C); free(s); free(U); free(VT);
+  free(C); free(s); free(U); free(VT); free(VD); free(Ut); free(P);
   return rc;
 }
 
 int on_sgolayfilt(const double *x, int len, int p, int n, double *y) {
-  if (n % 2 != 1 || p >= n || len < n) return -1;
+  if (n % 2 != 1 || p < 0 || p >= n || len < n) return -1;
   int k = n / 2, rc = -1;
-  double *F = calloc((size_t)n * n, sizeof(double));      /* F(row, col), row-major here */
+  double *F = calloc((size_t)n * n, sizeof(double));     /* F(r, c) at F[r * n + c] (row-major) */
   double *z = malloc((size_t)len * sizeof(double)), *si = calloc((size_t)n, sizeof(double));
-  if (!F || !z || !si) goto done;
-  for (int row = 1; row <= k + 1; row++) if (sgolay_row(p, n, row, F + (size_t)(row - 1) * n)) goto done;
+  double *sub = malloc((size_t)(k > 0 ? k : 1) * n * sizeof(double)), *bb = malloc((size_t)n * sizeof(double));
+  if (!F || !z || !si || !sub || !bb) goto done;
+  for (int row = 1; row <= k + 1; row++)
+    if (sgolay_row(p, n, row, F + (size_t)(row - 1) * n)) goto done;
   for (int r = k + 1; r < n; r++)                        /* F(k+2:n,:) = F(k:-1:1, n:-1:1) */
     for (int c = 0; c < n; c++) F[(size_t)r * n + c] = F[(size_t)(n - 1 - r) * n + (n - 1 - c)];
-  /* z = filter(F(k+1, n:-1:1), 1, x): direct form II transposed, as Octave's filter */
+  /* z = filter(F(k+1, n:-1:1), 1, x), direct form II transposed as libinterp/corefcn/filter.cc */
+  for (int j = 0; j < n; j++) bb[j] = F[(size_t)k * n + (n - 1 - j)];
   {
-    const double *frow = F + (size_t)k * n;
-    double *bb = malloc((size_t)n * sizeof(double));
-    if (!bb) goto done;
-    for (int j = 0; j < n; j++) bb[j] = frow[n - 1 - j];
     int sl = n - 1;
     for (int i = 0; i < len; i++) {
-      z[i] = si[0] + bb[0] * x[i];
-      for (int j = 0; j < sl - 1; j++) si[j] = si[j + 1] + bb[j + 1] * x[i];
-      if (sl > 0) si[sl - 1] = bb[sl] * x[i];
+      double xi = x[i];
+      z[i] = si[0] + bb[0] * xi;
+      if (sl > 0) {
+        for (int j = 0; j < sl - 1; j++) si[j] = si[j + 1] + bb[j + 1] * xi;
+        si[sl - 1] = bb[sl] * xi;
+      }
     }
-    free(bb);
   }
-  for (int r = 0; r < k; r++) {                          /* F(1:k,:) * x(1:n) */
-    double s = 0.0;
-    for (int c = 0; c < n; c++) s += F[(size_t)r * n + c] * x[c];
-    y[r] = s;
+  if (k > 0) {
+    /* F(1:k,:) * x(1:n) */
+    for (int r = 0; r < k; r++) for (int c = 0; c < n; c++) sub[(size_t)c * k + r] = F[(size_t)r * n + c];
+    on_mv(sub, k, n, x, y);
+    /* F(k+2:n,:) * x(len-n+1:len) */
+    for (int r = 0; r < k; r++)
+      for (int c = 0; c < n; c++) sub[(size_t)c * k + r] = F[(size_t)(k + 1 + r) * n + c];
+    on_mv(sub, k, n, x + (len - n), y + (len - k));
   }
-  for (int i = n - 1; i < len; i++) y[i - n + 1 + k] = z[i];   /* z(n:len) */
-  for (int r = k + 1; r < n; r++) {                      /* F(k+2:n,:) * x(len-n+1:len) */
-    double s = 0.0;
-    for (int c = 0; c < n; c++) s += F[(size_t)r * n + c] * x[len - n + c];
-    y[len - n + r] = s;
-  }
+  for (int i = n - 1; i < len; i++) y[k + (i - (n - 1))] = z[i];   /* z(n:len) */
   rc = 0;
 done:
-  free(F); free(z); free(si);
+  free(F); free(z); free(si); free(sub); free(bb);
   return rc;
 }
 
-/* ------------------------------------------------------------------ correlation, AR */
+/* ------------------------------------------------------------------ correlation */
 
+/* xcorr(x, 'biased') of signal-1.4.5 for a real vector, lags 0..n-1:
+ *   post = fft(postpad(x, M)); cor = ifft(post .* conj(post)); R = real(cor) ./ n
+ * fft: FFTW r2c (out of place) + conjugate fill; the product is real, so Octave narrows it and
+ * ifft runs an in-place complex backward transform, then divides by M. */
 int on_xcorr_biased_pos(const double *x, int n, double *r) {
   if (n < 1) return -1;
   int M = 1;
-  while (M < 2 * n - 1) M <<= 1;                         /* 2^nextpow2(N + maxlag) */
-  double *buf = fftw_malloc((size_t)M * sizeof(double));
-  fftw_complex *X = fftw_malloc((size_t)(M / 2 + 1) * sizeof(fftw_complex));
-  if (!buf || !X) { fftw_free(buf); fftw_free(X); return -1; }
-  fftw_plan pf = fftw_plan_dft_r2c_1d(M, buf, X, FFTW_ESTIMATE);
-  fftw_plan pb = fftw_plan_dft_c2r_1d(M, X, buf, FFTW_ESTIMATE);
-  memset(buf, 0, (size_t)M * sizeof(double));
-  memcpy(buf, x, (size_t)n * sizeof(double));
+  while (M < 2 * n - 1) M <<= 1;
+  double *in = malloc((size_t)M * sizeof(double));
+  fftw_complex *sp = malloc((size_t)M * sizeof(fftw_complex));
+  fftw_complex *z = malloc((size_t)M * sizeof(fftw_complex));
+  if (!in || !sp || !z) { free(in); free(sp); free(z); return -1; }
+  memset(in, 0, (size_t)M * sizeof(double));
+  memcpy(in, x, (size_t)n * sizeof(double));
+  int fl = FFTW_ESTIMATE;
+  if (((uintptr_t)in & 0xF) || ((uintptr_t)sp & 0xF)) fl |= FFTW_UNALIGNED;
+  fftw_plan pf = fftw_plan_many_dft_r2c(1, &M, 1, in, NULL, 1, M, sp, NULL, 1, M, fl);
   fftw_execute(pf);
-  for (int k = 0; k <= M / 2; k++) { double re = creal(X[k]), im = cimag(X[k]); X[k] = re * re + im * im; }
+  fftw_destroy_plan(pf);
+  for (int j = M / 2 + 1; j < M; j++) sp[j] = conj(sp[M - j]);
+  for (int j = 0; j < M; j++) {
+    double a = creal(sp[j]), b = cimag(sp[j]);
+    z[j] = a * a - b * (-b);                             /* (a+bi)(a-bi), imaginary part exactly 0 */
+  }
+  fl = FFTW_ESTIMATE;
+  if ((uintptr_t)z & 0xF) fl |= FFTW_UNALIGNED;
+  fftw_plan pb = fftw_plan_many_dft(1, &M, 1, z, NULL, 1, M, z, NULL, 1, M, FFTW_BACKWARD, fl);
   fftw_execute(pb);
-  for (int l = 0; l < n; l++) r[l] = (buf[l] / M) / n;
-  fftw_destroy_plan(pf); fftw_destroy_plan(pb);
-  fftw_free(buf); fftw_free(X);
+  fftw_destroy_plan(pb);
+  for (int l = 0; l < n; l++) r[l] = (creal(z[l]) / M) / n;
+  free(in); free(sp); free(z);
   return 0;
 }
 
-int on_burg(const double *x, int n, int p, double *E, double *k) {
+/* ------------------------------------------------------------------ Burg AR (autoregressburg_modified.m) */
+
+int on_burg(const double *x, int n, int p, double *a, double *E, double *k) {
   if (n < 1 || p < 0 || p >= n) return -1;
   double *ef = malloc((size_t)n * sizeof(double)), *eb = malloc((size_t)n * sizeof(double));
-  double *t = malloc((size_t)n * sizeof(double));
-  if (!ef || !eb || !t) { free(ef); free(eb); free(t); return -1; }
+  double *t1 = malloc((size_t)n * sizeof(double)), *t2 = malloc((size_t)n * sizeof(double));
+  double *ao = malloc((size_t)(p + 1) * sizeof(double));
+  if (!ef || !eb || !t1 || !t2 || !ao) { free(ef); free(eb); free(t1); free(t2); free(ao); return -1; }
   memcpy(ef, x, (size_t)n * sizeof(double));
   memcpy(eb, x, (size_t)n * sizeof(double));
-  E[0] = ddot_(&n, x, &ONE, x, &ONE) / n;
-  int len = n;                                           /* current length of ef / eb */
+  E[0] = on_dot_same(x, n) / n;                          /* x'*x./N */
+  a[0] = 1.0;
+  int len = n;
   for (int m = 1; m <= p; m++) {
     int L = len - 1;
     const double *efp = ef + 1, *ebp = eb;               /* ef(2:end), eb(1:end-1) */
-    double num = -2.0 * ddot_(&L, ebp, &ONE, efp, &ONE);   /* (-2 .* ebp') * efp, same bits */
-    double den = ddot_(&L, efp, &ONE, efp, &ONE) + ddot_(&L, ebp, &ONE, ebp, &ONE);
+    for (int i = 0; i < L; i++) t1[i] = -2. * ebp[i];    /* -2.*ebp' */
+    double num = L == 1 ? t1[0] * efp[0] : ddot_(&L, t1, &I1, efp, &I1);
+    double den = on_dot_same(efp, L) + on_dot_same(ebp, L);
     double km = num / den;
     k[m - 1] = km;
-    for (int i = 0; i < L; i++) t[i] = efp[i] + km * ebp[i];      /* ef = efp + k*ebp */
-    for (int i = 0; i < L; i++) eb[i] = ebp[i] + km * efp[i];     /* eb = ebp + k'*efp */
-    memcpy(ef, t, (size_t)L * sizeof(double));
+    for (int i = 0; i < L; i++) t1[i] = efp[i] + km * ebp[i];   /* ef = efp + k*ebp  */
+    for (int i = 0; i < L; i++) t2[i] = ebp[i] + km * efp[i];   /* eb = ebp + k'*efp */
+    memcpy(ef, t1, (size_t)L * sizeof(double));
+    memcpy(eb, t2, (size_t)L * sizeof(double));
     len = L;
+    memcpy(ao, a, (size_t)m * sizeof(double));           /* a = [a;0] + k*[0;flipud(a)] */
+    a[0] = ao[0] + km * 0.0;
+    for (int j = 1; j < m; j++) a[j] = ao[j] + km * ao[m - j];
+    a[m] = 0.0 + km * ao[0];
     E[m] = (1 - km * km) * E[m - 1];
   }
-  free(ef); free(eb); free(t);
+  free(ef); free(eb); free(t1); free(t2); free(ao);
   return 0;
-}
-
-/* ------------------------------------------------------------------ square solve */
-
-int on_solve_square(const double *Ain, int n, double *b) {
-  if (n < 1) return -1;
-  double *A = malloc((size_t)n * n * sizeof(double)), *dg = malloc((size_t)n * sizeof(double));
-  double *work = malloc((size_t)(4 * n + 8) * sizeof(double));
-  int *iw = malloc((size_t)(n + 8) * sizeof(int)), info = 0, rc = -1;
-  if (!A || !dg || !work || !iw) goto done;
-  memcpy(A, Ain, (size_t)n * n * sizeof(double));
-  /* MatrixType probe: upper / lower triangular, symmetric with a positive diagonal, else full */
-  int upper = 1, lower = 1, herm = 1;
-  for (int j = 0; j < n && upper; j++) {
-    double d = A[(size_t)j * n + j];
-    upper = upper && d != 0; lower = lower && d != 0; herm = herm && d > 0; dg[j] = d;
-  }
-  for (int j = 0; j < n && (upper || lower || herm); j++)
-    for (int i = 0; i < j; i++) {
-      double aij = A[(size_t)j * n + i], aji = A[(size_t)i * n + j];
-      lower = lower && aij == 0;
-      upper = upper && aji == 0;
-      herm = herm && aij == aji && aij * aij < dg[i] * dg[j];
-    }
-  double rcond = 0;
-  if (upper || lower) {
-    dtrtrs_(upper ? "U" : "L", "N", "N", &n, &ONE, A, &n, b, &n, &info);
-    rc = info < 0 ? -1 : 0;
-    goto done;
-  }
-  if (herm) {
-    double anorm = dlansy_("1", "L", &n, A, &n, work);
-    dpotrf_("L", &n, A, &n, &info);
-    if (info == 0) {
-      dpocon_("L", &n, A, &n, &anorm, &rcond, work, iw, &info);
-      if (!(rcond + 1.0 == 1.0 || isnan(rcond))) {
-        dpotrs_("L", &n, &ONE, A, &n, b, &n, &info);
-        rc = info ? -1 : 0;
-        goto done;
-      }
-    }
-    memcpy(A, Ain, (size_t)n * n * sizeof(double));     /* not positive definite: full LU */
-    if (info == 0) goto lls;                             /* positive definite but singular */
-  }
-  {
-    int *ipiv = malloc((size_t)n * sizeof(int));
-    if (!ipiv) goto done;
-    double anorm = dlange_("1", &n, &n, A, &n, work);
-    dgetrf_(&n, &n, A, &n, ipiv, &info);
-    if (info == 0) {
-      dgecon_("1", &n, A, &n, &anorm, &rcond, work, iw, &info);
-      if (!(rcond + 1.0 == 1.0 || isnan(rcond))) {
-        dgetrs_("N", &n, &ONE, A, &n, ipiv, b, &n, &info);
-        free(ipiv);
-        rc = info ? -1 : 0;
-        goto done;
-      }
-    }
-    free(ipiv);
-    memcpy(A, Ain, (size_t)n * n * sizeof(double));
-  }
-lls: {                                                   /* singular: min-norm least squares */
-    double *s = malloc((size_t)n * sizeof(double)), rcl = -1.0, wq;
-    int rank, lwork = -1, liw = 0;
-    int nlvl = 0, smlsiz = 25;
-    { int t = n / (smlsiz + 1); while (t > 0) { nlvl++; t >>= 1; } nlvl += 1; }
-    liw = 3 * n * nlvl + 11 * n + 8;
-    int *iw2 = malloc((size_t)liw * sizeof(int));
-    if (!s || !iw2) { free(s); free(iw2); goto done; }
-    dgelsd_(&n, &n, &ONE, A, &n, b, &n, s, &rcl, &rank, &wq, &lwork, iw2, &info);
-    lwork = (int)wq;
-    double *w2 = malloc((size_t)(lwork > 1 ? lwork : 1) * sizeof(double));
-    if (w2) { dgelsd_(&n, &n, &ONE, A, &n, b, &n, s, &rcl, &rank, w2, &lwork, iw2, &info); rc = info ? -1 : 0; }
-    free(w2); free(s); free(iw2);
-  }
-done:
-  free(A); free(dg); free(work); free(iw);
-  return rc;
 }
