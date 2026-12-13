@@ -43,4 +43,4 @@ end
 fclose(fid);
 type('$OUT/summary.txt');
 M
-octave-cli -q "$OUT/run.m" 2>&1 | grep -v -E '^warning|shadows a core|^    /usr|load_packages|pkg at line|called from|^$'
+octave-cli -q "$OUT/run.m" 2>&1 | grep --line-buffered -v -E '^warning|shadows a core|^    /usr|load_packages|pkg at line|called from|^$'
