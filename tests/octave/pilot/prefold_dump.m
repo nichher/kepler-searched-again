@@ -5,7 +5,8 @@ function prefold_dump(table_txt, kic, out_dir)
 %   validate -> tpsClass -> perform_quarter_stitching -> compute_cdpp_time_series ->
 %   detect_pixel_sensitivity_dropouts -> initialize_deemphasis_weights -> populate_deemphasis_weight
 %   -> apply_deemphasis_weights(corrHiRes, normHiRes, weightSuperResolution)
-% Writes <out_dir>/dNN_corr.f32 and dNN_norm.f32 (float32, super-resolution) and meta.txt.
+% Writes <out_dir>/dNN_corr.f32 and dNN_norm.f32 (float32, super-resolution; norm is squared, as
+% NASA's fold_periods.c does before folding) and meta.txt.
 % The GPU fold (tools/fold_star.cu) replaces NASA's fold; vetoes are not run.
   t0 = tic;
   here = fileparts(mfilename('fullpath'));
@@ -55,7 +56,7 @@ function prefold_dump(table_txt, kic, out_dir)
       tr.deemphasisWeightSuperResolution);
     tag = sprintf('d%02d', k);
     write_f32(fullfile(out_dir, [tag '_corr.f32']), c);
-    write_f32(fullfile(out_dir, [tag '_norm.f32']), n);
+    write_f32(fullfile(out_dir, [tag '_norm.f32']), n .^ 2);   % NASA's fold_periods mex squares it
     [nValid, span] = compute_duty_cycle(tr.deemphasisWeight);
     fprintf(fid, 'dur %s %.17g rmscdpp %.10g nvalid %d span %d\n', tag, r(k).trialTransitPulseInHours, ...
       r(k).rmsCdpp, nValid, span);
