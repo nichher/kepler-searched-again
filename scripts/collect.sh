@@ -8,7 +8,8 @@
 #   4. a pod seen done before step 2 is complete once all its batches are here: its missing stars
 #      (no result file: not started before STOP_NEW, or lost) go to missing.txt (the retry list).
 # Everything is committed and pushed; only after a successful push are complete pods released
-# (/root/collected) and deleted. Pods running the old result format (no pod_batch.sh) are skipped.
+# (/root/collected) and deleted. Pods running the old result format (no pod_batch.sh) are not
+# copied (the old collector did that); they are released once done.
 set -u -o pipefail
 source scripts/runpod_lib.sh
 source scripts/res_git.sh
@@ -31,7 +32,11 @@ while read -r id name cost status; do
     nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null; uptime; free -g | sed -n 2p' \
     | jq -r .stdout
   if [ "$(rp_ex "$id" 'test -f /root/kepler/scripts/pod_batch.sh' | jq -r '.exitCode // 1')" != 0 ]; then
-    echo "old result format (no pod_batch.sh): skipped"; continue
+    # old result format (no pod_batch.sh): collected by the old collector; release it once done
+    if [ "$(rp_ex "$id" 'test -f /root/done' | jq -r '.exitCode // 1')" = 0 ]; then
+      echo "old result format, done: released without copying"; echo "$id" >> /tmp/deletable
+    else echo "old result format: skipped"; fi
+    continue
   fi
   mkdir -p "$dir/batches"
   [ "$state" = starting ] && continue
