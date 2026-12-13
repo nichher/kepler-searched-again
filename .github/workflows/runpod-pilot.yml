@@ -1,0 +1,82 @@
+name: Pilot / stage runs on Runpod pods (spends money)
+# Settings in pilot.conf.
+#   push to pilot-launch  -> split the star list over PODS pods, start scripts/pilot_pod_run.sh on each
+#   push to pilot-collect -> print progress; copy every pod's results to branch pilot-results
+#                            (results/$STAGE/<pod>/); finished pods are released and deleted
+# Guards: stopAt = HOURS; restarts NEVER; a finished pod also exits by itself 2 h after it is done.
+on:
+  push:
+    branches: [pilot-launch, pilot-collect]
+permissions:
+  contents: write
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KEY: ${{ secrets.RUNPOD_API_KEY }}
+      API: https://api.runpod.io/v2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Launch
+        if: github.ref_name == 'pilot-launch'
+        run: |
+          set -u; source pilot.conf; source scripts/runpod_lib.sh
+          git archive --format=tar.gz -o src.tgz HEAD
+          mkdir -p shards; grep -E '^[0-9]+$' "$LIST" | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
+          CMD='while [ ! -f /root/collected ]; do if [ -f /root/done ] && [ $(( $(date +%s) - $(stat -c %Y /root/done) )) -gt 7200 ]; then break; fi; sleep 60; done'
+          ARGS=$(jq -cn --arg c "$CMD" '{entrypoint:["/bin/bash","-c"], cmd:[$c]}')
+          launched=0
+          for k in $(seq 0 $((PODS - 1))); do
+            name="kepler-pilot-$STAGE-$k"; ok=0
+            for vc in $MIN_VCPU 8; do
+              for spec in "COMMUNITY|NVIDIA RTX A4000" "COMMUNITY|NVIDIA RTX A4500" "COMMUNITY|NVIDIA GeForce RTX 3090" \
+                          "COMMUNITY|NVIDIA RTX A5000" "COMMUNITY|NVIDIA GeForce RTX 4090" "SECURE|NVIDIA RTX A4000" \
+                          "SECURE|NVIDIA RTX A5000" "SECURE|NVIDIA GeForce RTX 4090"; do
+                IFS='|' read -r cloud gpu <<< "$spec"
+                stop=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+                body=$(jq -n --arg n "$name" --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg a "$ARGS" --argjson vc "$vc" \
+                  '{name:$n, cloud:$cl, gpu:{id:$g, count:1, minVcpuCountPerGpu:$vc, minRamPerGpu:32}, image:"nvidia/cuda:12.6.3-devel-ubuntu24.04",
+                    args:$a, disk:40, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+                pod=$(curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
+                id=$(echo "$pod" | jq -r '.id // empty')
+                [ -n "$id" ] || { echo "  $cloud $gpu (>= $vc vCPU): $(echo "$pod" | jq -r '.detail // .message // .' | head -c 160)"; continue; }
+                echo "pod $name = $id ($cloud $gpu) \$$(echo "$pod" | jq -r '.cost // .costPerHr // "?"')/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
+                for i in $(seq 60); do rp_ex $id true | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+                rp_ex $id 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
+                if rp_upload $id src.tgz; then
+                  shard=$(base64 -w0 shards/$k)
+                  rp_ex $id "echo $shard | base64 -d > /root/stars.txt && wc -l /root/stars.txt && cd /root/kepler && nohup bash scripts/pilot_pod_run.sh /root/stars.txt $MODE > /root/run.log 2>&1 &" | jq -r .stdout
+                  ok=1; launched=$((launched + 1)); break 2
+                fi
+                echo "  upload failed; deleting"; rp_del $id
+              done
+            done
+            [ $ok = 1 ] || echo "pod $name: no capacity"
+          done
+          echo "$launched of $PODS pods launched"; [ $launched -gt 0 ]
+      - name: Collect
+        if: github.ref_name == 'pilot-collect'
+        run: |
+          set -u; source pilot.conf; source scripts/runpod_lib.sh
+          pods=$(curl -s -H "Authorization: Bearer $KEY" "$API/pods" | jq -r --arg p "kepler-pilot-$STAGE-" \
+                 '[(if type == "array" then .[] else (.pods // [])[] end) | select(.name | startswith($p)) | "\(.id) \(.name)"] | .[]')
+          [ -n "$pods" ] || { echo "no kepler-pilot-$STAGE pods"; exit 0; }
+          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+          git fetch -q origin pilot-results && git worktree add -q res origin/pilot-results || { git worktree add -q --detach res && (cd res && git checkout -q --orphan pilot-results && git rm -rqf . >/dev/null 2>&1 || true); }
+          echo "$pods" | while read -r id name; do
+            echo "================ $name ($id)"
+            rp_ex $id 'tail -n 6 /root/run.log; echo; s=/root/out/status.txt; echo "stars done $(wc -l < $s), ok $(grep -c " ok " $s), failed $(grep -c " fail " $s)"; grep -h "MISMATCH\|declined" /root/out/check.txt 2>/dev/null | head -5; tail -n 3 $s; uptime' | jq -r .stdout
+            rp_ex $id 'cd /root/out && tar czf /root/res.tgz status.txt fold.txt check.txt fail 2>/dev/null; base64 -w0 /root/res.tgz > /root/res.b64; stat -c %s /root/res.b64' | jq -r .stdout > size.txt
+            size=$(tr -dc 0-9 < size.txt); : > res.b64; off=0
+            while [ "$off" -lt "${size:-0}" ]; do
+              rp_ex $id "dd if=/root/res.b64 bs=1 skip=$off count=300000 2>/dev/null" | jq -j .stdout >> res.b64; off=$((off + 300000))
+            done
+            mkdir -p "res/results/$STAGE/$name"
+            if base64 -d res.b64 > res.tgz && tar xzf res.tgz -C "res/results/$STAGE/$name"; then
+              echo "results: $(wc -l < res/results/$STAGE/$name/status.txt) stars copied"
+              done_flag=$(rp_ex $id 'test -f /root/done' | jq -r .exitCode)
+              if [ "$done_flag" = 0 ]; then rp_ex $id 'touch /root/collected' >/dev/null; rp_del $id; fi
+            else echo "results transfer failed ($size bytes expected, $(stat -c %s res.b64) got)"; fi
+          done
+          cd res && git add -A results && git commit -qm "pilot results $STAGE $(date -u +%FT%TZ)" && git push -q origin HEAD:pilot-results || echo "nothing new to commit"
