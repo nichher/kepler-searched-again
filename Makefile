@@ -66,6 +66,19 @@ mex: | $(B)
 	  mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o median_filter_fast.mex $(abspath src/mex/median_filter_fast.c) >/dev/null; }
 	cp $(B)/mex/median_filter_fast.mex $(B)/mex_fast/median_filter.mex
 
+# C port of NASA's TPS short-gap filling as a drop-in mex (KR_GAPFILL_MEX=1) + unit-test mex.
+# fill_short_gaps_orig.m (NASA's m-file under a new name) is the mex's fallback and check reference.
+GAPFILL_SRC = src/gapfill.c src/octnum.c
+gapfill-mex: | $(B)
+	@command -v mkoctfile >/dev/null || { echo "mkoctfile missing (apt install octave-dev)"; exit 1; }
+	@mkdir -p $(B)/mex_gapfill
+	sed '0,/fittedTrend\] = fill_short_gaps(/s//fittedTrend] = fill_short_gaps_orig(/' \
+	  $(KEPLER_PIPELINE)/source-code/matlab/tps/search/mfiles/fill_short_gaps.m > $(B)/mex_gapfill/fill_short_gaps_orig.m
+	grep -q 'fill_short_gaps_orig(' $(B)/mex_gapfill/fill_short_gaps_orig.m
+	cd $(B)/mex_gapfill && for m in fill_short_gaps gapfill_unit; do \
+	  CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o $$m.mex $(abspath src/mex/$$m.c) \
+	    $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas || exit 1; done
+
 fixed: | $(B)
 	@mkdir -p $(B)/fixed/matlab $(B)/fixed/original
 	@for f in $(PATCHED); do cp $(NASA_MFILE)/$$f.m $(B)/fixed/original/$$f.m; \
