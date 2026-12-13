@@ -9,6 +9,15 @@ wobbles, and signals NASA's vetter rejected.
 Status: **gates 1–3a pass** (reference kernels, regression tests, real Kepler-7 folding).
 **The C port of NASA's noise whitening matches NASA's TPS on Kepler-7 at all 14 trial durations**
 (single-event statistics within 4e-13 sigma) and is about 100 times faster than NASA's code under Octave.
+**The C port of NASA's short-gap filling is bit-identical to NASA's m-file on Kepler-7**
+(all 70 `fill_short_gaps` calls and all 34 `identify_astrophysical_events` calls, including
+the random numbers consumed) **and on 110 stage-2 stars** (all 6,022 checked
+`fill_short_gaps` calls bit-identical, none declined).
+**Pipeline v2 runs Octave only through quarter stitching:** `tools/kr_search.cu` does the
+whitening, pixel-dropout check, de-emphasis weights, and GPU fold, with fold inputs
+matching NASA's on Kepler-7. Stage 2 recovered 15 of the 31 DR25 TCEs on its stars,
+including every known planet's primary. What the 10,000-star pilot runs, and how it will be judged,
+is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
 
 ## What's here
 
@@ -17,12 +26,25 @@ Status: **gates 1–3a pass** (reference kernels, regression tests, real Kepler-
 | `src/kfold.[ch]` | Reference CPU folding kernels: int64 fixed-point positions (40 fractional bits), float32 data, OpenMP. Same outputs as NASA's three folding modes. |
 | `src/kfold_cuda.[ch]` | GPU fold (CUDA), checked against kfold. |
 | `src/whiten.[ch]` | C port of NASA's wavelet noise whitening and single-event statistics (quarter extension, overcomplete wavelet transform, moving MAD, bad-band rule, super-resolution pulses, positive-outlier search). Needs FFTW3. |
+| `src/gapfill.[ch]` | C port of NASA's short-gap filling: `fill_short_gaps` and everything it calls (`identify_astrophysical_events`, `identify`/`isolate_giant_transits`, `piecewise_robustfit_timeseries`, the robustfit stand-in (bisquare), `fit_trend` with `polyfit`/`polyconf`/`condest`, `choose_fpe_model_order` with `autoregressburg_modified` (Burg), the autocorrelation window size). |
+| `src/octnum.[ch]` | Numerical primitives that reproduce what GNU Octave 8.4 computes, operation by operation. |
 | `src/mex/median_filter_fast.c` | Drop-in replacement for NASA's `median_filter` mex: identical output, O(n log n) instead of O(n × window) (500x faster at TPS's largest window). Opt in with `KR_FAST_MEX=1`. |
+| `tools/kr_search.cu` | Pipeline v2 search: whitening for all 14 trial durations (`src/whiten.c`), the pixel-dropout check, NASA's de-emphasis weights, and the GPU fold over NASA's period grid. Prints the strongest MES, period and epoch per duration and up to 5 MES-vs-period peaks with MES >= 7.1. After a detection with MES >= 7.1, repeats the search with that detection's transits given zero weight (up to `KR_PASSES` times), one `tce` line per pass. |
 | `tools/whiten_golden.c`, `scripts/whiten_golden.sh` | Runs NASA's TPS through whitening on a real star (Octave) and compares the C port duration by duration. |
+| `tests/octave/pilot/stitch_dump.m` | NASA's TPS (unmodified, under Octave, with the mex files) through quarter stitching and the positive-outlier haircut of the first trial duration; writes the whitening and de-emphasis inputs. Needs `make prefold-shims`. |
+| `scripts/search_star.sh` | Per-star v2 search (stitching under Octave, then `kr_search`). |
+| `scripts/pilot_pod_run.sh` | Per-pod runner: setup, builds, unit check, one star per CPU of the pod's cgroup quota. Checks the gapfill unit test before every run. |
+| `scripts/pilot_star.sh`, `tools/fold_star.cu` | Per-star v1 search: NASA's Octave code up to the fold inputs via `prefold_dump.m`, then the GPU fold. |
+| `scripts/launch.sh`, `scripts/pod_batch.sh`, `scripts/collect.sh` | Pod orchestration: launch a stage within budget, batch results, and collect them (see "Pod pipeline" below). |
+| `.github/workflows/runpod-pilot.yml`, `pilot.conf` | Push to `pilot-launch` starts one pod per shard of a star list; push to `pilot-collect` prints progress, copies results to branch `pilot-results`, and deletes finished pods. |
+| `.github/workflows/dr25-lists.yml` | Downloads DR25 star/TCE/KOI lists from the NASA Exoplanet Archive (TAP) to branch `data`. |
+| `llm/` | Jobs run through OpenRouter by `.github/workflows/llm.yml` (independent code review, README drafts); outputs on branch `llm-out`. This README was drafted by a free model from `llm/facts/` and checked by hand. |
+| `FREEZE.md` | What the pilot and later stages run and how they will be judged, written before any pilot result. |
+| `tools/analysis/` | `unpack_results.sh` (result batches to flat files), `pilot_recovery.py` (DR25 TCE recovery by FREEZE.md's rules), `recovery.py` (stage 2). |
 | `ref/` | NASA's unmodified `fold_time_series_algorithm.h`, compiled three ways for side-by-side comparison. |
 | `patches/` | Fixes to NASA's MATLAB, as patches applied to a checkout of NASA's repo (no NASA files are copied into this repo). |
 | `tests/c/` | Kernel equivalence against NASA's C code; phase-count regression over 1.8M DR25 periods. |
-| `tests/octave/` | MATLAB-side regressions, run in GNU Octave against NASA's original and the patched code; `tests/octave/whiten/` holds the whitening goldens. |
+| `tests/octave/` | MATLAB-side regressions, run in GNU Octave against NASA's original and the patched code; `tests/octave/whiten/` holds the whitening goldens; `tests/octave/gapfill/test_gapfill_units.m` holds the randomized gapfill unit test (via `gapfill_unit.mex`). |
 | `tests/asan/` | AddressSanitizer demo of NASA's buffer overrun. |
 
 ## Run
@@ -32,8 +54,31 @@ sudo apt install build-essential octave octave-dev octave-statistics octave-sign
 scripts/get_nasa_code.sh          # sparse clone of NASA's TPS, common, PDC/DV helpers
 make test                          # full DR25 grids at stride 60 (~2 min on 2 cores)
 make quick                         # stride 600
+make gapfill-mex                   # build the gapfill mex files into build/mex_gapfill/
+make prefold-shims                 # shims needed by tests/octave/pilot/stitch_dump.m
 scripts/whiten_golden.sh 5780885   # whitening port vs NASA's TPS on Kepler-7 (~10 min; KR_FAST_MEX=1: ~5)
+make gapfill-mex prefold-shims build/whiten.o
+nvcc -O3 -arch=native tools/kr_search.cu src/kfold_cuda.cu src/kfold.c build/whiten.o -o build/kr_search -lfftw3
+KR_PASSES=4 build/kr_search DUMPDIR   # DUMPDIR from stitch_dump.m; up to 4 search passes
 ```
+
+Environment variables for the gapfill mex files (`fill_short_gaps.mex`,
+`identify_astrophysical_events.mex`, built by `make gapfill-mex` into
+`build/mex_gapfill/`):
+
+| Variable | Meaning |
+|---|---|
+| `KR_GAPFILL_MEX=1` | Enable the gapfill mex files. |
+| `KR_GAPFILL_MODE=c` (default) | Run the C port; fall back to NASA's m-file for any call it does not cover. |
+| `KR_GAPFILL_MODE=m` | Always use the m-file. |
+| `KR_GAPFILL_MODE=check` | Run both from the same random-number state, report every difference, and return NASA's result. |
+| `KR_FAST_MEX=1` | Use `median_filter_fast` instead of NASA's `median_filter` mex. |
+| `KR_PASSES` | Maximum number of repeated-search passes in `kr_search`. |
+
+Pod launcher controls (in `pilot.conf`, read by `scripts/launch.sh`): `MAX_RATE` (delete offers above
+it), `BUDGET` and `ledger.csv` on branch `pilot-results` (each pod reserved at
+hourly rate × HOURS; no launch beyond `BUDGET`), and `STOP_MARGIN_MIN` (the pod
+runner starts no star in the last that many minutes before the pod's stop time).
 
 ## Bugs found in NASA's code so far
 
@@ -76,6 +121,108 @@ scripts/whiten_golden.sh 5780885   # whitening port vs NASA's TPS on Kepler-7 (~
   reflection bit-identical on 55 cases, super-resolution trial pulses within 2e-16 for 43 widths.
 - `median_filter_fast` equals NASA's `median_filter` on 197 cases (ties, zeros, signed zeros, tiny
   values); n = 30,000 with a 9,000-sample window takes 5 ms instead of 2.7 s.
+- **Gap-filling port, Kepler-7 (one core):** gap filling 160 s -> 7 s; quarter stitching
+  186 s -> about 9 s with both mex files. The stitched light curve is byte-identical to NASA's.
+- **Pipeline v2, Kepler-7:** `kr_search` fold inputs match NASA's (weighted correlation identical
+  in float32, identical zero-weight cadences, single-event statistics within float32 rounding);
+  4.2 s of CPU before the fold. First-pass fold at 5 h: MES 2133 at 4.88553 d (DR25 TCE: MES 2252
+  at 4.88549 d, 5.23 h).
+- **Stage 2 (finished 2026-12-13):** 110 of 110 stars ran in check mode on one community RTX 3090
+  pod; all 6,022 checked `fill_short_gaps` calls were bit-identical to NASA's m-file, none declined.
+  Against the DR25 TCE table (31 TCEs on 14 of the stars): 15 recovered, 14 of them as the star's
+  best detection, including every known planet's primary (Kepler-4, -5, -6, -7, -8, -10, -11,
+  -16, -22, -90). Most misses are second and later TCEs of multi-planet systems, which DR25 found
+  with DV's repeated search after removing earlier signals; that search did not exist in stage 2.
+- **Repeated search, Kepler-7, 15-hour duration only:** pass 1 Kepler-7b (4.885 d, MES 882);
+  pass 2 a 3-event detection at 245 d (MES 46.2, but 1.1 without its largest event: one strong
+  event, not a planet); pass 3 the secondary eclipse at the planet's period (MES 23.6, 251 events),
+  which DR25 lists as Kepler-7's second TCE (4.88546 d, MES 13.6); pass 4 below the threshold.
+  NASA's TPS vetoes (chi-square tests and others), which reject detections such as pass 2's, are
+  not ported yet.
+
+## Gap-filling port
+
+`src/gapfill.[ch]` ports NASA's `fill_short_gaps` and everything it calls (see "What's here").
+Drop-in mex files (`fill_short_gaps.mex`, `identify_astrophysical_events.mex`) are built by
+`make gapfill-mex` into `build/mex_gapfill/` and enabled with `KR_GAPFILL_MEX=1`.
+`KR_GAPFILL_MODE=c` (default) runs the C port and falls back to NASA's m-file for any call it
+does not cover; `m` always uses the m-file; `check` runs both from the same random-number
+state, reports every difference, and returns NASA's result.
+
+Random numbers: the C code draws from Octave's own rand/randn streams (through
+`mexCallMATLAB`), so the gap noise and `condest`'s random start vectors are the same numbers
+NASA's code would draw.
+
+Exactness depends on Octave details reproduced in `src/octnum.[ch]`: with the statistics
+package loaded, its "shadow9" median/mad/mean/var/std replace Octave 8's own (median of an
+even-length vector is `a + (b - a)/2`); `interp1` 'linear' evaluates
+`slope * (x - x_i) + y_i`; `x'*x` goes to BLAS `dsyrk` while `a'*b` goes to `ddot`; 1x1 operands
+use scalar arithmetic; `xcorr` of a real vector uses FFTW r2c and an in-place complex inverse
+transform; `condest`'s `normest1` draws random start vectors.
+
+A randomized unit test (`tests/octave/gapfill/test_gapfill_units.m`, via `gapfill_unit.mex`)
+is bit-identical for: vector statistics, `mldivide`/`mrdivide`, `polyfit`/`polyconf`,
+`interp1` (spline, linear, nearest), `sgolayfilt`, `xcorr`, `autoregressburg_modified`,
+`robustfit`, `piecewise_robustfit_timeseries`, `condest`, `fit_trend`,
+`identify_giant_transits` and `identify_astrophysical_events`. It also passes on a Runpod pod
+(different CPU and OpenBLAS kernels), which `scripts/pilot_pod_run.sh` checks before every run.
+
+On Kepler-7 (KIC 5780885), check mode found all 70 `fill_short_gaps` calls and all 34
+`identify_astrophysical_events` calls bit-identical, including the random numbers consumed;
+the stitched light curve is byte-identical to NASA's.
+
+## Pod pipeline
+
+`.github/workflows/runpod-pilot.yml` with settings in `pilot.conf`: push to branch
+`pilot-launch` starts one pod per shard of a star list; push to `pilot-collect` prints
+progress, copies results to branch `pilot-results` and deletes finished pods. Guards:
+`stopAt`, no restarts, and pods release themselves 2 hours after a successful run (30 minutes
+after a failed one).
+
+Per pod: `scripts/pilot_pod_run.sh` (setup, builds, unit check, one star per CPU of the
+pod's cgroup quota); per star: `scripts/search_star.sh` (v2) or `scripts/pilot_star.sh`
+(v1: NASA's Octave code up to the fold inputs via `prefold_dump.m`, then
+`tools/fold_star.cu`). Pods used so far: community RTX 3090 at $0.22/hour with a 27-CPU
+cgroup quota.
+
+Pipeline v2 (`search_star.sh`) runs Octave only through stitching:
+`tests/octave/pilot/stitch_dump.m` runs NASA's TPS (unmodified, under Octave, with the mex
+files) through quarter stitching and the positive-outlier haircut of the first trial
+duration, and writes the whitening and de-emphasis inputs; then `tools/kr_search.cu` does
+the whitening for all 14 durations, the pixel-dropout check, the de-emphasis weights, and
+the GPU fold. NASA's `fold_periods` mex squares the normalization time series before folding
+(TPS stores it unsquared); the fold inputs are written the same way. DR25's
+`pixelSensitivityDropoutThreshold` is 1e6, so the pixel-dropout and flare detections cannot
+trigger on normal data; `kr_search` computes the statistics and flags any star where one
+exceeds 1e6 (status "dropout-check") instead of porting the rest of that routine.
+
+Star lists: `.github/workflows/dr25-lists.yml` downloads from the NASA Exoplanet Archive
+(TAP) to branch `data`: 200,038 DR25 stellar targets, 34,032 DR25 TCEs, 8,054 DR25 KOIs.
+`data/lists/stage2.txt` = 10 known-planet hosts + 100 random targets;
+`data/lists/pilot10k.txt` = 10,000 random targets (seed 20261213), of which 860 host 1,696
+DR25 TCEs.
+
+An independent review of the pod pipeline (GPT-6.3 Astra via OpenRouter, $0.66) made
+20 findings (2 critical, 15 high or medium on orchestration and cost, 3 on scientific
+equivalence); all were fixed. The launcher refuses a stage that already has pods, checks
+CUDA before uploading, ships the star list inside the checksummed code archive, waits for
+the runner to acknowledge, deletes offers above `MAX_RATE`, and keeps a budget ledger
+(`ledger.csv` on branch `pilot-results`: each pod reserved at hourly rate × HOURS, no launch
+beyond `BUDGET`). Results are one file per star, written whole and renamed into place;
+batches that never change (`scripts/pod_batch.sh`); the collector (`scripts/collect.sh`)
+reads a pod's state before batching, copies only new batches (each checked by chunk length
+and sha256), pushes, and only then releases and deletes finished pods; stars missing from a
+finished pod go to `missing.txt` (the retry list). Failed or fallback searches are no longer
+counted as successes. The pod runner records every ending (`/root/done` + exit status), stops
+when the unit check or a CUDA smoke test fails, starts no star in the last
+`STOP_MARGIN_MIN` minutes before the pod's stop time, and puts time limits on every step.
+These CUDA checks were added after a second stage-2 pod (RTX 4090) failed every search with
+"CUDA unknown error" on its first allocation. In `kr_search`, Octave's `min` against the
+all-ones discontinuity vector is now applied also without discontinuities; reaction-wheel
+zero-crossing de-weighting (off in DR25) is refused rather than ignored; return codes of the
+dropout statistics are checked.
+
+Next: the 10,000-star pilot ([FREEZE.md](FREEZE.md)), then the full ~200,000-star run within a $200 budget.
 
 ## License
 
