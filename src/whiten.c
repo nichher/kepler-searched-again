@@ -345,8 +345,8 @@ static void sliding_select(int n, int W, const int *rank, const double *sorted, 
 }
 
 static int rank_of(const double *v, int n, int use_abs, int *rank, double *sorted) {
-  uint64_t *key = malloc((size_t)n * sizeof(uint64_t));
-  int *order = malloc((size_t)n * sizeof(int));
+  uint64_t *key = calloc((size_t)(n > 0 ? n : 1), sizeof(uint64_t));   /* calloc: quiets -Wmaybe-uninitialized */
+  int *order = malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
   if (!key || !order) { free(key); free(order); return -1; }
   for (int i = 0; i < n; i++) key[i] = dkey(use_abs ? fabs(v[i]) : v[i]);
   int rc = radix_order(key, n, order);
