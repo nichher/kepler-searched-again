@@ -10,7 +10,7 @@ PATCHED := compute_trial_transit_durations locate_strongest_statistics \
            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
 
 .PHONY: all test quick clean fixed mex check-nasa
-all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/asan_overflow_demo mex fixed
+all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/asan_overflow_demo mex fixed
 
 check-nasa:
 	@test -d $(NASA_MEX) || { echo "NASA code not found at $(KEPLER_PIPELINE). Run scripts/get_nasa_code.sh or set KEPLER_PIPELINE."; exit 1; }
@@ -31,6 +31,9 @@ $(B)/test_kernel_equiv: tests/c/test_kernel_equiv.c tests/c/synth.h $(B)/kfold.o
 
 $(B)/test_regression_phase_count: tests/c/test_regression_phase_count.c tests/c/synth.h $(B)/kfold.o
 	$(CC) $(CFLAGS) $< $(B)/kfold.o -o $@ -lm
+
+$(B)/test_api_edges: tests/c/test_api_edges.c src/kfold.c src/kfold.h | $(B)
+	$(CC) -g -O1 -fopenmp -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall $< src/kfold.c -o $@ -lm
 
 $(B)/asan_overflow_demo: tests/asan/asan_overflow_demo.c | $(B)
 	$(CC) -g -O1 -fsanitize=address -fno-omit-frame-pointer -w -I$(NASA_MEX) $< -o $@ -lm

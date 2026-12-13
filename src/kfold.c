@@ -7,7 +7,21 @@
 #include <omp.h>
 #endif
 
-kf_q kf_to_q(double x) { return (kf_q)llround(x * (double)KF_ONE); }
+kf_q kf_to_q(double x)
+{
+    const double lim = (double)KF_MAX_PERIOD;             /* clamp: llround is undefined out of range */
+    double v = x * (double)KF_ONE;
+    if (!(v == v)) return 0;
+    if (v >  lim) v =  lim;
+    if (v < -lim) v = -lim;
+    return (kf_q)llround(v);
+}
+
+int kf_params_ok(int32_t n, kf_q period, kf_q step)
+{
+    return n > 0 && n <= KF_MAX_N && period > 0 && period <= KF_MAX_PERIOD
+        && step > 0 && step <= KF_MAX_PERIOD;
+}
 double kf_from_q(kf_q q) { return (double)q / (double)KF_ONE; }
 
 int64_t kf_num_phases(kf_q period, kf_q step)
@@ -41,26 +55,36 @@ static inline void fold_one(const float *corr, const float *norm2, kf_q lag, kf_
     *num_out = num; *den_out = den; *ns_out = ns;
 }
 
-void kf_fold_periods(const float *corr, const float *norm2, int32_t n,
-                     const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
-                     float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
-                     float *mean_mes_est, float *valid_frac,
-                     const kf_hist_spec *hs, double *hist)
+int kf_fold_periods(const float *corr, const float *norm2, int32_t n,
+                    const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
+                    float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
+                    float *mean_mes_est, float *valid_frac,
+                    const kf_hist_spec *hs, double *hist)
 {
+    if (!kf_params_ok(n, 1, step) || n_periods < 0) return -1;
+    if (hs && hist && !(hs->n_bins > 0 && hs->hist_bin > 0.0 && hs->hist_bin == hs->hist_bin
+                        && hs->hist_min == hs->hist_min)) return -1;
     const kf_q last = (kf_q)(n - 1) << KF_SHIFT;
     const int32_t nb = (hs && hist) ? hs->n_bins : 0;
     uint64_t *counts = nb ? calloc((size_t)nb, sizeof *counts) : NULL;
+    if (nb && !counts) return -1;
     uint64_t n_hist = 0;
+    int alloc_fail = 0;
 
 #pragma omp parallel
     {
         uint64_t *local = nb ? calloc((size_t)nb, sizeof *local) : NULL;
         uint64_t local_n = 0;
+        int have_local = !nb || local;
+        if (!have_local) {
+#pragma omp atomic write
+            alloc_fail = 1;
+        }
 #pragma omp for schedule(dynamic, 16)
         for (int32_t p = 0; p < n_periods; p++) {
             const kf_q P = periods[p];
-            const int64_t nph = kf_num_phases(P, step);
-            double best = -10000000.0, worst = 10000000.0, mean_acc = 0.0;
+            const int64_t nph = kf_params_ok(n, P, step) ? kf_num_phases(P, step) : 0;
+            double best = -INFINITY, worst = INFINITY, mean_acc = 0.0;   /* NASA: -/+1e7 */
             kf_q best_lag = -1, worst_lag = -1;
             int64_t n_valid = 0;
             for (int64_t i = 0; i < nph; i++) {
@@ -71,9 +95,12 @@ void kf_fold_periods(const float *corr, const float *norm2, int32_t n,
                 double mes = num / den;                  /* NaN/inf only when den == 0 */
                 if (ns < min_ses) mes = 0.0;
                 if (mes != 0.0) {                        /* NASA: histogram and validity first */
-                    if (nb) {
-                        int hi = (int)((mes - hs->hist_min) / hs->hist_bin);   /* truncation, as NASA */
-                        if (hi >= 0 && hi < nb) local[hi]++;
+                    if (nb && have_local) {
+                        double x = (mes - hs->hist_min) / hs->hist_bin;       /* truncation, as NASA */
+                        if (x > -1.0 && x < (double)nb) {                       /* range check before the cast */
+                            int hi = (int)x;
+                            if (hi >= 0) local[hi]++;
+                        }
                     }
                     local_n++;
                     n_valid++;
@@ -83,6 +110,7 @@ void kf_fold_periods(const float *corr, const float *norm2, int32_t n,
                 if (mes > best)  { best = mes;  best_lag = lag; }
                 if (mes < worst) { worst = mes; worst_lag = lag; }
             }
+            if (nph == 0) { best = 0.0; worst = 0.0; }   /* skipped period: lags stay -1 */
             if (max_mes) max_mes[p] = (float)best;
             if (max_lag) max_lag[p] = best_lag;
             if (min_mes) min_mes[p] = (float)worst;
@@ -92,19 +120,22 @@ void kf_fold_periods(const float *corr, const float *norm2, int32_t n,
         }
 #pragma omp critical
         {
-            for (int32_t b = 0; b < nb; b++) counts[b] += local[b];
+            if (local) for (int32_t b = 0; b < nb; b++) counts[b] += local[b];
             n_hist += local_n;
         }
         free(local);
     }
-    for (int32_t b = 0; b < nb; b++) hist[b] = (double)counts[b] / (double)n_hist;
+    if (nb && !alloc_fail)    /* NASA divides by zero here (NaN histogram) when nothing is valid */
+        for (int32_t b = 0; b < nb; b++) hist[b] = n_hist ? (double)counts[b] / (double)n_hist : 0.0;
     free(counts);
+    return alloc_fail ? -1 : 0;
 }
 
 int64_t kf_fold_phases(const float *corr, const float *norm2, int32_t n,
                        kf_q period, kf_q step, int32_t min_ses,
                        float *mes, kf_q *lags, int64_t cap)
 {
+    if (!kf_params_ok(n, period, step)) return -1;
     const kf_q last = (kf_q)(n - 1) << KF_SHIFT;
     const int64_t nph = kf_num_phases(period, step);
     if (nph > cap) return -1;
@@ -124,6 +155,7 @@ int64_t kf_find_ses(const float *corr, const float *norm2, int32_t n,
                     kf_q period, kf_q lag, int32_t *idx, float *ses, int64_t cap,
                     double *mes_out)
 {
+    if (!kf_params_ok(n, period, 1) || lag < 0 || lag > KF_MAX_PERIOD) return -1;   /* period <= 0 looped forever */
     const kf_q last = (kf_q)(n - 1) << KF_SHIFT;
     double num = 0.0, den = 0.0;
     int64_t j = 0;

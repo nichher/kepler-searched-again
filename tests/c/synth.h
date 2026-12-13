@@ -7,6 +7,7 @@
 #define SYNTH_H
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #define SY_CAD_MIN   29.4243814          /* Kepler long cadence, minutes */
@@ -88,6 +89,7 @@ static inline sy_grid sy_dr25_grid(double dur_h, int32_t n_superres)
         g.periods[g.n++] = P;
         double nT = ceil((double)n_superres / P), dP = fmin(maxSep / nT, 1.0);
         if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+        if (g.n == cap && P <= maxP) { fprintf(stderr, "sy_dr25_grid: period cap %d reached for %.1f h\n", cap, dur_h); exit(2); }
     }
     return g;
 }

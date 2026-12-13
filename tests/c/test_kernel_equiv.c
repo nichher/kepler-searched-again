@@ -28,6 +28,13 @@ static int rounding_edge(double lag_d, double P_d, kf_q lag_q, kf_q P_q, int32_t
 
 typedef struct { int periods, ties, edges, nasa_extra, unexplained; double max_dmes; double t_nasa, t_kf; } stats;
 
+/* NASA's phase count: its loop is for (lag = 0; lag < P; lag += step), in double */
+static int64_t nasa_phase_count(double P, double step)
+{
+    int64_t c = 0; for (double lag = 0.0; lag < P; lag += step) c++;
+    return c;
+}
+
 static stats compare_all(const sy_data *d, const sy_grid *g, const int32_t *sel, int ns, int logic)
 {
     stats s = {0};
@@ -43,9 +50,28 @@ static stats compare_all(const sy_data *d, const sy_grid *g, const int32_t *sel,
     kf_hist_spec hs = {-10, 20, 0.1, 300};
     kf_q stepq = kf_to_q(g->step);
     t0 = now();
-    kf_fold_periods(d->corrf, d->norm2f, d->n, perq, ns, stepq, 3, kmx, klx, kmn, kln, kme, kvf, &hs, kh);
+    CHECK(kf_fold_periods(d->corrf, d->norm2f, d->n, perq, ns, stepq, 3, kmx, klx, kmn, kln, kme, kvf, &hs, kh) == 0,
+          "kf_fold_periods returned an error");
     s.t_kf = now() - t0;
     s.periods = ns;
+    /* secondary outputs: min lag, mean MES estimate, valid fraction. NASA's phase count can be
+       off by one (drift in its running-sum lag), so those periods are compared on max/min only. */
+    int min_lag_bad = 0, vf_bad = 0; double me_rel = 0;
+    for (int i = 0; i < ns; i++) {
+        int64_t nph = kf_num_phases(perq[i], stepq);
+        int knife = nasa_phase_count(per[i], g->step) != nph;   /* NASA ran a different number of phases */
+        if (fabs(kf_from_q(kln[i]) - ln[i]) >= 1e-6 && fabs(kmn[i] - mn[i]) >= 1e-5
+            && !rounding_edge(ln[i], per[i], kf_to_q(ln[i]), perq[i], d->n)
+            && !(ln[i] >= kf_from_q((nph - 1) * stepq) + 0.5 * g->step)) min_lag_bad++;
+        if (knife) continue;
+        if (me[i] != 0) { double r = fabs(kme[i] - me[i]) / fabs(me[i]); if (r > me_rel) me_rel = r;
+            if (r > 1e-5) printf("    mean-MES diff P=%.6f rel %.3g vf nasa %.8f kfold %.8f nph %lld\n", per[i], r, vf[i], kvf[i], (long long)nph); }
+        else if (kme[i] != 0) me_rel = 1;
+        if (fabs(kvf[i] - vf[i]) > 1e-6) { vf_bad++; printf("    vf diff P=%.6f nasa %.8f kfold %.8f (%.2f phases)\n", per[i], vf[i], kvf[i], (kvf[i]-vf[i])*nph); }
+    }
+    CHECK(min_lag_bad == 0, "%d unexplained min-MES lag mismatches", min_lag_bad);
+    CHECK(me_rel < (logic ? 1e-5 : 1e-4), "mean MES estimate differs by relative %.3g", me_rel);
+    CHECK(vf_bad == 0, "%d valid-fraction mismatches where NASA ran the same phases", vf_bad);
     for (int i = 0; i < ns; i++) {
         double dm = fabs(kmx[i] - mx[i]); if (dm > s.max_dmes) s.max_dmes = dm;
         double dn = fabs(kmn[i] - mn[i]); if (dn > s.max_dmes) s.max_dmes = dn;
