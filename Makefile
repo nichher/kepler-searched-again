@@ -22,7 +22,7 @@ $(B)/kfold.o: src/kfold.c src/kfold.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(B)/nasa_%.o: ref/nasa_%.c | $(B)
-	$(CC) -O2 -w -I$(NASA_MEX) -c $< -o $@
+	$(CC) -O2 -fopenmp -w -I$(NASA_MEX) -c $< -o $@   # -fopenmp as NASA built it (tps/search/mex/mexopts.sh)
 
 NASA_OBJS := $(B)/nasa_fold_all.o $(B)/nasa_fold_phases.o $(B)/nasa_fold_one.o
 
