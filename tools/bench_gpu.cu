@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
     if (n != n2) return 2;
     double all[14] = {1.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 6.0, 7.5, 9.0, 10.5, 12.0, 12.5, 15.0};
     int nd = argc > 3 ? argc - 3 : 14; double durs[64];
+    if (nd > 64) { fprintf(stderr, "at most 64 durations\n"); return 2; }
     for (int i = 0; i < nd; i++) durs[i] = argc > 3 ? atof(argv[3 + i]) : all[i];
     cudaDeviceProp prop; cudaGetDeviceProperties(&prop, 0);
     printf("GPU %s, %d SMs | CPU threads %d | %d samples\n", prop.name, prop.multiProcessorCount, omp_get_max_threads(), n);
@@ -50,18 +51,23 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 8; i++) a[i] = (float *)malloc(np * 4); for (int i = 0; i < 4; i++) l[i] = (kf_q *)malloc(np * 8);
         const int gpu_only = getenv("GPU_ONLY") && atoi(getenv("GPU_ONLY"));
         double t0 = omp_get_wtime();
-        if (!gpu_only) kf_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[0], l[0], a[1], l[1], a[2], a[3], &hs, ha);
+        if (!gpu_only && kf_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[0], l[0], a[1], l[1], a[2], a[3], &hs, ha)) { printf("CPU reference error\n"); return 1; }
         double tc = omp_get_wtime() - t0, gms = 0;
         if (kfg_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[4], l[2], a[5], l[3], a[6], a[7], &hs, hb, &gms)) { printf("GPU error\n"); return 1; }
         double dm = 0, dh = 0; int ld = 0, ld_bad = 0;
         const char *fname[4] = {"max_mes", "min_mes", "mean_mes_est", "valid_frac"}; double wv[4] = {0}; int wi[4] = {-1, -1, -1, -1};
         for (int i = 0; i < np && !gpu_only; i++) {
+            /* valid fraction compared as integer phase counts; one phase may differ (float can round
+               an |MES| ~ 1e-8 phase to exactly 0, which the CPU's NASA rule then drops) */
+            const double nph = (double)kf_num_phases(pq[i], kf_to_q(step));
+            const double dcount = fabs(llround((double)a[7][i] * nph) - llround((double)a[3][i] * nph));
             double r[4] = {fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i])),
                            fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])),
-                           /* valid fraction: allow one phase (float can round an |MES| ~ 1e-8 phase to exactly 0) */
-                           fmax(0.0, fabs(a[7][i] - a[3][i]) - 1.01 * (double)kf_from_q(kf_to_q(step)) / per[i])};
+                           nph > 0 ? fmax(0.0, dcount - 1.0) / nph : fabs(a[7][i] - a[3][i])};
             for (int f = 0; f < 4; f++) if (r[f] > wv[f] || r[f] != r[f]) { wv[f] = r[f] == r[f] ? r[f] : 1e30; wi[f] = i; }
-            if (l[2][i] != l[0][i]) { ld++; if (r[0] > 1e-4) ld_bad++; }      /* near-ties may pick a different phase */
+            /* a different best/worst phase is allowed only for a near-tie: same MES within float rounding */
+            if (l[2][i] != l[0][i]) { ld++; if (r[0] > 1e-5) ld_bad++; }
+            if (l[3][i] != l[1][i]) { ld++; if (r[1] > 1e-5) ld_bad++; }
         }
         for (int f = 0; f < 4; f++) {
             dm = fmax(dm, wv[f]);
