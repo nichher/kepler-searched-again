@@ -16,6 +16,14 @@ if [ ! -d "$DIR" ] || [ -z "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ]; then
 fi
 echo "$(ls "$DIR"/*_llc.fits | wc -l) light-curve files"
 NASA=${KEPLER_PIPELINE:-third_party/kepler-pipeline}
+# Release-skew fix (NASA bug #7): augment_outlier_vectors calls fill_outliers with 6 arguments,
+# but the released fill_outliers declares 5 while its body reads the 6th (fittedTrend), so the
+# search crashes after its first detection. Adding the parameter changes nothing else; with
+# DR25's noiseEstimationByQuarterEnabled = true the body overwrites fittedTrend anyway.
+FO="$NASA/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || \
+  sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || { echo "fill_outliers patch failed"; exit 1; }
 python3 tools/export_tps.py "$DIR" "$OUT/table.txt" 1105 72531
 cat > "$OUT/run.m" <<M
 addpath('$PWD/tests/octave/gate3b');
