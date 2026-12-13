@@ -12,6 +12,7 @@ for f in sorted(glob.glob(f'{d}/*_llc.fits')):
     h = fits.open(f); t = h[1].data; q = h[0].header['QUARTER']
     cad = t['CADENCENO'].astype(np.int64); k = cad - c_start; m = (k >= 0) & (k < n)
     k = k[m]
+    assert not present[k].any() and not (qtr[k] >= 0).any(), f'{f}: cadences already filled by another file'
     tt = t['TIME'][m]; okt_ = np.isfinite(tt)
     mid[k[okt_]] = tt[okt_]; flux[k] = t['PDCSAP_FLUX'][m]; sig[k] = t['PDCSAP_FLUX_ERR'][m]
     qtr[k] = q; qual[k] = t['SAP_QUALITY'][m]; present[k[okt_]] = True   # no valid TIME -> cadence gap
@@ -26,13 +27,13 @@ mid = fill
 half = 29.4243814 / 1440 / 2
 bkjd2mjd = 2454833.0 - 2400000.5
 cadgap = ~present
-# quarter label for absent cadences: nearest present neighbour's quarter
+# Cadences in no file keep quarter -1: NASA's stitching treats quarters < 0 as inter-quarter gaps
+# (it relabels intra-quarter gaps itself, get_segments_and_gap_fill_info.m).
 qf = qtr.copy()
-for i in np.where(qf < 0)[0]:
-    j = np.argmin(np.abs(np.where(qtr >= 0)[0] - i)); qf[i] = qtr[np.where(qtr >= 0)[0][j]]
-tgtgap = ~np.isfinite(flux)
+tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
 flux[tgtgap] = 0; sig[tgtgap] = 0
 tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
                        flux, sig, tgtgap, cadgap, qf, qual])
 np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', '%.6f', '%.6f', '%d', '%d', '%d', '%d'])
+assert okt.sum() >= 2, 'need at least two valid timestamps'
 print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')

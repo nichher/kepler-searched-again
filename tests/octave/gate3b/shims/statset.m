@@ -11,6 +11,8 @@ function s = statset(varargin)
     if strcmpi(varargin{1}, 'nlinfit')
       s.Display = 'off'; s.MaxIter = 100; s.TolX = 1e-8; s.TolFun = 1e-8;
       s.DerivStep = eps^(1/3); s.FunValCheck = 'on'; s.Robust = 'off'; s.WgtFun = 'bisquare';
+    else
+      error('statset stand-in: only statset(''nlinfit'') defaults are implemented, not ''%s''', varargin{1});
     end
     return
   end

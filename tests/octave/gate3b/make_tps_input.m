@@ -25,7 +25,7 @@ function s = make_tps_input(table_file, report_file, kepler_id)
   ct.isSefiAcc = z; ct.isSefiCad = z; ct.isLdeOos = z; ct.isFinePnt = ~cgap; ct.isMmntmDmp = bitand(qual,32) ~= 0;
   ct.isLdeParEr = z; ct.isScrcErr = z;
   ct.quarters = q;
-  ct.lcTargetTableIds = q;                        % one target table per quarter is enough here
+  ct.lcTargetTableIds = max(q, 0);                % one target table per quarter; 0 in inter-quarter gaps
   f.attitudeTweakIndicators   = bitand(qual,1) ~= 0;
   f.safeModeIndicators        = bitand(qual,2) ~= 0;
   f.earthPointIndicators      = bitand(qual,8) ~= 0;
@@ -37,7 +37,7 @@ function s = make_tps_input(table_file, report_file, kepler_id)
   s.cadenceTimes = ct;
 
   % roll times: one entry per quarter start (only validated by TPS, not used in the search)
-  uq = unique(q(:))';
+  uq = unique(q(q > 0))';
   firstIdx = arrayfun(@(k) find(q == k, 1), uq);
   r.mjds = tm(firstIdx); r.seasons = mod(uq(:) + 2, 4); r.rollOffsets = zeros(numel(uq),1);
   r.fovCenterRas = 290.6688 * ones(numel(uq),1); r.fovCenterDeclinations = 44.4952 * ones(numel(uq),1);
