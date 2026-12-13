@@ -45,6 +45,12 @@ make quick                         # stride 600
 - Kernel equivalence across all 14 DR25 pulse durations (~70,000 trial periods at
   stride 60): zero unexplained differences in best period or phase; MES within 5e-7.
 - With identical inputs, the only kernel differences are NASA's phase-count misfires (bug 1).
+- **Gate 3a, real data (Kepler-7, Q0-Q17, 71,964 cadences):** NASA's fold kernel and kfold
+  agree on all trial periods at 3.0 h, 5.0 h and 6.0 h (857,049 periods; MES within 6e-8 relative,
+  zero best-phase differences). Both find Kepler-7b at 4.8855 d (published 4.88549 d), epoch within
+  4 minutes of the published one. Inputs from `tools/make_ses.py`, a simple robust whitener, not
+  NASA's wavelet whitener (gate 3b). Run: `python3 tools/make_ses.py <fits dir> 5.0 k7 &&
+  build/fold_real k7 5.0 71964`.
 - Secondary outputs (min-MES lag, mean MES estimate, valid-phase fraction) also match,
   except at periods where NASA's running-sum lag ran a different number of phases.
 - kfold rejects bad inputs (period/step <= 0, negative lag, n over 4,194,304 samples, bad
