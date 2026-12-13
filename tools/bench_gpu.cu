@@ -57,7 +57,9 @@ int main(int argc, char **argv) {
         const char *fname[4] = {"max_mes", "min_mes", "mean_mes_est", "valid_frac"}; double wv[4] = {0}; int wi[4] = {-1, -1, -1, -1};
         for (int i = 0; i < np && !gpu_only; i++) {
             double r[4] = {fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i])),
-                           fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])), fabs(a[7][i] - a[3][i])};
+                           fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])),
+                           /* valid fraction: allow one phase (float can round an |MES| ~ 1e-8 phase to exactly 0) */
+                           fmax(0.0, fabs(a[7][i] - a[3][i]) - 1.01 * (double)kf_from_q(kf_to_q(step)) / per[i])};
             for (int f = 0; f < 4; f++) if (r[f] > wv[f] || r[f] != r[f]) { wv[f] = r[f] == r[f] ? r[f] : 1e30; wi[f] = i; }
             if (l[2][i] != l[0][i]) { ld++; if (r[0] > 1e-4) ld_bad++; }      /* near-ties may pick a different phase */
         }

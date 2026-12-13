@@ -6,7 +6,11 @@
  *   MES = 0 if fewer than min_ses samples have norm2 > 0; histogram of nonzero MES with truncation binning.
  * Differences from the CPU reference, by design:
  *   - sums are float32 with Kahan compensation (consumer GPUs are slow at float64);
- *   - ties in max/min MES are broken by the smaller lag (CPU: first in phase order -- the same thing).
+ *   - ties in max/min MES are broken by the smaller lag (CPU: first in phase order -- the same thing);
+ *   - a phase counts as valid (histogram, valid fraction, mean MES estimate) when it has at least
+ *     min_ses counting samples, not when MES != 0 as in NASA/kfold. In float32 a phase whose signal
+ *     cancels to |MES| ~ 1e-8 can round to exactly 0; NASA's rule would then drop it. The two rules
+ *     differ only for such phases (about 1 in 10^7 on real-size grids) and never for a detectable MES.
  * Layout: one thread block per trial period; threads take consecutive phases, so for a given
  * transit k neighbouring threads read neighbouring samples (coalesced). corr and norm2 are
  * interleaved as float2 so one load fetches both.
@@ -68,8 +72,9 @@ __global__ void fold_periods_kernel(const float2 *__restrict__ data, int n, cons
         }
         const float sden = sqrtf(den.s);
         float mes = num.s / sden;
-        if (ns < min_ses) mes = 0.0f;
-        if (mes != 0.0f) {
+        const bool valid = ns >= min_ses && den.s > 0.0f;
+        if (!valid) mes = 0.0f;
+        if (valid) {
             if (n_bins > 0) {
                 const double x = ((double)mes - hist_min) / hist_bin;
                 if (x > -1.0 && x < (double)n_bins) { int hi = (int)x; if (hi >= 0) atomicAdd(&s_hist[hi], 1u); }
