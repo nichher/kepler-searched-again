@@ -7,7 +7,7 @@ name: NASA TPS vetting on a Runpod pod (spends money)
 # Guard: the pod stops itself at stopAt even if nothing collects it.
 on:
   push:
-    branches: [vet-launch, vet-collect]
+    branches: [vet-launch, vet-collect, vet-extend]
 jobs:
   vet:
     runs-on: ubuntu-24.04
@@ -44,6 +44,30 @@ jobs:
             echo "upload failed; deleting"; rp_del $id
           done
           exit 1
+      - name: Extend (start stars the launch script left queued)
+        if: github.ref_name == 'vet-extend'
+        env:
+          EXTRA: "8191672 10874614 6922244 11853905 6541920 11442793 12644769 10593626"
+        run: |
+          source scripts/runpod_lib.sh
+          id=$(curl -s -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '[(if type == "array" then .[] else (.pods // [])[] end) | select(.name == "kepler-vet")][0].id // empty')
+          [ -n "$id" ] || { echo "no kepler-vet pod running"; exit 1; }
+          # stop the launch script and its queue (so it neither starts duplicates nor marks the pod done);
+          # the two runs it already started keep going
+          rp_ex $id 'for p in $(ps -eo pid,args | grep -E "[v]et_pod_run.sh|[x]args -P" | cut -c1-8); do kill -9 $p; done; ps -eo pid,args | grep -E "[o]ctave-cli|[x]args"' | jq -r .stdout
+          cmd=$(cat <<EOF
+          cat > /root/extend.sh <<'X'
+          cd /root/kepler
+          export KR_FAST_MEX=1 OMP_NUM_THREADS=1
+          echo "\$1" | tr ' ' '\n' | grep . | xargs -P 16 -I{} sh -c 'mkdir -p build/gate3b/{} && scripts/gate3b_nasa_tps.sh {} > build/gate3b/{}/log.txt 2>&1; echo "{} exit \$?" >> build/gate3b/status.txt'
+          while ps -eo args | grep -q "[g]ate3b_nasa_tps"; do sleep 60; done
+          echo "end \$(date -u)" >> /root/run.log; touch /root/done
+          X
+          nohup bash /root/extend.sh "$EXTRA" > /root/extend.log 2>&1 &
+          sleep 20; ps -eo pid,etime,args | grep -E "[o]ctave-cli" | cut -c1-120
+          EOF
+          )
+          rp_ex $id "$cmd" | jq -r .stdout
       - name: Collect
         if: github.ref_name == 'vet-collect'
         run: |
