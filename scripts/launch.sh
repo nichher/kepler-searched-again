@@ -19,7 +19,7 @@ existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
 [ -z "$existing" ] || { echo "stage $STAGE already has pods; collect or delete them, or use a new STAGE:"; echo "$existing"; exit 1; }
 res_setup
 LEDGER=res/ledger.csv
-[ -f "$LEDGER" ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag" > "$LEDGER"
+[ -f "$LEDGER" ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > "$LEDGER"
 reserved() { awk -F, -v t="$BUDGET_TAG" 'NR > 1 && $9 == t { s += $8 } END { printf "%.2f", s + 0 }' "$LEDGER"; }
 git archive --format=tar -o base.tar HEAD
 mkdir -p shards; rm -f shards/*
@@ -33,7 +33,7 @@ launched=0
 for k in $(seq 0 $((PODS - 1))); do
   [ -s "shards/$k" ] || continue
   name="kepler-pilot-$STAGE-$k"; ok=0
-  printf '%s\n' ${POD_ENV:-} > pod.env
+  printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > pod.env
   cp base.tar pod.tar && tar rf pod.tar --transform 's,.*,stars.txt,' "shards/$k" && tar rf pod.tar pod.env && gzip -nf pod.tar || exit 1
   for vc in $MIN_VCPU 8; do
     for spec in "${SPECS[@]}"; do
@@ -53,7 +53,7 @@ for k in $(seq 0 $((PODS - 1))); do
       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
         echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
       fi
-      echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$HOURS,$(echo "$rate * $HOURS" | bc -l | xargs printf %.3f),$BUDGET_TAG" >> "$LEDGER"
+      echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$HOURS,$(echo "$rate * $HOURS" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
       res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"
       started=0
       if rp_ready "$id"; then   # answers, and a CUDA allocation works
