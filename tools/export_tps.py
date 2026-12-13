@@ -1,15 +1,18 @@
 """Kepler long-cadence FITS -> flat table for building a NASA tpsInputStruct (gate 3b).
 Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, quarter, quality.
-Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17)."""
+Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
+Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)"""
 import glob, sys, numpy as np
 from astropy.io import fits
 d, out = sys.argv[1], sys.argv[2]
 c_start, c_end = int(sys.argv[3]), int(sys.argv[4])
+kic = int(sys.argv[5]) if len(sys.argv) > 5 else None
 n = c_end - c_start + 1
 mid = np.full(n, np.nan); flux = np.full(n, np.nan); sig = np.full(n, np.nan)
 qtr = np.full(n, -1); qual = np.zeros(n, np.int64); present = np.zeros(n, bool)
 for f in sorted(glob.glob(f'{d}/*_llc.fits')):
     h = fits.open(f); t = h[1].data; q = h[0].header['QUARTER']
+    assert kic is None or int(h[0].header['KEPLERID']) == kic, f'{f}: KEPLERID {h[0].header["KEPLERID"]} is not {kic}'
     cad = t['CADENCENO'].astype(np.int64); k = cad - c_start; m = (k >= 0) & (k < n)
     k = k[m]
     assert not present[k].any() and not (qtr[k] >= 0).any(), f'{f}: cadences already filled by another file'

@@ -1,16 +1,30 @@
 #!/bin/bash
 # Runs on a rented GPU pod (started by .github/workflows/runpod-pilot.yml): sets up Octave + NASA's
-# code + our mex/CUDA tools, then runs scripts/pilot_star.sh on every star of the list, one Octave
-# process per CPU of the pod's real allowance (cgroup quota), and touches /root/done at the end.
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2]
+# code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
+# stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
+# (cgroup quota).
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2] [STOP_NEW]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
-cd /root/kepler
-LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; OUT=/root/out
-mkdir -p "$OUT/fail"; : > "$OUT/status.txt"
+#   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
+#   can be collected before the pod's stopAt. Stars not started get no result file: the collector
+#   lists them as missing (the retry list).
+# Markers: /root/started at once; /root/done plus /root/exit_status whenever this script ends, with
+# success or not (the pod's main process then releases the pod after a grace period).
+# Results: one file per star, /root/out/stars/KIC.txt, written whole (rename), first line
+# "status KIC ok|fail|fallback ...". scripts/pod_batch.sh packs them for the collector.
+set -o pipefail
+trap 'rc=$?; echo "$rc" > /root/exit_status; echo "exit $rc $(date -u)"; touch /root/done' EXIT
+touch /root/started
+cd /root/kepler || exit 1
+LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; OUT=/root/out
+# pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
+[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
+mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
-echo "start $(date -u)"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc \
+echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc time \
   ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
   libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
 octave-cli --version | head -1
@@ -18,22 +32,40 @@ update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep '
 scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
 FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
 grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
-make mex gapfill-mex prefold-shims build/whiten.o >/dev/null 2>&1 || { echo "build failed"; make mex gapfill-mex prefold-shims build/whiten.o 2>&1 | tail -20; exit 1; }
+make mex gapfill-mex prefold-shims build/whiten.o > /root/build.log 2>&1 || { echo "build failed"; tail -20 /root/build.log; exit 1; }
 ls build/mex build/mex_fast build/mex_gapfill
-gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
+gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o || { echo "kfold build failed"; exit 1; }
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_star.cu src/kfold_cuda.cu build/kfold.o -o build/fold_star -lgomp \
   || { echo "fold_star build failed"; exit 1; }
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
   || { echo "kr_search build failed"; exit 1; }
-# unit check of the C port against the m-files on this machine's BLAS / FFTW
-OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" 2>&1 \
-  | grep -v "^warning\|shadows\|^    \|^$" | tail -15
-echo "unit check exit $?"
+nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke && ./build/cuda_smoke || { echo "CUDA does not work on this pod"; exit 3; }
+# gate: the C port must match the m-files bit for bit on this machine's BLAS / FFTW
+OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" > /root/unit.log 2>&1
+urc=$?
+grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
+echo "unit check exit $urc"
+[ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
 [ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
 NJOBS=${NJOBS:-$Q}
-echo "cgroup CPU allowance $Q -> $NJOBS parallel stars; $(wc -l < "$LIST") stars; mode $MODE; pipeline $PIPE"
+# canonical decimal KICs, each once
+grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /root/stars_canon.txt
+echo "cgroup CPU allowance $Q -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
+free -g | head -2
 export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-STAR=scripts/pilot_star.sh; [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
-grep -E '^[0-9]+$' "$LIST" | xargs -P "$NJOBS" -I{} bash $STAR {} "$OUT"
-echo "end $(date -u)"; touch /root/done
+export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+[ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
+  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
+  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
+  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
+                                  rm -rf "/root/work/$1"; }
+  return 0
+}
+export -f one
+xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+echo "xargs exit $?"
+echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+echo "end $(date -u)"
+exit 0

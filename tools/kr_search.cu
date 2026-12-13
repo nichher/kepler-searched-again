@@ -10,8 +10,14 @@
  *   3. initialize_deemphasis_weights -> populate_deemphasis_weight -> apply_deemphasis_weights;
  *   4. the fold over NASA's period grid (GPU kfold), as tools/fold_star.cu.
  * Usage: kr_search <dump dir> [threshold]   env KR_DUMP_FOLD=dir: also write the fold inputs.
- * Output lines: fold / peak / best as tools/fold_star.cu, then
- *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> */
+ * Output lines: fold / peak / best as tools/fold_star.cu (first pass), then
+ *   tce <kic> <pass> <dur_h> <mes> <period_d> <epoch_mjd> <n_events> <max_ses> <mes_without_max_event>
+ *     strongest detection of each search pass
+ *     (after each pass with MES >= threshold, that signal's transits are zero-weighted; KR_PASSES, default 8)
+ *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> invalid_durations <k>
+ *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
+ *     needed) | unsupported-zero-crossing. Only "ok" results are final.
+ * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold). */
 #include "../src/kfold.h"
 #include "../src/whiten.h"
 #ifndef FOLD_CPU
@@ -91,7 +97,6 @@ static void set_deemphasis_parameter(const int *st, const int *en, int nreg, dou
   free(early);
 }
 
-static int cmp_int(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
 
 /* initialize_deemphasis_weights + populate_deemphasis_weight: final low-res parameter dp[n] */
 static void deemphasis(double *dp, int n, const double *gap, long ngap, const double *fill, long nfill,
@@ -114,6 +119,9 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
     set_deemphasis_parameter(a, b, nr, tweakK, n, tmp);
     for (int i = 0; i < n; i++) if (tmp[i] < dp[i] || isnan(dp[i])) dp[i] = tmp[i];
     free(a); free(b);
+  } else {
+    /* no discontinuities: set_deemphasis_parameter returns ones, and min(NaN, 1) is 1 in Octave */
+    for (int i = 0; i < n; i++) if (isnan(dp[i]) || dp[i] > 1) dp[i] = 1;
   }
   /* update_deemphasis_parameter_for_long_gaps */
   int *gs = (int *)malloc((size_t)n * sizeof(int)), *ge = (int *)malloc((size_t)n * sizeof(int)), ng = 0;
@@ -161,7 +169,7 @@ int main(int argc, char **argv) {
   snprintf(path, sizeof path, "%s/meta.txt", dir);
   FILE *m = fopen(path, "r");
   if (!m) { perror(path); return 2; }
-  long kic = 0; int ncad = 0, sr = 3, minses = 3, disc_r = 0, disc_c = 0;
+  long kic = 0; int ncad = 0, sr = 3, minses = 3, disc_r = 0, disc_c = 0, zero_cross = -1;
   double cph = 0, cpd = 0, t0 = 0, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7;
   while (fgets(line, sizeof line, m)) {
     if (sscanf(line, "%63s", key) != 1) continue;
@@ -180,9 +188,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(key, "dropout_thr")) sscanf(line, "%*s %lf", &dthr);
     else if (!strcmp(key, "var_win_x")) sscanf(line, "%*s %lf", &varx);
     else if (!strcmp(key, "disc_shape")) sscanf(line, "%*s %d %d", &disc_r, &disc_c);
+    else if (!strcmp(key, "zero_cross")) sscanf(line, "%*s %d", &zero_cross);
   }
   fclose(m);
   if (sr != 3 || !ncad || !cph) { fprintf(stderr, "%ld: unsupported meta\n", kic); return 2; }
+  /* reaction-wheel zero-crossing de-weighting (off in DR25) is not ported: refuse rather than ignore it */
+  if (zero_cross != 0) { printf("star %ld unsupported-zero-crossing\n", kic); return 3; }
   long n, nl, no, nf, np_, ng, nfi, nou, nd, ndp, ndur;
   double *flux = read_f64(dir, "flux.f64", &n), *qlab = read_f64(dir, "qlabel.f64", &nl);
   double *oind = read_f64(dir, "outind.f64", &no), *ofill = read_f64(dir, "outfill.f64", &nf);
@@ -206,7 +217,6 @@ int main(int argc, char **argv) {
   memcpy(dp, dp0, n * sizeof(double));
   deemphasis(dp, (int)n, gap, ng, fill, nfi, outl, nou, pos, np_, disc, nd, disc_c == 1 || nd <= 1, tweak,
              round(cpd * safemode), corrx * maxar);
-  float *wsr = (float *)malloc((size_t)3 * n * sizeof(float));
   double *wsr_d = (double *)malloc((size_t)3 * n * sizeof(double));
   for (long i = 0; i < n; i++) { double w = to_weight(dp[i]); for (int j = 0; j < 3; j++) wsr_d[3 * i + j] = w; }
   double *w = (double *)malloc((size_t)F * nb * nq * sizeof(double));
@@ -215,8 +225,9 @@ int main(int argc, char **argv) {
   double *pulse = (double *)malloc(4096 * sizeof(double));
   float *cf = (float *)malloc((size_t)3 * n * sizeof(float)), *nf2 = (float *)malloc((size_t)3 * n * sizeof(float));
   double maxdrop = 0, maxflare = 0, best_mes = -1, best_p = 0, best_e = 0, best_d = 0, fold_s = 0;
-  int status_ok = 1, n_invalid = 0;
+  int status_ok = 1, n_invalid = 0, n_stat_nonfinite = 0, n_valid = 0;
   const char *dumpdir = getenv("KR_DUMP_FOLD");
+  float **cfs = (float **)calloc((size_t)ndur, sizeof(float *)), **nfs = (float **)calloc((size_t)ndur, sizeof(float *));
   for (long k = 0; k < ndur; k++) {
     double dur = durs[k];
     int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, varx);
@@ -230,7 +241,9 @@ int main(int argc, char **argv) {
         double mid = j == 0 ? 0.0 : (j == 1 ? 1.0 / 3 : 2 * (1.0 / 3));
         for (int i = 0; i < L; i++) pulse[i] = i < half ? 1.0 : (i == half ? mid : 0.0);
         if (sign < 0) for (int i = 0; i < L; i++) pulse[i] = -1. * pulse[i];
-        wh_statistics(&st, w, pulse, L, shift, c1, n1);
+        int src = wh_statistics(&st, w, pulse, L, shift, c1, n1);
+        if (src < 0) { fprintf(stderr, "%ld: dropout statistics failed\n", kic); return 1; }
+        n_stat_nonfinite += src;   /* non-finite values: NaN counts as 0, +Inf exceeds any threshold */
         for (long i = 0; i < n; i++) {
           double v = c1[i] / n1[i];
           if (isnan(v)) v = 0;
@@ -251,52 +264,108 @@ int main(int argc, char **argv) {
       snprintf(p, sizeof p, "%s/d%02ld_corr.f32", dumpdir, k + 1); FILE *f = fopen(p, "wb"); fwrite(cf, 4, 3 * n, f); fclose(f);
       snprintf(p, sizeof p, "%s/d%02ld_norm.f32", dumpdir, k + 1); f = fopen(p, "wb"); fwrite(nf2, 4, 3 * n, f); fclose(f);
     }
-    if (getenv("KR_NO_FOLD")) continue;
+    /* keep this duration's fold inputs for the search passes below */
+    cfs[k] = (float *)malloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)malloc((size_t)3 * n * sizeof(float));
+    memcpy(cfs[k], cf, (size_t)3 * n * sizeof(float)); memcpy(nfs[k], nf2, (size_t)3 * n * sizeof(float));
     int64_t badin = kf_check_inputs(cf, nf2, (int32_t)(3 * n));
-    if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; continue; }
-    double step; int32_t np;
-    double *per = grid(dur, cph, sr, rho, (int32_t)n, (int32_t)(3 * n), &step, &np);
-    kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
-    for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
-    float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
-    float *me = (float *)malloc((size_t)np * 4), *vf = (float *)malloc((size_t)np * 4);
-    kf_q *lx = (kf_q *)malloc((size_t)np * 8), *ln = (kf_q *)malloc((size_t)np * 8);
-    double ms = 0, tf = now_s();
-#ifdef FOLD_CPU
-    int rc = kf_fold_periods(cf, nf2, (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL);
-#else
-    int rc = kfg_fold_periods(cf, nf2, (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL, &ms);
-#endif
-    fold_s += now_s() - tf;
-    if (rc) { fprintf(stderr, "%ld %.2f: fold failed\n", kic, dur); return 1; }
-    int32_t bi = 0, nab = 0; float minm = 0;
-    for (int32_t i = 0; i < np; i++) {
-      if (mx[i] > mx[bi]) bi = i;
-      if (mx[i] >= thr) nab++;
-      if (mn[i] < minm) minm = mn[i];
-    }
-    double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
-    printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, dur, mx[bi], pd, ep, minm, np, nab, 0.0, ms);
-    enum { K = 5 };
-    int32_t pk[K]; int npk = 0;
-    for (int r = 0; r < K; r++) {
-      int32_t b = -1;
-      for (int32_t i = 0; i < np; i++) {
-        if (mx[i] <= 0 || (i > 0 && mx[i - 1] > mx[i]) || (i + 1 < np && mx[i + 1] > mx[i])) continue;
-        int near = 0;
-        for (int q = 0; q < npk && !near; q++) near = fabs(per[i] / per[pk[q]] - 1.0) < 0.005;
-        if (!near && (b < 0 || mx[i] > mx[b])) b = i;
-      }
-      if (b < 0) break;
-      pk[npk++] = b;
-      printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), t0 + (kf_from_q(lx[b]) / sr) / cpd);
-    }
-    if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
-    free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
+    if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
+    else n_valid++;
   }
-  const char *status = !status_ok ? "fold-input" : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : "ok";
+  /* Search passes (as DV's multiple-planet search, simplified): fold every duration; report the
+     strongest detection; if its MES reaches the threshold, zero-weight its transits (two transit
+     durations wide, centred on each transit) in every duration's inputs and search again. */
+  int maxpass = getenv("KR_PASSES") ? atoi(getenv("KR_PASSES")) : 8;
+  double peak_min = getenv("KR_PEAK_MIN") ? atof(getenv("KR_PEAK_MIN")) : thr;
+  if (getenv("KR_NO_FOLD")) maxpass = 0;
+  for (int pass = 1; pass <= maxpass; pass++) {
+    double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
+    long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
+    for (long k = 0; k < ndur; k++) {
+      if (!cfs[k]) continue;
+      double dur = durs[k], step; int32_t np;
+      double *per = grid(dur, cph, sr, rho, (int32_t)n, (int32_t)(3 * n), &step, &np);
+      kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
+      for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
+      float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
+      float *me = (float *)malloc((size_t)np * 4), *vf = (float *)malloc((size_t)np * 4);
+      kf_q *lx = (kf_q *)malloc((size_t)np * 8), *ln = (kf_q *)malloc((size_t)np * 8);
+      double ms = 0, tf = now_s();
+#ifdef FOLD_CPU
+      int rc = kf_fold_periods(cfs[k], nfs[k], (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL);
+#else
+      int rc = kfg_fold_periods(cfs[k], nfs[k], (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL, &ms);
+#endif
+      fold_s += now_s() - tf;
+      if (rc) { fprintf(stderr, "%ld %.2f: fold failed\n", kic, dur); return 1; }
+      int32_t bi = 0, nab = 0; float minm = 0;
+      for (int32_t i = 0; i < np; i++) {
+        if (mx[i] > mx[bi]) bi = i;
+        if (mx[i] >= thr) nab++;
+        if (mn[i] < minm) minm = mn[i];
+      }
+      double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
+      if (pass == 1) {
+        printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, dur, mx[bi], pd, ep, minm, np, nab, 0.0, ms);
+        enum { K = 5 };
+        int32_t pk[K]; int npk = 0;
+        for (int r = 0; r < K; r++) {
+          int32_t b = -1;
+          for (int32_t i = 0; i < np; i++) {
+            if (mx[i] <= 0 || (i > 0 && mx[i - 1] > mx[i]) || (i + 1 < np && mx[i + 1] > mx[i])) continue;
+            int near = 0;
+            for (int q = 0; q < npk && !near; q++) near = fabs(per[i] / per[pk[q]] - 1.0) < 0.005;
+            if (!near && (b < 0 || mx[i] > mx[b])) b = i;
+          }
+          if (b < 0 || mx[b] < peak_min) break;
+          pk[npk++] = b;
+          printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), t0 + (kf_from_q(lx[b]) / sr) / cpd);
+        }
+        if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
+      }
+      if (mx[bi] > pb_mes) { pb_mes = mx[bi]; pb_p = pd; pb_e = ep; pb_d = dur; pb_pc = per[bi]; pb_lag = kf_from_q(lx[bi]);
+                             pb_k = k; pb_pq = pq[bi]; pb_lq = lx[bi]; }
+      free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
+    }
+    if (pb_mes < 0) break;
+    /* the detection's single events: how many count, the largest SES, and the MES without the
+       largest event (one strong event, or two, can carry a junk detection) */
+    int64_t cap = (int64_t)(3.0 * n / pb_pc) + 3, nev = 0;
+    int32_t *eidx = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    float *eses = (float *)malloc((size_t)cap * sizeof(float));
+    double mes_chk = 0, sesmax = 0, num = 0, den = 0, cmax = 0, nmax = 0;
+    int64_t ne = kf_find_ses(cfs[pb_k], nfs[pb_k], (int32_t)(3 * n), pb_pq, pb_lq, eidx, eses, cap, &mes_chk);
+    for (int64_t j = 0; j < ne; j++) {
+      int32_t i = eidx[j];
+      num += cfs[pb_k][i]; den += nfs[pb_k][i];
+      if (nfs[pb_k][i] > 0) { nev++; if (eses[j] > sesmax) { sesmax = eses[j]; cmax = cfs[pb_k][i]; nmax = nfs[pb_k][i]; } }
+    }
+    double mes_wo = den - nmax > 0 ? (num - cmax) / sqrt(den - nmax) : 0;
+    free(eidx); free(eses);
+    printf("tce %ld %d %.2f %.4f %.8f %.6f %ld %.4f %.4f\n", kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo);
+    if (pb_mes < thr || pass == maxpass) break;
+    /* mask this signal: for trial duration d, zero every super-resolution sample whose pulse
+       overlaps a transit window of 1.5 x the detected duration D (pulse centre within
+       (1.5 D + d)/2 of a transit centre), in every duration's fold inputs */
+    long nsr = 3 * n;
+    for (long k = 0; k < ndur; k++) {
+      if (!cfs[k]) continue;
+      double half = 0.5 * (1.5 * pb_d + durs[k]) * cph * sr;
+      double c0 = pb_lag;
+      while (c0 - pb_pc + half > 0) c0 -= pb_pc;
+      for (double c = c0; c < nsr + half; c += pb_pc) {
+        long a = (long)floor(c - half), b = (long)ceil(c + half);
+        if (a < 0) a = 0;
+        if (b > nsr - 1) b = nsr - 1;
+        for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+      }
+    }
+  }
+  for (long k = 0; k < ndur; k++) { free(cfs[k]); free(nfs[k]); }
+  free(cfs); free(nfs);
+  const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations"
+                     : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
-  printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d\n", kic,
-         status, now_s() - tw0 - fold_s, fold_s, maxdrop, maxflare, n_invalid);
+  printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
+         " nonfinite_stats %d\n", kic, status, now_s() - tw0 - fold_s, fold_s, maxdrop, maxflare, n_invalid, n_stat_nonfinite);
   return 0;
 }
