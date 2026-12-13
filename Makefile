@@ -79,6 +79,15 @@ gapfill-mex: | $(B)
 	  CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o $$m.mex $(abspath src/mex/$$m.c) \
 	    $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas || exit 1; done
 
+# stitch_dump.m: NASA's list of trial durations under a new name, wrapped by
+# tests/octave/pilot/shims/compute_trial_transit_durations.m (first duration only on request)
+prefold-shims: | $(B)
+	@mkdir -p $(B)/prefold_shims
+	sed 's/= compute_trial_transit_durations(tpsModuleParameters)/= compute_trial_transit_durations_orig(tpsModuleParameters)/' \
+	  $(KEPLER_PIPELINE)/source-code/matlab/tps/search/mfiles/compute_trial_transit_durations.m \
+	  > $(B)/prefold_shims/compute_trial_transit_durations_orig.m
+	grep -q 'compute_trial_transit_durations_orig(' $(B)/prefold_shims/compute_trial_transit_durations_orig.m
+
 fixed: | $(B)
 	@mkdir -p $(B)/fixed/matlab $(B)/fixed/original
 	@for f in $(PATCHED); do cp $(NASA_MFILE)/$$f.m $(B)/fixed/original/$$f.m; \
