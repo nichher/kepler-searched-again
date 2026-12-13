@@ -20,10 +20,18 @@ function [y, delta] = polyconf(p, x, S, varargin)
   n = numel(p);
   A = ones(numel(xs), n);
   for j = n-1:-1:1, A(:, j) = xs(:) .* A(:, j+1); end
-  R = S.R;
   if ~isfield(S, 'df'), error('polyconf: S from polyfit has no df field'); end
   df = S.df;
-  E = A / R;
+  if isfield(S, 'X') && size(S.X, 2) == n
+    % Octave's polyfit pivots its QR, so its S.R belongs to permuted columns and A / S.R would be
+    % wrong (so is its S.C beyond a single swap: it applies the permutation instead of its inverse).
+    % Refactor the fit's design matrix without pivoting, as MATLAB's polyfit does, and use
+    % MATLAB's formula on that R.
+    [~, R0] = qr(S.X, 0);
+  else
+    R0 = S.R;
+  end
+  E = A / R0;
   e = sqrt(sum(E .* E, 2));
   if strcmp(predopt, 'observation'), e = sqrt(1 + e.^2); end
   s = S.normr / sqrt(df);
