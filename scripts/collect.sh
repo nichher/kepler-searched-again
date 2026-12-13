@@ -11,6 +11,10 @@
 # (/root/collected) and deleted. Pods running the old result format (no pod_batch.sh) are not
 # copied (the old collector did that); they are released once done.
 set -u -o pipefail
+# STOP_STAGES (env, or stop.conf in the repo root): stages to end now; their pods are collected like
+# finished ones and then deleted, whatever their state (stars not yet done go to missing.txt)
+[ -f stop.conf ] && source stop.conf
+STOP_STAGES=${STOP_STAGES:-}
 source scripts/runpod_lib.sh
 source scripts/res_git.sh
 pods=$(rp_pods | awk 'index($2, "kepler-pilot-") == 1')
@@ -25,6 +29,10 @@ while read -r id name cost status; do
   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
   [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" = 0 ] || { echo "not reachable: $(echo "$r" | head -c 200)"; continue; }
   state=$(echo "$r" | jq -r .stdout | head -n 1)
+  case " $STOP_STAGES " in *" $stage "*)
+    rp_ex "$id" 'pkill -f pilot_pod_run.sh; pkill -f xargs; pkill -f search_star.sh; pkill -f octave-cli; pkill -f kr_search; touch /root/done' > /dev/null
+    state="done (stopped by STOP_STAGES)";;
+  esac
   echo "state: $state"
   rp_ex "$id" 'tail -n 8 /root/run.log 2>/dev/null; cd /root/out 2>/dev/null && { n=$(ls stars 2>/dev/null | wc -l);
     echo "result files $n of $(wc -l < /root/stars_canon.txt 2>/dev/null || echo ?): ok $(grep -l "^status [0-9]* ok" -r stars 2>/dev/null | wc -l), fail $(grep -l "^status [0-9]* fail" -r stars 2>/dev/null | wc -l), fallback $(grep -l "^status [0-9]* fallback" -r stars 2>/dev/null | wc -l)";
