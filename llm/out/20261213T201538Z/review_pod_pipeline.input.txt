@@ -1,0 +1,2148 @@
+You are reviewing the batch pipeline of a scientific project, as an independent senior engineer.
+Find real problems; do not pad the list. Every finding needs: severity (critical / high / medium / low),
+file and line numbers, what goes wrong and when (a concrete scenario), and the smallest fix.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration). NASA's
+MATLAB code runs unmodified under GNU Octave 8.4; the slow parts are replaced by C ports that are
+checked against NASA's code (bit-identical for gap filling; whitening within 1e-12). The pipeline
+re-searches ~200,000 Kepler stars on rented Runpod GPU pods (community cloud, ~$0.22/hour each,
+27-CPU cgroup quota), with a hard budget of $200 for the full run, so failure modes that waste pod
+hours or silently lose / duplicate / corrupt results matter most.
+
+## The pod pipeline (files below)
+- `.github/workflows/runpod-pilot.yml` (settings in `pilot.conf`): "launch" splits a star list into
+  shards, creates one pod per shard through Runpod's REST API, uploads the code (base64 chunks over
+  the pod exec API, `scripts/runpod_lib.sh`) and starts `scripts/pilot_pod_run.sh` in the background.
+  "collect" (run by hand, repeatedly) prints progress, copies each pod's results back over the exec
+  API in 60 kB chunks, commits them to a results branch, and deletes pods that are done.
+  Cost guards: `stopAt`, restart policy NEVER, `terminateOnExit`, and the container's main process
+  exits 2 hours after `/root/done` appears unless results were collected first.
+- `scripts/pilot_pod_run.sh`: installs Octave and tools, fetches NASA's code, builds the mex files and
+  CUDA tools, runs a bit-exactness unit check, then runs one star per CPU of the quota with xargs.
+- `scripts/search_star.sh` (pipeline v2; `pilot_star.sh` is v1): downloads the star's light curves
+  from MAST, `tools/export_tps.py` converts them, Octave runs `tests/octave/pilot/stitch_dump.m`
+  (NASA's TPS through quarter stitching and the first duration's positive-outlier haircut), then
+  `tools/kr_search.cu` does whitening (src/whiten.c), the pixel-dropout check, NASA's de-emphasis
+  weights and the GPU fold, and prints result lines. Results are appended under a flock.
+
+## What to check
+1. Correctness of results: lost, duplicated, truncated or mixed-up results (concurrency, partial
+   writes, retries, the chunked transfer, reruns of collect, failure paths).
+2. Cost: anything that can keep pods running (or create extra pods) after the work is done or failed;
+   anything that makes a pod spend hours doing nothing useful.
+3. Robustness at scale (200k stars, MAST downloads, disk, memory, 27 parallel Octave processes).
+4. Faithfulness of `tools/kr_search.cu`'s de-emphasis and dropout logic to the NASA m-files included
+   below (initialize_deemphasis_weights, collect_cadences_to_deemphasize, set_deemphasis_parameter,
+   update_deemphasis_parameter_for_long_gaps, populate_deemphasis_weight, apply_deemphasis_weights,
+   convert_deemphasis_parameter_to_weight, detect_pixel_sensitivity_dropouts). Note MATLAB semantics
+   (1-based indices, colon ranges, min/max with NaN, vector orientation). DR25 uses
+   pixelSensitivityDropoutThreshold = 1e6, deemphasizePeriodAfterTweakInCadences = 12,
+   deemphasizePeriodAfterSafeModeInDays = 2, maxArOrderLimit = 25, maxCorrelationWindowXFactor = 5.
+5. Security: secrets handling in the workflows; running untrusted downloaded data.
+End with the three changes you would make first. Be concise.
+
+
+===== FILE: pilot.conf (8 lines) =====
+     1	# read by .github/workflows/runpod-pilot.yml
+     2	STAGE=s2b                     # pod names kepler-pilot-$STAGE-k; results/$STAGE on branch pilot-results
+     3	LIST=data/lists/stage2.txt
+     4	MODE=c                        # c = C gap filling; check = C and NASA m-file, compared on every call
+     5	PODS=1
+     6	HOURS=4                       # each pod stops itself after this many hours (cost cap)
+     7	MIN_VCPU=16                   # placement filter: host vCPUs per GPU (falls back to 8)
+     8	PIPELINE=v2                   # v1: NASA Octave code up to the fold; v2: Octave stitching + tools/kr_search.cu
+
+
+===== FILE: .github/workflows/runpod-pilot.yml (83 lines) =====
+     1	name: Pilot / stage runs on Runpod pods (spends money)
+     2	# Settings in pilot.conf.
+     3	#   push to pilot-launch  -> split the star list over PODS pods, start scripts/pilot_pod_run.sh on each
+     4	#   push to pilot-collect -> print progress; copy every pod's results to branch pilot-results
+     5	#                            (results/$STAGE/<pod>/); finished pods are released and deleted
+     6	# Guards: stopAt = HOURS; restarts NEVER; a finished pod also exits by itself 2 h after it is done.
+     7	on:
+     8	  push:
+     9	    branches: [pilot-launch, pilot-collect]
+    10	permissions:
+    11	  contents: write
+    12	jobs:
+    13	  pilot:
+    14	    runs-on: ubuntu-24.04
+    15	    timeout-minutes: 60
+    16	    env:
+    17	      KEY: ${{ secrets.RUNPOD_API_KEY }}
+    18	      API: https://api.runpod.io/v2
+    19	    steps:
+    20	      - uses: actions/checkout@v4
+    21	      - name: Launch
+    22	        if: github.ref_name == 'pilot-launch'
+    23	        run: |
+    24	          set -u; source pilot.conf; source scripts/runpod_lib.sh
+    25	          git archive --format=tar.gz -o src.tgz HEAD
+    26	          mkdir -p shards; grep -E '^[0-9]+$' "$LIST" | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
+    27	          CMD='while [ ! -f /root/collected ]; do if [ -f /root/done ] && [ $(( $(date +%s) - $(stat -c %Y /root/done) )) -gt 7200 ]; then break; fi; sleep 60; done'
+    28	          ARGS=$(jq -cn --arg c "$CMD" '{entrypoint:["/bin/bash","-c"], cmd:[$c]}')
+    29	          launched=0
+    30	          for k in $(seq 0 $((PODS - 1))); do
+    31	            name="kepler-pilot-$STAGE-$k"; ok=0
+    32	            for vc in $MIN_VCPU 8; do
+    33	              for spec in "COMMUNITY|NVIDIA RTX A4000" "COMMUNITY|NVIDIA RTX A4500" "COMMUNITY|NVIDIA GeForce RTX 3090" \
+    34	                          "COMMUNITY|NVIDIA RTX A5000" "COMMUNITY|NVIDIA GeForce RTX 4090" "SECURE|NVIDIA RTX A4000" \
+    35	                          "SECURE|NVIDIA RTX A5000" "SECURE|NVIDIA GeForce RTX 4090"; do
+    36	                IFS='|' read -r cloud gpu <<< "$spec"
+    37	                stop=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+    38	                body=$(jq -n --arg n "$name" --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg a "$ARGS" --argjson vc "$vc" \
+    39	                  '{name:$n, cloud:$cl, gpu:{id:$g, count:1, minVcpuCountPerGpu:$vc, minRamPerGpu:32}, image:"nvidia/cuda:12.6.3-devel-ubuntu24.04",
+    40	                    args:$a, disk:40, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+    41	                pod=$(curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
+    42	                id=$(echo "$pod" | jq -r '.id // empty')
+    43	                [ -n "$id" ] || { echo "  $cloud $gpu (>= $vc vCPU): $(echo "$pod" | jq -r '.detail // .message // .' | head -c 160)"; continue; }
+    44	                echo "pod $name = $id ($cloud $gpu) \$$(echo "$pod" | jq -r '.cost // .costPerHr // "?"')/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
+    45	                for i in $(seq 60); do rp_ex $id true | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+    46	                rp_ex $id 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
+    47	                if rp_upload $id src.tgz; then
+    48	                  shard=$(base64 -w0 shards/$k)
+    49	                  rp_ex $id "echo $shard | base64 -d > /root/stars.txt && wc -l /root/stars.txt && cd /root/kepler && nohup bash scripts/pilot_pod_run.sh /root/stars.txt $MODE ${PIPELINE:-v1} > /root/run.log 2>&1 &" | jq -r .stdout
+    50	                  ok=1; launched=$((launched + 1)); break 2
+    51	                fi
+    52	                echo "  upload failed; deleting"; rp_del $id
+    53	              done
+    54	            done
+    55	            [ $ok = 1 ] || echo "pod $name: no capacity"
+    56	          done
+    57	          echo "$launched of $PODS pods launched"; [ $launched -gt 0 ]
+    58	      - name: Collect
+    59	        if: github.ref_name == 'pilot-collect'
+    60	        run: |
+    61	          set -u; source pilot.conf; source scripts/runpod_lib.sh
+    62	          pods=$(curl -s -H "Authorization: Bearer $KEY" "$API/pods" | jq -r --arg p "kepler-pilot-" \
+    63	                 '[(if type == "array" then .[] else (.pods // [])[] end) | select(.name | startswith($p)) | "\(.id) \(.name)"] | .[]')
+    64	          [ -n "$pods" ] || { echo "no kepler-pilot pods"; exit 0; }
+    65	          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+    66	          git fetch -q origin pilot-results && git worktree add -q res origin/pilot-results || { git worktree add -q --detach res && (cd res && git checkout -q --orphan pilot-results && git rm -rqf . >/dev/null 2>&1 || true); }
+    67	          echo "$pods" | while read -r id name; do
+    68	            STAGE=$(echo "$name" | sed 's/^kepler-pilot-//; s/-[0-9]*$//')
+    69	            echo "================ $name ($id), stage $STAGE"
+    70	            rp_ex $id 'tail -n 6 /root/run.log; echo; s=/root/out/status.txt; echo "stars done $(wc -l < $s), ok $(grep -c " ok " $s), failed $(grep -c " fail " $s)"; grep -h "MISMATCH\|declined" /root/out/check.txt 2>/dev/null | head -5; tail -n 3 $s; uptime' | jq -r .stdout
+    71	            rp_ex $id 'cd /root/out && tar czf /root/res.tgz status.txt fold.txt check.txt fail 2>/dev/null; base64 -w0 /root/res.tgz > /root/res.b64; stat -c %s /root/res.b64' | jq -r .stdout > size.txt
+    72	            size=$(tr -dc 0-9 < size.txt); : > res.b64; off=0
+    73	            while [ "$off" -lt "${size:-0}" ]; do
+    74	              rp_ex $id "tail -c +$((off + 1)) /root/res.b64 | head -c 60000" | jq -j .stdout >> res.b64; off=$((off + 60000))
+    75	            done
+    76	            mkdir -p "res/results/$STAGE/$name"
+    77	            if base64 -d res.b64 > res.tgz && tar xzf res.tgz -C "res/results/$STAGE/$name"; then
+    78	              echo "results: $(wc -l < res/results/$STAGE/$name/status.txt) stars copied"
+    79	              done_flag=$(rp_ex $id 'test -f /root/done' | jq -r .exitCode)
+    80	              if [ "$done_flag" = 0 ]; then rp_ex $id 'touch /root/collected' >/dev/null; rp_del $id; fi
+    81	            else echo "results transfer failed ($size bytes expected, $(stat -c %s res.b64) got)"; fi
+    82	          done
+    83	          cd res && git add -A results && git commit -qm "pilot results $(date -u +%FT%TZ)" && git push -q origin HEAD:pilot-results || echo "nothing new to commit"
+
+
+===== FILE: scripts/runpod_lib.sh (36 lines) =====
+     1	# Shared Runpod helpers for the GitHub Actions jobs (source it). Needs KEY and API in the environment.
+     2	rp_ex()  { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+     3	             -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" "$API/pods/$1/exec"; }
+     4	rp_del() { curl -s -o /dev/null -w "deleted $1: HTTP %{http_code}\n" -X DELETE -H "Authorization: Bearer $KEY" "$API/pods/$1"; }
+     5	# rp_create CLOUD GPU_ID [old] -> prints pod JSON; pod stops by itself after 40 min and never restarts
+     6	rp_create() {
+     7	  local stop; stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
+     8	  local body; body=$(jq -n --arg g "$2" --arg s "$stop" --arg cl "$1" --arg cf "${3:-any}" '{name:"kepler-gpu", cloud:$cl,
+     9	     gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
+    10	     image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 2400\"]}",
+    11	     disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+    12	  curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods"
+    13	}
+    14	# rp_ready ID -> 0 when the container answers and a CUDA allocation works
+    15	rp_ready() {
+    16	  local i r; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+    17	  [ "$i" -lt 60 ] || return 1
+    18	  printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > /tmp/hc.cu
+    19	  r=$(rp_ex "$1" "echo $(base64 -w0 /tmp/hc.cu) | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc")
+    20	  echo "$r" | jq -r .stdout; echo "$r" | jq -e '.exitCode == 0' >/dev/null
+    21	}
+    22	# rp_upload ID FILE.tgz -> 0 when the archive arrived intact and was unpacked in /root/kepler
+    23	rp_upload() {
+    24	  local want; want=$(sha256sum "$2" | cut -d' ' -f1)
+    25	  rp_ex "$1" 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
+    26	  base64 -w0 "$2" | fold -w 3800 > /tmp/chunks.txt
+    27	  while read -r ch || [ -n "$ch" ]; do rp_ex "$1" "printf %s '$ch' >> /root/src.b64" >/dev/null; done < /tmp/chunks.txt
+    28	  rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz" | jq -r .stdout | grep -q "$want"
+    29	}
+    30	# rp_run ID CMD MAXSEC -> runs CMD detached, waits for it, prints its log
+    31	rp_run() {
+    32	  rp_ex "$1" "rm -f /root/done; nohup sh -c '$2; touch /root/done' > /root/run.log 2>&1 &" >/dev/null
+    33	  local t=0; while [ $t -lt "$3" ]; do sleep 15; t=$((t + 15))
+    34	    rp_ex "$1" 'test -f /root/done' | jq -e '.exitCode == 0' >/dev/null && break; done
+    35	  rp_ex "$1" 'cat /root/run.log' | jq -r .stdout
+    36	}
+
+
+===== FILE: scripts/pilot_pod_run.sh (39 lines) =====
+     1	#!/bin/bash
+     2	# Runs on a rented GPU pod (started by .github/workflows/runpod-pilot.yml): sets up Octave + NASA's
+     3	# code + our mex/CUDA tools, then runs scripts/pilot_star.sh on every star of the list, one Octave
+     4	# process per CPU of the pod's real allowance (cgroup quota), and touches /root/done at the end.
+     5	# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2]
+     6	#   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
+     7	#   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
+     8	cd /root/kepler
+     9	LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; OUT=/root/out
+    10	mkdir -p "$OUT/fail"; : > "$OUT/status.txt"
+    11	export DEBIAN_FRONTEND=noninteractive
+    12	echo "start $(date -u)"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+    13	apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc \
+    14	  ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
+    15	  libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
+    16	octave-cli --version | head -1
+    17	update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep 'link currently'
+    18	scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
+    19	FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+    20	grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+    21	make mex gapfill-mex prefold-shims build/whiten.o >/dev/null 2>&1 || { echo "build failed"; make mex gapfill-mex prefold-shims build/whiten.o 2>&1 | tail -20; exit 1; }
+    22	ls build/mex build/mex_fast build/mex_gapfill
+    23	gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
+    24	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_star.cu src/kfold_cuda.cu build/kfold.o -o build/fold_star -lgomp \
+    25	  || { echo "fold_star build failed"; exit 1; }
+    26	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
+    27	  || { echo "kr_search build failed"; exit 1; }
+    28	# unit check of the C port against the m-files on this machine's BLAS / FFTW
+    29	OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" 2>&1 \
+    30	  | grep -v "^warning\|shadows\|^    \|^$" | tail -15
+    31	echo "unit check exit $?"
+    32	Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
+    33	[ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+    34	NJOBS=${NJOBS:-$Q}
+    35	echo "cgroup CPU allowance $Q -> $NJOBS parallel stars; $(wc -l < "$LIST") stars; mode $MODE; pipeline $PIPE"
+    36	export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    37	STAR=scripts/pilot_star.sh; [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+    38	grep -E '^[0-9]+$' "$LIST" | xargs -P "$NJOBS" -I{} bash $STAR {} "$OUT"
+    39	echo "end $(date -u)"; touch /root/done
+
+
+===== FILE: scripts/pilot_star.sh (45 lines) =====
+     1	#!/bin/bash
+     2	# One star on a pilot pod: MAST light curves -> NASA TPS up to the fold inputs (Octave, with the
+     3	# C gap-filling mex) -> GPU fold -> results appended to $OUT/fold.txt; timings to $OUT/status.txt.
+     4	# Usage: scripts/pilot_star.sh KIC OUTDIR      (env: KR_GAPFILL_MODE c|check|m)
+     5	KIC=$1; OUT=$2
+     6	KICP=$(printf '%09d' "$KIC")
+     7	W=/root/work/$KIC
+     8	rm -rf "$W"; mkdir -p "$W/fits"
+     9	now() { date +%s.%N; }
+    10	append() {   # append files/lines to the shared outputs under one lock
+    11	  ( flock 9
+    12	    [ -s "$W/fold.txt" ] && cat "$W/fold.txt" >> "$OUT/fold.txt"
+    13	    [ -s "$W/check.txt" ] && cat "$W/check.txt" >> "$OUT/check.txt"
+    14	    echo "$1" >> "$OUT/status.txt"
+    15	  ) 9> "$OUT/.lock"
+    16	}
+    17	fail() {
+    18	  { echo "== $KIC failed at $1"; tail -n 60 "$W/octave.log" 2>/dev/null; cat "$W/fold.err" "$W/export.log" 2>/dev/null; } > "$OUT/fail/$KIC.log"
+    19	  rm -f "$W/fold.txt" "$W/check.txt"
+    20	  append "$KIC fail $1"
+    21	  rm -rf "$W"; exit 1
+    22	}
+    23	t0=$(now)
+    24	url=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+    25	files=$(curl -fsSL --retry 5 --retry-delay 5 --max-time 120 "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u)
+    26	[ -n "$files" ] || fail download-list
+    27	for f in $files; do
+    28	  curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$url$f" || fail download
+    29	done
+    30	t1=$(now)
+    31	python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 > "$W/export.log" 2>&1 || fail export
+    32	rm -rf "$W/fits"
+    33	octave-cli -q --eval "addpath('$PWD/tests/octave/pilot'); prefold_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 \
+    34	  || fail octave
+    35	[ -f "$W/dump/meta.txt" ] || fail octave-output
+    36	t2=$(now)
+    37	./build/fold_star "$W/dump" > "$W/fold.txt" 2> "$W/fold.err" || fail fold
+    38	t3=$(now)
+    39	secs=$(grep '^seconds' "$W/dump/meta.txt" | cut -d' ' -f2-)
+    40	grep 'gapfill-check\|fill_short_gaps.mex' "$W/octave.log" | sed "s/^/$KIC /" > "$W/check.txt"
+    41	nchk=$(grep -c 'gapfill-check' "$W/octave.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/octave.log")
+    42	line=$(printf '%s ok download %.1f prefold %.1f fold %.1f | %s | gapfill calls %s bad %s' "$KIC" \
+    43	  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$t3 - $t2" | bc)" "$secs" "$nchk" "$nbad")
+    44	append "$line"
+    45	rm -rf "$W"
+
+
+===== FILE: scripts/search_star.sh (47 lines) =====
+     1	#!/bin/bash
+     2	# One star, pipeline v2: MAST light curves -> NASA TPS through quarter stitching and the first
+     3	# duration's positive-outlier haircut (Octave + the C gap-filling mex; tests/octave/pilot/stitch_dump.m)
+     4	# -> C whitening, dropout check, de-emphasis and GPU fold (tools/kr_search.cu) -> $OUT/fold.txt.
+     5	# Usage: scripts/search_star.sh KIC OUTDIR      (env: KR_GAPFILL_MODE c|check|m)
+     6	KIC=$1; OUT=$2
+     7	KICP=$(printf '%09d' "$KIC")
+     8	W=/root/work/$KIC
+     9	rm -rf "$W"; mkdir -p "$W/fits"
+    10	now() { date +%s.%N; }
+    11	append() {   # append files/lines to the shared outputs under one lock
+    12	  ( flock 9
+    13	    [ -s "$W/fold.txt" ] && cat "$W/fold.txt" >> "$OUT/fold.txt"
+    14	    [ -s "$W/check.txt" ] && cat "$W/check.txt" >> "$OUT/check.txt"
+    15	    echo "$1" >> "$OUT/status.txt"
+    16	  ) 9> "$OUT/.lock"
+    17	}
+    18	fail() {
+    19	  { echo "== $KIC failed at $1"; tail -n 60 "$W/octave.log" 2>/dev/null; cat "$W/fold.err" "$W/export.log" 2>/dev/null; } > "$OUT/fail/$KIC.log"
+    20	  rm -f "$W/fold.txt" "$W/check.txt"
+    21	  append "$KIC fail $1"
+    22	  rm -rf "$W"; exit 1
+    23	}
+    24	t0=$(now)
+    25	url=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+    26	files=$(curl -fsSL --retry 5 --retry-delay 5 --max-time 120 "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u)
+    27	[ -n "$files" ] || fail download-list
+    28	for f in $files; do
+    29	  curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$url$f" || fail download
+    30	done
+    31	t1=$(now)
+    32	python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 > "$W/export.log" 2>&1 || fail export
+    33	rm -rf "$W/fits"
+    34	octave-cli -q --eval "addpath('$PWD/tests/octave/pilot'); stitch_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 \
+    35	  || fail octave
+    36	[ -f "$W/dump/meta.txt" ] || fail octave-output
+    37	t2=$(now)
+    38	./build/kr_search "$W/dump" > "$W/fold.txt" 2> "$W/fold.err" || fail search
+    39	grep -q '^star .* ok ' "$W/fold.txt" || cp "$W/fold.txt" "$OUT/fail/$KIC.search.txt"
+    40	t3=$(now)
+    41	secs=$(grep '^seconds' "$W/dump/meta.txt" | cut -d' ' -f2-)
+    42	grep 'gapfill-check\|fill_short_gaps.mex' "$W/octave.log" | sed "s/^/$KIC /" > "$W/check.txt"
+    43	nchk=$(grep -c 'gapfill-check' "$W/octave.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/octave.log")
+    44	line=$(printf '%s ok download %.1f stitch %.1f search %.1f | %s | gapfill calls %s bad %s' "$KIC" \
+    45	  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$t3 - $t2" | bc)" "$secs" "$nchk" "$nbad")
+    46	append "$line"
+    47	rm -rf "$W"
+
+
+===== FILE: tools/export_tps.py (39 lines) =====
+     1	"""Kepler long-cadence FITS -> flat table for building a NASA tpsInputStruct (gate 3b).
+     2	Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, quarter, quality.
+     3	Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17)."""
+     4	import glob, sys, numpy as np
+     5	from astropy.io import fits
+     6	d, out = sys.argv[1], sys.argv[2]
+     7	c_start, c_end = int(sys.argv[3]), int(sys.argv[4])
+     8	n = c_end - c_start + 1
+     9	mid = np.full(n, np.nan); flux = np.full(n, np.nan); sig = np.full(n, np.nan)
+    10	qtr = np.full(n, -1); qual = np.zeros(n, np.int64); present = np.zeros(n, bool)
+    11	for f in sorted(glob.glob(f'{d}/*_llc.fits')):
+    12	    h = fits.open(f); t = h[1].data; q = h[0].header['QUARTER']
+    13	    cad = t['CADENCENO'].astype(np.int64); k = cad - c_start; m = (k >= 0) & (k < n)
+    14	    k = k[m]
+    15	    assert not present[k].any() and not (qtr[k] >= 0).any(), f'{f}: cadences already filled by another file'
+    16	    tt = t['TIME'][m]; okt_ = np.isfinite(tt)
+    17	    mid[k[okt_]] = tt[okt_]; flux[k] = t['PDCSAP_FLUX'][m]; sig[k] = t['PDCSAP_FLUX_ERR'][m]
+    18	    qtr[k] = q; qual[k] = t['SAP_QUALITY'][m]; present[k[okt_]] = True   # no valid TIME -> cadence gap
+    19	idx = np.arange(n); okt = np.isfinite(mid)
+    20	# fill missing timestamps: interpolate inside, extrapolate at the long-cadence spacing outside
+    21	step = 29.4243814 / 1440
+    22	fill = np.interp(idx, idx[okt], mid[okt])
+    23	lo, hi = idx[okt][0], idx[okt][-1]
+    24	fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
+    25	fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
+    26	mid = fill
+    27	half = 29.4243814 / 1440 / 2
+    28	bkjd2mjd = 2454833.0 - 2400000.5
+    29	cadgap = ~present
+    30	# Cadences in no file keep quarter -1: NASA's stitching treats quarters < 0 as inter-quarter gaps
+    31	# (it relabels intra-quarter gaps itself, get_segments_and_gap_fill_info.m).
+    32	qf = qtr.copy()
+    33	tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
+    34	flux[tgtgap] = 0; sig[tgtgap] = 0
+    35	tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
+    36	                       flux, sig, tgtgap, cadgap, qf, qual])
+    37	np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', '%.6f', '%.6f', '%d', '%d', '%d', '%d'])
+    38	assert okt.sum() >= 2, 'need at least two valid timestamps'
+    39	print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')
+
+
+===== FILE: tests/octave/pilot/stitch_dump.m (65 lines) =====
+     1	function stitch_dump(table_txt, kic, out_dir)
+     2	% Front end for the C search (tools/kr_search.cu): NASA's TPS (unmodified, under Octave, with the
+     3	% C gap-filling mex when KR_GAPFILL_MEX=1) through quarter stitching and the positive-outlier
+     4	% haircut of the first trial duration, i.e. everything compute_cdpp_time_series does before the
+     5	% per-duration whitening; dumps the whitening and de-emphasis inputs as float64 files + meta.txt.
+     6	  t0 = tic;
+     7	  here = fileparts(mfilename('fullpath'));
+     8	  octdir = fileparts(here); root = fileparts(fileparts(octdir));
+     9	  addpath(fullfile(octdir, 'gate3b')); addpath(octdir); kr_paths('original');
+    10	  nasa = getenv('KEPLER_PIPELINE');
+    11	  if isempty(nasa), nasa = fullfile(root, 'third_party', 'kepler-pipeline'); end
+    12	  m = fullfile(nasa, 'source-code', 'matlab');
+    13	  for extra = {'pdc', 'dv'}
+    14	    d = fullfile(m, extra{1}); if ~exist(d, 'dir'), continue, end
+    15	    ps = strsplit(genpath(d), pathsep);
+    16	    ps = ps(~cellfun(@isempty, regexp(ps, '[/\\]mfiles')) & cellfun(@isempty, regexp(ps, '[/\\](test|@)')));
+    17	    addpath(strjoin(ps, pathsep), '-end');
+    18	  end
+    19	  addpath(fullfile(octdir, 'gate3b', 'shims'), '-begin');
+    20	  addpath(fullfile(root, 'build', 'prefold_shims'), '-begin');   % compute_trial_transit_durations_orig
+    21	  addpath(fullfile(here, 'shims'), '-begin');                      % compute_trial_transit_durations
+    22	  pkg load statistics
+    23	  pkg load signal
+    24	  if ~exist(out_dir, 'dir'), mkdir(out_dir); end
+    25	  params = fullfile(nasa, 'parameters', 'tps_dv', 'Q01-to-Q17_TPS_PID_12605_pipeline_report.txt');
+    26	  s = make_tps_input(table_txt, params, kic);
+    27	  s = validate_tps_input_structure(s);
+    28	  obj = tpsClass(s);
+    29	  [obj, harmonicAll, trendAll] = perform_quarter_stitching(obj);
+    30	  t_stitch = toc(t0);
+    31	  setenv('KR_FIRST_DURATION_ONLY', '1');
+    32	  unwind_protect
+    33	    [r, alerts] = compute_cdpp_time_series(obj, harmonicAll, trendAll); %#ok<ASGLU>
+    34	  unwind_protect_cleanup
+    35	    setenv('KR_FIRST_DURATION_ONLY', '0');
+    36	  end_unwind_protect
+    37	  t_cdpp1 = toc(t0);
+    38	  o = struct(obj);
+    39	  P = o.tpsModuleParameters; T = o.tpsTargets(1); ct = o.cadenceTimes; gfp = o.gapFillParameters;
+    40	  durs = compute_trial_transit_durations(P);
+    41	  lab = get_intra_quarter_cadence_labels(ct.quarters, T.fillIndices);
+    42	  w = @(name, x) write_f64(fullfile(out_dir, name), x);
+    43	  w('flux.f64', r(1).detrendedFluxTimeSeries); w('qlabel.f64', lab);
+    44	  w('outind.f64', double(T.outlierIndicators)); w('outfill.f64', T.outlierFillValues);
+    45	  w('posout.f64', r(1).positiveOutlierIndices); w('gapidx.f64', T.gapIndices); w('fillidx.f64', T.fillIndices);
+    46	  w('outidx.f64', T.outlierIndices); w('discidx.f64', T.discontinuityIndices);
+    47	  w('deemph0.f64', ct.deemphasisParameter); w('durations.f64', durs);
+    48	  fid = fopen(fullfile(out_dir, 'meta.txt'), 'w');
+    49	  fprintf(fid, 'kic %d\nncad %d\nsr %d\ncph %.17g\ncpd %.17g\nt0mjd %.10f\nminses %d\nrho %.17g\n', ...
+    50	    kic, numel(r(1).detrendedFluxTimeSeries), P.superResolutionFactor, P.cadencesPerHour, P.cadencesPerDay, ...
+    51	    ct.midTimestamps(1), P.minSesInMesCount, P.searchPeriodStepControlFactor);
+    52	  fprintf(fid, 'tweak_cad %.17g\nsafemode_days %.17g\nmax_ar_order %.17g\nmax_corr_win_x %.17g\n', ...
+    53	    P.deemphasizePeriodAfterTweakInCadences, P.deemphasizePeriodAfterSafeModeInDays, gfp.maxArOrderLimit, ...
+    54	    gfp.maxCorrelationWindowXFactor);
+    55	  fprintf(fid, 'dropout_thr %.17g\ntransit_thr %.17g\nvar_win_x %.17g\nzero_cross %d\n', ...
+    56	    P.pixelSensitivityDropoutThreshold, P.searchTransitThreshold, P.varianceWindowLengthMultiplier, ...
+    57	    P.deweightReactionWheelZeroCrossingCadences);
+    58	  fprintf(fid, 'disc_shape %d %d\nrmscdpp1 %.10g\n', size(T.discontinuityIndices, 1), size(T.discontinuityIndices, 2), r(1).rmsCdpp);
+    59	  fprintf(fid, 'seconds stitch %.1f cdpp1 %.1f total %.1f\n', t_stitch, t_cdpp1 - t_stitch, toc(t0));
+    60	  fclose(fid);
+    61	end
+    62	
+    63	function write_f64(f, x)
+    64	  fid = fopen(f, 'w'); fwrite(fid, double(x(:)), 'double', 0, 'ieee-le'); fclose(fid);
+    65	end
+
+
+===== FILE: tests/octave/pilot/shims/compute_trial_transit_durations.m (8 lines) =====
+     1	function d = compute_trial_transit_durations(tpsModuleParameters)
+     2	% Shim: NASA's list of trial durations (renamed copy compute_trial_transit_durations_orig.m,
+     3	% generated by `make prefold-shims`), truncated to the first duration when KR_FIRST_DURATION_ONLY=1.
+     4	% stitch_dump.m uses that to run compute_cdpp_time_series for the first duration only: the
+     5	% positive-outlier haircut happens there, and the C whitening does every duration afterwards.
+     6	  d = compute_trial_transit_durations_orig(tpsModuleParameters);
+     7	  if strcmp(getenv('KR_FIRST_DURATION_ONLY'), '1'), d = d(1); end
+     8	end
+
+
+===== FILE: tools/kr_search.cu (302 lines) =====
+     1	/* kr_search: the per-star search after NASA's quarter stitching, in C/CUDA.
+     2	 * Input: a directory written by tests/octave/pilot/stitch_dump.m (post-haircut flux, whitening and
+     3	 * de-emphasis inputs). Steps, each mirroring NASA's TPS (DR25 configuration):
+     4	 *   1. whitening + hi-res correlation/normalization for every trial duration (src/whiten.c, the
+     5	 *      port of compute_cdpp_time_series' per-duration work);
+     6	 *   2. detect_pixel_sensitivity_dropouts' dropout / flare statistics (step pulses through the same
+     7	 *      whitening). DR25's pixelSensitivityDropoutThreshold is 1e6, so a dropout or flare can only
+     8	 *      be flagged where a statistic exceeds 1e6; the star is then reported (status "dropout-check")
+     9	 *      for NASA's Octave path instead of porting the rest of that routine;
+    10	 *   3. initialize_deemphasis_weights -> populate_deemphasis_weight -> apply_deemphasis_weights;
+    11	 *   4. the fold over NASA's period grid (GPU kfold), as tools/fold_star.cu.
+    12	 * Usage: kr_search <dump dir> [threshold]   env KR_DUMP_FOLD=dir: also write the fold inputs.
+    13	 * Output lines: fold / peak / best as tools/fold_star.cu, then
+    14	 *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> */
+    15	#include "../src/kfold.h"
+    16	#include "../src/whiten.h"
+    17	#ifndef FOLD_CPU
+    18	#include "../src/kfold_cuda.h"
+    19	#endif
+    20	#include <math.h>
+    21	#include <stdio.h>
+    22	#include <stdlib.h>
+    23	#include <string.h>
+    24	#include <sys/stat.h>
+    25	#include <time.h>
+    26	
+    27	static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+    28	
+    29	static double *read_f64(const char *dir, const char *name, long *n) {
+    30	  char p[1024];
+    31	  snprintf(p, sizeof p, "%s/%s", dir, name);
+    32	  FILE *f = fopen(p, "rb");
+    33	  if (!f) { fprintf(stderr, "missing %s\n", p); exit(2); }
+    34	  fseek(f, 0, SEEK_END); long b = ftell(f); rewind(f);
+    35	  *n = b / 8;
+    36	  double *x = (double *)malloc((size_t)(*n > 0 ? *n : 1) * sizeof(double));
+    37	  if (*n && fread(x, 8, *n, f) != (size_t)*n) { fprintf(stderr, "short read %s\n", p); exit(2); }
+    38	  fclose(f);
+    39	  return x;
+    40	}
+    41	
+    42	/* compute_search_periods.m with DR25 parameters (as tools/bench_gpu.cu; validated in gate 3a) */
+    43	static double *grid(double dur_h, double cph, int32_t sr, double rho, int32_t n_lc, int32_t n_sr, double *step,
+    44	                    int32_t *np) {
+    45	  const double cpd = cph * 24.0, dur_cad = dur_h * cph * sr;
+    46	  double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
+    47	  double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
+    48	  double maxSep = 4.0 * (1.0 - rho) * dur_cad;
+    49	  *step = fmin((1.0 - rho) * dur_cad, 1.0);
+    50	  int32_t cap = 1 << 21, k = 0;
+    51	  double *p = (double *)malloc(cap * sizeof(double));
+    52	  for (double P = minP; P <= maxP && k < cap;) {
+    53	    p[k++] = P;
+    54	    double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
+    55	    if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+    56	  }
+    57	  *np = k;
+    58	  return p;
+    59	}
+    60	
+    61	/* ---------------------------------------------------------------- de-emphasis (NASA TPS m-files) */
+    62	
+    63	/* set_deemphasis_parameter(locations, K, n): locations as [start end] rows (1-based) */
+    64	static void set_deemphasis_parameter(const int *st, const int *en, int nreg, double K, int n, double *out) {
+    65	  for (int i = 0; i < n; i++) out[i] = 1.0;
+    66	  if (nreg == 0) return;
+    67	  /* deemphasisRampEarly = 1:-stepSize:stepSize as an Octave range: base + i*inc, last clamped */
+    68	  double s = 1 / K, inc = -s;
+    69	  int m = (int)floor((s - 1) / inc + 1 + 3 * 2.220446049250313e-16 * fmax(1, fabs((s - 1) / inc)));
+    70	  if (m < 0) m = 0;
+    71	  double *early = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
+    72	  for (int i = 0; i < m; i++) early[i] = 1 + i * inc;
+    73	  if (m > 1 && early[m - 1] < s) early[m - 1] = s;
+    74	  int Ki = (int)K;
+    75	  for (int r = 0; r < nreg; r++) {
+    76	    int a = st[r], b = en[r];
+    77	    for (int i = a; i <= b; i++) out[i - 1] = 0;                       /* min over regions */
+    78	    int nE = a - 1 < Ki ? a - 1 : Ki;
+    79	    for (int k = 0; k < nE; k++) {                                       /* rampEarly(K-nE+1:end) */
+    80	      double v = early[Ki - nE + k];
+    81	      int c = a - nE + k;
+    82	      if (v < out[c - 1]) out[c - 1] = v;
+    83	    }
+    84	    int nL = n - b < Ki ? n - b : Ki;
+    85	    for (int k = 0; k < nL; k++) {                                       /* rampLate(1:nL) = fliplr */
+    86	      double v = early[m - 1 - k];
+    87	      int c = b + 1 + k;
+    88	      if (v < out[c - 1]) out[c - 1] = v;
+    89	    }
+    90	  }
+    91	  free(early);
+    92	}
+    93	
+    94	static int cmp_int(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
+    95	
+    96	/* initialize_deemphasis_weights + populate_deemphasis_weight: final low-res parameter dp[n] */
+    97	static void deemphasis(double *dp, int n, const double *gap, long ngap, const double *fill, long nfill,
+    98	                       const double *outl, long nout, const double *pos, long npos, const double *disc, long ndisc,
+    99	                       int disc_rows, double tweakK, double longK, double maxShortGap) {
+   100	  /* collect_cadences_to_deemphasize: dp(unique(all filled)) = 0, then min with the discontinuity ramps */
+   101	  const double *srcs[4] = {gap, fill, outl, pos};
+   102	  long ns[4] = {ngap, nfill, nout, npos};
+   103	  for (int k = 0; k < 4; k++) for (long i = 0; i < ns[k]; i++) { long c = (long)srcs[k][i]; if (c >= 1 && c <= n) dp[c - 1] = 0; }
+   104	  double *tmp = (double *)malloc((size_t)n * sizeof(double));
+   105	  if (ndisc > 0) {
+   106	    /* set_deemphasis_parameter([d d], ...): one row per discontinuity when d is a column; a row
+   107	       vector d makes the single row [d(1) d(2)] (NASA's code, reproduced) */
+   108	    int nr = disc_rows ? (int)ndisc : 1;
+   109	    int *a = (int *)malloc(nr * sizeof(int)), *b = (int *)malloc(nr * sizeof(int));
+   110	    for (int r = 0; r < nr; r++) {
+   111	      if (disc_rows) { a[r] = (int)disc[r]; b[r] = (int)disc[r]; }
+   112	      else { a[r] = (int)disc[0]; b[r] = (int)(ndisc > 1 ? disc[1] : disc[0]); }
+   113	    }
+   114	    set_deemphasis_parameter(a, b, nr, tweakK, n, tmp);
+   115	    for (int i = 0; i < n; i++) if (tmp[i] < dp[i] || isnan(dp[i])) dp[i] = tmp[i];
+   116	    free(a); free(b);
+   117	  }
+   118	  /* update_deemphasis_parameter_for_long_gaps */
+   119	  int *gs = (int *)malloc((size_t)n * sizeof(int)), *ge = (int *)malloc((size_t)n * sizeof(int)), ng = 0;
+   120	  for (int i = 0; i < n;) {
+   121	    if (dp[i] != 0) { i++; continue; }
+   122	    int j = i;
+   123	    while (j + 1 < n && dp[j + 1] == 0) j++;
+   124	    if (j - i + 1 > maxShortGap) { gs[ng] = i + 1; ge[ng] = j + 1; ng++; }
+   125	    i = j + 1;
+   126	  }
+   127	  if (ng > 0) {
+   128	    int Kl = (int)longK;
+   129	    double *dummy = (double *)malloc((size_t)(Kl + 2) * sizeof(double));
+   130	    int da = Kl + 1, db = Kl + 2;
+   131	    set_deemphasis_parameter(&da, &db, 1, longK, Kl + 2, dummy);
+   132	    double mn = INFINITY;
+   133	    for (int i = 0; i < Kl + 2; i++) if (dummy[i] != 0 && dummy[i] < mn) mn = dummy[i];
+   134	    free(dummy);
+   135	    int *ka = (int *)malloc(ng * sizeof(int)), *kb = (int *)malloc(ng * sizeof(int)), nk = 0;
+   136	    for (int g = 0; g < ng; g++) {
+   137	      int s0 = gs[g], e0 = ge[g], need = 0;
+   138	      if (!(s0 == 1 && e0 == n)) {
+   139	        if (s0 == 1) need = dp[e0] > mn;
+   140	        else if (e0 == n) need = dp[s0 - 2] > mn;
+   141	        else need = (dp[e0] > mn) | (dp[s0 - 2] > mn);
+   142	      }
+   143	      if (need) { ka[nk] = s0; kb[nk] = e0; nk++; }
+   144	    }
+   145	    if (nk) {
+   146	      set_deemphasis_parameter(ka, kb, nk, longK, n, tmp);
+   147	      for (int i = 0; i < n; i++) if (tmp[i] < dp[i] || isnan(dp[i])) dp[i] = tmp[i];
+   148	    }
+   149	    free(ka); free(kb);
+   150	  }
+   151	  free(gs); free(ge); free(tmp);
+   152	}
+   153	
+   154	static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
+   155	
+   156	int main(int argc, char **argv) {
+   157	  if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
+   158	  const char *dir = argv[1];
+   159	  double thr = argc > 2 ? atof(argv[2]) : 7.1;
+   160	  char path[1024], key[64], line[512];
+   161	  snprintf(path, sizeof path, "%s/meta.txt", dir);
+   162	  FILE *m = fopen(path, "r");
+   163	  if (!m) { perror(path); return 2; }
+   164	  long kic = 0; int ncad = 0, sr = 3, minses = 3, disc_r = 0, disc_c = 0;
+   165	  double cph = 0, cpd = 0, t0 = 0, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7;
+   166	  while (fgets(line, sizeof line, m)) {
+   167	    if (sscanf(line, "%63s", key) != 1) continue;
+   168	    if (!strcmp(key, "kic")) sscanf(line, "%*s %ld", &kic);
+   169	    else if (!strcmp(key, "ncad")) sscanf(line, "%*s %d", &ncad);
+   170	    else if (!strcmp(key, "sr")) sscanf(line, "%*s %d", &sr);
+   171	    else if (!strcmp(key, "cph")) sscanf(line, "%*s %lf", &cph);
+   172	    else if (!strcmp(key, "cpd")) sscanf(line, "%*s %lf", &cpd);
+   173	    else if (!strcmp(key, "t0mjd")) sscanf(line, "%*s %lf", &t0);
+   174	    else if (!strcmp(key, "minses")) sscanf(line, "%*s %d", &minses);
+   175	    else if (!strcmp(key, "rho")) sscanf(line, "%*s %lf", &rho);
+   176	    else if (!strcmp(key, "tweak_cad")) sscanf(line, "%*s %lf", &tweak);
+   177	    else if (!strcmp(key, "safemode_days")) sscanf(line, "%*s %lf", &safemode);
+   178	    else if (!strcmp(key, "max_ar_order")) sscanf(line, "%*s %lf", &maxar);
+   179	    else if (!strcmp(key, "max_corr_win_x")) sscanf(line, "%*s %lf", &corrx);
+   180	    else if (!strcmp(key, "dropout_thr")) sscanf(line, "%*s %lf", &dthr);
+   181	    else if (!strcmp(key, "var_win_x")) sscanf(line, "%*s %lf", &varx);
+   182	    else if (!strcmp(key, "disc_shape")) sscanf(line, "%*s %d %d", &disc_r, &disc_c);
+   183	  }
+   184	  fclose(m);
+   185	  if (sr != 3 || !ncad || !cph) { fprintf(stderr, "%ld: unsupported meta\n", kic); return 2; }
+   186	  long n, nl, no, nf, np_, ng, nfi, nou, nd, ndp, ndur;
+   187	  double *flux = read_f64(dir, "flux.f64", &n), *qlab = read_f64(dir, "qlabel.f64", &nl);
+   188	  double *oind = read_f64(dir, "outind.f64", &no), *ofill = read_f64(dir, "outfill.f64", &nf);
+   189	  double *pos = read_f64(dir, "posout.f64", &np_), *gap = read_f64(dir, "gapidx.f64", &ng);
+   190	  double *fill = read_f64(dir, "fillidx.f64", &nfi), *outl = read_f64(dir, "outidx.f64", &nou);
+   191	  double *disc = read_f64(dir, "discidx.f64", &nd), *dp0 = read_f64(dir, "deemph0.f64", &ndp);
+   192	  double *durs = read_f64(dir, "durations.f64", &ndur);
+   193	  if (n != ncad || nl != n || no != n || ndp != n) { fprintf(stderr, "%ld: inconsistent inputs\n", kic); return 2; }
+   194	  int *lab = (int *)malloc(n * sizeof(int));
+   195	  unsigned char *out = (unsigned char *)malloc(n);
+   196	  for (long i = 0; i < n; i++) { lab[i] = (int)qlab[i]; out[i] = oind[i] != 0; }
+   197	  double tw0 = now_s();
+   198	  wh_layout lay;
+   199	  if (wh_layout_init(&lay, lab, (int)n)) { fprintf(stderr, "%ld: layout failed\n", kic); return 1; }
+   200	  wh_ctx *ctx = wh_ctx_new(lay.F, wh_daub12, WH_FILTER_LEN);
+   201	  wh_star st;
+   202	  if (!ctx || wh_star_init(&st, ctx, flux, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: whitening init failed\n", kic); return 1; }
+   203	  int nb = wh_ctx_nbands(ctx), nq = lay.nq, F = lay.F;
+   204	  /* de-emphasis weights (independent of the trial duration with DR25's inputs) */
+   205	  double *dp = (double *)malloc(n * sizeof(double));
+   206	  memcpy(dp, dp0, n * sizeof(double));
+   207	  deemphasis(dp, (int)n, gap, ng, fill, nfi, outl, nou, pos, np_, disc, nd, disc_c == 1 || nd <= 1, tweak,
+   208	             round(cpd * safemode), corrx * maxar);
+   209	  float *wsr = (float *)malloc((size_t)3 * n * sizeof(float));
+   210	  double *wsr_d = (double *)malloc((size_t)3 * n * sizeof(double));
+   211	  for (long i = 0; i < n; i++) { double w = to_weight(dp[i]); for (int j = 0; j < 3; j++) wsr_d[3 * i + j] = w; }
+   212	  double *w = (double *)malloc((size_t)F * nb * nq * sizeof(double));
+   213	  double *ch = (double *)malloc((size_t)3 * n * sizeof(double)), *nh = (double *)malloc((size_t)3 * n * sizeof(double));
+   214	  double *c1 = (double *)malloc(n * sizeof(double)), *n1 = (double *)malloc(n * sizeof(double));
+   215	  double *pulse = (double *)malloc(4096 * sizeof(double));
+   216	  float *cf = (float *)malloc((size_t)3 * n * sizeof(float)), *nf2 = (float *)malloc((size_t)3 * n * sizeof(float));
+   217	  double maxdrop = 0, maxflare = 0, best_mes = -1, best_p = 0, best_e = 0, best_d = 0, fold_s = 0;
+   218	  int status_ok = 1, n_invalid = 0;
+   219	  const char *dumpdir = getenv("KR_DUMP_FOLD");
+   220	  for (long k = 0; k < ndur; k++) {
+   221	    double dur = durs[k];
+   222	    int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, varx);
+   223	    if (wh_whitening_coefficients(&st, vw, w)) { fprintf(stderr, "%ld: whitening failed\n", kic); return 1; }
+   224	    int bad = wh_hires(&st, w, width, ch, nh);
+   225	    /* dropout (+) and flare (-) step statistics, max over the three sub-cadence phases */
+   226	    int L = width, half = L / 2, shift = L / 2 + 1;
+   227	    if (L + 1 > 4096) { fprintf(stderr, "%ld: pulse too long\n", kic); return 1; }
+   228	    for (int sign = 1; sign >= -1; sign -= 2) {
+   229	      for (int j = 0; j < 3; j++) {
+   230	        double mid = j == 0 ? 0.0 : (j == 1 ? 1.0 / 3 : 2 * (1.0 / 3));
+   231	        for (int i = 0; i < L; i++) pulse[i] = i < half ? 1.0 : (i == half ? mid : 0.0);
+   232	        if (sign < 0) for (int i = 0; i < L; i++) pulse[i] = -1. * pulse[i];
+   233	        wh_statistics(&st, w, pulse, L, shift, c1, n1);
+   234	        for (long i = 0; i < n; i++) {
+   235	          double v = c1[i] / n1[i];
+   236	          if (isnan(v)) v = 0;
+   237	          if (sign > 0) { if (v > maxdrop) maxdrop = v; } else { if (v > maxflare) maxflare = v; }
+   238	        }
+   239	      }
+   240	    }
+   241	    if (bad) { n_invalid++; printf("fold %ld %.2f invalid\n", kic, dur); continue; }
+   242	    /* apply_deemphasis_weights, then NASA's fold_periods squares the normalization */
+   243	    for (long i = 0; i < 3 * n; i++) {
+   244	      double wv = wsr_d[i];
+   245	      cf[i] = (float)(ch[i] * wv);
+   246	      nf2[i] = wv == 0 ? 0.0f : (float)(nh[i] * nh[i]);
+   247	    }
+   248	    if (dumpdir) {
+   249	      mkdir(dumpdir, 0755);
+   250	      char p[1024];
+   251	      snprintf(p, sizeof p, "%s/d%02ld_corr.f32", dumpdir, k + 1); FILE *f = fopen(p, "wb"); fwrite(cf, 4, 3 * n, f); fclose(f);
+   252	      snprintf(p, sizeof p, "%s/d%02ld_norm.f32", dumpdir, k + 1); f = fopen(p, "wb"); fwrite(nf2, 4, 3 * n, f); fclose(f);
+   253	    }
+   254	    if (getenv("KR_NO_FOLD")) continue;
+   255	    int64_t badin = kf_check_inputs(cf, nf2, (int32_t)(3 * n));
+   256	    if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; continue; }
+   257	    double step; int32_t np;
+   258	    double *per = grid(dur, cph, sr, rho, (int32_t)n, (int32_t)(3 * n), &step, &np);
+   259	    kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
+   260	    for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
+   261	    float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
+   262	    float *me = (float *)malloc((size_t)np * 4), *vf = (float *)malloc((size_t)np * 4);
+   263	    kf_q *lx = (kf_q *)malloc((size_t)np * 8), *ln = (kf_q *)malloc((size_t)np * 8);
+   264	    double ms = 0, tf = now_s();
+   265	#ifdef FOLD_CPU
+   266	    int rc = kf_fold_periods(cf, nf2, (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL);
+   267	#else
+   268	    int rc = kfg_fold_periods(cf, nf2, (int32_t)(3 * n), pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL, &ms);
+   269	#endif
+   270	    fold_s += now_s() - tf;
+   271	    if (rc) { fprintf(stderr, "%ld %.2f: fold failed\n", kic, dur); return 1; }
+   272	    int32_t bi = 0, nab = 0; float minm = 0;
+   273	    for (int32_t i = 0; i < np; i++) {
+   274	      if (mx[i] > mx[bi]) bi = i;
+   275	      if (mx[i] >= thr) nab++;
+   276	      if (mn[i] < minm) minm = mn[i];
+   277	    }
+   278	    double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
+   279	    printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, dur, mx[bi], pd, ep, minm, np, nab, 0.0, ms);
+   280	    enum { K = 5 };
+   281	    int32_t pk[K]; int npk = 0;
+   282	    for (int r = 0; r < K; r++) {
+   283	      int32_t b = -1;
+   284	      for (int32_t i = 0; i < np; i++) {
+   285	        if (mx[i] <= 0 || (i > 0 && mx[i - 1] > mx[i]) || (i + 1 < np && mx[i + 1] > mx[i])) continue;
+   286	        int near = 0;
+   287	        for (int q = 0; q < npk && !near; q++) near = fabs(per[i] / per[pk[q]] - 1.0) < 0.005;
+   288	        if (!near && (b < 0 || mx[i] > mx[b])) b = i;
+   289	      }
+   290	      if (b < 0) break;
+   291	      pk[npk++] = b;
+   292	      printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), t0 + (kf_from_q(lx[b]) / sr) / cpd);
+   293	    }
+   294	    if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
+   295	    free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
+   296	  }
+   297	  const char *status = !status_ok ? "fold-input" : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : "ok";
+   298	  printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
+   299	  printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d\n", kic,
+   300	         status, now_s() - tw0 - fold_s, fold_s, maxdrop, maxflare, n_invalid);
+   301	  return 0;
+   302	}
+
+
+===== FILE: src/whiten.h (126 lines) =====
+     1	/* whiten.h - C port of NASA Kepler TPS noise whitening and single-event statistics.
+     2	 *
+     3	 * Mirrors kepler-pipeline (commit f58b21d) for the DR25 TPS configuration:
+     4	 *   noiseEstimationByQuarterEnabled = true, useOutlierFreeFlux = true,
+     5	 *   waveletFamily = daub, waveletFilterLength = 12, varianceWindowLengthMultiplier = 7,
+     6	 *   superResolutionFactor = 3, usePolyFitTransitModel = true.
+     7	 *
+     8	 * NASA sources, all under source-code/matlab:
+     9	 *   common/mfiles/wavelet/@waveletClass/  set_filter_banks, set_outlier_vectors,
+    10	 *       set_extended_flux, private/extend_flux, private/remove_outliers,
+    11	 *       overcomplete_wavelet_transform, set_whitening_coefficients,
+    12	 *       compute_statistics_time_series, apply_whitening_to_time_series,
+    13	 *       reconstruct_time_series_from_wavelets, private/extract_flux
+    14	 *   common/mfiles/stat_dsp/               moving_circular_mad, circfilt
+    15	 *   tps/search/mex/median_filter.c        (window handling as compiled: see wh_set_median_odd_fix)
+    16	 *   tps/search/mfiles/                    fill_missing_quarters_via_reflection, get_quarter_lengths,
+    17	 *       load_master_pulse_polyfit, @superResolutionClass/set_trial_transit_pulse,
+    18	 *       set_statistics_time_series_shift_length, set_hires_statistics_time_series,
+    19	 *       @tpsClass/compute_cdpp_time_series (identify_positive_outliers)
+    20	 *
+    21	 * Arrays are column-major as in MATLAB: quarter q of an extended series starts at q*F, and band b
+    22	 * of quarter q of a coefficient array starts at (q*nb + b)*F. Quarter and band numbers are 0-based
+    23	 * here (NASA's iBand = b + 1). All functions return 0 on success and -1 on bad input.
+    24	 */
+    25	#ifndef KR_WHITEN_H
+    26	#define KR_WHITEN_H
+    27	
+    28	#ifdef __cplusplus
+    29	extern "C" {
+    30	#endif
+    31	
+    32	#define WH_SUPERRES 3          /* superResolutionFactor */
+    33	#define WH_FILTER_LEN 12       /* Daubechies-12 */
+    34	#define WH_POLYFIT_LEN 103     /* load_master_pulse_polyfit */
+    35	#define WH_MEDFILT_LIMIT 9000  /* MEDFILT1_BLKSZ_LIMIT in moving_circular_mad */
+    36	
+    37	extern const double wh_daub12[WH_FILTER_LEN];     /* daubcqf(12, 'min') as used by TPS */
+    38	extern const double wh_master_pulse[WH_POLYFIT_LEN];
+    39	
+    40	/* Filter banks and FFT plans for one extended length F (a power of two >= the filter length).
+    41	 * Shared and read-only once built; build contexts from one thread (FFTW's planner is not
+    42	 * thread-safe), then use them from any number of threads. */
+    43	typedef struct wh_ctx wh_ctx;
+    44	wh_ctx *wh_ctx_new(int F, const double *h0, int filter_len);
+    45	void    wh_ctx_free(wh_ctx *c);
+    46	int     wh_ctx_nbands(const wh_ctx *c);
+    47	
+    48	/* Quarter layout from per-cadence quarter labels (get_intra_quarter_cadence_labels; -1 = none). */
+    49	typedef struct {
+    50	  int n_cad;   /* cadences */
+    51	  int nq;      /* observed quarters (labels != -1), ascending label */
+    52	  int F;       /* 2^nextpow2(longest quarter) */
+    53	  int *label;  /* [nq] */
+    54	  int *len;    /* [nq] cadences per quarter */
+    55	  int *off;    /* [nq + 1] offsets into idx */
+    56	  int *idx;    /* cadence indices of each quarter, ascending */
+    57	} wh_layout;
+    58	int  wh_layout_init(wh_layout *lay, const int *qlabel, int n_cad);
+    59	void wh_layout_free(wh_layout *lay);
+    60	
+    61	/* One star after set_outlier_vectors + set_extended_flux, with both wavelet transforms
+    62	 * (they do not depend on the trial pulse duration). */
+    63	typedef struct {
+    64	  const wh_ctx *ctx;
+    65	  wh_layout lay;
+    66	  int nb;
+    67	  double *ext;          /* F*nq extended flux, outliers kept (correlation input) */
+    68	  double *ext_clean;    /* F*nq outliers replaced by fill values (whitening input) */
+    69	  double *xc;           /* F*nb*nq OWT of ext */
+    70	  double *xw;           /* F*nb*nq OWT of ext_clean */
+    71	  int *rank_abs;        /* F*nb*nq rank of |xw| within its (quarter, band) column */
+    72	  double *sorted_abs;   /* F*nb*nq |xw| sorted ascending per column */
+    73	  double *gmad_last;    /* [nq] median(|x - median(x)|) of the last band (whole column) */
+    74	  unsigned char *outlier; /* n_cad outlier indicators after set_extended_flux */
+    75	  double *fill;         /* n_cad: fill value at outlier cadences, 0 elsewhere */
+    76	} wh_star;
+    77	
+    78	/* flux: n_cad samples; outlier: n_cad indicators; fill_values: one per outlier, in cadence
+    79	 * order (n_fill must equal the number of outliers). */
+    80	int  wh_star_init(wh_star *s, const wh_ctx *ctx, const double *flux, const int *qlabel, int n_cad,
+    81	                  const unsigned char *outlier, const double *fill_values, int n_fill);
+    82	void wh_star_free(wh_star *s);
+    83	
+    84	/* set_whitening_coefficients(varianceWindowCadences): w is F*nb*nq. */
+    85	int wh_whitening_coefficients(const wh_star *s, int variance_window, double *w);
+    86	
+    87	/* set_trial_transit_pulse (polyfit model, factor 3): p holds 3 pulses of stride width + 1. */
+    88	int wh_trial_pulses(int width, double *p, int *plen);
+    89	
+    90	/* compute_statistics_time_series for one pulse; corr and norm have n_cad entries. Returns 1 when an
+    91	 * output is not finite (a normalization sum below zero: MATLAB's sqrt would turn it complex and
+    92	 * compute_cdpp_time_series would mark the duration invalid), so callers should do the same. */
+    93	int wh_statistics(const wh_star *s, const double *w, const double *pulse, int plen, int shift,
+    94	                  double *corr, double *norm);
+    95	
+    96	/* set_hires_statistics_time_series for pulse width `width` (cadences): corr_hr and norm_hr have
+    97	 * 3*n_cad entries, interleaved as NASA's (cadence-major). Returns 1 on non-finite output, as above. */
+    98	int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, double *norm_hr);
+    99	
+   100	/* apply_whitening_to_time_series on the star's extended flux; out has n_cad entries. */
+   101	int wh_whitened_flux(const wh_star *s, const double *w, double *out);
+   102	
+   103	/* identify_positive_outliers; idx_out (capacity n_cad) gets 0-based cadence indices, ascending.
+   104	 * Returns the count (0 for empty input), or -1. */
+   105	int wh_positive_outliers(const double *whitened, const double *flux, int n_cad, double threshold,
+   106	                         int *idx_out);
+   107	
+   108	/* Pulse width and variance window of compute_cdpp_time_series for a trial duration in hours. */
+   109	int wh_pulse_width(double cadences_per_hour, double duration_hours);
+   110	int wh_variance_window(int pulse_width, double multiplier);
+   111	
+   112	/* Test hooks. moving_circular_mad(x, navg, 1, subtract, scale) on any vector (out has n entries);
+   113	 * fill_missing_quarters_via_reflection of col[len..F-1] (overwritten) from col[0..len-1]. */
+   114	int wh_moving_circular_mad(const double *x, int n, int navg, int subtract, int scale, double *out);
+   115	int wh_owt(const wh_ctx *c, const double *x, double *out);   /* overcomplete_wavelet_transform, F*nb */
+   116	int wh_reflect_fill(double *col, int len, int F);
+   117	
+   118	/* NASA's median_filter.c intends to make even windows odd (`windowSize = windowSize--;`), but that
+   119	 * statement is undefined behaviour and gcc/clang leave the window unchanged. 0 (default) reproduces
+   120	 * the compiled behaviour; 1 applies the intended fix (for measuring the bug's effect). */
+   121	void wh_set_median_odd_fix(int on);
+   122	
+   123	#ifdef __cplusplus
+   124	}
+   125	#endif
+   126	#endif
+
+
+===== FILE: tps/search/mfiles/initialize_deemphasis_weights.m (87 lines) =====
+     1	function [deemphasisWeightSuperResolution, deemphasisWeight, deemphasisParameter] = ...
+     2	    initialize_deemphasis_weights( tpsTarget, deemphasisParameter, tpsModuleParameters, ...
+     3	    gapFillParameters, positiveOutlierIndices, dropoutIndices, zeroCrossingIndices )
+     4	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     5	% initialize_deemphasis_weights( tpsTarget, tpsModuleParameters,
+     6	% dropoutIndices, zeroCrossingIndices)
+     7	%
+     8	% Function to iniitialize the deemphasisWeights using whatever is available
+     9	%
+    10	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    11	% 
+    12	% Copyright 2017 United States Government as represented by the
+    13	% Administrator of the National Aeronautics and Space Administration.
+    14	% All Rights Reserved.
+    15	% 
+    16	% NASA acknowledges the SETI Institute's primary role in authoring and
+    17	% producing the Kepler Data Processing Pipeline under Cooperative
+    18	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    19	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    20	% 
+    21	% This file is available under the terms of the NASA Open Source Agreement
+    22	% (NOSA). You should have received a copy of this agreement with the
+    23	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    24	% 
+    25	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    26	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    27	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    28	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    29	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    30	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    31	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    32	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    33	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    34	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    35	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    36	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    37	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    38	% AND DISTRIBUTES IT "AS IS."
+    39	% 
+    40	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    41	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    42	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    43	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    44	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    45	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    46	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    47	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    48	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    49	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    50	% TERMINATION OF THIS AGREEMENT.
+    51	%
+    52	
+    53	% get needed inputs
+    54	superResolutionFactor = tpsModuleParameters.superResolutionFactor;
+    55	gapIndices = tpsTarget.gapIndices;
+    56	fillIndices = tpsTarget.fillIndices;
+    57	outlierIndices = tpsTarget.outlierIndices;
+    58	discontinuityIndices = tpsTarget.discontinuityIndices;
+    59	deemphasizedPeriodAfterTweakInCadences = tpsModuleParameters.deemphasizePeriodAfterTweakInCadences ;
+    60	
+    61	cadencesPerDay = tpsModuleParameters.cadencesPerDay;
+    62	deemphasisPeriodInDays = tpsModuleParameters.deemphasizePeriodAfterSafeModeInDays;
+    63	longGapDeemphasisPeriodInCadences = round( cadencesPerDay * deemphasisPeriodInDays ) ;
+    64	
+    65	% make sure these are column vectors
+    66	positiveOutlierIndices = positiveOutlierIndices(:);
+    67	dropoutIndices = dropoutIndices(:);
+    68	zeroCrossingIndices = zeroCrossingIndices(:);
+    69	
+    70	% collect the deemphasized cadences
+    71	allFilledIndices = [gapIndices; fillIndices; outlierIndices; positiveOutlierIndices; ...
+    72	    zeroCrossingIndices; dropoutIndices];
+    73	
+    74	[deemphasisParameterSuperResolution, deemphasisParameter] = collect_cadences_to_deemphasize( ...
+    75	    deemphasisParameter, superResolutionFactor, unique(allFilledIndices), ...
+    76	    discontinuityIndices, deemphasizedPeriodAfterTweakInCadences);
+    77	
+    78	[deemphasisParameterSuperResolution, deemphasisParameter] = ...
+    79	    update_deemphasis_parameter_for_long_gaps( deemphasisParameter, ...
+    80	    longGapDeemphasisPeriodInCadences, gapFillParameters, superResolutionFactor );
+    81	
+    82	% convert from deemphasis parameter to cadence weight, and store same  
+    83	deemphasisWeightSuperResolution = convert_deemphasis_parameter_to_weight( deemphasisParameterSuperResolution ) ;
+    84	deemphasisWeight = convert_deemphasis_parameter_to_weight( deemphasisParameter ) ; 
+    85	
+    86	return
+    87	
+
+
+===== FILE: tps/search/mfiles/collect_cadences_to_deemphasize.m (88 lines) =====
+     1	function [deemphasisParameterSuperResolution, deemphasisParameter] = ...
+     2	    collect_cadences_to_deemphasize( deemphasisParameter, ...
+     3	    superResolutionFactor, cadencesToRemove, discontinuityIndices, ...
+     4	    discontinuityDeemphasisPeriod, superResConversionOnly)
+     5	%
+     6	% Copyright 2017 United States Government as represented by the
+     7	% Administrator of the National Aeronautics and Space Administration.
+     8	% All Rights Reserved.
+     9	% 
+    10	% NASA acknowledges the SETI Institute's primary role in authoring and
+    11	% producing the Kepler Data Processing Pipeline under Cooperative
+    12	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    13	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    14	% 
+    15	% This file is available under the terms of the NASA Open Source Agreement
+    16	% (NOSA). You should have received a copy of this agreement with the
+    17	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    18	% 
+    19	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    20	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    21	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    22	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    23	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    24	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    25	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    26	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    27	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    28	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    29	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    30	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    31	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    32	% AND DISTRIBUTES IT "AS IS."
+    33	% 
+    34	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    35	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    36	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    37	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    38	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    39	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    40	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    41	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    42	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    43	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    44	% TERMINATION OF THIS AGREEMENT.
+    45	%
+    46	
+    47	nCadences = length(deemphasisParameter) ;
+    48	
+    49	if ~exist('superResConversionOnly', 'var') || isempty(superResConversionOnly)
+    50	    superResConversionOnly = false;
+    51	end
+    52	
+    53	if ~superResConversionOnly
+    54	    if ~exist( 'discontinuityIndices', 'var' )
+    55	        discontinuityIndices = [] ;
+    56	    end
+    57	    if ~exist( 'discontinuityDeemphasisPeriod', 'var' ) || ...
+    58	            isempty( discontinuityDeemphasisPeriod )
+    59	        discontinuityDeemphasisPeriod = 0 ;
+    60	    end
+    61	    if ~exist( 'cadencesToRemove', 'var' )
+    62	        cadencesToRemove = [] ;
+    63	    end
+    64	
+    65	    % here we build the deemphasis cadences
+    66	
+    67	    deemphasisParameter( cadencesToRemove ) = 0 ;
+    68	
+    69	    % find out if this star has any discontinuity due to CR hit; add
+    70	    % cadences around such discontinuity and update
+    71	    % deemphasizeAroundSafeModeTweakIndicators array
+    72	
+    73	    deemphasisParameter = min( [ deemphasisParameter set_deemphasis_parameter( ...
+    74	        [discontinuityIndices discontinuityIndices], ...
+    75	        discontinuityDeemphasisPeriod, nCadences) ], [], 2 ) ;
+    76	end
+    77	    
+    78	% convert this to super resolution time interval
+    79	
+    80	if(superResolutionFactor > 1)
+    81	    deemphasisParameterSuperResolution = repmat( deemphasisParameter,1, superResolutionFactor ) ;
+    82	    deemphasisParameterSuperResolution = deemphasisParameterSuperResolution' ;
+    83	    deemphasisParameterSuperResolution = deemphasisParameterSuperResolution(:);
+    84	else
+    85	    deemphasisParameterSuperResolution = deemphasisParameter ;
+    86	end   
+    87	
+    88	return
+
+
+===== FILE: tps/search/mfiles/update_deemphasis_parameter_for_long_gaps.m (111 lines) =====
+     1	function [deemphasisParameterSuperResolution, deemphasisParameter] = ...
+     2	    update_deemphasis_parameter_for_long_gaps( deemphasisParameter, ...
+     3	    deemphasisPeriodInCadences, gapFillParametersStruct, superResolutionFactor )
+     4	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     5	% update_deemphasis_parameter_for_long_gaps
+     6	%
+     7	% Description:  This function looks for long gaps that have no deemphasis
+     8	% on their boundaries and updates the deemphasisParameter so they are
+     9	% deemphasized on the boundary.  This is a target specific update to the
+    10	% deemphasisParameter which is originally not target specific.
+    11	%
+    12	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    13	% 
+    14	% Copyright 2017 United States Government as represented by the
+    15	% Administrator of the National Aeronautics and Space Administration.
+    16	% All Rights Reserved.
+    17	% 
+    18	% NASA acknowledges the SETI Institute's primary role in authoring and
+    19	% producing the Kepler Data Processing Pipeline under Cooperative
+    20	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    21	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    22	% 
+    23	% This file is available under the terms of the NASA Open Source Agreement
+    24	% (NOSA). You should have received a copy of this agreement with the
+    25	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    26	% 
+    27	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    28	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    29	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    30	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    31	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    32	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    33	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    34	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    35	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    36	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    37	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    38	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    39	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    40	% AND DISTRIBUTES IT "AS IS."
+    41	% 
+    42	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    43	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    44	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    45	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    46	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    47	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    48	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    49	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    50	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    51	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    52	% TERMINATION OF THIS AGREEMENT.
+    53	%
+    54	
+    55	% determine the minimum long gap length
+    56	maxArOrderLimit = gapFillParametersStruct.maxArOrderLimit; %% max AR model order limit set for choose_fpe_model_order function.
+    57	maxCorrelationWindowXFactor = gapFillParametersStruct.maxCorrelationWindowXFactor;
+    58	maxShortGapLength = maxCorrelationWindowXFactor * maxArOrderLimit;
+    59	
+    60	% find where the deemphasisParameter is 1
+    61	gapLocations = find_datagap_locations( deemphasisParameter == 0 );
+    62	
+    63	if ~isempty(gapLocations)
+    64	    gapLengths = gapLocations(:,2) - gapLocations(:,1) + 1;
+    65	
+    66	    % remove all but long gaps
+    67	    gapLocations = gapLocations( gapLengths > maxShortGapLength, : );
+    68	    nGaps = sum( gapLengths > maxShortGapLength );
+    69	    nCadences = length(deemphasisParameter);
+    70	    
+    71	    % get the smallest deemphasisParameter outside the gap
+    72	    dummyDeemphasisParameter = set_deemphasis_parameter( ...
+    73	        [deemphasisPeriodInCadences+1 deemphasisPeriodInCadences+2], ...
+    74	        deemphasisPeriodInCadences, deemphasisPeriodInCadences+2);
+    75	    minDeemphasisParameter = min(dummyDeemphasisParameter(dummyDeemphasisParameter~=0));
+    76	
+    77	    % determine which long gaps have no deemphasis at the borders
+    78	    needDeemphasis = false(nGaps,1);
+    79	    for iGap = 1:nGaps
+    80	        gapStart = gapLocations(iGap,1);
+    81	        gapEnd = gapLocations(iGap,2);
+    82	        if ~(isequal(gapStart,1) && isequal(gapEnd,nCadences))
+    83	            if isequal(gapStart,1) 
+    84	                needDeemphasis(iGap) = deemphasisParameter(gapEnd + 1) > minDeemphasisParameter;
+    85	            elseif isequal(gapEnd,nCadences) 
+    86	                needDeemphasis(iGap) = deemphasisParameter(gapStart - 1) > minDeemphasisParameter;
+    87	            else
+    88	                needDeemphasis(iGap) = (deemphasisParameter(gapEnd + 1) > minDeemphasisParameter) | ...
+    89	                    (deemphasisParameter(gapStart - 1) > minDeemphasisParameter);
+    90	            end
+    91	        end
+    92	    end
+    93	
+    94	    % deemphasize boundaries of long gaps that need it
+    95	    if any(needDeemphasis)
+    96	        gapLocations = gapLocations( needDeemphasis, : );
+    97	        deemphasisParameterTemp = set_deemphasis_parameter( gapLocations, ...
+    98	            deemphasisPeriodInCadences, nCadences ) ;
+    99	        deemphasisParameter = min( deemphasisParameter, deemphasisParameterTemp );
+   100	    end
+   101	end
+   102	
+   103	% convert this to super resolution time interval
+   104	
+   105	if(superResolutionFactor > 1)
+   106	    deemphasisParameterSuperResolution = repmat( deemphasisParameter,1, superResolutionFactor ) ;
+   107	    deemphasisParameterSuperResolution = deemphasisParameterSuperResolution' ;
+   108	    deemphasisParameterSuperResolution = deemphasisParameterSuperResolution(:);
+   109	else
+   110	    deemphasisParameterSuperResolution = deemphasisParameter ;
+   111	end   
+   112	return
+
+===== FILE: tps/search/mfiles/set_deemphasis_parameter.m (101 lines) =====
+     1	function deemphasisParameter = set_deemphasis_parameter( dataGapLocations, ...
+     2	    deemphasisIntervalInCadences, nCadences )
+     3	%
+     4	% set_deemphasis_parameter -- set the deemphasis parameter for cadences which surround an
+     5	% anomalous cadence of some type, using the requested deemphasis interval
+     6	%
+     7	% demphasisParameter = set_deemphasis_parameter( dataGapLocations,
+     8	% deemphasisIntervalInCadences, nCadences ) sets the deemphasisParameter to a vector of
+     9	% 1's, with length nCadences, except for cadences indicated by dataGapLocations (set to
+    10	% zero), or cadences within deemphasisIntervalInCadences of a dataGapLocation (set to a
+    11	% ramp from zero at the dataGapLocation to 1 deemphasisIntervalInCadences away from it).
+    12	%
+    13	% 
+    14	% Copyright 2017 United States Government as represented by the
+    15	% Administrator of the National Aeronautics and Space Administration.
+    16	% All Rights Reserved.
+    17	% 
+    18	% NASA acknowledges the SETI Institute's primary role in authoring and
+    19	% producing the Kepler Data Processing Pipeline under Cooperative
+    20	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    21	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    22	% 
+    23	% This file is available under the terms of the NASA Open Source Agreement
+    24	% (NOSA). You should have received a copy of this agreement with the
+    25	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    26	% 
+    27	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    28	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    29	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    30	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    31	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    32	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    33	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    34	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    35	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    36	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    37	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    38	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    39	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    40	% AND DISTRIBUTES IT "AS IS."
+    41	% 
+    42	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    43	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    44	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    45	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    46	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    47	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    48	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    49	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    50	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    51	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    52	% TERMINATION OF THIS AGREEMENT.
+    53	%
+    54	
+    55	% default initializaton
+    56	
+    57	  deemphasisParameter = ones( nCadences, 1 ) ;
+    58	  
+    59	% construct the vectors of ramping deemphasis parameter values
+    60	
+    61	  stepSize = 1 / deemphasisIntervalInCadences ;
+    62	  deemphasisRampEarly = 1:-stepSize:stepSize ;
+    63	  deemphasisRampLate  = fliplr( deemphasisRampEarly ) ;
+    64	  deemphasisRampEarly = deemphasisRampEarly(:) ;
+    65	  deemphasisRampLate  = deemphasisRampLate(:) ;
+    66	  
+    67	  
+    68	%  nRegions = length( dataGapLocations ) ;
+    69	  nRegions = size( dataGapLocations, 1 ) ;
+    70	  
+    71	  if (nRegions > 0)
+    72	
+    73	%     we will populate a matrix of deemphasis parameter values, one column from each data
+    74	%     gap location -- remember to handle the special case where a datagap is close to the
+    75	%     start or end of the time series
+    76	      
+    77	      deemphasisParameterMatrix = ones( nCadences, nRegions ) ;
+    78	      for iRegion = 1:nRegions
+    79	          
+    80	          regionStart = dataGapLocations( iRegion, 1 ) ;
+    81	          regionStop  = dataGapLocations( iRegion, 2 ) ;
+    82	          deemphasisParameterMatrix( regionStart:regionStop, iRegion ) = 0 ;
+    83	          nEarlyCadences = min( regionStart-1, deemphasisIntervalInCadences ) ;
+    84	          deemphasisParameterMatrix( regionStart-nEarlyCadences:regionStart-1, iRegion ) = ...
+    85	              deemphasisRampEarly(deemphasisIntervalInCadences-nEarlyCadences+1:end) ;
+    86	          nLateCadences  = min( nCadences-regionStop, deemphasisIntervalInCadences ) ;
+    87	          deemphasisParameterMatrix( regionStop+1:regionStop+nLateCadences, iRegion ) = ...
+    88	              deemphasisRampLate(1:nLateCadences) ;
+    89	          
+    90	      end
+    91	      
+    92	%     take the minimum value across the columns to use as the deemphasis parameter for
+    93	%     this set of data gaps
+    94	      
+    95	      deemphasisParameter = min( deemphasisParameterMatrix, [], 2 ) ;
+    96	      
+    97	  end
+    98	  
+    99	return
+   100	
+   101	
+
+
+===== FILE: tps/search/mfiles/populate_deemphasis_weight.m (79 lines) =====
+     1	function tpsResult = populate_deemphasis_weight( tpsResult, superResolutionFactor, ...
+     2	    cadencesToDeemphasize )
+     3	%
+     4	% populate_deemphasis_weight -- set the tpsResult deemphasis weight vectors
+     5	%
+     6	% tpsResult = populate_deemphasis_weight( tpsResult, superResolutionFactor, 
+     7	%    cadencesToDeemphasize ) sets the tpsResult vectors deemphasisWeightSuperResolution
+     8	%    and deemphasisWeight.  The tpsResult deemphasisParameter vector is used for this
+     9	%    purpose, as is the list of cadencesToDeemphasze in the input arguments.  Note that,
+    10	%    since the deemphasisParameter vector is not updated with the list of cadences which
+    11	%    are deemphasized, this function allows the user to set a "custom" list of deemphasis
+    12	%    weights which includes a "permanent" list of deemphasized cadences (in the
+    13	%    deemphasisParameter vector in tpsResult) and a "temporary" set (in the
+    14	%    cadencesToDeemphasize vector).
+    15	% 
+    16	% Copyright 2017 United States Government as represented by the
+    17	% Administrator of the National Aeronautics and Space Administration.
+    18	% All Rights Reserved.
+    19	% 
+    20	% NASA acknowledges the SETI Institute's primary role in authoring and
+    21	% producing the Kepler Data Processing Pipeline under Cooperative
+    22	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    23	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    24	% 
+    25	% This file is available under the terms of the NASA Open Source Agreement
+    26	% (NOSA). You should have received a copy of this agreement with the
+    27	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    28	% 
+    29	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    30	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    31	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    32	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    33	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    34	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    35	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    36	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    37	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    38	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    39	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    40	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    41	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    42	% AND DISTRIBUTES IT "AS IS."
+    43	% 
+    44	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    45	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    46	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    47	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    48	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    49	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    50	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    51	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    52	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    53	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    54	% TERMINATION OF THIS AGREEMENT.
+    55	%
+    56	
+    57	%=========================================================================================
+    58	
+    59	% construct the regular and super-resolution parameter vectors using the permanent
+    60	% parameter values and the local deemphais vector
+    61	
+    62	  if ~exist( 'cadencesToDeemphasize', 'var' ) 
+    63	      cadencesToDeemphasize = [] ;
+    64	  end
+    65	  [deemphasisParameterSuperResolution, deemphasisParameter] = ...
+    66	      collect_cadences_to_deemphasize( tpsResult.deemphasisParameter, ...
+    67	      superResolutionFactor, cadencesToDeemphasize ) ;
+    68	  
+    69	% now set the weights based on the local vectors, which include both permanent and
+    70	% temporary deemphasis locations
+    71	
+    72	  tpsResult.deemphasisWeightSuperResolution = ...
+    73	    convert_deemphasis_parameter_to_weight( deemphasisParameterSuperResolution ) ;
+    74	  tpsResult.deemphasisWeight = ...
+    75	    convert_deemphasis_parameter_to_weight( deemphasisParameter ) ;
+    76	
+    77	
+    78	return
+    79	
+
+
+===== FILE: tps/search/mfiles/apply_deemphasis_weights.m (81 lines) =====
+     1	function [deemphasizedCorrelationTimeSeries, deemphasizedNormalizationTimeSeries] = ...
+     2	    apply_deemphasis_weights( correlationTimeSeries, normalizationTimeSeries, ...
+     3	    deemphasisWeights, isForSes )
+     4	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     5	% function [deemphasizedCorrelationTimeSeries, deemphasizedNormalizationTimeSeries] = ...
+     6	%    apply_deemphasis_weights( correlationTimeSeries, normalizationTimeSeries, deemphasisWeights )
+     7	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     8	% Decription:
+     9	% This function simply applies the deemphasis weights to the normalization
+    10	% and correlation time series.  Since this is done in DV and TPS the
+    11	% function is necessary to ensure it is done in the same way. The
+    12	% normalization time series is defined as the sqrt(D(n)), as returned from
+    13	% apply_wavelet_matched_filter.  One factor of the deemphasis weights is
+    14	% applied to each signal and data vector, therefore, the correlation time
+    15	% series needs two factors whereas the normalization time series just needs
+    16	% one (because of the square root).  
+    17	%
+    18	% Inputs:
+    19	%
+    20	% Outputs:
+    21	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    22	% 
+    23	% Copyright 2017 United States Government as represented by the
+    24	% Administrator of the National Aeronautics and Space Administration.
+    25	% All Rights Reserved.
+    26	% 
+    27	% NASA acknowledges the SETI Institute's primary role in authoring and
+    28	% producing the Kepler Data Processing Pipeline under Cooperative
+    29	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    30	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    31	% 
+    32	% This file is available under the terms of the NASA Open Source Agreement
+    33	% (NOSA). You should have received a copy of this agreement with the
+    34	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    35	% 
+    36	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    37	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    38	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    39	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    40	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    41	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    42	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    43	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    44	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    45	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    46	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    47	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    48	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    49	% AND DISTRIBUTES IT "AS IS."
+    50	% 
+    51	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    52	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    53	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    54	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    55	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    56	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    57	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    58	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    59	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    60	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    61	% TERMINATION OF THIS AGREEMENT.
+    62	%
+    63	
+    64	if ( ~exist('isForSes', 'var') || isempty(isForSes) )
+    65	    isForSes = false ;
+    66	end
+    67	
+    68	if isForSes
+    69	    % if we are applying the weights prior to computing a SES, then simply
+    70	    % multiply the correlation time series by one factor - this prevents
+    71	    % division by zero
+    72	    deemphasizedCorrelationTimeSeries = correlationTimeSeries.*deemphasisWeights ;
+    73	    deemphasizedNormalizationTimeSeries = normalizationTimeSeries ;
+    74	else 
+    75	    deemphasizedNormalizationTimeSeries = normalizationTimeSeries ;
+    76	    zeroIndicator = deemphasisWeights == 0;
+    77	    deemphasizedNormalizationTimeSeries(zeroIndicator) = 0 ;
+    78	    deemphasizedCorrelationTimeSeries = correlationTimeSeries.*deemphasisWeights ;
+    79	end
+    80	
+    81	return
+
+
+===== FILE: tps/search/mfiles/convert_deemphasis_parameter_to_weight.m (50 lines) =====
+     1	function deemphasisWeight = convert_deemphasis_parameter_to_weight( ...
+     2	    deemphasisParameter )
+     3	
+     4	% pretty simple, really:
+     5	% 
+     6	% Copyright 2017 United States Government as represented by the
+     7	% Administrator of the National Aeronautics and Space Administration.
+     8	% All Rights Reserved.
+     9	% 
+    10	% NASA acknowledges the SETI Institute's primary role in authoring and
+    11	% producing the Kepler Data Processing Pipeline under Cooperative
+    12	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    13	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    14	% 
+    15	% This file is available under the terms of the NASA Open Source Agreement
+    16	% (NOSA). You should have received a copy of this agreement with the
+    17	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    18	% 
+    19	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    20	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    21	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    22	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    23	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    24	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    25	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    26	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    27	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    28	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    29	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    30	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    31	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    32	% AND DISTRIBUTES IT "AS IS."
+    33	% 
+    34	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    35	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    36	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    37	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    38	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    39	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    40	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    41	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    42	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    43	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    44	% TERMINATION OF THIS AGREEMENT.
+    45	%
+    46	
+    47	  deemphasisWeight = deemphasisParameter + ...
+    48	      (1-deemphasisParameter) .* (1-exp(-2*deemphasisParameter)) ;
+    49	  
+    50	return
+
+
+===== FILE: tps/search/mfiles/@tpsClass/detect_pixel_sensitivity_dropouts.m (527 lines) =====
+     1	function [dropoutCadences, flareCadences] = detect_pixel_sensitivity_dropouts( tpsObject, tpsResults )
+     2	%
+     3	% detect_pixel_sensitivity_dropouts -- determine the (non-super-resolution) cadences which
+     4	% are contaminated by a pixel sensitivity dropout
+     5	%
+     6	% dropoutCadences = detect_pixel_sensitivity_dropouts( tpsObject, tpsResults, extendedFlux
+     7	%    ) uses matched-filter detection to identify pixel sensitivity dropouts (which appear
+     8	%    in flux time series as step reductions in the flux value).  In order to screen out
+     9	%    false-positive detections, the resulting dropout detection statistics are compared to
+    10	%    the detection statistics for transit pulses.  The returned array dropoutCadences is a
+    11	%    logical array of dimension nCadences x nStars, with true values for cadences which
+    12	%    are in a region contaminated by a pixel sensitivity dropout and false values for
+    13	%    cadences which are not contaminated.
+    14	%
+    15	% Version date:  2011-April-29.
+    16	%
+    17	% 
+    18	% Copyright 2017 United States Government as represented by the
+    19	% Administrator of the National Aeronautics and Space Administration.
+    20	% All Rights Reserved.
+    21	% 
+    22	% NASA acknowledges the SETI Institute's primary role in authoring and
+    23	% producing the Kepler Data Processing Pipeline under Cooperative
+    24	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    25	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    26	% 
+    27	% This file is available under the terms of the NASA Open Source Agreement
+    28	% (NOSA). You should have received a copy of this agreement with the
+    29	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    30	% 
+    31	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    32	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    33	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    34	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    35	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    36	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    37	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    38	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    39	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    40	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    41	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    42	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    43	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    44	% AND DISTRIBUTES IT "AS IS."
+    45	% 
+    46	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    47	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    48	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    49	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    50	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    51	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    52	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    53	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    54	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    55	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    56	% TERMINATION OF THIS AGREEMENT.
+    57	%
+    58	
+    59	% Modification History:
+    60	%
+    61	%    2011-April-29, PT:
+    62	%        Change the false-positive detection criteria:  if a transit has EITHER a leading
+    63	%        or trailing cluster of "dropout detections," then those detections are considered
+    64	%        false positive detections and vetoed (forermly it needed to have BOTH clusters).
+    65	%
+    66	%=========================================================================================
+    67	
+    68	
+    69	% extract the relevant parameters and compute others
+    70	
+    71	  nCadences             = length( tpsObject.cadenceTimes.midTimestamps ) ;
+    72	  nStars                = length( tpsObject.tpsTargets ) ;
+    73	  debugLevel            = tpsObject.tpsModuleParameters.debugLevel ;
+    74	  superResolutionFactor = tpsObject.tpsModuleParameters.superResolutionFactor;
+    75	  cadencesPerDay        = tpsObject.tpsModuleParameters.cadencesPerDay;
+    76	  dropoutThreshold      = tpsObject.tpsModuleParameters.pixelSensitivityDropoutThreshold ;
+    77	  transitThreshold      = tpsObject.tpsModuleParameters.searchTransitThreshold ;
+    78	  clusterProximity      = tpsObject.tpsModuleParameters.clusterProximity ;
+    79	  
+    80	% parameters related to the median-filtering of the time series -- the window length of
+    81	% the median filter, and the # of days standoff before and after a detected discontinuity
+    82	  
+    83	  medfiltWindowLengthCadences = tpsObject.tpsModuleParameters.medfiltWindowLengthDays * ...
+    84	      cadencesPerDay ;
+    85	  medfiltStandoffCadences     = tpsObject.tpsModuleParameters.medfiltStandoffDays * ...
+    86	      cadencesPerDay ;
+    87	  medfiltWindowLengthCadences = round( medfiltWindowLengthCadences ) ;
+    88	  medfiltStandoffCadences     = round( medfiltStandoffCadences ) ;
+    89	  
+    90	% allocate the return array
+    91	
+    92	  dropoutCadences = false( nCadences, nStars ) ;
+    93	  flareCadences = false( nCadences, nStars ) ;
+    94	  
+    95	% set up progress reporting  
+    96	
+    97	  displayProgressInterval = 0.1 ; % display progress every 10% or so
+    98	  nCallsProgress = nStars * displayProgressInterval ;
+    99	  progressReports = nCallsProgress:nCallsProgress:nStars ;
+   100	  progressReports = unique(floor(progressReports)) ;
+   101	  iProgress = 0 ;
+   102	  
+   103	% reshape the TPS results struct to be more convenient
+   104	
+   105	  tpsResults = tpsResults(:) ;
+   106	  nTransitPulses = length(tpsResults) / nStars ;
+   107	  tpsResults = reshape( tpsResults, nStars, nTransitPulses ) ; % so tpsResults( iStar, iPulse ) 
+   108	  
+   109	% get the filter coefficients  
+   110	  
+   111	  if (strcmp(tpsObject.tpsModuleParameters.waveletFamily, 'daub'))
+   112	      scalingFilterCoeffts = daubechies_low_pass_scaling_filter( ...
+   113	          tpsObject.tpsModuleParameters.waveletFilterLength );    
+   114	  end
+   115	  
+   116	% set up the superResolutionObject
+   117	
+   118	  superResolutionStruct = struct('superResolutionFactor', 1, ...
+   119	      'pulseDurationInCadences', [], 'usePolyFitTransitModel', false, ...
+   120	      'useCustomTransitModel', true) ;
+   121	  superResolutionObject = superResolutionClass( superResolutionStruct, scalingFilterCoeffts ) ;  
+   122	    
+   123	% loop over stars
+   124	
+   125	  for jStar = 1:nStars
+   126	      
+   127	      dropoutStatistic = zeros(nCadences, nTransitPulses);
+   128	      flareStatistic = zeros(nCadences, nTransitPulses);
+   129	      
+   130	      iProgress = iProgress + 1 ;
+   131	      if ( ismember( iProgress, progressReports ) && debugLevel >= 0 )
+   132	          disp( [ '    searching for pixel sensitivity dropouts in star number ', ...
+   133	              num2str(iProgress), ...
+   134	              ' out of ', num2str(nStars),' total stars' ] ) ;
+   135	      end
+   136	      
+   137	      % search for SPSD's
+   138	      
+   139	      for kPulse = 1:nTransitPulses
+   140	          
+   141	          % set the waveletObject into the superResolutionObject
+   142	          waveletObject = tpsResults(jStar,kPulse).waveletObject ;
+   143	          superResolutionObject = set_wavelet_object( superResolutionObject, waveletObject ) ;
+   144	          
+   145	          % set the pulse duration
+   146	          pulseLengthHours = tpsResults(jStar,kPulse).trialTransitPulseInHours;
+   147	          pulseLengthCadences = round(tpsObject.tpsModuleParameters.cadencesPerHour*pulseLengthHours);
+   148	          superResolutionObject = set_pulse_duration( superResolutionObject, pulseLengthCadences ) ;
+   149	          
+   150	          trialShape = zeros(pulseLengthCadences, superResolutionFactor) ;
+   151	          trialShape(1:floor(pulseLengthCadences/2),:) = 1 ;
+   152	          trialShapeMiddleCadence = ...
+   153	              0:(1/superResolutionFactor):((superResolutionFactor-1)/superResolutionFactor) ;
+   154	          trialShape(floor(pulseLengthCadences/2)+1,:) = trialShapeMiddleCadence ;
+   155	      
+   156	          correlationTimeSeries   = zeros( nCadences, superResolutionFactor ) ;
+   157	          normalizationTimeSeries = zeros( nCadences, superResolutionFactor ) ;
+   158	      
+   159	%         loop over super-resolution trial shapes
+   160	
+   161	          for jSample = 1:superResolutionFactor
+   162	
+   163	              % set the pulse into the superResolutionObject
+   164	
+   165	              superResolutionObject = set_trial_transit_pulse( superResolutionObject, trialShape(:,jSample) ) ;
+   166	              superResolutionObject = set_statistics_time_series_shift_length( superResolutionObject ) ;
+   167	
+   168	    %         perform the wavelet calculation
+   169	              [~, correlation, normalization] =  ...
+   170	                  set_hires_statistics_time_series( superResolutionObject, nCadences ) ;
+   171	
+   172	              correlationTimeSeries(:,jSample)   = correlation(1:nCadences) ;
+   173	              normalizationTimeSeries(:,jSample) = normalization(1:nCadences) ;
+   174	
+   175	          end % loop over super-resolution counter
+   176	      
+   177	%         get the max dropout statistic for each cadence (ie, project away the
+   178	%         super-resolution of the calculation)
+   179	      
+   180	          dropoutStatisticPulse = correlationTimeSeries ./ normalizationTimeSeries ;
+   181	          dropoutStatisticPulse = max( dropoutStatisticPulse, [], 2 ) ;
+   182	          dropoutStatistic(:,kPulse) = dropoutStatisticPulse;
+   183	      end
+   184	      
+   185	      % search for the opposite of SPSD's - flares
+   186	      
+   187	      for kPulse = 1:nTransitPulses
+   188	          
+   189	          % set the waveletObject into the superResolutionObject
+   190	          waveletObject = tpsResults(jStar,kPulse).waveletObject ;
+   191	          superResolutionObject = set_wavelet_object( superResolutionObject, waveletObject ) ;
+   192	          
+   193	          % set the pulse duration
+   194	          pulseLengthHours = tpsResults(jStar,kPulse).trialTransitPulseInHours;
+   195	          pulseLengthCadences = round(tpsObject.tpsModuleParameters.cadencesPerHour*pulseLengthHours);
+   196	          superResolutionObject = set_pulse_duration( superResolutionObject, pulseLengthCadences ) ;
+   197	          
+   198	          trialShape = zeros(pulseLengthCadences, superResolutionFactor) ;
+   199	          trialShape(1:floor(pulseLengthCadences/2),:) = 1 ;
+   200	          trialShapeMiddleCadence = ...
+   201	              0:(1/superResolutionFactor):((superResolutionFactor-1)/superResolutionFactor) ;
+   202	          trialShape(floor(pulseLengthCadences/2)+1,:) = trialShapeMiddleCadence ;
+   203	          trialShape = -1 .* trialShape;
+   204	      
+   205	          correlationTimeSeries   = zeros( nCadences, superResolutionFactor ) ;
+   206	          normalizationTimeSeries = zeros( nCadences, superResolutionFactor ) ;
+   207	      
+   208	%         loop over super-resolution trial shapes
+   209	
+   210	          for jSample = 1:superResolutionFactor
+   211	
+   212	              % set the pulse into the superResolutionObject
+   213	
+   214	              superResolutionObject = set_trial_transit_pulse( superResolutionObject, trialShape(:,jSample) ) ;
+   215	              superResolutionObject = set_statistics_time_series_shift_length( superResolutionObject ) ;
+   216	
+   217	    %         perform the wavelet calculation
+   218	              [~, correlation, normalization] =  ...
+   219	                  set_hires_statistics_time_series( superResolutionObject, nCadences ) ;
+   220	
+   221	              correlationTimeSeries(:,jSample)   = correlation(1:nCadences) ;
+   222	              normalizationTimeSeries(:,jSample) = normalization(1:nCadences) ;
+   223	
+   224	          end % loop over super-resolution counter
+   225	      
+   226	%         get the max dropout statistic for each cadence (ie, project away the
+   227	%         super-resolution of the calculation)
+   228	      
+   229	          flareStatisticPulse = correlationTimeSeries ./ normalizationTimeSeries ;
+   230	          flareStatisticPulse = max( flareStatisticPulse, [], 2 ) ;
+   231	          flareStatistic(:,kPulse) = flareStatisticPulse;
+   232	      end
+   233	      
+   234	      
+   235	      
+   236	%     compute the transit detection statistics for transits on this target, considering
+   237	%     all of the pulse durations and projecting away the super-resolution character of the
+   238	%     detections
+   239	
+   240	      transitStatistic = zeros( nCadences, nTransitPulses ) ;
+   241	      
+   242	      for kPulse = 1:nTransitPulses
+   243	          
+   244	          correlation   = tpsResults( jStar, kPulse ).correlationTimeSeriesHiRes(:) ;
+   245	          normalization = tpsResults( jStar, kPulse ).normalizationTimeSeriesHiRes(:) ;
+   246	          correlation   = reshape( correlation, superResolutionFactor, nCadences ) ;
+   247	          normalization = reshape( normalization, superResolutionFactor, nCadences ) ;
+   248	          
+   249	          transitStatistic(:,kPulse) = max( correlation' ./ normalization', [], 2 ) ;
+   250	          
+   251	      end
+   252	      
+   253	%     if the noise estimate was done by quarter then we will have NaNs
+   254	      
+   255	      dropoutStatistic(isnan(dropoutStatistic)) = 0;
+   256	      flareStatistic(isnan(flareStatistic)) = 0;
+   257	      transitStatistic(isnan(transitStatistic)) = 0;
+   258	      
+   259	%     look for cadences which have a likely dropout, and cadences which are in a
+   260	%     likely giant transit.  The former will have the dropout statistic > the threshold
+   261	%     AND greater than all transit statistics; the latter will have transit statistic >
+   262	%     the transit threshold AND at least 1 transit statistic > the dropout statistic
+   263	
+   264	      dropoutDetection = any(dropoutStatistic > dropoutThreshold, 2) & ...
+   265	          all( dropoutStatistic > transitStatistic, 2 ) ;
+   266	      flareDetection = any(flareStatistic > dropoutThreshold, 2) & ...
+   267	          all( flareStatistic > transitStatistic, 2 ) ;
+   268	      transitDetection = any( transitStatistic > transitThreshold, 2 ) & ...
+   269	          any( transitStatistic > dropoutStatistic, 2 ) ;
+   270	      transitDetectionFlare = any( transitStatistic > transitThreshold, 2 ) & ...
+   271	          any( transitStatistic > flareStatistic, 2 ) ;
+   272	      
+   273	%     A very deep transit will typically have a cluster of cadences prior and following
+   274	%     which match the criteria for a dropout; veto those now
+   275	
+   276	      if any( dropoutDetection ) && any( transitDetection )
+   277	          dropoutDetection = veto_transit_leading_trailing_clusters( dropoutDetection, ...
+   278	              transitDetection, clusterProximity ) ;
+   279	      end
+   280	      
+   281	      if any( flareDetection ) && any( transitDetectionFlare )
+   282	          flareDetection = veto_transit_leading_trailing_clusters( flareDetection, ...
+   283	              transitDetectionFlare, clusterProximity ) ;
+   284	      end
+   285	
+   286	%     if there are any detected dropouts, then we need to identify the cadences before and
+   287	%     after the dropout which are affected, and tell the transit detector to ignore those
+   288	%     cadences
+   289	
+   290	      if any( flareDetection )
+   291	          flareCadences(:,jStar) = identify_cadences_contaminated_by_dropout( ...
+   292	              flareDetection, tpsResults( jStar, 1 ).detrendedFluxTimeSeries, ...
+   293	              medfiltWindowLengthCadences, medfiltStandoffCadences ) ;
+   294	          
+   295	%         examine each event to make sure there is a discontinuity above background  
+   296	          
+   297	          flareCadences(:,jStar) = remove_false_detections( flareCadences(:,jStar), ...
+   298	              tpsResults( jStar, 1 ).detrendedFluxTimeSeries, max(dropoutStatistic,[],2) ) ;
+   299	      end
+   300	
+   301	      if any( dropoutDetection )
+   302	          dropoutCadences(:,jStar) = identify_cadences_contaminated_by_dropout( ...
+   303	              dropoutDetection, tpsResults( jStar, 1 ).detrendedFluxTimeSeries, ...
+   304	              medfiltWindowLengthCadences, medfiltStandoffCadences ) ;
+   305	          
+   306	%         examine each event to make sure there is a discontinuity above background  
+   307	          
+   308	          dropoutCadences(:,jStar) = remove_false_detections( dropoutCadences(:,jStar), ...
+   309	              tpsResults( jStar, 1 ).detrendedFluxTimeSeries, max(dropoutStatistic,[],2) ) ;
+   310	      end
+   311	      
+   312	      dropoutCadences(:,jStar) = flareCadences(:,jStar) | dropoutCadences(:,jStar);
+   313	      
+   314	  end % loop over target stars
+   315	  
+   316	  
+   317	return
+   318	
+   319	%=========================================================================================
+   320	
+   321	% subfunction that vetoes spurious detections
+   322	
+   323	function dropoutCadences = remove_false_detections( dropoutCadences, ...
+   324	    detrendedFluxTimeSeries, maxDropoutStatistic ) 
+   325	
+   326	MIN_CHUNK_SIZE = 10;
+   327	CHUNK_SIZE = 25;
+   328	PEAK_PADDING = 3;
+   329	STD_MULTIPLIER = 3;
+   330	
+   331	nCadences = length(detrendedFluxTimeSeries);
+   332	dropoutClusters = identify_contiguous_integer_values( find(dropoutCadences) );
+   333	
+   334	for iCluster = 1:length(dropoutClusters)
+   335	    clusterIndices = dropoutClusters{iCluster};
+   336	    peakIndex = locate_center_of_asymmetric_peak(maxDropoutStatistic(clusterIndices));
+   337	    peakIndex = clusterIndices(peakIndex);
+   338	    
+   339	    indicesLeft = max(peakIndex - PEAK_PADDING - CHUNK_SIZE + 1,1):max(peakIndex - PEAK_PADDING,1);
+   340	    indicesRight = min(peakIndex + PEAK_PADDING,nCadences):min(peakIndex + PEAK_PADDING + CHUNK_SIZE - 1,nCadences);
+   341	    
+   342	    if length(indicesLeft) > MIN_CHUNK_SIZE && length(indicesRight) > MIN_CHUNK_SIZE
+   343	        medianLeft = median(detrendedFluxTimeSeries(indicesLeft));
+   344	        medianRight = median(detrendedFluxTimeSeries(indicesRight));
+   345	        medianDelta = abs(medianLeft - medianRight);
+   346	        
+   347	        % detrend the chunks to set the MAD's on the same level - just do a
+   348	        % simple linear detrending
+   349	        fitLeft = robustfit( indicesLeft,detrendedFluxTimeSeries(indicesLeft) );
+   350	        fitRight = robustfit( indicesRight,detrendedFluxTimeSeries(indicesRight) );
+   351	        fitLeft = fitLeft(1) + fitLeft(2)*indicesLeft;
+   352	        fitRight = fitRight(1) + fitRight(2)*indicesRight;
+   353	        fitLeft = fitLeft(:);
+   354	        fitRight = fitRight(:);
+   355	        
+   356	        % get the MAD equivalent STD on left and right
+   357	        stdLeft = 1.4826 * mad(detrendedFluxTimeSeries(indicesLeft) - fitLeft,1) ;
+   358	        stdRight = 1.4826 * mad(detrendedFluxTimeSeries(indicesRight) - fitRight,1) ;
+   359	        
+   360	        if medianDelta < STD_MULTIPLIER * mean([stdLeft stdRight])
+   361	            dropoutCadences(clusterIndices) = false;
+   362	        end
+   363	    end
+   364	end
+   365	
+   366	return
+   367	
+   368	%=========================================================================================
+   369	
+   370	% subfunction which performs the veto of clusters of false-positive dropout detections
+   371	% which lead and trail a very deep transit
+   372	
+   373	function dropoutDetection = veto_transit_leading_trailing_clusters( dropoutDetection, ...
+   374	    transitDetection, clusterProximity )
+   375	
+   376	% convert to clusters and combine clusters of dropout detections which are separated by a
+   377	% small number of cadences
+   378	
+   379	  transitClusters = identify_contiguous_integer_values( find( transitDetection ) ) ;
+   380	  dropoutClusters = identify_contiguous_integer_values( find( dropoutDetection ) ) ;
+   381	  dropoutClusters = combine_nearby_clusters( dropoutClusters, clusterProximity ) ;
+   382	  
+   383	% loop over the transit clusters and look for a leading and a trailing dropout cluster 
+   384	
+   385	  for iTransit = 1:length(transitClusters)
+   386	      
+   387	      thisTransitCluster = transitClusters{iTransit} ;
+   388	      leadingCluster     = [] ; 
+   389	      trailingCluster    = [] ;
+   390	      
+   391	      for iDropout = 1:length( dropoutClusters )
+   392	          
+   393	          thisDropoutCluster = dropoutClusters{iDropout} ;
+   394	          if thisDropoutCluster(end) + 1 == thisTransitCluster(1)
+   395	              leadingCluster = thisDropoutCluster ;
+   396	          end
+   397	          if thisDropoutCluster(1) - 1 == thisTransitCluster(end)
+   398	              trailingCluster = thisDropoutCluster ;
+   399	          end
+   400	          
+   401	      end % loop over dropout clusters
+   402	      
+   403	%     If there is a leading cluster of "dropout detections" to this transit, they are most
+   404	%     likely false positives and should not be treated as real dropouts; same goes for the
+   405	%     trailing cluster, if any
+   406	
+   407	      if ~isempty(leadingCluster)
+   408	          dropoutDetection(leadingCluster) = false ;
+   409	      end
+   410	      if ~isempty(trailingCluster)
+   411	          dropoutDetection(trailingCluster) = false ;
+   412	      end
+   413	      
+   414	      
+   415	  end % loop over transit clusters
+   416	
+   417	return
+   418	
+   419	%=========================================================================================
+   420	
+   421	% subfunction which identifies cadences which are compromised by their proximity to a
+   422	% pixel sensitivity dropout event
+   423	
+   424	function dropoutCadences = identify_cadences_contaminated_by_dropout( ...
+   425	              dropoutDetection, fluxTimeSeries, ...
+   426	              medfiltWindowLengthCadences, medfiltStandoffCadences )
+   427	          
+   428	% initialize
+   429	
+   430	  dropoutCadences = false( size( fluxTimeSeries ) ) ;
+   431	  trend           = nan( size( fluxTimeSeries ) ) ;
+   432	  
+   433	% get clusters of dropout detections and non-dropout-detection cadences
+   434	
+   435	  dropoutClusters = identify_contiguous_integer_values( find( dropoutDetection ) ) ;
+   436	  regularClusters = identify_contiguous_integer_values( find( ~dropoutDetection ) ) ;
+   437	  
+   438	% use medfilt1 to determine the local trendline, leaving out the areas around the detected
+   439	% discontinuities.  The latter are identified as areas before and after each cluster of
+   440	% regular cadences.  Note that special handling is needed for the first cluster and last
+   441	% cluster.  
+   442	
+   443	  for iCluster = 1:length(regularClusters)
+   444	      
+   445	      if regularClusters{iCluster}(1) == 1
+   446	          clusterStart = 1 ;
+   447	      else
+   448	          clusterStart = regularClusters{iCluster}(1) + medfiltStandoffCadences ;
+   449	      end
+   450	      if regularClusters{iCluster}(end) == length(trend)
+   451	          clusterEnd = length(trend) ;
+   452	      else
+   453	          clusterEnd = regularClusters{iCluster}(end) - medfiltStandoffCadences ;
+   454	      end
+   455	      trend(clusterStart:clusterEnd) = medfilt1( fluxTimeSeries(clusterStart:clusterEnd), ...
+   456	          medfiltWindowLengthCadences ) ;
+   457	      
+   458	  end
+   459	  
+   460	% Fill in missing values with interpolation, forcing the ends to zero if they are in
+   461	% regions which are being interpolated / extrapolated to
+   462	
+   463	  if isnan(trend(1))
+   464	      trend(1) = 0 ;
+   465	  end
+   466	  if isnan(trend(end))
+   467	      trend(end) = 0 ;
+   468	  end
+   469	  noTrendIndex = isnan(trend) ;
+   470	  trend(noTrendIndex) = interp1( find(~noTrendIndex), trend(~noTrendIndex), ...
+   471	      find(noTrendIndex), 'linear','extrap' ) ;
+   472	  
+   473	% find the change in value at each step of the flux time series
+   474	
+   475	  fluxDiff = [diff( fluxTimeSeries ) ; 0] ;
+   476	  
+   477	% loop over dropout clusters
+   478	
+   479	  for iCluster = 1:length( dropoutClusters )
+   480	      
+   481	%     find the actual discontinuity by looking at the cadences in each cluster and finding
+   482	%     the one which has the fastest cadence-to-cadence drop
+   483	
+   484	      [maxDropValue,maxDropIndex] = min( fluxDiff(dropoutClusters{iCluster}) ) ;
+   485	      maxDropIndex = maxDropIndex + dropoutClusters{iCluster}(1) - 1 ;
+   486	      
+   487	%     search upstream to find the local maximum, then find the next upstream point which
+   488	%     drops below the local trend; this marks the start point of the contaminated
+   489	%     cadences
+   490	
+   491	      localMaximum = find( fluxDiff(1:maxDropIndex) > 0 & ...
+   492	          fluxTimeSeries(1:maxDropIndex) > trend(1:maxDropIndex), ...
+   493	          1, 'last' ) ;
+   494	      if isempty( localMaximum )
+   495	          localMaximum = 1 ;
+   496	      else
+   497	          localMaximum = localMaximum + 1 ;
+   498	      end
+   499	      upstreamEdge = find( ...
+   500	          fluxTimeSeries(1:localMaximum) <= trend(1:localMaximum), 1, 'last' ) ;
+   501	      if isempty( upstreamEdge )
+   502	          upstreamEdge = 1 ;
+   503	      end
+   504	      
+   505	%     search downstream to find the local minimum, then find the next downstream point
+   506	%     which rises above the local trend; this marks the end point of the contaminated
+   507	%     cadences
+   508	
+   509	      localMinimum = find( fluxDiff(maxDropIndex:end-1) > 0 & ...
+   510	          fluxTimeSeries(maxDropIndex:end-1) < trend(maxDropIndex:end-1), 1, 'first' ) ;
+   511	      localMinimum = localMinimum + maxDropIndex - 1 ;
+   512	      if isempty( localMinimum )
+   513	          localMinimum = length(trend) ;
+   514	      end
+   515	      downstreamEdge = find( ...
+   516	          fluxTimeSeries(localMinimum:end) >= trend(localMinimum:end), 1, 'first' ) ;
+   517	      downstreamEdge = downstreamEdge + localMinimum - 1 ;
+   518	      if isempty(downstreamEdge)
+   519	          downstreamEdge = length(trend) ;
+   520	      end
+   521	
+   522	%     mark the region identified above as dropout cadences
+   523	
+   524	      dropoutCadences(upstreamEdge:downstreamEdge) = true ;
+   525	      
+   526	  end % loop over dropout clusters
+   527	      
+   528	return
+
+===== FILE: tps/search/mfiles/fold_statistics_at_trial_periods.m (123 lines) =====
+     1	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     2	% function [maxStatistic, phaseLagInCadences, possiblePeriodsInCadences] =
+     3	% fold_statistics_at_trial_periods(tpsResults, tpsModuleParameters)
+     4	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     5	% find the period that gives the maximum detection statistic by folding the
+     6	% single event detection statistic for all possible periods
+     7	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     8	% 
+     9	% Copyright 2017 United States Government as represented by the
+    10	% Administrator of the National Aeronautics and Space Administration.
+    11	% All Rights Reserved.
+    12	% 
+    13	% NASA acknowledges the SETI Institute's primary role in authoring and
+    14	% producing the Kepler Data Processing Pipeline under Cooperative
+    15	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    16	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    17	% 
+    18	% This file is available under the terms of the NASA Open Source Agreement
+    19	% (NOSA). You should have received a copy of this agreement with the
+    20	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    21	% 
+    22	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    23	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    24	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    25	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    26	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    27	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    28	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    29	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    30	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    31	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    32	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    33	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    34	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    35	% AND DISTRIBUTES IT "AS IS."
+    36	% 
+    37	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    38	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    39	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    40	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    41	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    42	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    43	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    44	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    45	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    46	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    47	% TERMINATION OF THIS AGREEMENT.
+    48	%
+    49	
+    50	function [maxStatistic, phaseLagForMaxStatisticInCadences, possiblePeriodsInCadences, ...
+    51	    minStatistic, phaseLagForMinStatisticInCadences, meanMesEstimate, ...
+    52	    validPhaseSpaceFraction, mesHistogram] ...
+    53	    = fold_statistics_at_trial_periods(tpsResults, tpsModuleParameters, ...
+    54	    possiblePeriodsInCadences, diagnosticsDecimationFactor )
+    55	
+    56	% possiblePeriodsInCadences is optional
+    57	
+    58	if ~exist( 'possiblePeriodsInCadences', 'var' )
+    59	    possiblePeriodsInCadences = [] ;
+    60	end
+    61	
+    62	if ( ~exist( 'diagnosticsDecimationFactor', 'var' ) || isempty(diagnosticsDecimationFactor) )
+    63	    diagnosticsDecimationFactor = 30 ; % may add this to the module parameters
+    64	end
+    65	
+    66	% unpack
+    67	
+    68	cadencesPerHour = tpsModuleParameters.cadencesPerHour;
+    69	superResolutionFactor = tpsModuleParameters.superResolutionFactor;
+    70	rho = tpsModuleParameters.searchPeriodStepControlFactor;
+    71	nCadences = length(tpsResults.correlationTimeSeries);
+    72	minSesCount = tpsModuleParameters.minSesInMesCount ;
+    73	mesHistogramMinMes = tpsModuleParameters.mesHistogramMinMes ;
+    74	mesHistogramMaxMes = tpsModuleParameters.mesHistogramMaxMes ;
+    75	mesHistogramBinSize = tpsModuleParameters.mesHistogramBinSize ;
+    76	trialTransitPulseInHours = tpsResults.trialTransitPulseInHours ;
+    77	deemphasisWeightSuperResolution = tpsResults.deemphasisWeightSuperResolution ;
+    78	deemphasisWeight = tpsResults.deemphasisWeight ;
+    79	correlationTimeSeries = tpsResults.correlationTimeSeriesHiRes;
+    80	normalizationTimeSeries = tpsResults.normalizationTimeSeriesHiRes;
+    81	
+    82	% compute the period search space
+    83	
+    84	if isempty(possiblePeriodsInCadences)
+    85	    possiblePeriodsInCadences = compute_search_periods( tpsModuleParameters, ...
+    86	        trialTransitPulseInHours, nCadences );
+    87	end
+    88	
+    89	% compute the phase lag
+    90	
+    91	deltaLagInCadences = compute_phase_lag_in_cadences( trialTransitPulseInHours, ...
+    92	    cadencesPerHour, superResolutionFactor, rho ) ;
+    93	
+    94	% apply the deemphasis weights.  Note that there needs to be one factor for both
+    95	% data and signal in the correlation and normalization time series.  This
+    96	% allows the weight factor to operate correctly when weight -> zero, and also when there
+    97	% is only 1 event, with a non-zero, non-unity weight, in the sum.
+    98	
+    99	[correlationTimeSeries, normalizationTimeSeries] = ...
+   100	    apply_deemphasis_weights( correlationTimeSeries, ...
+   101	    normalizationTimeSeries, deemphasisWeightSuperResolution ) ;
+   102	
+   103	% do the folding
+   104	
+   105	[maxStatistic, minStatistic,  phaseLagForMaxStatisticInCadences, ...
+   106	    phaseLagForMinStatisticInCadences, meanMesEstimate, ...
+   107	    validPhaseSpaceFraction, mesHistogram] = ...
+   108	    fold_periods(possiblePeriodsInCadences, correlationTimeSeries, ...
+   109	    normalizationTimeSeries,deltaLagInCadences, minSesCount, mesHistogramMinMes, ...
+   110	    mesHistogramMaxMes, mesHistogramBinSize) ;
+   111	
+   112	% get the duty cycle
+   113	
+   114	[~, ~, dutyCycle] = compute_duty_cycle( deemphasisWeight );
+   115	diagnosticsDecimationFactor = diagnosticsDecimationFactor * dutyCycle ;
+   116	
+   117	% decimate the period space diagnostics
+   118	
+   119	[meanMesEstimate, validPhaseSpaceFraction] = decimate_period_space_diagnostics( ...
+   120	    meanMesEstimate, validPhaseSpaceFraction, possiblePeriodsInCadences, ...
+   121	    nCadences, diagnosticsDecimationFactor ) ;
+   122	
+   123	return
