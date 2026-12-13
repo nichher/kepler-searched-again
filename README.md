@@ -58,7 +58,9 @@ make gapfill-mex                   # build the gapfill mex files into build/mex_
 make prefold-shims                 # shims needed by tests/octave/pilot/stitch_dump.m
 scripts/whiten_golden.sh 5780885   # whitening port vs NASA's TPS on Kepler-7 (~10 min; KR_FAST_MEX=1: ~5)
 make gapfill-mex prefold-shims build/whiten.o
-nvcc -O3 -arch=native tools/kr_search.cu src/kfold_cuda.cu src/kfold.c build/whiten.o -o build/kr_search -lfftw3
+gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
+nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu build/kfold.o build/whiten.o \
+  -o build/kr_search -lgomp -lfftw3   # as scripts/pilot_pod_run.sh builds it
 KR_PASSES=4 build/kr_search DUMPDIR   # DUMPDIR from stitch_dump.m; up to 4 search passes
 ```
 
