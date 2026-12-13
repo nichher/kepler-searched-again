@@ -8,18 +8,20 @@ set -euo pipefail
 JOB=$1
 source "llm/jobs/$JOB.conf"
 mkdir -p llm/out
+CANDIDATES=$MODEL
 if [ "$MODEL" = free ]; then
   curl -fsSL https://openrouter.ai/api/v1/models | jq -r '.data[] | select(.id | endswith(":free")) | "\(.context_length) \(.id)"' \
     | sort -rn > llm/out/free_models.txt
   echo "free models: $(wc -l < llm/out/free_models.txt)"; head -20 llm/out/free_models.txt
-  MODEL=""
-  for want in ${FREE_PREFER:-muse deepseek qwen llama gemini mistral}; do
-    MODEL=$(awk '$1 >= 64000 {print $2}' llm/out/free_models.txt | grep -i "$want" | head -1 || true)
-    [ -n "$MODEL" ] && break
+  CANDIDATES=""
+  for want in ${FREE_PREFER:-muse nemotron-3-ultra deepseek qwen gemma llama gemini mistral}; do
+    m=$(awk '$1 >= 64000 {print $2}' llm/out/free_models.txt | grep -i "$want" | head -1 || true)
+    [ -n "$m" ] && case " $CANDIDATES " in *" $m "*) ;; *) CANDIDATES="$CANDIDATES $m";; esac
   done
-  [ -n "$MODEL" ] || MODEL=$(head -1 llm/out/free_models.txt | cut -d' ' -f2)
+  [ -n "$CANDIDATES" ] || CANDIDATES=$(head -1 llm/out/free_models.txt | cut -d' ' -f2)
+  CANDIDATES=$(echo $CANDIDATES | cut -d' ' -f1-3)   # at most three free models, in order of preference
 fi
-echo "job $JOB: model $MODEL"
+echo "job $JOB: model(s) $CANDIDATES"
 body=llm/out/$JOB.input.txt
 cat "$PROMPT" > "$body"
 for f in $FILES; do
@@ -30,15 +32,19 @@ for f in $FILES; do
   if [ "${NUMBER_LINES:-0}" = 1 ]; then cat -n "$path" >> "$body"; else cat "$path" >> "$body"; fi
 done
 echo "prompt: $(wc -c < "$body") bytes"
-req=$(jq -n --arg m "$MODEL" --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" --arg r "${REASONING:-}" \
-  '{model: $m, messages: [{role: "user", content: $u}], max_tokens: $mt, usage: {include: true}}
-   + (if $r != "" then {reasoning: {effort: $r}} else {} end)')
-for attempt in 1 2 3; do
-  resp=$(curl -sS -m 900 https://openrouter.ai/api/v1/chat/completions -H "Authorization: Bearer $OPENROUTER_API_KEY" \
-    -H 'Content-Type: application/json' -H 'X-Title: kepler-tps-rewrite' -d "$req") || resp='{}'
-  echo "$resp" | jq -e '.choices[0].message.content | length > 0' >/dev/null 2>&1 && break
-  echo "attempt $attempt failed: $(echo "$resp" | jq -c '.error // .' | head -c 400)"; sleep 30
+ok=0
+for MODEL in $CANDIDATES; do
+  req=$(jq -n --arg m "$MODEL" --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" --arg r "${REASONING:-}" \
+    '{model: $m, messages: [{role: "user", content: $u}], max_tokens: $mt, usage: {include: true}}
+     + (if $r != "" then {reasoning: {effort: $r}} else {} end)')
+  for attempt in 1 2; do
+    resp=$(curl -sS -m 900 https://openrouter.ai/api/v1/chat/completions -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+      -H 'Content-Type: application/json' -H 'X-Title: kepler-tps-rewrite' -d "$req") || resp='{}'
+    echo "$resp" | jq -e '.choices[0].message.content | length > 0' >/dev/null 2>&1 && { ok=1; break 2; }
+    echo "$MODEL attempt $attempt failed: $(echo "$resp" | jq -c '(.error // .choices[0].finish_reason // .)' | head -c 300)"; sleep 20
+  done
 done
+echo "model used: $MODEL (ok=$ok)"
 echo "$resp" | jq -r '.choices[0].message.content' > "llm/out/$JOB.md"
 echo "$resp" | jq '{model, usage}' > "llm/out/$JOB.usage.json"
 cat "llm/out/$JOB.usage.json"
