@@ -1,0 +1,33 @@
+function out = run_nasa_tps(input_mat, which_code)
+% The science calls of NASA's tps_matlab_controller, without its Java/metrics plumbing:
+% validate -> tpsClass -> perform_quarter_stitching -> compute_cdpp_time_series ->
+% compute_multiple_event_statistic. NASA logic is not modified; Octave gaps are shimmed.
+  if nargin < 2, which_code = 'original'; end
+  here = fileparts(mfilename('fullpath'));
+  addpath(fileparts(here)); kr_paths(which_code);
+  nasa = getenv('KEPLER_PIPELINE'); m = fullfile(nasa, 'source-code', 'matlab');
+  for extra = {'pdc', 'dv'}                         % helpers TPS borrows from other modules (appended: TPS/common win)
+    d = fullfile(m, extra{1}); if ~exist(d, 'dir'), continue, end
+    ps = strsplit(genpath(d), pathsep);
+    ps = ps(~cellfun(@isempty, regexp(ps, '[/\\]mfiles')) & cellfun(@isempty, regexp(ps, '[/\\](test|@)')));
+    addpath(strjoin(ps, pathsep), '-end');
+  end
+  addpath(fullfile(here, 'shims'), '-begin');
+  pkg load statistics
+  pkg load signal
+  L = load(input_mat); tpsInputStruct = L.s;
+  t = tic;
+  fprintf('TPS: validating input\n');
+  tpsInputStruct = validate_tps_input_structure(tpsInputStruct);
+  fprintf('TPS: tpsClass\n');
+  obj = tpsClass(tpsInputStruct);
+  fprintf('TPS: quarter stitching\n');
+  [obj, harmonicTimeSeriesAll, fittedTrendAll] = perform_quarter_stitching(obj);
+  fprintf('TPS: CDPP / whitening (%.0f s so far)\n', toc(t));
+  [tpsResults, alerts, whitenedFlux] = compute_cdpp_time_series(obj, harmonicTimeSeriesAll, fittedTrendAll);
+  out.tpsResults_cdpp = tpsResults; out.whitenedFlux = whitenedFlux;
+  fprintf('TPS: search (%.0f s so far)\n', toc(t));
+  [tpsResults, alerts] = compute_multiple_event_statistic(obj, tpsResults, alerts);
+  out.tpsResults = tpsResults; out.alerts = alerts;
+  fprintf('TPS: done in %.0f s\n', toc(t));
+end
