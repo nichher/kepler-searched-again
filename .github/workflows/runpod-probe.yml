@@ -1,5 +1,5 @@
 name: runpod probe (no spend)
-# Read-only: checks the API key works and prints the pod API schema and GPU prices. Creates nothing.
+# Read-only: prints the parts of Runpod's API schema needed to write the benchmark job, and GPU prices. Creates nothing.
 on:
   push:
     branches: [runpod]
@@ -12,23 +12,15 @@ jobs:
     env:
       KEY: ${{ secrets.RUNPOD_API_KEY }}
     steps:
-      - name: Key present
-        run: '[ -n "$KEY" ] && echo "RUNPOD_API_KEY is set (${#KEY} chars)" || { echo "RUNPOD_API_KEY secret missing"; exit 1; }'
-      - name: OpenAPI spec (pod operations)
+      - name: Schemas
         run: |
-          for u in https://api.runpod.io/v2/openapi.json https://rest.runpod.io/v1/openapi.json; do
-            echo "=== $u"; curl -fsS "$u" -o spec.json || continue
-            jq -r '.paths | to_entries[] | select(.key|test("pod|gpu";"i")) | "\(.key) \(.value|keys|join(","))"' spec.json
-            jq -c '.paths | to_entries[] | select(.key|test("^/(v[0-9]/)?pods$")) | .value.post.requestBody.content["application/json"].schema' spec.json
-            jq -c '.components.schemas | to_entries[] | select(.key|test("Pod.*(Create|Input)|CreatePod|PodCreate";"i")) | {(.key): .value}' spec.json | head -c 6000; echo
-          done
-      - name: Auth check (list pods)
+          curl -fsS https://api.runpod.io/v2/openapi.json -o spec.json
+          for s in ContainerConfig CreateGpuConfig Cloud PodRestartPolicy Mounts; do echo "== $s"; jq -c ".components.schemas.$s" spec.json | head -c 5000; echo; done
+          echo "== exec"; jq -c '.paths["/v2/pods/{id}/exec"].post' spec.json | head -c 5000; echo
+          echo "== action"; jq -c '.paths["/v2/pods/{id}/action"].post.requestBody' spec.json | head -c 1500; echo
+          echo "== pod get response"; jq -c '.paths["/v2/pods/{id}"].get.responses["200"]' spec.json | head -c 800; echo
+          for s in $(jq -r '.components.schemas|keys[]' spec.json | grep -iE '^(Pod|Exec|GpuCatalog|CatalogGpu)' ); do echo "-- $s: $(jq -c ".components.schemas.$s.properties|keys" spec.json 2>/dev/null)"; done
+      - name: GPU catalog (read-only)
         run: |
-          for u in https://api.runpod.io/v2/pods https://rest.runpod.io/v1/pods; do
-            code=$(curl -s -o out.json -w '%{http_code}' -H "Authorization: Bearer $KEY" "$u"); echo "$u -> HTTP $code"; head -c 400 out.json; echo
-          done
-      - name: GPU prices (GraphQL, read-only)
-        run: |
-          curl -s -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' https://api.runpod.io/graphql \
-            -d '{"query":"{ gpuTypes { id displayName memoryInGb communityPrice securePrice lowestPrice(input:{gpuCount:1}){ minimumBidPrice uninterruptablePrice } } }"}' \
-            | jq -r '.data.gpuTypes[]? | select(.displayName|test("4090|3090|A4000|A5000|L4|4080|5090";"i")) | "\(.displayName)\t\(.memoryInGb)GB\tcommunity \(.communityPrice)\tsecure \(.securePrice)"' || true
+          curl -s -H "Authorization: Bearer $KEY" "https://api.runpod.io/v2/catalog/gpus" -o gpus.json; head -c 300 gpus.json; echo
+          jq -c '(.gpus // .items // .data // .)[]? | select((tostring)|test("4090|3090|A4000|A5000|L4\\b|4080|5090|A40";"i"))' gpus.json | head -c 6000
