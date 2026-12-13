@@ -17,9 +17,6 @@
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
-#ifdef __cplusplus
-}
-#endif
 #endif
 
 #define KF_SHIFT 40
