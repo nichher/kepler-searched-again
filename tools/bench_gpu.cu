@@ -48,18 +48,19 @@ int main(int argc, char **argv) {
         kf_q *pq = (kf_q *)malloc(np * 8); for (int i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
         float *a[8]; kf_q *l[4]; double ha[300], hb[300]; kf_hist_spec hs = {-10, 20, 0.1, 300};
         for (int i = 0; i < 8; i++) a[i] = (float *)malloc(np * 4); for (int i = 0; i < 4; i++) l[i] = (kf_q *)malloc(np * 8);
+        const int gpu_only = getenv("GPU_ONLY") && atoi(getenv("GPU_ONLY"));
         double t0 = omp_get_wtime();
-        kf_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[0], l[0], a[1], l[1], a[2], a[3], &hs, ha);
+        if (!gpu_only) kf_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[0], l[0], a[1], l[1], a[2], a[3], &hs, ha);
         double tc = omp_get_wtime() - t0, gms = 0;
         if (kfg_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[4], l[2], a[5], l[3], a[6], a[7], &hs, hb, &gms)) { printf("GPU error\n"); return 1; }
         double dm = 0, dh = 0; int ld = 0, ld_bad = 0;
-        for (int i = 0; i < np; i++) {
+        for (int i = 0; i < np && !gpu_only; i++) {
             double r1 = fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), r2 = fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i]));
             double r3 = fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])), r4 = fabs(a[7][i] - a[3][i]);
             dm = fmax(dm, fmax(fmax(r1, r2), fmax(r3, r4)));
             if (l[2][i] != l[0][i]) { ld++; if (r1 > 1e-4) ld_bad++; }      /* near-ties may pick a different phase */
         }
-        for (int b = 0; b < 300; b++) dh = fmax(dh, fabs(ha[b] - hb[b]));
+        for (int b = 0; b < 300 && !gpu_only; b++) dh = fmax(dh, fabs(ha[b] - hb[b]));
         printf("%-6.1f %9d %10.2f %10.1f %10.0fx %12.2e %5d/%-3d %6.0e\n", durs[di], np, tc, gms, tc / (gms / 1e3), dm, ld, ld_bad, dh);
         if (ld_bad || dm > 1e-4 || dh > 1e-4) bad++;
         tot_gpu += gms / 1e3; tot_cpu += tc; tot_p += np;
@@ -67,6 +68,6 @@ int main(int argc, char **argv) {
     }
     printf("TOTAL %lld periods: CPU %.1f s, GPU %.3f s (kernel) -> %.0f stars/hour/GPU for the full 14-duration fold\n",
            tot_p, tot_cpu, tot_gpu, 3600.0 / tot_gpu);
-    printf("GPU EQUIVALENCE: %s\n", bad ? "FAIL" : "PASS");
+    printf("GPU EQUIVALENCE: %s\n", getenv("GPU_ONLY") && atoi(getenv("GPU_ONLY")) ? "not checked (GPU_ONLY)" : bad ? "FAIL" : "PASS");
     return bad != 0;
 }
