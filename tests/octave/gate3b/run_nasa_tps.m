@@ -5,7 +5,9 @@ function out = run_nasa_tps(input_mat, which_code)
   if nargin < 2, which_code = 'original'; end
   here = fileparts(mfilename('fullpath'));
   addpath(fileparts(here)); kr_paths(which_code);
-  nasa = getenv('KEPLER_PIPELINE'); m = fullfile(nasa, 'source-code', 'matlab');
+  nasa = getenv('KEPLER_PIPELINE');
+  if isempty(nasa), nasa = fullfile(fileparts(fileparts(fileparts(here))), 'third_party', 'kepler-pipeline'); end
+  m = fullfile(nasa, 'source-code', 'matlab');
   for extra = {'pdc', 'dv'}                         % helpers TPS borrows from other modules (appended: TPS/common win)
     d = fullfile(m, extra{1}); if ~exist(d, 'dir'), continue, end
     ps = strsplit(genpath(d), pathsep);

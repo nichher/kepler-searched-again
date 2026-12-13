@@ -12,10 +12,17 @@ for f in sorted(glob.glob(f'{d}/*_llc.fits')):
     h = fits.open(f); t = h[1].data; q = h[0].header['QUARTER']
     cad = t['CADENCENO'].astype(np.int64); k = cad - c_start; m = (k >= 0) & (k < n)
     k = k[m]
-    mid[k] = t['TIME'][m]; flux[k] = t['PDCSAP_FLUX'][m]; sig[k] = t['PDCSAP_FLUX_ERR'][m]
-    qtr[k] = q; qual[k] = t['SAP_QUALITY'][m]; present[k] = True
+    tt = t['TIME'][m]; okt_ = np.isfinite(tt)
+    mid[k[okt_]] = tt[okt_]; flux[k] = t['PDCSAP_FLUX'][m]; sig[k] = t['PDCSAP_FLUX_ERR'][m]
+    qtr[k] = q; qual[k] = t['SAP_QUALITY'][m]; present[k[okt_]] = True   # no valid TIME -> cadence gap
 idx = np.arange(n); okt = np.isfinite(mid)
-mid = np.interp(idx, idx[okt], mid[okt])                    # fill timestamps of missing cadences
+# fill missing timestamps: interpolate inside, extrapolate at the long-cadence spacing outside
+step = 29.4243814 / 1440
+fill = np.interp(idx, idx[okt], mid[okt])
+lo, hi = idx[okt][0], idx[okt][-1]
+fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
+fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
+mid = fill
 half = 29.4243814 / 1440 / 2
 bkjd2mjd = 2454833.0 - 2400000.5
 cadgap = ~present

@@ -5,7 +5,9 @@ function varargout = dfswitchyard(action, varargin)
     case 'statrobustwfun'
       [varargout{1:4}] = robust_wfun(varargin{:});
     case 'statrobustsigma'
-      varargout{1} = robust_sigma(varargin{:});
+      a = varargin;
+      if ischar(a{1}), [eid, emsg, a{1}] = robust_wfun(a{1}, []); if ~isempty(eid), error(eid, emsg); end, end
+      varargout{1} = robust_sigma(a{:});
     otherwise
       error('dfswitchyard stand-in: action %s not implemented', action);
   end
@@ -14,7 +16,13 @@ end
 function [eid, emsg, wfun, tune] = robust_wfun(wfun, tune)
   eid = ''; emsg = '';
   if nargin < 2, tune = []; end
-  if isa(wfun, 'function_handle'), return, end
+  if ~isempty(tune) && ~(isnumeric(tune) && isscalar(tune) && tune > 0)
+    eid = 'stats:robustfit:BadTuningConstant'; emsg = 'Tuning constant must be a positive scalar.'; return
+  end
+  if isa(wfun, 'function_handle')
+    if isempty(tune), eid = 'stats:robustfit:MissingTune'; emsg = 'A custom weight function needs a tuning constant.'; end
+    return
+  end
   names = {'andrews','bisquare','cauchy','fair','huber','logistic','ols','talwar','welsch'};
   tunes = [1.339, 4.685, 2.385, 1.400, 1.345, 1.205, 1, 2.795, 2.985];
   k = find(strcmpi(wfun, names), 1);
@@ -44,6 +52,6 @@ function s = robust_sigma(wfun, r, p, s, t, h)
   dphi = ((u + delta) .* wfun(u + delta) - (u - delta) .* wfun(u - delta)) ./ (2 * delta);
   m1 = mean(dphi);
   m2 = sum((1 - h) .* phi.^2) / (n - p);
-  K = 1 + (p / n) * (1 - m1) / m1;
-  s = K * sqrt(m2) * st / m1;
+  K = 1 + (p / n) * var(dphi) / m1^2;        % Street, Carroll & Ruppert correction
+  s = K * sqrt(m2) * st / abs(m1);
 end

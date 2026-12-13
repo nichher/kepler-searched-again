@@ -18,12 +18,20 @@ function s = statset(varargin)
     s = varargin{1};
     if nargin >= 2 && isstruct(varargin{2})
       f = fieldnames(varargin{2});
-      for i = 1:numel(f), if ~isempty(varargin{2}.(f{i})), s.(f{i}) = varargin{2}.(f{i}); end, end
+      for i = 1:numel(f), if ~isempty(varargin{2}.(f{i})), s.(canon(f{i}, names)) = varargin{2}.(f{i}); end, end
       return
     end
     rest = varargin(2:end);
   else
     s = blank; rest = varargin;
   end
-  for i = 1:2:numel(rest), s.(rest{i}) = rest{i+1}; end
+  for i = 1:2:numel(rest), s.(canon(rest{i}, names)) = rest{i+1}; end
+end
+
+function c = canon(name, names)
+  k = find(strcmpi(name, names));
+  if isempty(k), k = find(strncmpi(name, names, numel(name))); end
+  if isempty(k), error('statset: unknown option ''%s''', name); end
+  if numel(k) > 1, error('statset: ambiguous option ''%s''', name); end
+  c = names{k};
 end
