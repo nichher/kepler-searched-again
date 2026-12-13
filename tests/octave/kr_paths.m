@@ -4,7 +4,7 @@ function kr_paths(which_code)
   here = fileparts(mfilename('fullpath'));
   root = fileparts(fileparts(here));
   nasa = getenv('KEPLER_PIPELINE');
-  if isempty(nasa), nasa = '/home/claude/repo/kepler-pipeline'; end
+  if isempty(nasa), nasa = fullfile(root, 'third_party', 'kepler-pipeline'); end
   m = fullfile(nasa, 'source-code', 'matlab');
   warning('off', 'all');
   addpath(genpath(fullfile(m, 'common', 'mfiles')));
