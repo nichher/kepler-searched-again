@@ -87,7 +87,9 @@ static void decimate(double complex *a, double complex *tmp, int F) {
 
 wh_ctx *wh_ctx_new(int F, const double *h0, int L) {
   int lf = log2_exact(F);
-  if (lf < 0 || !h0 || L < 2 || L > 64 || F < 2 * L) return NULL;
+  /* NASA zero-pads the filter to F, so F >= L; with fewer than 2 bands there is nothing to sum
+   * (compute_statistics_time_series uses bands 1 .. nBands-1) */
+  if (lf < 0 || !h0 || L < 2 || L > 64 || F < L) return NULL;
   int nb = lf - floor_log2(L) + 1;   /* get(waveletObject, 'nBands') */
   if (nb < 2) return NULL;
   wh_ctx *c = calloc(1, sizeof *c);
@@ -392,8 +394,10 @@ int wh_star_init(wh_star *s, const wh_ctx *ctx, const double *flux, const int *q
   if (wh_layout_init(&s->lay, qlabel, n_cad)) return -1;
   const wh_layout *L = &s->lay;
   int F = ctx->F, nb = ctx->nb, nq = L->nq;
-  /* n_cad == F takes a different (degenerate) branch of NASA's extend_flux for the pulse. */
-  if (nq == 0 || L->F != F || n_cad == F) { wh_star_free(s); return -1; }
+  /* With n_cad == F, NASA's extend_flux skips the per-quarter extension whenever the sizes match,
+   * which is coherent only if a single quarter covers every cadence (then it is the len == F copy
+   * below); with gaps or several quarters NASA's own indexing misaligns, so refuse those. */
+  if (nq == 0 || L->F != F || (n_cad == F && (nq != 1 || L->len[0] != F))) { wh_star_free(s); return -1; }
   s->ctx = ctx; s->nb = nb;
   /* set_outlier_vectors + set_extended_flux: fill values match the outliers one to one; outliers
    * outside the quarters (label -1) are dropped together with their fill values. */
@@ -604,6 +608,11 @@ int wh_trial_pulses(int width, double *p, int *plen) {
 
 /* ---------------------------------------------------------------- statistics */
 
+static int any_nonfinite(const double *a, size_t n) {
+  for (size_t i = 0; i < n; i++) if (!isfinite(a[i])) return 1;
+  return 0;
+}
+
 /* compute_statistics_time_series for npulse pulses sharing one shift; corr/norm are npulse*n_cad. */
 static int statistics_multi(const wh_star *s, const double *w, int npulse, const double *const *pulse,
                             const int *plen, int shift, double *corr, double *norm) {
@@ -685,7 +694,9 @@ int wh_statistics(const wh_star *s, const double *w, const double *pulse, int pl
   if (!s || !s->ctx || !w || !pulse || !corr || !norm) return -1;
   const double *pp[1] = {pulse};
   int pl[1] = {plen};
-  return statistics_multi(s, w, 1, pp, pl, shift, corr, norm);
+  int rc = statistics_multi(s, w, 1, pp, pl, shift, corr, norm);
+  if (rc) return rc;
+  return any_nonfinite(corr, (size_t)s->lay.n_cad) || any_nonfinite(norm, (size_t)s->lay.n_cad);
 }
 
 int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, double *norm_hr) {
@@ -702,7 +713,7 @@ int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, doub
         corr_hr[3 * (size_t)t + j] = cc[(size_t)j * n + t];
         norm_hr[3 * (size_t)t + j] = nn[(size_t)j * n + t];
       }
-      rc = 0;
+      rc = any_nonfinite(corr_hr, 3 * (size_t)n) || any_nonfinite(norm_hr, 3 * (size_t)n);
     }
   }
   free(p); free(cc); free(nn);
@@ -755,7 +766,8 @@ done:
  * interior i with x(i) > x(i-1) and x(i) >= x(i+1). NASA reuses `nCadences` for the number of
  * above-threshold cadences inside the spike-widening loop; that is reproduced (see README). */
 int wh_positive_outliers(const double *wf, const double *flux, int n, double thr, int *out) {
-  if (!wf || !flux || !out || n < 1) return -1;
+  if (n == 0) return 0;                    /* NASA: empty in, empty out */
+  if (!wf || !flux || !out || n < 0) return -1;
   int *above = malloc((size_t)n * sizeof(int)), *lm = malloc((size_t)n * sizeof(int));
   unsigned char *ind = calloc((size_t)n, 1);
   int count = -1;
@@ -861,6 +873,21 @@ int wh_moving_circular_mad(const double *x, int n, int navg, int subtract, int s
   rc = 0;
 done:
   free(tree); free(rk); free(srt); free(dev);
+  return rc;
+}
+
+int wh_owt(const wh_ctx *c, const double *x, double *out) {
+  if (!c || !x || !out) return -1;
+  double *xa = fftw_malloc((size_t)c->F * sizeof(double)), *tr = fftw_malloc((size_t)c->F * sizeof(double));
+  fftw_complex *X = fftw_malloc((size_t)c->nhp * sizeof(fftw_complex));
+  fftw_complex *Y = fftw_malloc((size_t)c->nhp * sizeof(fftw_complex));
+  int rc = -1;
+  if (xa && tr && X && Y) {
+    memcpy(xa, x, (size_t)c->F * sizeof(double));
+    owt(c, xa, out, tr, X, Y);
+    rc = 0;
+  }
+  fftw_free(xa); fftw_free(tr); fftw_free(X); fftw_free(Y);
   return rc;
 }
 

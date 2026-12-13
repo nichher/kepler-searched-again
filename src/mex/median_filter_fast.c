@@ -1,5 +1,5 @@
 /* median_filter_fast.c - drop-in replacement for NASA's tps/search/mex/median_filter.c that gives
- * bit-identical output in O(n log n) instead of O(n * window).
+ * the same output values in O(n log n) instead of O(n * window).
  *
  *   m = median_filter(x, windowSize)
  *
@@ -8,6 +8,9 @@
  * is element (W-1)/2 (0-based, ascending) of x[i-(W-1)/2 .. i-(W-1)/2+W-1], with samples outside
  * the signal taken as 0. Even windows therefore give the lower median of [i-W/2+1, i+W/2].
  * Inputs containing NaN fall back to NASA's quickselect loop, whose NaN behaviour is order-dependent.
+ * Values are identical; the one thing that can differ is the sign of a zero output (NASA's quickselect
+ * may return -0 where this returns +0). The two compare equal, and moving_circular_mad only uses the
+ * output through abs() and ^-2, so no TPS result changes.
  */
 #include <math.h>
 #include <stdint.h>

@@ -21,7 +21,8 @@ function [y, delta] = polyconf(p, x, S, varargin)
   A = ones(numel(xs), n);
   for j = n-1:-1:1, A(:, j) = xs(:) .* A(:, j+1); end
   R = S.R;
-  if isfield(S, 'df'), df = S.df; else, df = S.normr; end
+  if ~isfield(S, 'df'), error('polyconf: S from polyfit has no df field'); end
+  df = S.df;
   E = A / R;
   e = sqrt(sum(E .* E, 2));
   if strcmp(predopt, 'observation'), e = sqrt(1 + e.^2); end
@@ -30,8 +31,17 @@ function [y, delta] = polyconf(p, x, S, varargin)
     k = n + strcmp(predopt, 'observation');
     crit = sqrt(k * finv(1 - alpha, k, df));
   else
-    crit = tinv(1 - alpha/2, df);
+    crit = tinv_cached(1 - alpha/2, df);
   end
   delta = reshape(crit * s * e, size(x));
   if df == 0, delta(:) = Inf; end
+end
+
+function t = tinv_cached(p, df)
+% tinv is slow under Octave (iterative betainv) and NASA's fit_trend calls polyconf thousands of
+% times per star with few distinct (p, df); memoizing returns exactly what tinv returns.
+  persistent cache
+  if isempty(cache), cache = containers.Map('KeyType', 'char', 'ValueType', 'double'); end
+  key = sprintf('%.17g|%.17g', p, df);
+  if isKey(cache, key), t = cache(key); else, t = tinv(p, df); cache(key) = t; end
 end

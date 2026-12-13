@@ -101,12 +101,20 @@ int main(int argc, char **argv) {
   int have = 0;
   double t_init = 0, t_w = 0, t_s = 0;
   double worst_ses = 0;
+  int ndur = 0;
   while (fgets(line, sizeof line, mf)) {
     char tag[16];
     double dur, vwin;
     int F, nq, nb, ncad, nout, nfill;
+    if (line[0] == '\n' || line[0] == '#') continue;
     if (sscanf(line, "%15s dur_h %lf L %d nQ %d nB %d nCad %d vwin %lf nOut %d nFill %d", tag, &dur, &F,
-               &nq, &nb, &ncad, &vwin, &nout, &nfill) != 9) continue;
+               &nq, &nb, &ncad, &vwin, &nout, &nfill) != 9) {
+      printf("malformed manifest line: %s", line);
+      fails++;
+      continue;
+    }
+    ndur++;
+    if (ncad != n) { printf("  %s: manifest says %d cadences, inputs have %ld\n", tag, ncad, n); fails++; continue; }
     int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, 7.0);
     printf("%s  %5.2f h  width %2d  vwin %3d (NASA %g)\n", tag, dur, width, vw, vwin);
     if (vw != (int)vwin) { printf("  variance window mismatch\n"); fails++; continue; }
@@ -156,7 +164,9 @@ int main(int argc, char **argv) {
     }
     double *ch = malloc(3 * n * sizeof(double)), *nh = malloc(3 * n * sizeof(double));
     t0 = now();
-    if (wh_hires(&st, w, width, ch, nh)) { printf("  statistics failed\n"); fails++; continue; }
+    int hr = wh_hires(&st, w, width, ch, nh);
+    if (hr < 0) { printf("  statistics failed\n"); fails++; free(ext); free(wcg); free(chg); free(nhg); free(w); free(ch); free(nh); continue; }
+    if (hr > 0) printf("  note: non-finite statistics (NASA marks such a duration invalid)\n");
     t_s += now() - t0;
     check("corr hi-res (max|d|/max)", nerr(ch, chg, 3 * n, &iw), 1e-11);
     check("norm hi-res (max|d|/max)", nerr(nh, nhg, 3 * n, &iw), 1e-11);
@@ -187,18 +197,25 @@ int main(int argc, char **argv) {
       /* whitened flux of the final (post-haircut) flux, and the haircut's outlier search on the
        * stitched flux */
       double *wf = malloc(n * sizeof(double));
-      wh_whitened_flux(&st, w, wf);
-      check("whitened flux (max|d|/max)", nerr(wf, wfl, n, &iw), 1e-11);
       double *w0 = malloc(nwc * sizeof(double)), *wf0 = malloc(n * sizeof(double));
       int *pos = malloc(n * sizeof(int));
-      wh_whitening_coefficients(&st0, vw, w0);
-      wh_whitened_flux(&st0, w0, wf0);
+      if (!wf || !w0 || !wf0 || !pos || wh_whitened_flux(&st, w, wf) ||
+          wh_whitening_coefficients(&st0, vw, w0) || wh_whitened_flux(&st0, w0, wf0)) {
+        printf("  whitened flux / haircut inputs failed\n");
+        fails++;
+        free(wf); free(w0); free(wf0); free(pos);
+        free(ext); free(wcg); free(chg); free(nhg); free(w); free(ch); free(nh);
+        continue;
+      }
+      check("whitened flux (max|d|/max)", nerr(wf, wfl, n, &iw), 1e-11);
       int npos = wh_positive_outliers(wf0, flux0, (int)n, 12.0, pos);
+      if (npos < 0) { printf("  positive-outlier search failed\n"); fails++; npos = 0; }
       int same = npos == np;
       for (int i = 0; same && i < npos; i++) same = pos[i] + 1 == (int)posg[i];
       printf("  positive outliers on the stitched flux: C %d, NASA %ld  %s\n", npos, np, same ? "ok" : "FAIL");
       if (!same) fails++;
       int npos1 = wh_positive_outliers(wf, flux1, (int)n, 12.0, pos), fresh = 0;
+      if (npos1 < 0) { printf("  positive-outlier search failed\n"); fails++; npos1 = 0; }
       for (int i = 0; i < npos1; i++) {
         int seen = 0;
         for (long k = 0; k < np && !seen; k++) seen = pos[i] + 1 == (int)posg[k];
@@ -212,6 +229,8 @@ int main(int argc, char **argv) {
     free(ext); free(wcg); free(chg); free(nhg); free(w); free(ch); free(nh);
   }
   fclose(mf);
+  if (ndur == 0) { printf("no trial durations in the manifest\n"); fails++; }
+  printf("%d trial durations compared\n", ndur);
   printf("timing: star init %.3f s (x2 stars), whitening %.3f s, statistics %.3f s (all durations)\n",
          t_init, t_w, t_s);
   printf("worst SES difference %.3e sigma\n%s\n", worst_ses, fails ? "FAILED" : "ALL OK");
