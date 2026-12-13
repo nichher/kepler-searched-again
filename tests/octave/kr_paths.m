@@ -10,6 +10,9 @@ function kr_paths(which_code)
   addpath(genpath(fullfile(m, 'common', 'mfiles')));
   addpath(fullfile(m, 'tps', 'search', 'mfiles'));
   addpath(fullfile(root, 'build', 'mex'));
+  if strcmp(getenv('KR_FAST_MEX'), '1')                  % identical O(n log n) median_filter
+    addpath(fullfile(root, 'build', 'mex_fast'), '-begin');
+  end
   addpath(fullfile(here, 'shims'), '-begin');            % Octave stand-ins (robustfit)
   if strcmp(which_code, 'fixed')
     addpath(fullfile(root, 'build', 'fixed', 'matlab'), '-begin');

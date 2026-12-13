@@ -10,7 +10,7 @@ PATCHED := compute_trial_transit_durations locate_strongest_statistics \
            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
 
 .PHONY: all test quick clean fixed mex check-nasa
-all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed
+all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
 
 check-nasa:
 	@test -d $(NASA_MEX) || { echo "NASA code not found at $(KEPLER_PIPELINE). Run scripts/get_nasa_code.sh or set KEPLER_PIPELINE."; exit 1; }
@@ -41,11 +41,30 @@ $(B)/fold_real: tools/fold_real.c $(B)/kfold.o $(NASA_OBJS)
 $(B)/asan_overflow_demo: tests/asan/asan_overflow_demo.c | $(B)
 	$(CC) -g -O1 -fsanitize=address -fno-omit-frame-pointer -w -I$(NASA_MEX) $< -o $@ -lm
 
+# Whitening port (needs FFTW3). No FMA contraction, so rounding stays close to Octave's.
+WHITEN_CFLAGS := $(CFLAGS) -ffp-contract=off
+FFTW_LIBS ?= -lfftw3
+.PHONY: whiten
+whiten: $(B)/whiten_units $(B)/whiten_golden
+
+$(B)/whiten.o: src/whiten.c src/whiten.h | $(B)
+	$(CC) $(WHITEN_CFLAGS) -c $< -o $@
+
+$(B)/whiten_units: tools/whiten_units.c $(B)/whiten.o
+	$(CC) $(WHITEN_CFLAGS) $< $(B)/whiten.o -o $@ $(FFTW_LIBS) -lm
+
+$(B)/whiten_golden: tools/whiten_golden.c $(B)/whiten.o
+	$(CC) $(WHITEN_CFLAGS) $< $(B)/whiten.o -o $@ $(FFTW_LIBS) -lm
+
 mex: | $(B)
 	@command -v mkoctfile >/dev/null || { echo "mkoctfile missing (apt install octave-dev)"; exit 1; }
 	@mkdir -p $(B)/mex
 	cd $(B)/mex && for f in fold_phases find_ses_in_mes fold_periods median_filter moving_max; do \
 	  [ -f $$f.mex ] || mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
+	@mkdir -p $(B)/mex_fast
+	cd $(B)/mex && { [ median_filter_fast.mex -nt $(abspath src/mex/median_filter_fast.c) ] || \
+	  mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o median_filter_fast.mex $(abspath src/mex/median_filter_fast.c) >/dev/null; }
+	cp $(B)/mex/median_filter_fast.mex $(B)/mex_fast/median_filter.mex
 
 fixed: | $(B)
 	@mkdir -p $(B)/fixed/matlab $(B)/fixed/original
