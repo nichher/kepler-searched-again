@@ -460,8 +460,9 @@ void on_interp1_linear(const double *x, const double *y, int nx, const double *x
     if (i < 1) i = 1;
     if (i > nx - 1) i = nx - 1;
     i -= 1;
-    double s = (v - x[i]) / (x[i + 1] - x[i]);
-    yi[k] = s * (y[i + 1] - y[i]) + y[i];
+    /* Octave 8.4 interp1 "linear": pp with coefs [dy./dx, y], evaluated by ppval */
+    double slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+    yi[k] = slope * (v - x[i]) + y[i];
   }
 }
 

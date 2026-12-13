@@ -13,6 +13,9 @@ function kr_paths(which_code)
   if strcmp(getenv('KR_FAST_MEX'), '1')                  % identical O(n log n) median_filter
     addpath(fullfile(root, 'build', 'mex_fast'), '-begin');
   end
+  if strcmp(getenv('KR_GAPFILL_MEX'), '1')               % C port of fill_short_gaps (src/gapfill.c)
+    addpath(fullfile(root, 'build', 'mex_gapfill'), '-begin');
+  end
   addpath(fullfile(here, 'shims'), '-begin');            % Octave stand-ins (robustfit)
   if strcmp(which_code, 'fixed')
     addpath(fullfile(root, 'build', 'fixed', 'matlab'), '-begin');
