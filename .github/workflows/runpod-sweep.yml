@@ -1,0 +1,51 @@
+name: GPU price/performance sweep on Runpod (spends money)
+# For each GPU type: rent one pod, time the GPU fold on the synthetic star (3 durations covering
+# short/medium/long periods), record the hourly price Runpod reports, delete the pod.
+# Prints stars per dollar. Guards: every pod has stopAt = 40 min and is deleted after its test and in
+# an always() step; each test is capped at 6 minutes; the job at 60 minutes.
+on:
+  push:
+    branches: [gpu-sweep]
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KEY: ${{ secrets.RUNPOD_API_KEY }}
+      API: https://api.runpod.io/v2
+      CANDIDATES: "COMMUNITY|NVIDIA GeForce RTX 3090;COMMUNITY|NVIDIA RTX A5000;COMMUNITY|NVIDIA GeForce RTX 4090;COMMUNITY|NVIDIA GeForce RTX 5090;SECURE|NVIDIA RTX A5000;COMMUNITY|NVIDIA A40;COMMUNITY|NVIDIA RTX A4000"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sweep
+        run: |
+          source scripts/runpod_lib.sh
+          tar czf src.tgz src tools/bench_gpu.cu tools/make_synth.c tests/c/synth.h
+          RUN='cd /root/kepler && (apt-get update -q && apt-get install -y -q --no-install-recommends build-essential) >/dev/null 2>&1;
+               gcc -O3 -fopenmp -c src/kfold.c -o kfold.o && gcc -O2 tools/make_synth.c -o make_synth -lm &&
+               nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/bench_gpu.cu src/kfold_cuda.cu kfold.o -o bench_gpu -lgomp &&
+               ./make_synth syn >/dev/null && GPU_ONLY=1 ./bench_gpu syn 71427 1.5 5.0 15.0'
+          echo "gpu|cloud|usd_per_hr|gpu_s_3dur" > results.txt
+          IFS=';' read -ra cands <<< "$CANDIDATES"
+          for c in "${cands[@]}"; do
+            IFS='|' read -r cloud gpu <<< "$c"; echo "=== $cloud $gpu"
+            for attempt in 1 2; do
+              pod=$(rp_create "$cloud" "$gpu"); id=$(echo "$pod" | jq -r '.id // empty')
+              [ -n "$id" ] || { echo "  not available: $(echo "$pod" | jq -r '.detail // .error // .' | head -c 150)"; break; }
+              echo "$id" >> pods.txt; cost=$(echo "$pod" | jq -r .cost); echo "  pod $id at \$$cost/hr, CUDA $(echo "$pod" | jq -r .cudaVersion)"
+              if rp_ready "$id" && rp_upload "$id" src.tgz; then
+                out=$(rp_run "$id" "$RUN" 360); echo "$out" | grep -E "^GPU |^(1.5|5.0|15.0) |TOTAL"
+                t=$(echo "$out" | sed -n 's/^TOTAL .*GPU \([0-9.]*\) s.*/\1/p')
+                [ -n "$t" ] && echo "$gpu|$cloud|$cost|$t" >> results.txt
+                rp_del "$id"; break
+              fi
+              echo "  unhealthy host, retrying elsewhere"; rp_del "$id"
+            done
+          done
+          echo; echo "=== RESULTS (synthetic star, 1.5+5+15 h = 25% of the full fold)"
+          # full 14-duration fold time = (1.5+5+15 h time) / 0.2503, the ratio measured on the RTX 4090
+          awk -F'|' 'NR>1 { full = $4 / 0.2503; sph = 3600 / full; printf "%-26s %-9s $%-6s %8.3f s/star  %7.0f stars/hr  %8.0f stars/$  full 200k run: $%.0f\n", $1, $2, $3, full, sph, sph / $3, 200000 / sph * $3 }' results.txt | sort -t'$' -k3 -n
+      - name: Delete any pod left over (always)
+        if: always()
+        run: |
+          source scripts/runpod_lib.sh
+          [ -f pods.txt ] && while read -r id; do rp_del "$id"; done < pods.txt || true
