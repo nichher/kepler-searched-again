@@ -17,25 +17,30 @@ jobs:
       BENCH_TIMING: '0'           # 1 = also time all 14 durations
     steps:
       - uses: actions/checkout@v4
-      - name: Create pod (first available of a few cheap GPU types)
+      - name: Create a pod whose GPU passes a CUDA health check (tries several GPU types)
         run: |
-          stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
-          for gpu in "NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 3090" "NVIDIA RTX A5000" "NVIDIA L4"; do
+          exp() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$1/exec; }
+          del() { curl -s -o /dev/null -w "deleted $1: HTTP %{http_code}\n" -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$1; }
+          printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > hc.cu
+          HC=$(base64 -w0 hc.cu)
+          for gpu in "NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 3090" "NVIDIA RTX A5000" "NVIDIA L4"; do
+            stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
             body=$(jq -n --arg g "$gpu" --arg s "$stop" '{name:"kepler-gpu-bench", cloud:"COMMUNITY", gpu:{id:$g, count:1},
                    image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 2400\"]}",
                    disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
             code=$(curl -s -o pod.json -w '%{http_code}' -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
-            echo "$gpu -> HTTP $code: $(head -c 300 pod.json)"
-            if [ "$code" -lt 300 ] && jq -e .id pod.json >/dev/null; then echo "POD_ID=$(jq -r .id pod.json)" >> $GITHUB_ENV; echo "GPU=$gpu" >> $GITHUB_ENV; exit 0; fi
+            echo "$gpu -> HTTP $code $(jq -c '{id,cost}' pod.json 2>/dev/null)"
+            [ "$code" -lt 300 ] && jq -e .id pod.json >/dev/null || continue
+            id=$(jq -r .id pod.json); echo "POD_ID=$id" >> $GITHUB_ENV        # so the always() step deletes it
+            ok=0
+            for i in $(seq 60); do r=$(exp $id true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && { ok=1; break; }; sleep 10; done
+            [ $ok = 1 ] || { echo "container never came up"; del $id; continue; }
+            r=$(exp $id "echo $HC | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && nproc")
+            echo "$r" | jq -r '.stdout, .stderr'
+            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then echo "GPU=$gpu" >> $GITHUB_ENV; exit 0; fi
+            echo "GPU health check failed on $id -> deleting and trying again"; del $id
           done
-          echo "no GPU available"; exit 1
-      - name: Wait for the container
-        run: |
-          for i in $(seq 90); do
-            st=$(curl -s -H "Authorization: Bearer $KEY" $API/pods/$POD_ID | jq -r .status)
-            r=$(curl -s -o x.json -w '%{http_code}' -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{"command":["true"]}' $API/pods/$POD_ID/exec)
-            echo "$i status=$st exec=$r"; [ "$r" = 200 ] && exit 0; sleep 10
-          done; exit 1
+          echo "no healthy GPU found"; exit 1
       - name: Upload code
         run: |
           tar czf src.tgz src tools/bench_gpu.cu tools/make_synth.c tests/c/synth.h scripts/gpu_pod_run.sh
