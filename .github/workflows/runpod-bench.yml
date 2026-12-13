@@ -23,13 +23,19 @@ jobs:
           del() { curl -s -o /dev/null -w "deleted $1: HTTP %{http_code}\n" -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$1; }
           printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > hc.cu
           HC=$(base64 -w0 hc.cu)
-          for gpu in "NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 3090" "NVIDIA RTX A5000" "NVIDIA L4"; do
+          # (cloud|cuda filter|gpu): compatible-driver hosts first; then any host (the health check below
+          # deletes a pod within ~1 minute if its driver breaks the container); secure cloud last.
+          for spec in "COMMUNITY|old|NVIDIA GeForce RTX 4090" "COMMUNITY|old|NVIDIA GeForce RTX 3090" "COMMUNITY|any|NVIDIA GeForce RTX 4090" \
+                      "COMMUNITY|any|NVIDIA GeForce RTX 4090" "COMMUNITY|any|NVIDIA GeForce RTX 3090" "SECURE|old|NVIDIA GeForce RTX 4090" \
+                      "SECURE|any|NVIDIA GeForce RTX 4090" "SECURE|any|NVIDIA L4"; do
+            IFS='|' read -r cloud cudaf gpu <<< "$spec"
             stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
-            body=$(jq -n --arg g "$gpu" --arg s "$stop" '{name:"kepler-gpu-bench", cloud:"COMMUNITY", gpu:{id:$g, count:1, allowedCudaVersions:["12.6","12.8","12.9","13.0"]},
+            body=$(jq -n --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg cf "$cudaf" '{name:"kepler-gpu-bench", cloud:$cl,
+                   gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
                    image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 2400\"]}",
                    disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
             code=$(curl -s -o pod.json -w '%{http_code}' -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
-            echo "$gpu -> HTTP $code $(jq -c '{id,cost,cudaVersion,detail,title}' pod.json 2>/dev/null)"
+            echo "$cloud $cudaf $gpu -> HTTP $code $(jq -c '{id,cost,cudaVersion,detail,title}' pod.json 2>/dev/null)"
             [ "$code" -lt 300 ] && jq -e .id pod.json >/dev/null || continue
             id=$(jq -r .id pod.json); echo "POD_ID=$id" >> $GITHUB_ENV        # so the always() step deletes it
             ok=0
@@ -37,7 +43,7 @@ jobs:
             [ $ok = 1 ] || { echo "container never came up"; del $id; continue; }
             r=$(exp $id "echo $HC | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && nproc"); exp $id "nvidia-smi | head -4; ls /usr/local/cuda/compat 2>/dev/null | head -3" | jq -r .stdout
             echo "$r" | jq -r '.stdout, .stderr'
-            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then echo "GPU=$gpu" >> $GITHUB_ENV; exit 0; fi
+            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then echo "GPU=$gpu ($cloud)" >> $GITHUB_ENV; exit 0; fi
             echo "GPU health check failed on $id -> deleting and trying again"; del $id
           done
           echo "no healthy GPU found"; exit 1
