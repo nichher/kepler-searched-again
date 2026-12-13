@@ -49,6 +49,7 @@ for k in $(seq 0 $((PODS - 1))); do
       id=$(echo "$pod" | jq -r '.id // empty' 2>/dev/null)
       [ -n "$id" ] || { echo "  $cloud $gpu (>= $vc vCPU): $(echo "$pod" | jq -r '.detail // .message // .' 2>/dev/null | head -c 160)"; continue; }
       rate=$(echo "$pod" | jq -r '.costPerHr // .cost // empty')
+      vcpu=$(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // 0')
       echo "pod $name = $id ($cloud $gpu) \$${rate:-?}/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
         echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
@@ -59,7 +60,7 @@ for k in $(seq 0 $((PODS - 1))); do
       if rp_ready "$id"; then   # answers, and a CUDA allocation works
         rp_ex "$id" 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
         if rp_upload "$id" pod.tar.gz; then
-          r=$(rp_ex "$id" "cd /root/kepler && wc -l < stars.txt && (nohup bash scripts/pilot_pod_run.sh stars.txt $MODE ${PIPELINE:-v1} $stop_new > /root/run.log 2>&1 &); sleep 5; test -f /root/started && echo started")
+          r=$(rp_ex "$id" "cd /root/kepler && wc -l < stars.txt && (nohup bash scripts/pilot_pod_run.sh stars.txt $MODE ${PIPELINE:-v1} $stop_new $vcpu > /root/run.log 2>&1 &); sleep 5; test -f /root/started && echo started")
           echo "$r" | jq -r .stdout; echo "$r" | jq -r .stdout | grep -qx started && started=1
         else echo "  upload failed"; fi
       else echo "  pod never answered, or CUDA does not work on it"; fi

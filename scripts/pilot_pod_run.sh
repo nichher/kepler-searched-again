@@ -3,7 +3,7 @@
 # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
 # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
 # (cgroup quota).
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2] [STOP_NEW]
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2] [STOP_NEW] [VCPU]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
@@ -17,7 +17,7 @@ set -o pipefail
 trap 'rc=$?; echo "$rc" > /root/exit_status; echo "exit $rc $(date -u)"; touch /root/done' EXIT
 touch /root/started
 cd /root/kepler || exit 1
-LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; OUT=/root/out
+LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; VCPU=${5:-0}; OUT=/root/out
 # pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
 [ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
 mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
@@ -46,12 +46,14 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
+# one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
 [ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+[ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
 NJOBS=${NJOBS:-$Q}
 # canonical decimal KICs, each once
 grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /root/stars_canon.txt
-echo "cgroup CPU allowance $Q -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
+echo "CPU allowance $Q (cgroup $(cat /sys/fs/cgroup/cpu.max 2>/dev/null), pod vCPU $VCPU, nproc $(nproc)) -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
 free -g | head -2
 export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
