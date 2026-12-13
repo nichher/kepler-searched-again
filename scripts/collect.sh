@@ -27,7 +27,12 @@ while read -r id name cost status; do
   dir=res/results/$stage/$name-$id
   echo "================ $name ($id) \$$cost/hr $status"
   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
-  [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" = 0 ] || { echo "not reachable: $(echo "$r" | head -c 200)"; continue; }
+  if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
+    echo "not reachable: $(echo "$r" | head -c 200)"
+    # a pod whose container has exited holds nothing we can still read: release it
+    echo "$r" | grep -q 'container is not running' && { echo "container exited: deleting"; echo "$id" >> /tmp/deletable; }
+    continue
+  fi
   state=$(echo "$r" | jq -r .stdout | head -n 1)
   case " $STOP_STAGES " in *" $stage "*)
     rp_ex "$id" 'pkill -f pilot_pod_run.sh; pkill -f xargs; pkill -f search_star.sh; pkill -f octave-cli; pkill -f kr_search; touch /root/done' > /dev/null
