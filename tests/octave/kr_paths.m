@@ -1,0 +1,22 @@
+function kr_paths(which_code)
+% Put NASA's TPS code (original) or the fixed copies first on the path.
+% which_code: 'original' | 'fixed'
+  here = fileparts(mfilename('fullpath'));
+  root = fileparts(fileparts(here));
+  nasa = getenv('KEPLER_PIPELINE');
+  if isempty(nasa), nasa = '/home/claude/repo/kepler-pipeline'; end
+  m = fullfile(nasa, 'source-code', 'matlab');
+  warning('off', 'all');
+  addpath(genpath(fullfile(m, 'common', 'mfiles')));
+  addpath(fullfile(m, 'tps', 'search', 'mfiles'));
+  addpath(fullfile(root, 'build', 'mex'));
+  addpath(fullfile(here, 'shims'), '-begin');            % Octave stand-ins (robustfit)
+  if strcmp(which_code, 'fixed')
+    addpath(fullfile(root, 'build', 'fixed', 'matlab'), '-begin');
+  else
+    rmpath_quiet(fullfile(root, 'build', 'fixed', 'matlab'));
+  end
+end
+function rmpath_quiet(p)
+  if any(strcmp(p, strsplit(path, pathsep))), rmpath(p); end
+end
