@@ -12,6 +12,7 @@ if [ ! -d "$DIR" ] || [ -z "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ]; then
   for f in $(curl -fsSL "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u); do curl -fsSL -o "$DIR/$f" "$url$f"; done
 fi
 NASA=$(realpath "${KEPLER_PIPELINE:-third_party/kepler-pipeline}"); export KEPLER_PIPELINE=$NASA
+export KR_DBG_OUT=$PWD/$OUT
 python3 tools/export_tps.py "$DIR" "$OUT/table.txt" 1105 72531
 cat > "$OUT/run.m" <<M
 addpath('$PWD/tests/octave/gate3b'); addpath('$PWD/tests/octave/debug');
