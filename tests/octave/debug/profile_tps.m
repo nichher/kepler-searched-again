@@ -14,7 +14,8 @@ function profile_tps(input_mat, durations_hours)
   pkg load statistics; pkg load signal;
   L = load(input_mat); s = L.s;
   d = durations_hours(:)';
-  s.tpsModuleParameters.minTrialTransitPulseInHours = min(d);
+  % validation wants max > min; a min just below the duration rounds (to 0.5 h) onto it
+  s.tpsModuleParameters.minTrialTransitPulseInHours = min(d) - 0.1 * (numel(d) == 1);
   s.tpsModuleParameters.maxTrialTransitPulseInHours = max(d);
   s.tpsModuleParameters.requiredTrialTransitPulseInHours = d;
   s = validate_tps_input_structure(s);
