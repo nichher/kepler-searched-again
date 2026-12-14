@@ -11,6 +11,22 @@ res_push() {
       git commit -qm "$1" || exit 1
       for i in 1 2 3 4; do
         git push -q origin HEAD:pilot-results && exit 0
-        sleep $((i * 5)); git fetch -q origin pilot-results && git rebase -q origin/pilot-results || exit 1
+        sleep $((i * 5)); git fetch -q origin pilot-results || continue
+        git rebase -q origin/pilot-results || res_resolve || { git rebase --abort; exit 1; }
       done; exit 1; } )
+}
+# Rebase conflicts: append-only CSV logs (ledger.csv, ...) take the union of both sides' lines (header
+# first, order kept); results folders never overlap between runs. Anything else stays a conflict.
+res_resolve() {
+  local f n=0
+  while [ -d .git/rebase-merge ] || [ -d "$(git rev-parse --git-dir)/rebase-merge" ]; do
+    for f in $(git diff --name-only --diff-filter=U); do
+      case "$f" in
+        *.csv) { git show :2:"$f"; git show :3:"$f" | tail -n +2; } | awk '!seen[$0]++' > "$f.u" && mv "$f.u" "$f" && git add "$f" ;;
+        *) echo "res_resolve: cannot resolve $f" >&2; return 1 ;;
+      esac
+    done
+    GIT_EDITOR=true git rebase --continue >/dev/null 2>&1 || { n=$((n + 1)); [ "$n" -gt 20 ] && return 1; }
+  done
+  return 0
 }
