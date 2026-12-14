@@ -109,3 +109,7 @@ with their date and reason; results are reported against the plan below, not a p
   noise, all bit-exact against the CPU (fold_gpu_check strict gate passed on hardware). Defaults stay
   (all variants off). Two searches per 3090 (KR_GPU_SLOTS=2): ~10% more throughput, to be confirmed on a
   full batch before production. Next: period-tiled shared-memory kernel (L2 traffic is the limit).
+- 2026-12-14: light curves come from STScI's public AWS mirror of MAST (https://stpubdata.s3.amazonaws.com,
+  kepler/public/lightcurves/), falling back to archive.stsci.edu per file. Same files; the KEPLERID header
+  check is unchanged. Reason: in the p10kd rerun MAST timed out for most requests from Vast machines (3,649 of
+  the 10,000 pilot stars failed at download).
