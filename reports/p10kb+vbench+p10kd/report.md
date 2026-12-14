@@ -1,6 +1,6 @@
 # Verification report: stage `p10kb+vbench+p10kd`
 
-Generated 2026-12-14 07:21 UTC by `tools/analysis/pilot_report.py`. Recovery rules: FREEZE.md. Candidates are unvetted detections, not planets.
+Generated 2026-12-14 10:06 UTC by `tools/analysis/pilot_report.py`. Recovery rules: FREEZE.md. Candidates are unvetted detections, not planets.
 
 ## 1. Accounting
 
@@ -47,6 +47,12 @@ Among stars searched so far: 426 of 1024 TCEs recovered (41.6 %).
 | kepler-vbench-rtx-a4000-65733616 | pass | pass | 667 |
 
 Gap-filling calls declined by the C port or mismatched (check mode): 0 (calls checked: 0; in mode c only declines are counted).
+
+Comparison with `in/compare` (best detection per star; MES within 1e-4, period within 1e-6): **105 identical, 1 different**.
+
+| KIC | MES | period | MES (reference) | period (reference) |
+|---|---|---|---|---|
+| 8823426 | 33.2473 | 1.506515 | 33.2976 | 1.506515 |
 
 ## 4. Throughput and cost
 
