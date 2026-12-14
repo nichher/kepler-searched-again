@@ -12,7 +12,7 @@ apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends bu
 octave-cli --version | head -1; nvidia-smi --query-gpu=name --format=csv,noheader; nproc
 scripts/get_nasa_code.sh >/dev/null 2>&1 || { echo "get_nasa_code failed"; exit 1; }
 make mex >/dev/null 2>&1; make gapfill-mex >/dev/null 2>&1; make mex-gpu 2>&1 | grep -E "error|Error" ; ls build/mex_gpu | tr '\n' ' '; echo
-export KR_FAST_TPS=1 KR_FAST_TPS_CHECK=${KR_FAST_TPS_CHECK:-0} KR_OCT_PROFILE=${KR_OCT_PROFILE:-1} KR_TPS_DURATIONS="${KR_TPS_DURATIONS:-3.0 6.0 12.0}" KR_MEX_LOG=1 KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GPU_FOLD=1 OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=/tmp/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}
+export KR_FAST_TPS=1 KR_FAST_TPS_CHECK=${KR_FAST_TPS_CHECK:-0} KR_OCT_PROFILE=${KR_OCT_PROFILE:-1} KR_TPS_DURATIONS="${KR_TPS_DURATIONS:-6.0 12.0}" KR_MEX_LOG=1 KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GPU_FOLD=1 OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=/tmp/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}
 mkdir -p /tmp/gpulock build/gate3b
 t0=$(date +%s)
 for k in $STARS; do
