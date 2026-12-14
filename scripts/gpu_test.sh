@@ -12,20 +12,22 @@ mkdir -p build
 gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o && gcc -O3 -march=native -c src/whiten.c -o build/whiten.o || exit 1
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp || exit 1
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 || exit 1
-echo "== fold_gpu_check"; OMP_NUM_THREADS=4 KR_FOLD_SCREEN=1 ./build/fold_gpu_check; echo "exit $?"
-export KR_PASSES=3 OMP_NUM_THREADS=1
-for s in 0 1; do
-  t=$(date +%s.%N); KR_FOLD_SCREEN=$s ./build/kr_search tests/data/k7_stitch > /tmp/k7_$s.txt 2> /tmp/k7_$s.err; rc=$?
-  echo "== kr_search Kepler-7, screen=$s: exit $rc, $(echo "$(date +%s.%N) - $t" | bc) s wall; $(grep '^star' /tmp/k7_$s.txt)"
-  grep -c "CPU reference used" /tmp/k7_$s.err | sed 's/^/   CPU-reference fallbacks: /'
+echo "== fold_gpu_check (default build)"; OMP_NUM_THREADS=4 ./build/fold_gpu_check; echo "exit $?"
+export KR_PASSES=1 OMP_NUM_THREADS=1
+fold_s() { grep '^star' "$1" | sed -E 's/.*fold_s ([0-9.]+).*/\1/'; }
+KR_FOLD_SCREEN=0 ./build/kr_search tests/data/k7_stitch > /tmp/kahan.txt 2>/dev/null
+echo "== Kepler-7, 14 durations, 1 pass: Kahan fold $(fold_s /tmp/kahan.txt) s"
+grep -E '^(fold|best)' /tmp/kahan.txt | awk '{ $NF = ""; print }' > /tmp/ref.cmp
+best=""; bestt=999
+for v in "0 0 0 512" "4 0 0 512" "4 1 0 512" "4 1 2 512" "8 0 0 512" "8 1 0 512" "8 1 2 512" "8 1 0 256" "8 1 0 1024" "8 1 0 2048"; do
+  set -- $v
+  export KR_SCREEN_U=$1 KR_SCREEN_TABLE=$2 KR_SCREEN_POLICY=$3 KR_SCREEN_SMALL=$4
+  ok=$(OMP_NUM_THREADS=4 ./build/fold_gpu_check 2>/dev/null | grep -c "bitwise (3 fixtures): 0 periods differ")
+  t=999; for rep in 1 2; do ./build/kr_search tests/data/k7_stitch > /tmp/v.txt 2>/dev/null; x=$(fold_s /tmp/v.txt); t=$(echo "if ($x < $t) $x else $t" | bc); done
+  grep -E '^(fold|best)' /tmp/v.txt | awk '{ $NF = ""; print }' > /tmp/v.cmp
+  same=$(diff /tmp/ref.cmp /tmp/v.cmp | grep -c '^<')
+  echo "   U=$1 TABLE=$2 POLICY=$3 SMALL=$4: fold $t s, exact-check $([ "$ok" = 1 ] && echo pass || echo FAIL), lines differing from Kahan (rounding expected): $same"
+  if [ "$ok" = 1 ] && [ "$(echo "$t < $bestt" | bc)" = 1 ]; then bestt=$t; best="$v"; fi
 done
-echo "== screen vs Kahan: fold/tce/best lines that differ (last field of fold lines is kernel ms, ignored)"
-for s in 0 1; do grep -E '^(fold|tce|best|peak)' /tmp/k7_$s.txt | awk '$1 == "fold" { $NF = "" } { print }' > /tmp/k7_$s.cmp; done
-diff /tmp/k7_0.cmp /tmp/k7_1.cmp | head -40; echo "differing lines: $(diff /tmp/k7_0.cmp /tmp/k7_1.cmp | grep -c '^<')"
-grep '^tce' /tmp/k7_1.txt
-for s in 0 1; do
-  echo "== two concurrent searches, screen=$s"
-  t=$(date +%s.%N)
-  KR_FOLD_SCREEN=$s ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_FOLD_SCREEN=$s ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & wait
-  echo "   2 searches: $(echo "$(date +%s.%N) - $t" | bc) s wall"
-done
+echo "== best: U TABLE POLICY SMALL = $best, fold $bestt s per pass (Kahan $(fold_s /tmp/kahan.txt) s)"
+nvidia-smi --query-gpu=temperature.gpu,clocks.sm,power.draw --format=csv,noheader
