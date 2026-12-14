@@ -2,7 +2,7 @@
 % period loop in C (src/mex/compute_periods_mex.c, same arithmetic). Text above the loop call is NASA's.
 function possiblePeriodsInCadences = compute_search_periods( ...
     tpsModuleParameters, trialTransitPulseInHours, nCadences )
-persistent checked
+persistent checkedKeys
 %~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 % possiblePeriodsInCadences = compute_search_periods( tpsModuleParameters)
 %~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -101,8 +101,9 @@ maxSeparationInCadences = 4 * (1-rho) * transitDurationInCadences; % rho correla
 possiblePeriodsInCadences = compute_periods_mex( minSearchPeriodInCadences, ...
     maxSearchPeriodInCadences, maxFoldingsInPeriodSearch, maxSeparationInCadences, nCadences ) ;
 if strcmp(getenv('KR_FAST_TPS_CHECK'), '1')       % one-time equivalence check against NASA's loop
-  if isempty(checked)
-    checked = 1;
+  key = [minSearchPeriodInCadences, maxSearchPeriodInCadences, maxFoldingsInPeriodSearch, maxSeparationInCadences, nCadences];
+  if isempty(checkedKeys) || ~any(all(bsxfun(@eq, checkedKeys, key), 2))   % every distinct input, once
+    checkedKeys = [checkedKeys; key];
     rmpath(fileparts(mfilename('fullpath')));
     ref = compute_search_periods( tpsModuleParameters, trialTransitPulseInHours, nCadences / superResolutionFactor );
     addpath(fileparts(mfilename('fullpath')), '-begin');
