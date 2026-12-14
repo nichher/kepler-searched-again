@@ -59,8 +59,9 @@ $(B)/whiten_golden: tools/whiten_golden.c $(B)/whiten.o
 mex: | $(B)
 	@command -v mkoctfile >/dev/null || { echo "mkoctfile missing (apt install octave-dev)"; exit 1; }
 	@mkdir -p $(B)/mex
+	# GCC 14+ makes NASA's int32-output-via-mxGetPr (moving_max.c, harmless) an error: keep it a warning
 	cd $(B)/mex && for f in fold_phases find_ses_in_mes fold_periods median_filter moving_max; do \
-	  [ -f $$f.mex ] || mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
+	  [ -f $$f.mex ] || CFLAGS="$$(mkoctfile -p CFLAGS) -Wno-error=incompatible-pointer-types" mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
 	@mkdir -p $(B)/mex_fast
 	cd $(B)/mex && { [ median_filter_fast.mex -nt $(abspath src/mex/median_filter_fast.c) ] || \
 	  mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o median_filter_fast.mex $(abspath src/mex/median_filter_fast.c) >/dev/null; }
