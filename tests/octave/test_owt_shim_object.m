@@ -19,3 +19,7 @@ printf('which: %s\nflux identical %d, memo identical %d, pulse identical %d, siz
 rmpath(sh); r1 = reconstruct_time_series_from_wavelets(w, a1); addpath(sh, '-begin');
 r2 = reconstruct_time_series_from_wavelets(w2, a2);
 printf('reconstruct identical %d\n', isequal(r1, r2));
+sw = struct(w); sw.whiteningCoefficients = 0.5 + rand(size(a1)); 
+wa = waveletClass(sw); rmpath(sh); f1 = apply_whitening_to_time_series(wa); addpath(sh, '-begin');
+wb = waveletClass(sw); f2 = apply_whitening_to_time_series(wb); f3 = apply_whitening_to_time_series(wb);
+printf('whitening identical %d, memo identical %d\n', isequal(f1, f2), isequal(f1, f3));
