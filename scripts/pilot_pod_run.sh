@@ -37,10 +37,10 @@ ls build/mex build/mex_fast build/mex_gapfill
 gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o || { echo "kfold build failed"; exit 1; }
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_star.cu src/kfold_cuda.cu build/kfold.o -o build/fold_star -lgomp \
   || { echo "fold_star build failed"; exit 1; }
-nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
+nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
   || { echo "kr_search build failed"; exit 1; }
 nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke && ./build/cuda_smoke || { echo "CUDA does not work on this pod"; exit 3; }
-nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu build/kfold.o -o build/fold_gpu_check -lgomp \
+nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp \
   && OMP_NUM_THREADS=4 ./build/fold_gpu_check || { echo "GPU fold differs from the CPU reference on this pod"; exit 3; }
 # gate: the C port must match the m-files bit for bit on this machine's BLAS / FFTW
 OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" > /root/unit.log 2>&1
@@ -58,8 +58,9 @@ grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /ro
 echo "CPU allowance $Q (cgroup $(cat /sys/fs/cgroup/cpu.max 2>/dev/null), pod vCPU $VCPU, nproc $(nproc)) -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
 free -g | head -2
 export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context)
-export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-2}; mkdir -p "$KR_GPU_LOCK_DIR"
+# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context); 1:
+# two folds at once ran 3.8x slower each on an A4000 (its 4 MB L2 holds one star's arrays, not two)
+export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
 one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record

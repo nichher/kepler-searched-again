@@ -6,6 +6,42 @@ aimed at re-searching the full Kepler DR25 data set on rented GPUs, and at three
 blind spots of the original search: single/double transits, transits with timing
 wobbles, and signals NASA's vetter rejected.
 
+## Executive summary
+
+**What it is.** NASA's planet search for the Kepler mission (TPS, the code behind the DR25 catalogue),
+rebuilt to run on cheap rented GPUs, checked step by step against NASA's own code, so that all of
+Kepler can be searched again, with new searches for the planets NASA's search was not built to find.
+
+**How much faster.** A full NASA search of one star takes about **10 CPU-hours** under Octave:
+on a rented pod, 10 stars ran 6 hours each and had covered only about half of the trial periods
+(53 %) after 5.2 CPU-hours. This rewrite searches a star with **about 1 CPU-minute and 9 GPU-seconds**:
+one rented GPU pod finishes **about 300 stars an hour**.
+
+![Speed-up per step and cost of a full search](docs/speedup.png)
+
+| | NASA's code (Octave, rented CPUs) | This rewrite (rented GPU pods) |
+|---|---|---|
+| 1 star | ~10 CPU-hours, ~$0.30 | ~12 s of pod time, ~$0.001 |
+| 100 stars (one pod) | ~37 hours on a 27-CPU pod, ~$30 | ~20 minutes, ~$0.08 |
+| 200,000 stars (all of DR25) | ~2 million CPU-hours, ~$60,000 | ~670 pod-hours (~1.5 days on 20 pods), ~$170 |
+| 500,000 stars | ~5 million CPU-hours, ~$150,000 | ~1,700 pod-hours (~3.5 days on 20 pods), ~$425 |
+
+About **2,000x faster** at the transit fold (the expensive step), 20-100x at the other steps, and
+**about 350x cheaper** overall.
+
+**Does it give NASA's answers?** Yes, where checked: the C ports reproduce NASA's calculations
+bit for bit (gap filling, including its random numbers) or to 1 part in 10^12 (noise whitening); on
+110 test stars the best detection of every star matches NASA's code exactly, and every known
+planet in them is found. The 10,000-star pilot (judged by rules fixed in advance, [FREEZE.md](FREEZE.md))
+is running now. Along the way, 11 bugs in NASA's code were found (table below).
+
+How the numbers were measured: per-step times on Kepler-7 on one core (this README's results);
+NASA's full search from 10 stars run on a 96-core pod on 2026-12-13 (none finished in 6 hours;
+fold time from its log, lower bound); this rewrite's throughput from the pilot's first hours on
+RTX A4000 pods ($0.17-0.25/hour); CPU cost at $0.03 per vCPU-hour. NASA's run also applies its
+vetoes, which this rewrite does not yet; that is about half of NASA's time and would add
+little to ours. Pilot numbers will replace the estimates when it finishes.
+
 Status: **gates 1–3a pass** (reference kernels, regression tests, real Kepler-7 folding).
 **The C port of NASA's noise whitening matches NASA's TPS on Kepler-7 at all 14 trial durations**
 (single-event statistics within 4e-13 sigma) and is about 100 times faster than NASA's code under Octave.

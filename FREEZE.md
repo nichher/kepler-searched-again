@@ -95,3 +95,12 @@ with their date and reason; results are reported against the plan below, not a p
   - GPU fold: the search uses a kernel variant without the histogram and mean-MES bookkeeping (a
     shared atomic per phase); every pod checks the GPU fold against the CPU reference, including
     exact ties, before searching. Same results by construction; faster.
+- 2026-12-13, about 03:45 UTC (14 Dec), GPU fold changed for speed, before any pilot recovery number
+  was computed: the search folds with a certified FP16 screening pass followed by exact FP64
+  re-evaluation of every phase that could be a period's maximum or minimum (`src/kfold_cuda_screen.cu`,
+  design and code from the GPT-6.3 Astra review; `KR_FOLD_SCREEN=0` restores the Kahan float fold).
+  Its maxima and lags equal the CPU reference's double-precision result (checked on every pod by
+  `fold_gpu_check`, and on Kepler-7: same periods, epochs and passes as the Kahan fold, MES equal to
+  about 1e-7). One search folds on a GPU at a time (`KR_GPU_SLOTS=1`): two at once ran 3.8 times
+  slower each on an RTX A4000. Measured per search pass on Kepler-7: RTX 4090 1.3 s (Kahan 1.7 s),
+  RTX A4000 6.3 s (Kahan 6.1 s).
