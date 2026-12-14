@@ -4,7 +4,7 @@
 set -u -o pipefail
 GPU=$1; RANK=${2:-0}; LABEL="${KLAB:-kepler}-gputest-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
 log() { echo "[$LABEL] $*"; }
-offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-8} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true" -o 'dph_total' --raw | jq -c "[.[] | select((.public_ipaddr // \"\") as \$ip | (\"${SKIP_IPS:-137.175.22.196}\" | split(\" \") | index(\$ip)) | not)] | .[$RANK] // empty")
+offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-8} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true" -o 'dph_total' --raw | jq -c "[.[] | select((.public_ipaddr // \"\") as \$ip | (\"${SKIP_IPS:-137.175.22.196 38.34.175.110}\" | split(\" \") | index(\$ip)) | not)] | .[$RANK] // empty")
 [ -n "$offer" ] || { log "no offer"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); log "offer $oid \$$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000')/h"
 guard="(sleep 10800; curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
@@ -24,4 +24,12 @@ done
 [ -n "$S" ] || { log "never reachable (status ${st:-?}; $(vastai ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
 git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
 for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && break; sleep 20; done
-ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p "$P" "$S" "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}" 2>&1 | sed "s/^/[$LABEL] /"
+# run detached on the machine; poll with short connections so a dropped SSH session does not lose the run
+SSHQ="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=20 -o ServerAliveInterval=15 -p $P $S"
+$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || log "start failed"
+for i in $(seq 190); do
+  sleep 60
+  $SSHQ "test -f /root/test.done" 2>/dev/null && break
+done
+for t in 1 2 3 4 5; do $SSHQ "cat /root/test.log" 2>/dev/null > /tmp/$LABEL.out && break; sleep 20; done
+sed "s/^/[$LABEL] /" /tmp/$LABEL.out
