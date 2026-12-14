@@ -51,8 +51,14 @@ def poisson_sf(k, lam):
         return 0.0
     if _poisson is not None:
         return float(_poisson.sf(k - 1, lam))
-    if k <= lam:            # at or below the mean: the upper tail is >= ~0.5; never significant
-        return 1.0
+    if k <= lam:            # at or below the mean: 1 - lower tail (no underflow problem there)
+        lt, term = 0.0, math.exp(-lam)
+        if term == 0.0:     # lam > ~745: P(X < k <= lam) is far from mattering; the tail is ~1
+            return 1.0
+        for i in range(k):
+            lt += term
+            term *= lam / (i + 1)
+        return max(0.0, min(1.0, 1.0 - lt))
     # k > lam: terms of the upper tail decrease monotonically; sum in log space from the first term
     lt = -lam + k * math.log(lam) - math.lgamma(k + 1)
     s, term, i = 1.0, 1.0, k
