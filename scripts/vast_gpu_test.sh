@@ -2,12 +2,12 @@
 # Rent one Vast.ai machine of GPU type $1, run scripts/gpu_test.sh on it over SSH, print its output,
 # destroy the machine (trap; plus the machine's own self-destroy guard after 1 hour).
 set -u -o pipefail
-GPU=$1; LABEL="kepler-gputest-$(echo "$GPU" | tr 'A-Z_' 'a-z-')"
+GPU=$1; RANK=${2:-0}; LABEL="${KLAB:-kepler}-gputest-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
 log() { echo "[$LABEL] $*"; }
-offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=8 cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true" -o 'dph_total' --raw | jq -c '.[0] // empty')
+offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=8 cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true" -o 'dph_total' --raw | jq -c ".[$RANK] // empty")
 [ -n "$offer" ] || { log "no offer"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); log "offer $oid \$$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000')/h"
-guard="(sleep 3600; curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+guard="(sleep 7200; curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
 iid=$(vastai create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 30 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw | jq -r '.new_contract // empty')
 [ -n "$iid" ] || { log "create failed"; exit 2; }
 trap 'log "destroying $iid"; vastai destroy instance "$iid" -y >/dev/null 2>&1 || vastai destroy instance "$iid" >/dev/null 2>&1' EXIT
@@ -22,4 +22,4 @@ done
 [ -n "$S" ] || { log "never reachable"; exit 3; }
 git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
 scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz"
-ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p "$P" "$S" 'mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && timeout 2700 bash scripts/gpu_test.sh' 2>&1 | sed "s/^/[$LABEL] /"
+ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p "$P" "$S" 'mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && timeout 5400 bash scripts/gpu_test.sh' 2>&1 | sed "s/^/[$LABEL] /"

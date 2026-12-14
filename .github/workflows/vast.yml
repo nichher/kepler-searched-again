@@ -7,8 +7,8 @@ on:
     branches: [vast-run]
 permissions:
   contents: write
-concurrency:
-  group: vast
+concurrency:                 # runs may overlap: each run labels its machines kr<run id>-... and cleans up only those
+  group: vast-${{ github.run_id }}
   cancel-in-progress: false
 jobs:
   vast:
@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 360
     env:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      KLAB: kr${{ github.run_id }}
     steps:
       - uses: actions/checkout@v4
       - name: Vast CLI and SSH key
@@ -38,8 +39,9 @@ jobs:
           set -u; source vast.conf
           [ "$ACTION" = gputest ] || { echo "ACTION=$ACTION"; exit 0; }
           kid=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true); echo "$kid" > /tmp/ssh_key_id
-          for g in $GPUS; do bash scripts/vast_gpu_test.sh "$g" > /tmp/gt_$g.log 2>&1 & sleep 15; done; wait
-          for g in $GPUS; do cat /tmp/gt_$g.log; done
+          declare -A rank; i=0
+          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/gt_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
+          for j in $(seq 0 $((i - 1))); do cat /tmp/gt_$j.log; done
       - name: Bench
         if: always()
         run: |
@@ -64,7 +66,7 @@ jobs:
       - name: Clean up (every rented machine destroyed, SSH key removed)
         if: always()
         run: |
-          for id in $(vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith("kepler-")) | .id'); do
+          for id in $(vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'); do
             echo "destroying leftover $id"; vastai destroy instance "$id" -y || vastai destroy instance "$id"
           done
           kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi

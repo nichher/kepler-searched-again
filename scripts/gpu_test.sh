@@ -30,4 +30,34 @@ for v in "0 0 0 512" "4 0 0 512" "4 1 0 512" "4 1 2 512" "8 0 0 512" "8 1 0 512"
   if [ "$ok" = 1 ] && [ "$(echo "$t < $bestt" | bc)" = 1 ]; then bestt=$t; best="$v"; fi
 done
 echo "== best: U TABLE POLICY SMALL = $best, fold $bestt s per pass (Kahan $(fold_s /tmp/kahan.txt) s)"
+set -- $best; export KR_SCREEN_U=$1 KR_SCREEN_TABLE=$2 KR_SCREEN_POLICY=$3 KR_SCREEN_SMALL=$4
+# Two searches sharing the GPU (KR_GPU_SLOTS=2) vs one at a time: does the GPU have room for a second search?
+export KR_GPU_LOCK_DIR=/tmp/gl; mkdir -p $KR_GPU_LOCK_DIR
+t0=$(date +%s.%N); KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1; wait; t1=$(date +%s.%N)
+KR_GPU_SLOTS=2 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_GPU_SLOTS=2 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1; wait; t2=$(date +%s.%N)
+echo "== two searches: one GPU slot $(echo "$t1 - $t0" | bc) s wall, two slots $(echo "$t2 - $t1" | bc) s wall"
+unset KR_GPU_LOCK_DIR
+# Hardware counters for the fold kernels (needs profiling permission on the host; skipped if refused)
+NCU=$(command -v ncu || ls /usr/local/cuda/bin/ncu /opt/nvidia/nsight-compute/*/ncu 2>/dev/null | head -1)
+if [ -z "$NCU" ]; then apt-get install -y -q --no-install-recommends cuda-nsight-compute-12-6 >/dev/null 2>&1; NCU=$(ls /usr/local/cuda/bin/ncu /opt/nvidia/nsight-compute/*/ncu 2>/dev/null | head -1); fi
+if [ -n "$NCU" ]; then
+  echo "== ncu ($NCU): screen and refine kernels, 1.5-h and 15-h durations"
+  timeout 900 "$NCU" --target-processes all -k regex:'screen|refine' -c 12 --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy --section LaunchStats --section WarpStateStats \
+     --csv --page raw --metrics gpu__time_duration.sum,dram__bytes_read.sum,lts__t_sector_hit_rate.pct,l1tex__t_sector_hit_rate.pct,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed,dram__throughput.avg.pct_of_peak_sustained_elapsed,lts__throughput.avg.pct_of_peak_sustained_elapsed,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct,smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct,smsp__inst_executed.sum,launch__grid_size,launch__block_size,sm__warps_active.avg.pct_of_peak_sustained_active \
+     ./build/kr_search tests/data/k7_stitch > /tmp/ncu.csv 2>/tmp/ncu.err
+  if grep -q ERR_NVGPUCTRPERM /tmp/ncu.err /tmp/ncu.csv 2>/dev/null; then echo "   profiling not permitted on this host"; else
+    python3 - <<'PY'
+import csv
+rows=list(csv.reader(open('/tmp/ncu.csv')))
+h=[i for i,r in enumerate(rows) if r and r[0]=='ID']
+if not h: print(open('/tmp/ncu.err').read()[-1500:]); raise SystemExit
+hdr=rows[h[0]]; data=[r for r in rows[h[0]+2:] if len(r)==len(hdr)]
+want=['Kernel Name','gpu__time_duration.sum','launch__grid_size','launch__block_size','dram__bytes_read.sum','dram__throughput.avg.pct_of_peak_sustained_elapsed','lts__throughput.avg.pct_of_peak_sustained_elapsed','lts__t_sector_hit_rate.pct','l1tex__t_sector_hit_rate.pct','sm__throughput.avg.pct_of_peak_sustained_elapsed','sm__warps_active.avg.pct_of_peak_sustained_active','smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct','smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct','smsp__inst_executed.sum']
+idx=[hdr.index(w) for w in want if w in hdr]
+short={'gpu__time_duration.sum':'ns','launch__grid_size':'grid','launch__block_size':'blk','dram__bytes_read.sum':'dramB','dram__throughput.avg.pct_of_peak_sustained_elapsed':'dram%','lts__throughput.avg.pct_of_peak_sustained_elapsed':'L2%','lts__t_sector_hit_rate.pct':'L2hit%','l1tex__t_sector_hit_rate.pct':'L1hit%','sm__throughput.avg.pct_of_peak_sustained_elapsed':'SM%','sm__warps_active.avg.pct_of_peak_sustained_active':'occ%','smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct':'stallMem%','smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct':'stallLG%','smsp__inst_executed.sum':'inst'}
+print('   '+' | '.join(short.get(hdr[i],'kernel') for i in idx))
+for r in data: print('   '+' | '.join((r[i].split('(')[0][:28] if hdr[i]=='Kernel Name' else r[i]) for i in idx))
+PY
+  fi
+else echo "== ncu not available"; fi
 nvidia-smi --query-gpu=temperature.gpu,clocks.sm,power.draw --format=csv,noheader
