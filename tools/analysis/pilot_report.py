@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kr_common as kc
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--stage-dir', required=True); ap.add_argument('--stars', required=True)
+ap.add_argument('--stage-dir', required=True, nargs='+', help='one or more results/STAGE dirs; for a star in several, the last wins'); ap.add_argument('--stars', required=True)
 ap.add_argument('--tce', required=True); ap.add_argument('--koi', required=True)
 ap.add_argument('--ledger'); ap.add_argument('--passes', type=int, default=6)
 ap.add_argument('--expect', default='10000,860,1696'); ap.add_argument('--compare')
@@ -23,14 +23,16 @@ ap.add_argument('--out', required=True)
 a = ap.parse_args()
 here = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(f'{a.out}/figs', exist_ok=True)
-un = f'{a.out}/unpacked'
-subprocess.run(['bash', f'{here}/unpack_results.sh', a.stage_dir, un], check=True, stdout=subprocess.DEVNULL)
+uns = []
+for i, sd in enumerate(a.stage_dir):
+    uns.append(f'{a.out}/unpacked/{i}')
+    subprocess.run(['bash', f'{here}/unpack_results.sh', sd, uns[-1]], check=True, stdout=subprocess.DEVNULL)
 stars = kc.read_list(a.stars); sset = set(stars)
-status, lines = kc.read_results([un])
+status, lines = kc.read_results(uns)
 tces = kc.read_catalog(a.tce, 'tce', sset); kois = kc.read_catalog(a.koi, 'koi', sset)
 R = []                                                   # report lines
 def P(s=''): R.append(s)
-stage = os.path.basename(os.path.normpath(a.stage_dir))
+stages = [os.path.basename(os.path.normpath(d)) for d in a.stage_dir]; stage = '+'.join(stages)
 P(f'# Verification report: stage `{stage}`'); P()
 P(f'Generated {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC by `tools/analysis/pilot_report.py`. '
   'Recovery rules: FREEZE.md. Candidates are unvetted detections, not planets.'); P()
@@ -49,7 +51,7 @@ P(); P(f'Retry list: {len(retry):,} stars (`retry.txt`).'); P()
 
 # 2. recovery ---------------------------------------------------------------------------------
 P('## 2. Recovery of DR25 TCEs (FREEZE.md rules)'); P()
-cmd = [sys.executable, f'{here}/pilot_recovery.py', a.tce, '--stars', a.stars, '--results', un,
+cmd = [sys.executable, f'{here}/pilot_recovery.py', a.tce, '--stars', a.stars, '--results', *uns,
        '--passes', str(a.passes), '--expect', a.expect, '--list']
 r = subprocess.run(cmd, capture_output=True, text=True)
 if r.returncode: P('```'); P(r.stdout[-2000:] + r.stderr[-2000:]); P('```'); summary = []
@@ -66,7 +68,7 @@ P()
 # 3. exactness --------------------------------------------------------------------------------
 P('## 3. Exactness checks'); P()
 P('| pod | unit check (bit-exact gap filling) | GPU fold vs CPU | stars |'); P('|---|---|---|---|')
-for log in sorted(glob.glob(f'{a.stage_dir}/*/run.log')):
+for log in sorted(sum((glob.glob(f'{d}/*/run.log') for d in a.stage_dir), [])):
     t = open(log, errors='replace').read(); pod = os.path.basename(os.path.dirname(log))
     u = re.search(r'unit check exit (\d+)', t); g = re.findall(r'fold gpu check: (\d+) periods;.*?beyond tolerance at (\d+)', t)
     ties = re.search(r'unique-extremum lags differing from the CPU: (\d+)', t)
@@ -128,8 +130,8 @@ pods = []
 led = {}
 if a.ledger and os.path.exists(a.ledger):
     for r_ in csv.DictReader(open(a.ledger)):
-        if r_['stage'] == stage: led[r_['id']] = r_
-for d in sorted(glob.glob(f'{a.stage_dir}/*/')):
+        if r_['stage'] in stages: led[r_['id']] = r_
+for d in sorted(sum((glob.glob(f'{x}/*/') for x in a.stage_dir), [])):
     pid = os.path.basename(os.path.normpath(d)).rsplit('-', 1)[-1]
     t = open(f'{d}/run.log', errors='replace').read() if os.path.exists(f'{d}/run.log') else ''
     def when(tag):
