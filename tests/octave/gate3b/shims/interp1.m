@@ -5,11 +5,15 @@ function varargout = interp1(varargin)
 % light curve that ends in a gap gets an NA trend, NA gap fills, and then an all-NA stitched flux
 % (Kepler-16 failed this way in set_extended_flux). Everything else goes to Octave's interp1, bound
 % when this file is first called with its own folder taken off the path.
-  persistent orig
-  if isempty(orig)
+  % The handle is kept in a global: rmpath/addpath of this folder clear this file's persistent
+  % variables in Octave, so a persistent cache was rebuilt on every call (207 path changes per
+  % duration in a profile, ~12 s).
+  global KR_INTERP1_ORIG
+  if isempty(KR_INTERP1_ORIG)
     d = fileparts(mfilename('fullpath'));
-    rmpath(d); orig = @interp1; addpath(d, '-begin');
+    rmpath(d); KR_INTERP1_ORIG = @interp1; addpath(d, '-begin');
   end
+  orig = KR_INTERP1_ORIG;
   args = varargin;
   nnum = find(cellfun(@ischar, args), 1);
   if ~isempty(nnum)
