@@ -19,8 +19,9 @@ fi
 
 echo "== 2/5 packages (Octave, compilers, Python libs)"
 sudo apt-get update -qq
+OCTDEV=octave-dev; apt-cache show octave-dev >/dev/null 2>&1 || OCTDEV=liboctave-dev   # name differs by Ubuntu version
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  git curl jq bc build-essential octave liboctave-dev octave-statistics octave-signal \
+  git curl jq bc build-essential octave $OCTDEV octave-statistics octave-signal \
   python3 python3-numpy python3-astropy python3-scipy
 
 echo "== 3/5 download the runner"
