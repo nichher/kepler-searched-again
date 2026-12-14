@@ -113,3 +113,9 @@ with their date and reason; results are reported against the plan below, not a p
   kepler/public/lightcurves/), falling back to archive.stsci.edu per file. Same files; the KEPLERID header
   check is unchanged. Reason: in the p10kd rerun MAST timed out for most requests from Vast machines (3,649 of
   the 10,000 pilot stars failed at download).
+- 2026-12-14: self-lensing search validated (stage slb1): with KR_INVERT=1 the search recovers the five known
+  Kepler self-lensing binaries: KOI-3278 (KIC 3342467) at 88.181 d, MES 18.5; KIC 12254688 at 418.74 d,
+  MES 24.5; KIC 3835482 and KIC 6233093 at half their periods (two pulses), their two pulses being the
+  strongest single events, 683.4 d and 727.7 d apart; KIC 8145411 one strong pulse (SES 8.3), the second
+  weak. Budget for the new research directions (self-lensing, glitch mask, single transits, extensions,
+  anomalies): $500 (Nick, 2026-12-14).
