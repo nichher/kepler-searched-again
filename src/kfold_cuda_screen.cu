@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <new>
 #include <vector>
@@ -180,6 +181,28 @@ float2 read_packed(const __half2 *data, Q biased_position)
     return __half22float2(data[k]);
 }
 
+// ---- tuning variants (GPT-6.3 Astra "optimize_3090", 2026-12-14): for a unit phase step the rounded
+// event offsets round(j*P) are the same for every phase, so event j of phase i is sample i + off[j]
+// (exact, same rounding); the event count of phase i is m-1 + (i <= last_full_phase). U events are
+// loaded before they are consumed; even events still go to a0 and odd ones to a1 in the original
+// order, so the sums (and the certified bounds) are unchanged.
+enum LoadPolicy : int { LOAD_DEFAULT = 0, LOAD_CG = 2 };
+template<int POLICY>
+__device__ __forceinline__ __half2 load_half2(const __half2 *p)
+{
+    if constexpr (POLICY == LOAD_CG) return __ldcg(p);
+    else return *p;
+}
+template<bool TABLE, int POLICY>
+__device__ __forceinline__ __half2 load_unit_event(const __half2 *__restrict__ packed, const int *offsets,
+                                                   int phase, int event, Q &pos, Q P)
+{
+    int k;
+    if constexpr (TABLE) k = offsets[event] + phase;
+    else { k = (int)(pos >> KF_SHIFT) + phase; pos += P; }
+    return load_half2<POLICY>(packed + k);
+}
+
 // UNIT removes the general fixed-point multiplication for
 // phase positions when the phase step is exactly one sample.
 template<bool UNIT>
@@ -204,7 +227,30 @@ Q phase_position(int i, Q step)
 //   (-2,-1): recheck all phases owned by this thread
 // ------------------------------------------------------------
 
-template<int T, bool UNIT>
+template<int U, bool TABLE, int POLICY, typename A>
+__device__ __forceinline__ void accumulate_unit(const __half2 *__restrict__ packed, const int *offsets,
+                                                int phase, int ne, Q P, A &a0, A &a1)
+{
+    Q pos = KF_HALF;
+    int j = 0;
+    #pragma unroll 1
+    for (; j + U <= ne; j += U) {
+        __half2 v[U];
+        #pragma unroll
+        for (int r = 0; r < U; ++r) v[r] = load_unit_event<TABLE, POLICY>(packed, offsets, phase, j + r, pos, P);
+        #pragma unroll
+        for (int r = 0; r < U; r += 2) { a0.add(__half22float2(v[r])); a1.add(__half22float2(v[r + 1])); }
+    }
+    #pragma unroll 1
+    for (; j + 2 <= ne; j += 2) {
+        __half2 x0 = load_unit_event<TABLE, POLICY>(packed, offsets, phase, j, pos, P);
+        __half2 x1 = load_unit_event<TABLE, POLICY>(packed, offsets, phase, j + 1, pos, P);
+        a0.add(__half22float2(x0)); a1.add(__half22float2(x1));
+    }
+    if (j < ne) a0.add(__half22float2(load_unit_event<TABLE, POLICY>(packed, offsets, phase, j, pos, P)));
+}
+
+template<int T, bool UNIT, int U = 0, bool TABLE = false, int POLICY = LOAD_DEFAULT>
 __global__
 void screen_kernel(
     const __half2 *__restrict__ packed,
@@ -233,6 +279,14 @@ void screen_kernel(
     const int m =
         plan.signed_m < 0 ? -plan.signed_m : plan.signed_m;
 
+    extern __shared__ int offsets[];
+    int last_full_phase = 0;
+    if constexpr (UNIT && U != 0) {
+        last_full_phase = (int)((last - (Q)(m - 1) * P) >> KF_SHIFT);
+        if constexpr (TABLE)
+            for (int j = t; j < m; j += T) offsets[j] = (int)(((Q)j * P + KF_HALF) >> KF_SHIFT);
+    }
+
     __shared__ int shared_hi;
     __shared__ int shared_neg_lo;
     __shared__ int shared_zero;
@@ -256,11 +310,13 @@ void screen_kernel(
     int first_zero = INT_MAX;
 
     for (int i = t; i < plan.end; i += T) {
-        Q q = phase_position<UNIT>(i, step) + KF_HALF;
-
         Acc a0, a1;
         a0.init();
         a1.init();
+        if constexpr (UNIT && U != 0) {
+            accumulate_unit<U, TABLE, POLICY>(packed, offsets, i, m - 1 + (int)(i <= last_full_phase), P, a0, a1);
+        } else {
+        Q q = phase_position<UNIT>(i, step) + KF_HALF;
 
         // q is biased by KF_HALF throughout.
         //
@@ -281,6 +337,7 @@ void screen_kernel(
 
         if (q <= limit) {
             a0.add(read_packed(packed, q));
+        }
         }
 
         int ns = a0.count + a1.count;
@@ -676,9 +733,28 @@ static int launch_batch(
     Output *out)
 {
     if (step == KF_ONE) {
-        screen_kernel<T, true><<<np, T>>>(
-            packed, plans, last, step,
-            min_ses, lists, dense);
+        static int tu = -1, tt = 0, tp = 0;
+        if (tu < 0) {   /* KR_SCREEN_U (0, 4, 8), KR_SCREEN_TABLE (0/1), KR_SCREEN_POLICY (0 default, 2 ld.cg) */
+            tu = getenv("KR_SCREEN_U") ? atoi(getenv("KR_SCREEN_U")) : 0;
+            tt = getenv("KR_SCREEN_TABLE") ? atoi(getenv("KR_SCREEN_TABLE")) : 0;
+            tp = getenv("KR_SCREEN_POLICY") ? atoi(getenv("KR_SCREEN_POLICY")) : 0;
+            if (tu != 0 && tu != 4 && tu != 8) tu = 0;
+            if (tp != 2) tp = 0;
+        }
+        const size_t sh = (size_t)MAX_EVENTS * sizeof(int);
+#define KR_SV(U_, TB_, PO_) do { auto kf = screen_kernel<T, true, U_, TB_, PO_>; \
+            if (TB_) cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh); \
+            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense); } while (0)
+        if (tu == 0) KR_SV(0, false, 0);
+        else if (tu == 4 && !tt && !tp) KR_SV(4, false, 0);
+        else if (tu == 4 && !tt && tp) KR_SV(4, false, 2);
+        else if (tu == 4 && tt && !tp) KR_SV(4, true, 0);
+        else if (tu == 4 && tt && tp) KR_SV(4, true, 2);
+        else if (tu == 8 && !tt && !tp) KR_SV(8, false, 0);
+        else if (tu == 8 && !tt && tp) KR_SV(8, false, 2);
+        else if (tu == 8 && tt && !tp) KR_SV(8, true, 0);
+        else KR_SV(8, true, 2);
+#undef KR_SV
     } else {
         screen_kernel<T, false><<<np, T>>>(
             packed, plans, last, step,
@@ -859,7 +935,8 @@ static int run(
 
         int status;
 
-        if (representative > 0 && representative <= 512) {
+        static int small_max = getenv("KR_SCREEN_SMALL") ? atoi(getenv("KR_SCREEN_SMALL")) : 512;   /* phases: 128-thread blocks up to this */
+        if (representative > 0 && representative <= small_max) {
             status = launch_batch<128>(
                 dh.p, df.p, dp.p + base, nb,
                 last, step, min_ses,

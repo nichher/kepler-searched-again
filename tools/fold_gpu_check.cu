@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static uint64_t st = 0x9E3779B97F4A7C15ull;
 static double urand(void) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (double)(st >> 11) / 9007199254740992.0; }
@@ -64,17 +65,28 @@ int main(void) {
   }
   printf("fold gpu check: exact-tie and unique-extremum lags differing from the CPU: %d\n", bad_ties);
   if (bad_ties) return 1;
-  /* the certified screening fold (KR_FOLD_SCREEN): must give the CPU's extrema, lags included */
+  /* the certified screening fold (KR_FOLD_SCREEN, default): its extrema and lags must equal the CPU
+     reference's bit for bit (strict, as the GPT-6.3 review asked), on the random data and on the
+     exact-tie / unique-extremum fixtures; KR_SCREEN_* tuning variants are checked the same way */
   {
-    double ms4 = 0; int bad4 = 0; double rel4 = 0;
-    float *mx4 = (float *)malloc(np * 4), *mn4 = (float *)malloc(np * 4); kf_q *lx4 = (kf_q *)malloc(np * 8);
-    if (kf_fold_periods(c, w, n, pq, np, step, 3, mx, lx, mn, NULL, NULL, NULL, NULL, NULL)) { puts("cpu fold failed"); return 2; }
-    if (kfg_fold_periods_screen(c, w, n, pq, np, step, 3, mx4, lx4, mn4, NULL, NULL, NULL, NULL, NULL, &ms4)) { puts("screen fold failed"); return 2; }
-    for (int32_t p = 0; p < np; p++) {
-      double r = fabs((double)mx4[p] - mx[p]) / fmax(1.0, fabs(mx[p])); if (r > rel4) rel4 = r;
-      if (lx4[p] != lx[p] || r > 1e-6 || fabs((double)mn4[p] - mn[p]) > 1e-6 * fmax(1.0, fabs(mn[p]))) bad4++;
+    double ms4 = 0; int bad4 = 0;
+    float *mx4 = (float *)malloc(np * 4), *mn4 = (float *)malloc(np * 4);
+    kf_q *lx4 = (kf_q *)malloc(np * 8), *ln4 = (kf_q *)malloc(np * 8), *lnc = (kf_q *)malloc(np * 8);
+    float *zz = (float *)calloc(n, 4), *ww = (float *)malloc(n * 4);
+    for (int fx = 0; fx < 3; fx++) {
+      const float *cc = c, *wv = w;
+      if (fx >= 1) { memcpy(ww, w, n * 4); for (int32_t i = 0; i < n; i++) zz[i] = 0; if (fx == 2) { zz[777] = 50.0f; ww[777] = 1.0f; } cc = zz; wv = ww; }
+      if (kf_fold_periods(cc, wv, n, pq, np, step, 3, mx, lx, mn, lnc, NULL, NULL, NULL, NULL)) { puts("cpu fold failed"); return 2; }
+      if (kfg_fold_periods_screen(cc, wv, n, pq, np, step, 3, mx4, lx4, mn4, ln4, NULL, NULL, NULL, NULL, &ms4)) { puts("screen fold failed"); return 2; }
+      for (int32_t p = 0; p < np; p++)
+        if (memcmp(&mx4[p], &mx[p], 4) || memcmp(&mn4[p], &mn[p], 4) || lx4[p] != lx[p] || ln4[p] != lnc[p]) {
+          if (bad4 < 5) fprintf(stderr, "screen mismatch fixture %d p %d: max %a/%a min %a/%a lags %lld/%lld %lld/%lld\n", fx, p,
+                                (double)mx[p], (double)mx4[p], (double)mn[p], (double)mn4[p], (long long)lx[p], (long long)lx4[p],
+                                (long long)lnc[p], (long long)ln4[p]);
+          bad4++;
+        }
     }
-    printf("fold gpu check: screening fold vs CPU: %d periods differ (max relative MES difference %.2g), %.1f ms\n", bad4, rel4, ms4);
+    printf("fold gpu check: screening fold vs CPU, bitwise (3 fixtures): %d periods differ, %.1f ms\n", bad4, ms4);
     if (bad4 && !(getenv("KR_FOLD_SCREEN") && !atoi(getenv("KR_FOLD_SCREEN")))) return 1;   /* a gate whenever the search uses it (default) */
   }
   printf("fold gpu check: %d periods; lean vs diagnostic GPU paths differ at %d; GPU vs CPU beyond tolerance at %d"
