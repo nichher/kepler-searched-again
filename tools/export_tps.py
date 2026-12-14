@@ -1,7 +1,8 @@
 """Kepler long-cadence FITS -> flat table for building a NASA tpsInputStruct (gate 3b).
 Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, quarter, quality.
 Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
-Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)"""
+Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
+KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search)."""
 import glob, sys, numpy as np
 from astropy.io import fits
 d, out = sys.argv[1], sys.argv[2]
@@ -33,6 +34,15 @@ cadgap = ~present
 # Cadences in no file keep quarter -1: NASA's stitching treats quarters < 0 as inter-quarter gaps
 # (it relabels intra-quarter gaps itself, get_segments_and_gap_fill_info.m).
 qf = qtr.copy()
+# KR_INVERT=1: inverted light curve (as DR25's false-alarm runs: flux reflected about its median, per
+# quarter). Real transits become brightenings and drop out; what the search then finds is false alarms,
+# or genuine brightenings (self-lensing binaries: a white dwarf magnifying its companion once per orbit).
+import os
+if os.environ.get('KR_INVERT') == '1':
+    for q in np.unique(qtr[qtr >= 0]):
+        sel = (qtr == q) & np.isfinite(flux) & ~cadgap
+        if sel.any():
+            med = np.median(flux[sel]); flux[sel] = 2 * med - flux[sel]
 tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
 flux[tgtgap] = 0; sig[tgtgap] = 0
 tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
