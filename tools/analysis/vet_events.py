@@ -12,7 +12,10 @@ the same dip in SAP flux (so not made by PDC's corrections).
 
 Input: CSV with columns kic, time_mjd, dur_h (single_events.py output; double candidates are passed with
 --double: t1_mjd/t2_mjd). Downloads long-cadence FITS from STScI's AWS mirror into --cache.
-Output: --outdir/<kic>_<n>.png and --outdir/metrics.csv.
+Output: --outdir/<kic>.png and --outdir/metrics.csv, with pass=1 for events that look transit-like by the
+numbers (SNR >= 7 in PDC, same depth in SAP within 2x, >= 3 unflagged in-event cadences and < 50% of them
+flagged, no step > 4 sigma, out-of-event variability < 1.5x the depth, no data gap within the event).
+Pass is a pre-filter for looking, not a verdict.
 Usage: vet_events.py candidates.csv --top 40 --outdir vet --cache lc_cache
 """
 import argparse, csv, glob, math, os, re, sys, urllib.request
@@ -65,19 +68,24 @@ def metrics(t, f, q, tc, dur_h):
     pre = (t >= tc - d / 2 - 1.0) & (t < tc - d / 2 - 0.1 * d)
     post = (t > tc + d / 2 + 0.1 * d) & (t <= tc + d / 2 + 1.0)
     if inn.sum() < 2 or pre.sum() < 5 or post.sum() < 5:
-        return dict(n_in=int(inn.sum()), depth_ppm=np.nan, snr=np.nan, step_sig=np.nan, wiggle=np.nan, gap_near=1)
+        return dict(n_in=int(inn.sum()), depth_ppm=np.nan, n_good_in=int(inn.sum()), snr=np.nan, step_sig=np.nan, wiggle=np.nan, gap_near=1)
     base = np.median(np.r_[f[pre], f[post]])
     noise = 1.4826 * np.median(np.abs(np.r_[f[pre], f[post]] - base))
     depth = base - np.median(f[inn])
     step = np.median(f[pre]) - np.median(f[post])
     # wider context: scatter of 'depth-like' dips across +-3 days (variability) relative to noise
     ctx = np.abs(t - tc) <= 3
-    sm = np.convolve(f[ctx], np.ones(max(3, int(d * 48))) / max(3, int(d * 48)), mode='same') if ctx.sum() > 10 else f[ctx]
-    wig = (np.percentile(sm, 95) - np.percentile(sm, 5)) / max(depth, 1e-9)
+    nk = max(3, int(d * 48))   # smooth over one event duration; 'valid' so edges are not zero-padded
+    sm = np.convolve(f[ctx], np.ones(nk) / nk, mode='valid') if ctx.sum() > nk + 5 else f[ctx]
+    # exclude the event itself from the variability estimate
+    tm = t[ctx][nk // 2: nk // 2 + sm.size] if ctx.sum() > nk + 5 else t[ctx]
+    sm = sm[np.abs(tm - tc) > d] if np.any(np.abs(tm - tc) > d) else sm
+    wig = (np.percentile(sm, 95) - np.percentile(sm, 5)) / depth if depth > 0 else np.inf
     # data gap within a duration of the event?
     near = np.sort(t[np.abs(t - tc) <= 2 * d + 0.5])
     gap_near = int(near.size < 2 or np.max(np.diff(near)) > 0.1)
     return dict(n_in=int(inn.sum()), depth_ppm=round(depth * 1e6, 1),
+                n_good_in=int(inn.sum()),
                 snr=round(depth / (noise / math.sqrt(max(inn.sum(), 1))), 1) if noise > 0 else np.nan,
                 step_sig=round(step / (noise / math.sqrt(min(pre.sum(), post.sum()))), 1) if noise > 0 else np.nan,
                 wiggle=round(wig, 2), gap_near=gap_near)
@@ -103,7 +111,9 @@ def main():
         fig, axs = plt.subplots(len(events), 2, figsize=(12, 3.2 * len(events)), squeeze=False)
         for j, (tc, dur) in enumerate(events):
             m = metrics(t, pdc, q, tc, dur); ms = metrics(t, sap, q, tc, dur)
+            win = np.abs(t - tc) <= dur / 48
             out.append(dict(kic=kic, event=j + 1, time_mjd=tc, dur_h=dur, quarter=int(qt[np.nanargmin(np.abs(t - tc))]),
+                            flagged_frac_in=round(float(np.mean(q[win] != 0)), 2) if win.any() else 1.0,
                             **m, sap_depth_ppm=ms['depth_ppm'], qual_flags_near=int(np.any(q[np.abs(t - tc) <= dur / 24] != 0))))
             for k, (w, ax) in enumerate(zip((3.0, 0.5 + 1.5 * dur / 24), axs[j])):
                 s = np.abs(t - tc) <= w
@@ -118,6 +128,11 @@ def main():
                     ax.legend(fontsize=7, loc='lower left')
         fig.tight_layout(); fig.savefig(os.path.join(a.outdir, f'{kic}.png'), dpi=90); plt.close(fig)
         print(f'{kic}: done', file=sys.stderr)
+    for r in out:
+        f = lambda k: float(r[k]) if r[k] is not None else float('nan')
+        d, sd = f('depth_ppm'), f('sap_depth_ppm')
+        r['pass'] = int(f('snr') >= 7 and d > 0 and sd > 0 and 0.5 < sd / d < 2 and r['n_good_in'] >= 3
+                        and f('flagged_frac_in') < 0.5 and abs(f('step_sig')) < 4 and f('wiggle') < 1.5 and r['gap_near'] == 0)
     if out:
         with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
             w = csv.DictWriter(f, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)

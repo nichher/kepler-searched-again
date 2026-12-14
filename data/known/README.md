@@ -1,0 +1,10 @@
+# Published long-period / single-transit Kepler candidates (stars only)
+
+known_longperiod_kics.csv: KIC numbers found in the table sources (arXiv e-print .tex) of
+- 1512.02559 Wang et al. 2015 (Planet Hunters long-period candidates)
+- 1602.07848 Uehara et al. 2016 (visual inspection beyond the snow line)
+- 1607.08237 Foreman-Mackey et al. 2016 (long-period single transits)
+- 1901.01974 Herman, Zhu & Wu 2019 (long-period single transits)
+- 1904.04980 Kawahara & Masuda 2019 (67 candidates, P >~ 2 yr; includes their stellar and flagged tables)
+Any 6-8 digit number in a table row within the KIC range is taken, so the list is conservative (a few
+non-target numbers may be in it). Used to label candidates as already published before any claim.
