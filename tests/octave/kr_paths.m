@@ -17,6 +17,12 @@ function kr_paths(which_code)
     addpath(fullfile(root, 'build', 'mex_gapfill'), '-begin');
   end
   if strcmp(getenv('KR_FAST_TPS'), '1')                  % C versions of NASA's slowest Octave loops (same arithmetic)
+    % NASA's @waveletClass/private helpers are visible only to files in a folder named @waveletClass that
+    % has them as its private/: link them into the shim's class folder (Octave follows the link).
+    pv = fullfile(here, 'fast_shims', '@waveletClass', 'private');
+    if ~exist(pv, 'dir')
+      system(sprintf('ln -sfn "%s" "%s"', fullfile(m, 'common', 'mfiles', 'wavelet', '@waveletClass', 'private'), pv));
+    end
     addpath(fullfile(here, 'fast_shims'), '-begin');
     addpath(fullfile(root, 'build', 'mex_gpu'), '-begin');
   end

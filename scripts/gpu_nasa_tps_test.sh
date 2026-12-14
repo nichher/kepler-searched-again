@@ -14,6 +14,7 @@ scripts/get_nasa_code.sh >/dev/null 2>&1 || { echo "get_nasa_code failed"; exit 
 make mex >/dev/null 2>&1; make gapfill-mex >/dev/null 2>&1; make mex-gpu 2>&1 | grep -E "error|Error" ; ls build/mex_gpu | tr '\n' ' '; echo
 export KR_FAST_TPS=1 KR_FAST_TPS_CHECK=${KR_FAST_TPS_CHECK:-0} KR_OCT_PROFILE=${KR_OCT_PROFILE:-1} KR_TPS_DURATIONS="${KR_TPS_DURATIONS:-6.0 12.0}" KR_MEX_LOG=1 KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GPU_FOLD=1 OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=/tmp/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}
 mkdir -p /tmp/gpulock build/gate3b
+ln -sfn "$PWD/third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private" tests/octave/fast_shims/@waveletClass/private
 t0=$(date +%s)
 for k in $STARS; do
   ( s=$(date +%s); mkdir -p build/gate3b/$k; scripts/gate3b_nasa_tps.sh $k > build/gate3b/$k/log.txt 2>&1; echo "$k exit $? $(( $(date +%s) - s )) s" >> build/gate3b/status.txt ) &
