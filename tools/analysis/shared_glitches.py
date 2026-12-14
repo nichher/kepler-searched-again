@@ -6,7 +6,8 @@ safe-mode recovery, thermal settling, rolling-band noise on a CCD channel) shows
 same moment. With the whole catalogue searched, those moments can be found from the data.
 
 Input: per-star result files (kr_search with KR_SES_PEAKS=N) containing lines
-    ses <kic> <dur_h> <rank> <ses> <time_mjd>
+    ses <kic> <dur_h> <rank> <ses> <time_mjd> [<edge>]
+(edge = 1: the pulse window touches a gap or the series end; counted unless --no-edge)
 Each star counts at most once per window (over all durations and ranks) when it has SES >= --min-ses there.
 
 Test. Windows of several widths (--widths, hours; default 1.5,3,6,12 to span the 1.5-15 h templates), each
@@ -62,7 +63,7 @@ def poisson_sf(k, lam):
     return min(1.0, math.exp(lt + math.log(s)))
 
 
-def read_events(dirs, min_ses, rejected):
+def read_events(dirs, min_ses, rejected, no_edge=False):
     per_star = defaultdict(list)   # kic -> [time]
     nfiles = nlines = 0
     for d in dirs:
@@ -75,8 +76,9 @@ def read_events(dirs, min_ses, rejected):
                     nlines += 1
                     p = line.split()
                     try:
-                        if len(p) != 6:
-                            raise ValueError('expected 6 fields')
+                        if len(p) not in (6, 7):
+                            raise ValueError('expected 6 or 7 fields')
+                        edge = len(p) == 7 and p[6] == '1'
                         kic, dur, rank = int(p[1]), float(p[2]), int(p[3])
                         ses, t = float(p[4]), float(p[5])
                         if kic <= 0 or rank < 1 or not (0 < dur <= 48):
@@ -86,7 +88,7 @@ def read_events(dirs, min_ses, rejected):
                     except ValueError as e:
                         rejected.append(f'{f}:{ln}: {e}: {line.strip()}')
                         continue
-                    if ses >= min_ses:
+                    if ses >= min_ses and not (edge and no_edge):
                         per_star[kic].append(t)
     return per_star, nfiles, nlines
 
@@ -128,6 +130,7 @@ def main():
     ap.add_argument('--p', type=float, default=0.01)
     ap.add_argument('--local-days', type=float, default=15.0)
     ap.add_argument('--out', default='shared_glitches')
+    ap.add_argument('--no-edge', action='store_true', help='ignore events whose pulse window touches a gap')
     a = ap.parse_args()
     try:
         widths = [float(w) for w in a.widths.split(',') if w.strip()]
@@ -143,7 +146,7 @@ def main():
         ap.error('--local-days must be positive')
 
     rejected = []
-    per_star, nfiles, nlines = read_events(a.dirs, a.min_ses, rejected)
+    per_star, nfiles, nlines = read_events(a.dirs, a.min_ses, rejected, a.no_edge)
     with open(a.out + '_rejected.txt', 'w') as f:
         f.write('\n'.join(rejected) + ('\n' if rejected else ''))
     if rejected:

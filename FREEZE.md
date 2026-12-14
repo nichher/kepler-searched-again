@@ -139,3 +139,18 @@ with their date and reason; results are reported against the plan below, not a p
   logged; options validated. Output is a candidate list, not a mask (crosstalk can mimic a glitch).
   Not done yet: CCD module/output stratification (needs a KIC->channel map), per-duration tests,
   threshold-based SES export instead of top N. Synthetic test: tests/py/test_shared_glitches.py (CI).
+
+## 2026-12-14 — MAI-2 review 4: KR_INVERT export and KR_SES_PEAKS
+- export_tps.py (KR_INVERT=1): target-gap mask (flux, cadence gap, uncertainty) formed first; each
+  quarter's data segment is reflected about the median NASA's median_correct_time_series takes (first to
+  last valid cadence, gap zeros included), so the normalized inverted series is the negative of the normal
+  one with the same scale (synthetic check: max deviation 2e-5 of a 1% dip from the gap-zero rank shift).
+  Flux written with 9 decimals when inverted (normal runs unchanged). Documented: TPS's positive-outlier
+  fill is one-sided, so the inverted run's false alarms compare with NASA's DR25 INV run, not the normal run.
+  The p10ki run (launched before this) used the per-quarter median of valid flux: same detections expected,
+  SES scale may differ by the segment-median ratio (~1e-3).
+- kr_search.cu (KR_SES_PEAKS): one pick per event (suppress the contiguous run above half the peak, at
+  least half a pulse width each side) instead of a fixed ±1 pulse width; 7th field edge=1 when the pulse
+  window touches a gap/fill/series end; strict parsing 0..1000; checked allocations (exit 3 on OOM); GPU
+  lock on by default (/tmp/kr_gpulock; KR_GPU_LOCK_DIR=none to disable). shared_glitches.py reads 6 or 7
+  fields, --no-edge to drop edge events.

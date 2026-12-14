@@ -36,7 +36,7 @@ export KR_GPU_LOCK_DIR=/tmp/gl; mkdir -p $KR_GPU_LOCK_DIR
 t0=$(date +%s.%N); KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1; wait; t1=$(date +%s.%N)
 KR_GPU_SLOTS=2 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_GPU_SLOTS=2 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1; wait; t2=$(date +%s.%N)
 echo "== two searches: one GPU slot $(echo "$t1 - $t0" | bc) s wall, two slots $(echo "$t2 - $t1" | bc) s wall"
-unset KR_GPU_LOCK_DIR
+export KR_GPU_LOCK_DIR=none
 # Hardware counters for the fold kernels (needs profiling permission on the host; skipped if refused)
 NCU=$(command -v ncu || ls /usr/local/cuda/bin/ncu /opt/nvidia/nsight-compute/*/ncu 2>/dev/null | head -1)
 if [ -z "$NCU" ]; then apt-get install -y -q --no-install-recommends cuda-nsight-compute-12-6 >/dev/null 2>&1; NCU=$(ls /usr/local/cuda/bin/ncu /opt/nvidia/nsight-compute/*/ncu 2>/dev/null | head -1); fi
