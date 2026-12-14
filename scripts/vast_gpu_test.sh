@@ -13,13 +13,15 @@ iid=$(vastai create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04
 trap 'log "destroying $iid"; vastai destroy instance "$iid" -y >/dev/null 2>&1 || vastai destroy instance "$iid" >/dev/null 2>&1' EXIT
 S=""
 for i in $(seq 90); do
-  if [ "$(vastai show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')" = running ]; then
+  st=$(vastai show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+  if [ "$st" = running ]; then
+    [ "${attached:-}" ] || { vastai attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
     url=$(vastai ssh-url "$iid" 2>/dev/null | tail -1); h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
     ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null && { S=$h; P=$p; break; }
   fi
   sleep 10
 done
-[ -n "$S" ] || { log "never reachable"; exit 3; }
+[ -n "$S" ] || { log "never reachable (status ${st:-?}; $(vastai ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
 git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
 scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz"
 ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p "$P" "$S" 'mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && timeout 5400 bash scripts/gpu_test.sh' 2>&1 | sed "s/^/[$LABEL] /"
