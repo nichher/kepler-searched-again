@@ -17,7 +17,7 @@ offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" '.
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
-guard="(sleep $(( ${HOURS:-2} * 3600 )); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
 r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
 iid=$(echo "$r" | jq -r '.new_contract // empty')
 [ -n "$iid" ] || { log "create failed: $r"; exit 2; }
