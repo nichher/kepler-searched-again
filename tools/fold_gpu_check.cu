@@ -75,7 +75,7 @@ int main(void) {
       if (lx4[p] != lx[p] || r > 1e-6 || fabs((double)mn4[p] - mn[p]) > 1e-6 * fmax(1.0, fabs(mn[p]))) bad4++;
     }
     printf("fold gpu check: screening fold vs CPU: %d periods differ (max relative MES difference %.2g), %.1f ms\n", bad4, rel4, ms4);
-    if (bad4 && getenv("KR_FOLD_SCREEN") && atoi(getenv("KR_FOLD_SCREEN"))) return 1;   /* gate only when the search uses it */
+    if (bad4 && !(getenv("KR_FOLD_SCREEN") && !atoi(getenv("KR_FOLD_SCREEN")))) return 1;   /* a gate whenever the search uses it (default) */
   }
   printf("fold gpu check: %d periods; lean vs diagnostic GPU paths differ at %d; GPU vs CPU beyond tolerance at %d"
          " (near-ties resolved differently: %d; max relative MES difference %.2g); best P %.3f samples MES %.3f;"
