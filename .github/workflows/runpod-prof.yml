@@ -1,0 +1,76 @@
+name: GPU profiling on Runpod (spends money)
+# Rents ONE community-cloud GPU, runs scripts/gpu_pod_run.sh, prints the results, deletes the pod.
+# Spending guards: the pod gets stopAt = now + 40 min (Runpod stops it even if this job dies),
+# restarts NEVER, the job times out at 50 min, and the pod is deleted in an always() step.
+# Expected cost: about $0.20-0.60 (one RTX 4090 or similar for ~15-30 minutes).
+on:
+  push:
+    branches: [gpu-prof]
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      KEY: ${{ secrets.RUNPOD_API_KEY }}
+      API: https://api.runpod.io/v2
+      BENCH_DURS: '15.0'          # equivalence durations for this run
+      BENCH_TIMING: '0'           # 1 = also time all 14 durations
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create a pod whose GPU passes a CUDA health check (tries several GPU types)
+        run: |
+          exp() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$1/exec; }
+          del() { curl -s -o /dev/null -w "deleted $1: HTTP %{http_code}\n" -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$1; }
+          printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > hc.cu
+          HC=$(base64 -w0 hc.cu)
+          # (cloud|cuda filter|gpu): compatible-driver hosts first; then any host (the health check below
+          # deletes a pod within ~1 minute if its driver breaks the container); secure cloud last.
+          for spec in "COMMUNITY|old|NVIDIA GeForce RTX 3090" "COMMUNITY|any|NVIDIA GeForce RTX 3090" "SECURE|any|NVIDIA GeForce RTX 3090" "COMMUNITY|old|NVIDIA RTX A5000" "SECURE|any|NVIDIA RTX A5000"; do
+            IFS='|' read -r cloud cudaf gpu <<< "$spec"
+            stop=$(date -u -d '+65 min' +%Y-%m-%dT%H:%M:%SZ)
+            body=$(jq -n --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg cf "$cudaf" '{name:"kepler-gpu-prof", cloud:$cl,
+                   gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
+                   image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 3900\"]}",
+                   disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+            code=$(curl -s -o pod.json -w '%{http_code}' -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
+            echo "$cloud $cudaf $gpu -> HTTP $code $(jq -c '{id,cost,cudaVersion,detail,title}' pod.json 2>/dev/null)"
+            [ "$code" -lt 300 ] && jq -e .id pod.json >/dev/null || continue
+            id=$(jq -r .id pod.json); echo "POD_ID=$id" >> $GITHUB_ENV        # so the always() step deletes it
+            ok=0
+            for i in $(seq 60); do r=$(exp $id true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && { ok=1; break; }; sleep 10; done
+            [ $ok = 1 ] || { echo "container never came up"; del $id; continue; }
+            r=$(exp $id "echo $HC | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && nproc"); exp $id "nvidia-smi | head -4; ls /usr/local/cuda/compat 2>/dev/null | head -3" | jq -r .stdout
+            echo "$r" | jq -r '.stdout, .stderr'
+            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then echo "GPU=$gpu ($cloud)" >> $GITHUB_ENV; exit 0; fi
+            echo "GPU health check failed on $id -> deleting and trying again"; del $id
+          done
+          echo "no healthy GPU found"; exit 1
+      - name: Upload code
+        run: |
+          tar czf src.tgz src tools/kr_search.cu tools/fold_gpu_check.cu tests/data/k7_stitch scripts/gpu_prof.sh
+          base64 -w0 src.tgz | fold -w 3800 > chunks.txt; echo "$(wc -l < chunks.txt) chunks"
+          ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
+          ex 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
+          while read -r ch || [ -n "$ch" ]; do ex "printf %s '$ch' >> /root/src.b64" | jq -c '{exitCode}'; done < chunks.txt
+          want=$(sha256sum src.tgz | cut -d' ' -f1)
+          r=$(ex "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz | cut -d' ' -f1 && tar xzf /root/src.tgz && ls scripts")
+          echo "$r" | jq -r '.stdout, .stderr'
+          echo "$r" | jq -e --arg w "$want" '.exitCode == 0 and (.stdout | startswith($w))' >/dev/null || { echo "upload check failed (want $want)"; exit 1; }
+      - name: Run benchmark (detached on the pod, polled)
+        run: |
+          ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
+          ex "cd /root/kepler && nohup bash scripts/gpu_prof.sh > /root/run.log 2>&1 &" | jq -c '{exitCode}'
+          for i in $(seq 220); do
+            sleep 15
+            if ex 'test -f /root/done' | jq -e '.exitCode == 0' >/dev/null; then break; fi
+            # stop early (and save money) if the run script is no longer running and never finished
+            if ex 'pgrep -f gpu_prof.sh >/dev/null' | jq -e '.exitCode == 1' >/dev/null; then echo "run script exited without finishing"; break; fi
+            echo "$i: $(ex 'tail -n 1 /root/run.log' | jq -r .stdout)"
+          done
+          echo "================ RESULTS ($GPU)"; ex 'cat /root/run.log' | jq -r .stdout
+      - name: Delete pod (always)
+        if: always()
+        run: |
+          [ -n "${POD_ID:-}" ] || exit 0
+          curl -s -o /dev/null -w 'delete HTTP %{http_code}\n' -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$POD_ID
+          sleep 5; curl -s -H "Authorization: Bearer $KEY" $API/pods/$POD_ID | jq -c '{status}' || true
