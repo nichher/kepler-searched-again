@@ -24,15 +24,31 @@ fail() {     # fail STAGE: keep a log, record the failure, no search output
   rm -f "$W/fold.txt" "$W/check.txt"
   finish "fail $1"; exit 1
 }
-download() { # MAST long-cadence light curves of $KIC into $W/fits; sets NFILES
-  local url=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/ f
-  curl -fsSL --retry 5 --retry-delay 5 --max-time 120 -o "$W/listing.html" "$url" || fail download-list
-  grep -qi '</html>' "$W/listing.html" || fail download-list-truncated
-  local files; files=$(grep -o "kplr${KICP}-[0-9]*_llc.fits" "$W/listing.html" | sort -u)
+download() { # long-cadence light curves of $KIC into $W/fits; sets NFILES and DLSRC
+  # Primary: STScI's public AWS mirror of MAST (s3://stpubdata, same files, built for bulk access);
+  # fallback: MAST's web archive. The file list is all kplr<KIC>-<stamp>_llc.fits of the star.
+  local s3=https://stpubdata.s3.amazonaws.com mast=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+  local pre=kepler/public/lightcurves/${KICP:0:4}/$KICP/ files="" f base
+  DLSRC=s3
+  if curl -fsSL --retry 4 --retry-delay 3 --max-time 60 -o "$W/listing.xml" "$s3/?list-type=2&prefix=$pre" \
+     && grep -q '<IsTruncated>false</IsTruncated>' "$W/listing.xml"; then
+    files=$(grep -o "<Key>${pre}kplr${KICP}-[0-9]*_llc.fits</Key>" "$W/listing.xml" | sed -E 's#</?Key>##g; s#.*/##' | sort -u)
+  fi
+  if [ -z "$files" ]; then
+    DLSRC=mast
+    curl -fsSL --retry 5 --retry-delay 5 --max-time 120 -o "$W/listing.html" "$mast" || fail download-list
+    grep -qi '</html>' "$W/listing.html" || fail download-list-truncated
+    files=$(grep -o "kplr${KICP}-[0-9]*_llc.fits" "$W/listing.html" | sort -u)
+  fi
   [ -n "$files" ] || fail download-list-empty
   NFILES=0; local tdl=$(date +%s)
   for f in $files; do
-    curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$url$f" || fail download
+    if [ "$DLSRC" = s3 ]; then
+      curl -fsSL --retry 5 --retry-delay 3 --max-time 300 -o "$W/fits/$f" "$s3/$pre$f" \
+        || curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    else
+      curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    fi
     NFILES=$((NFILES + 1))
     [ $(( $(date +%s) - tdl )) -lt "${DL_TIMEOUT:-1800}" ] || fail download-slow
   done
