@@ -28,7 +28,7 @@ for k in $STARS; do
   echo "== KIC $k"; L=build/gate3b/$k/log.txt
   echo "   fold calls: $(grep -c 'fold_periods_gpu: n ' $L), GPU fold s total $(grep -o 'fold [0-9.]* s rc' $L | awk '{s+=$2} END {print s+0}'), wait s $(grep -o 'wait [0-9.]* s' $L | awk '{s+=$2} END {print s+0}'), fallbacks $(grep -c 'NASA fold_periods' $L)"
   grep -E "NASA fold_periods|error|Error" $L | sort | uniq -c | head -5
-  grep -E "compute_periods_mex check|^PROFILE" $L | head -100
+  grep -E "compute_periods_mex check|^PROFILE" $L | grep -v "^PROFILE-TOTAL" | head -60
   grep -v "fold_periods_gpu: n \|^PROFILE" $L | tail -25
   cat build/gate3b/$k/summary.txt 2>/dev/null
 done

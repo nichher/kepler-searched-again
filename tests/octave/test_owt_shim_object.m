@@ -16,3 +16,6 @@ w2 = waveletClass(s); w2 = set_filter_banks(w2);
 a2 = overcomplete_wavelet_transform(w2); a3 = overcomplete_wavelet_transform(w2);
 p2 = overcomplete_wavelet_transform(w2, [ones(9,1); zeros(n-9,1)], true);
 printf('which: %s\nflux identical %d, memo identical %d, pulse identical %d, size %s\n', which('overcomplete_wavelet_transform'), isequal(a1,a2), isequal(a1,a3), isequal(p1,p2), mat2str(size(a2)));
+rmpath(sh); r1 = reconstruct_time_series_from_wavelets(w, a1); addpath(sh, '-begin');
+r2 = reconstruct_time_series_from_wavelets(w2, a2);
+printf('reconstruct identical %d\n', isequal(r1, r2));
