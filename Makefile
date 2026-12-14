@@ -78,6 +78,7 @@ mex-gpu: mex | $(B)
 	  && gcc -O3 -march=native -fPIC -fopenmp -c $(abspath src/kfold.c) -o kfold.o \
 	  && mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o fold_periods.mex $(abspath src/mex/fold_periods_gpu.c) \
 	     kfold_cuda.o kfold_cuda_screen.o kfold.o -L$(CUDA_HOME)/lib64 -lcudart -lgomp -lstdc++
+	cd $(B)/mex_gpu && CFLAGS='-O2 -ffp-contract=off' mkoctfile --mex -o compute_periods_mex.mex $(abspath src/mex/compute_periods_mex.c)
 
 # C port of NASA's TPS short-gap filling as a drop-in mex (KR_GAPFILL_MEX=1) + unit-test mex.
 # fill_short_gaps_orig.m (NASA's m-file under a new name) is the mex's fallback and check reference.
