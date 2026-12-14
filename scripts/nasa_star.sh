@@ -7,9 +7,14 @@
 #   nasa <kic> <dur_h> <max_mes> <period_d> <epoch_mjd> <candidate 0|1> <rs> <chi2> <chigof> <n_transits> <max_ses>
 #   nasatce <kic> <dur_h> <mes> <period_d> <epoch_mjd>   (TPS's detection: the candidate duration with the
 #                                                          largest MES; none if no duration is a candidate)
-#   star <kic> ok|fail search_s <s> folds <n> gpu_fold_s <s> fallbacks <n>
+#   star <kic> ok|partial search_s <s> folds <n> gpu_fold_s <s> fallbacks <n>
+# Status "ok" only when every expected duration has exactly one line with finite MES/period/epoch and the
+# Octave log has "TPS: done"; a run with a skipped duration (NASA's -1 sentinel) or a missing field is
+# "partial" (output kept, never counted as a clean search). Expected durations: the 14 of DR25, or the
+# list in KR_TPS_DURATIONS (diagnostics only: the status then says "durations-subset").
 # First search pass only (DV's later-planet passes: to add). Usage: scripts/nasa_star.sh KIC OUTDIR
 KIC=$1; OUT=$2
+export LC_ALL=C   # decimal points everywhere (Octave, awk, bc, Python)
 source "$(dirname "$0")/star_common.sh"
 NASA=$(realpath "${KEPLER_PIPELINE:-third_party/kepler-pipeline}")
 t0=$(now)
@@ -28,11 +33,11 @@ r = out.tpsResults;
 fid = fopen('$W/fold.txt', 'w');
 best = 0; bmes = -Inf;
 for i = 1:numel(r)
-  fprintf(fid, 'nasa %d %.2f %.4f %.8f %.6f %d %.4f %.4f %.4f %d %.4f\n', $KIC, r(i).trialTransitPulseInHours, ...
+  fprintf(fid, 'nasa %d %.2f %.4f %.8f %.6f %g %.4f %.4f %.4f %g %.4f\n', $KIC, r(i).trialTransitPulseInHours, ...
     r(i).maxMultipleEventStatistic, r(i).detectedOrbitalPeriodInDays, r(i).timeOfFirstTransitInMjd, ...
-    r(i).isPlanetACandidate, fieldnum(r(i), 'robustStatistic'), fieldnum(r(i), 'chiSquare2'), ...
+    fieldnum(r(i), 'isPlanetACandidate'), fieldnum(r(i), 'robustStatistic'), fieldnum(r(i), 'chiSquare2'), ...
     fieldnum(r(i), 'chiSquareGof'), fieldnum(r(i), 'numSesInMes'), fieldnum(r(i), 'maxSingleEventStatistic'));
-  if r(i).isPlanetACandidate && r(i).maxMultipleEventStatistic > bmes, bmes = r(i).maxMultipleEventStatistic; best = i; end
+  if isequal(fieldnum(r(i), 'isPlanetACandidate'), 1) && r(i).maxMultipleEventStatistic > bmes, bmes = r(i).maxMultipleEventStatistic; best = i; end
 end
 if best > 0
   fprintf(fid, 'nasatce %d %.2f %.4f %.8f %.6f\n', $KIC, r(best).trialTransitPulseInHours, ...
@@ -48,10 +53,22 @@ timeout -k 30 "${OCT_TIMEOUT:-5400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.
   > "$W/octave.log" 2>&1 || fail octave
 t2=$(now)
 grep -q '^nasa ' "$W/fold.txt" 2>/dev/null || fail octave-output
+grep -q '^search_s ' "$W/fold.txt" || fail octave-output-truncated
 ss=$(awk '$1 == "search_s" { print $2 }' "$W/fold.txt"); sed -i '/^search_s /d' "$W/fold.txt"
+# Completeness: one line per expected duration, finite MES/period/epoch/candidate, no -1 sentinel.
+if [ -n "${KR_TPS_DURATIONS:-}" ]; then nexp=$(echo "$KR_TPS_DURATIONS" | tr ',;' '  ' | wc -w); why=durations-subset
+else nexp=14; why=""; fi
+bad=$(awk -v n="$nexp" '$1 == "nasa" { d[$3]++; nd++
+        for (i = 4; i <= 7; i++) if ($i !~ /^-?[0-9.eE+-]+$/) bad = "nonfinite-field"
+        if ($4 + 0 == -1 && $5 + 0 == -1) bad = "skipped-duration" }
+      END { if (!bad && length(d) != n) bad = "durations-" length(d) "-of-" n
+            for (k in d) if (d[k] > 1) bad = "duplicate-duration"; print bad }' "$W/fold.txt")
+grep -q '^TPS: done' "$W/octave.log" || bad="${bad:+$bad,}no-done-marker"
+[ -n "$why" ] && bad="${bad:+$bad,}$why"
+state=ok; [ -n "$bad" ] && state=partial
 nf=$(grep -c 'fold_periods_gpu: n ' "$W/octave.log"); nfb=$(grep -c 'NASA fold_periods' "$W/octave.log")
 gs=$(grep -o 'fold [0-9.]* s rc' "$W/octave.log" | awk '{ s += $2 } END { printf "%.2f", s }')
-echo "star $KIC ok search_s ${ss:-?} folds $nf gpu_fold_s ${gs:-0} fallbacks $nfb" >> "$W/fold.txt"
+echo "star $KIC $state search_s ${ss:-?} folds $nf gpu_fold_s ${gs:-0} fallbacks $nfb" >> "$W/fold.txt"
 grep 'gapfill-check\|astro-check' "$W/octave.log" > "$W/check.txt"
-finish "$(printf 'ok download %.1f tps %.1f | folds %s fallbacks %s | files %s rss_mb octave %s' \
-  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$nf" "$nfb" "$NFILES" "$(rss_mb "$W/octave.rss")")"
+finish "$(printf '%s download %.1f tps %.1f | folds %s fallbacks %s | files %s rss_mb octave %s%s' "$state" \
+  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$nf" "$nfb" "$NFILES" "$(rss_mb "$W/octave.rss")" "${bad:+ | why $bad}")"

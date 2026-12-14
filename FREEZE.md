@@ -126,3 +126,16 @@ with their date and reason; results are reported against the plan below, not a p
   NASA-style grid (tests/octave/foldmex): identical best-phase lags on 23,972 periods; MES differs at 6 periods
   through exact half-cadence ties (documented phase-arithmetic difference); NASA's fold_phases refolds every
   candidate period, so reported TCE values come from NASA's own code.
+
+## 2026-12-14 — MAI-2 review 3: nasa_star.sh and shared_glitches.py
+- nasa_star.sh: status "ok" now requires all 14 durations (or the KR_TPS_DURATIONS list, labelled
+  durations-subset), one line each, finite MES/period/epoch/candidate, no -1 sentinel, a search_s line and
+  "TPS: done" in the log; anything else is "partial" with the reason. LC_ALL=C. Missing fields print NaN.
+- star_common.sh: per-KIC flock (a second run of the same KIC exits 3); an ok/partial result is kept unless
+  FORCE=1. kr_paths.m: private symlink made atomically (ln to a temp name + mv -T) and checked.
+- shared_glitches.py rewritten: windows 1.5/3/6/12 h on two half-offset grids; local background (larger of
+  the medians before/after, ±15 d) instead of one mission-wide rate; Bonferroni over all windows tested;
+  Poisson tail fixed for k <= lambda (old code could return 0 there); input lines validated and rejects
+  logged; options validated. Output is a candidate list, not a mask (crosstalk can mimic a glitch).
+  Not done yet: CCD module/output stratification (needs a KIC->channel map), per-duration tests,
+  threshold-based SES export instead of top N. Synthetic test: tests/py/test_shared_glitches.py (CI).
