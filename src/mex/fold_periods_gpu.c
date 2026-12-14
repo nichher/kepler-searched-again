@@ -23,6 +23,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <time.h>
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 #include "../kfold.h"
 #include "../kfold_cuda.h"
 
@@ -49,7 +51,7 @@ static void slot_release(void) {
 }
 
 static void nasa_fallback(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[], const char *why) {
-  fprintf(stderr, "fold_periods_gpu: %s -> NASA fold_periods\n", why);
+  fprintf(stderr, "fold_periods_gpu: %s -> NASA fold_periods (n %zu, periods %zu)\n", why, mxGetM(prhs[1]) * mxGetN(prhs[1]), mxGetM(prhs[0]) * mxGetN(prhs[0]));
   if (mexCallMATLAB(nlhs, plhs, nrhs, (mxArray **)prhs, "fold_periods_nasa") != 0)
     mexErrMsgTxt("fold_periods_gpu: fallback fold_periods_nasa failed");
 }
@@ -101,7 +103,9 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
   float *me = diag ? (float *)malloc((size_t)np * 4) : NULL, *vf = diag ? (float *)malloc((size_t)np * 4) : NULL;
   double *hist = diag && nb > 0 ? (double *)calloc((size_t)nb, 8) : NULL;
   kf_hist_spec hs = { hmin, hmax, hbin, nb };
+  double tw = now_s();
   slot_acquire();
+  double tg = now_s();
   int rc = kfg_fold_periods_screen(cf, nf, n, pq, np, step, (int32_t)minses, mx, lx, mn, ln,
                                    NULL, NULL, NULL, NULL, NULL);
   if (rc == 0 && diag) {
@@ -112,6 +116,7 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
     free(mx2); free(mn2); free(lx2); free(ln2);
   }
   slot_release();
+  if (getenv("KR_MEX_LOG")) fprintf(stderr, "fold_periods_gpu: n %d periods %d wait %.2f s fold %.2f s rc %d\n", n, np, tg - tw, now_s() - tg, rc);
   free(cf); free(nf); free(pq);
   if (rc != 0) {
     free(mx); free(mn); free(lx); free(ln); free(me); free(vf); free(hist);

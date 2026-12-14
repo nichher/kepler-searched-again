@@ -12,16 +12,21 @@ apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends bu
 octave-cli --version | head -1; nvidia-smi --query-gpu=name --format=csv,noheader; nproc
 scripts/get_nasa_code.sh >/dev/null 2>&1 || { echo "get_nasa_code failed"; exit 1; }
 make mex >/dev/null 2>&1; make gapfill-mex >/dev/null 2>&1; make mex-gpu 2>&1 | grep -E "error|Error" ; ls build/mex_gpu
-export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GPU_FOLD=1 OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=/tmp/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}
+export KR_MEX_LOG=1 KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GPU_FOLD=1 OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=/tmp/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}
 mkdir -p /tmp/gpulock build/gate3b
 t0=$(date +%s)
 for k in $STARS; do
   ( s=$(date +%s); mkdir -p build/gate3b/$k; scripts/gate3b_nasa_tps.sh $k > build/gate3b/$k/log.txt 2>&1; echo "$k exit $? $(( $(date +%s) - s )) s" >> build/gate3b/status.txt ) &
 done
-wait
-echo "== all stars done in $(( $(date +%s) - t0 )) s wall"
+DEADLINE=${DEADLINE:-4800}
+while [ -n "$(jobs -r)" ] && [ $(( $(date +%s) - t0 )) -lt $DEADLINE ]; do sleep 30; done
+[ -n "$(jobs -r)" ] && { echo "== deadline ${DEADLINE} s reached; stopping"; pkill -f octave; sleep 5; }
+echo "== stars finished after $(( $(date +%s) - t0 )) s wall"
 cat build/gate3b/status.txt
 for k in $STARS; do
-  echo "== KIC $k"; grep -E "^TPS:|fold_periods_gpu|error|Error" build/gate3b/$k/log.txt | head -12
+  echo "== KIC $k"; L=build/gate3b/$k/log.txt
+  echo "   fold calls: $(grep -c 'fold_periods_gpu: n ' $L), GPU fold s total $(grep -o 'fold [0-9.]* s rc' $L | awk '{s+=$2} END {print s+0}'), wait s $(grep -o 'wait [0-9.]* s' $L | awk '{s+=$2} END {print s+0}'), fallbacks $(grep -c 'NASA fold_periods' $L)"
+  grep -E "NASA fold_periods|error|Error" $L | sort | uniq -c | head -5
+  grep -v "fold_periods_gpu: n " $L | tail -25
   cat build/gate3b/$k/summary.txt 2>/dev/null
 done
