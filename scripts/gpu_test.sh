@@ -19,18 +19,22 @@ KR_FOLD_SCREEN=0 ./build/kr_search tests/data/k7_stitch > /tmp/kahan.txt 2>/dev/
 echo "== Kepler-7, 14 durations, 1 pass: Kahan fold $(fold_s /tmp/kahan.txt) s"
 grep -E '^(fold|best)' /tmp/kahan.txt | awk '{ $NF = ""; print }' > /tmp/ref.cmp
 best=""; bestt=999
-for v in "0 0 0 512" "4 0 0 512" "4 1 0 512" "4 1 2 512" "8 0 0 512" "8 1 0 512" "8 1 2 512" "8 1 0 256" "8 1 0 1024" "8 1 0 2048"; do
+export KR_SCREEN_U=0 KR_SCREEN_TABLE=0 KR_SCREEN_POLICY=0 KR_SCREEN_SMALL=512
+for v in "0 256" "4 128" "4 256" "4 512" "4 1024" "8 128" "8 256" "8 512" "8 1024" "16 128" "16 256" "16 512" "16 1024"; do
   set -- $v
-  export KR_SCREEN_U=$1 KR_SCREEN_TABLE=$2 KR_SCREEN_POLICY=$3 KR_SCREEN_SMALL=$4
-  ok=$(OMP_NUM_THREADS=4 ./build/fold_gpu_check 2>/dev/null | grep -c "bitwise (3 fixtures): 0 periods differ")
-  t=999; for rep in 1 2; do ./build/kr_search tests/data/k7_stitch > /tmp/v.txt 2>/dev/null; x=$(fold_s /tmp/v.txt); t=$(echo "if ($x < $t) $x else $t" | bc); done
+  export KR_SCREEN_TILE=$1 KR_SCREEN_CHUNK=$2
+  ok=$(OMP_NUM_THREADS=4 ./build/fold_gpu_check 2>/tmp/fgc.err | grep -c "bitwise (3 fixtures): 0 periods differ")
+  t=999; for rep in 1 2; do ./build/kr_search tests/data/k7_stitch > /tmp/v.txt 2>>/tmp/fgc.err; x=$(fold_s /tmp/v.txt); [ -n "$x" ] || x=999; t=$(echo "if ($x < $t) $x else $t" | bc); done
   grep -E '^(fold|best)' /tmp/v.txt | awk '{ $NF = ""; print }' > /tmp/v.cmp
   same=$(diff /tmp/ref.cmp /tmp/v.cmp | grep -c '^<')
-  echo "   U=$1 TABLE=$2 POLICY=$3 SMALL=$4: fold $t s, exact-check $([ "$ok" = 1 ] && echo pass || echo FAIL), lines differing from Kahan (rounding expected): $same"
-  if [ "$ok" = 1 ] && [ "$(echo "$t < $bestt" | bc)" = 1 ]; then bestt=$t; best="$v"; fi
+  [ $1 = 0 ] && cp /tmp/v.cmp /tmp/screen.cmp
+  vs=$( [ -f /tmp/screen.cmp ] && diff /tmp/screen.cmp /tmp/v.cmp | grep -c '^<' )
+  echo "   TILE=$1 CHUNK=$2: fold $t s, exact-check $([ "$ok" = 1 ] && echo pass || echo FAIL), lines differing from Kahan: $same, from untiled screen: $vs"
+  [ "$ok" = 1 ] || tail -3 /tmp/fgc.err
+  if [ "$ok" = 1 ] && [ "$vs" = 0 ] && [ "$(echo "$t < $bestt" | bc)" = 1 ]; then bestt=$t; best="$v"; fi
 done
-echo "== best: U TABLE POLICY SMALL = $best, fold $bestt s per pass (Kahan $(fold_s /tmp/kahan.txt) s)"
-set -- $best; export KR_SCREEN_U=$1 KR_SCREEN_TABLE=$2 KR_SCREEN_POLICY=$3 KR_SCREEN_SMALL=$4
+echo "== best: TILE CHUNK = $best, fold $bestt s per pass (Kahan $(fold_s /tmp/kahan.txt) s)"
+set -- $best; export KR_SCREEN_TILE=$1 KR_SCREEN_CHUNK=$2
 # Two searches sharing the GPU (KR_GPU_SLOTS=2) vs one at a time: does the GPU have room for a second search?
 export KR_GPU_LOCK_DIR=/tmp/gl; mkdir -p $KR_GPU_LOCK_DIR
 t0=$(date +%s.%N); KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1; wait; t1=$(date +%s.%N)
