@@ -39,10 +39,13 @@ tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
 # drop out; what the search then finds is false alarms, or genuine brightenings (self-lensing binaries: a
 # white dwarf magnifying its companion once per orbit).
 # The reflection point is the median NASA itself takes: quarter stitching (median_correct_time_series.m)
-# subtracts and divides by the median of each data segment = a quarter's cadences from its first to its
-# last valid one, intra-quarter gaps included as the zeros they hold at that step. Reflecting each segment
-# about that median makes NASA's normalized inverted series the exact negative of the normal one (to the
-# rank of the few gap zeros), with the same scale. Gaps, uncertainties and quality flags are unchanged.
+# subtracts and divides by the median of each data segment. A segment is a quarter's cadences from its
+# first to its last valid one (gaps touching an inter-quarter gap become part of it,
+# get_segments_and_gap_fill_info.m); gaps inside a segment have been filled by linear interpolation
+# between valid cadences (fill_optional_field_values.m) when the median is taken. Linear interpolation
+# commutes with the reflection, so reflecting the valid cadences about that median m gives a segment
+# whose NASA median is again m: NASA's normalized inverted series is then exactly the negative of the
+# normal one, with the same scale. Gaps, uncertainties and quality flags are unchanged.
 # Not mirrored: TPS fills positive whitened outliers only, so after inversion ordinary dips (now upward)
 # are trimmed and brightenings are not. That is NASA's DR25 inverted-run behaviour too, so the false-alarm
 # rate of this run compares with NASA's published inverted TCEs, not with the normal run's.
@@ -55,13 +58,14 @@ if INVERT:
         if good.size == 0:
             continue
         seg = np.arange(good.min(), good.max() + 1)
-        med = np.median(np.where(tgtgap[seg], 0.0, flux[seg]))
+        vals = np.interp(seg, good, flux[good])          # NASA's linear fill of intra-segment gaps
+        med = np.median(vals)
         flux[good] = 2 * med - flux[good]
 flux[tgtgap] = 0; sig[tgtgap] = 0
 tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
                        flux, sig, tgtgap, cadgap, qf, qual])
-# inverted: 9 decimals so the written flux keeps the reflection exact; normal runs keep the validated 6
-ffmt = '%.9f' if INVERT else '%.6f'
+# inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
+ffmt = '%.17g' if INVERT else '%.6f'
 np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
 assert okt.sum() >= 2, 'need at least two valid timestamps'
 print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')

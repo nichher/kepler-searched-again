@@ -12,17 +12,30 @@ res_push() {
       for i in 1 2 3 4; do
         git push -q origin HEAD:pilot-results && exit 0
         sleep $((i * 5)); git fetch -q origin pilot-results || continue
-        git rebase -q origin/pilot-results || res_resolve || { git rebase --abort; exit 1; }
+        if ! git rebase -q origin/pilot-results; then
+          # resolve only a real conflict stop; any other rebase failure: report and give up
+          if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+            res_resolve || { git status --short | head -20 >&2; git rebase --abort; exit 1; }
+          else git status --short | head -20 >&2; exit 1; fi
+        fi
       done; exit 1; } )
 }
-# Rebase conflicts: append-only CSV logs (ledger.csv, ...) take the union of both sides' lines (header
-# first, order kept); results folders never overlap between runs. Anything else stays a conflict.
+# Rebase conflicts: append-only CSV logs (ledger.csv, ...) take the union of both sides' rows, header
+# first, CR/trailing blanks normalized, exact duplicates dropped; both sides must exist and have the same
+# header (else it stays a conflict: no silent mixing of schemas). Results folders never overlap between
+# runs (folder names carry the run id). Anything else stays a conflict and the push gives up (the
+# workflow then keeps the results as an artifact).
 res_resolve() {
-  local f n=0
-  while [ -d .git/rebase-merge ] || [ -d "$(git rev-parse --git-dir)/rebase-merge" ]; do
+  local f n=0 gd; gd=$(git rev-parse --git-dir)
+  while [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; do
     for f in $(git diff --name-only --diff-filter=U); do
       case "$f" in
-        *.csv) { git show :2:"$f"; git show :3:"$f" | tail -n +2; } | awk '!seen[$0]++' > "$f.u" && mv "$f.u" "$f" && git add "$f" ;;
+        *.csv)
+          git show :2:"$f" > "$gd/res_a" 2>/dev/null && git show :3:"$f" > "$gd/res_b" 2>/dev/null \
+            || { echo "res_resolve: $f deleted on one side" >&2; return 1; }
+          sed -i 's/\r$//; s/[ \t]*$//' "$gd/res_a" "$gd/res_b"
+          [ "$(head -1 "$gd/res_a")" = "$(head -1 "$gd/res_b")" ] || { echo "res_resolve: $f headers differ" >&2; return 1; }
+          { cat "$gd/res_a"; tail -n +2 "$gd/res_b"; } | awk 'NF && !seen[$0]++' > "$f" && git add "$f" ;;
         *) echo "res_resolve: cannot resolve $f" >&2; return 1 ;;
       esac
     done

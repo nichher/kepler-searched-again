@@ -180,7 +180,16 @@ static int gpu_slot_acquire(double *wait_s) {
   *wait_s = 0;
   /* No lock directory set: still serialize the processes on this machine (default /tmp/kr_gpulock);
      KR_GPU_LOCK_DIR=none turns locking off (single-process use). */
-  if (!dir || !*dir) { dir = "/tmp/kr_gpulock"; mkdir(dir, 0777); }
+  static char defdir[64];
+  if (!dir || !*dir) {   /* per-user default, private to this user */
+    snprintf(defdir, sizeof defdir, "/tmp/kr-gpu-%u", (unsigned)getuid());
+    if (mkdir(defdir, 0700) && errno != EEXIST) { perror(defdir); exit(2); }
+    struct stat st;
+    if (lstat(defdir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+      fprintf(stderr, "%s: not a directory owned by this user\n", defdir); exit(2);
+    }
+    dir = defdir;
+  }
   if (!strcmp(dir, "none")) return -1;
   int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
   if (n < 1) n = 1;
@@ -189,7 +198,7 @@ static int gpu_slot_acquire(double *wait_s) {
   for (;;) {
     for (int i = 0; i < n; i++) {
       snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
-      int fd = open(p, O_RDWR | O_CREAT, 0644);
+      int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
       if (fd < 0) { perror(p); exit(2); }                      /* missing or unwritable lock directory */
       if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
       int e = errno; close(fd);
@@ -322,7 +331,7 @@ int main(int argc, char **argv) {
      it where SES stays above half the peak, and at least half a pulse width each side (so a broad event's
      lobes are one event, and an independent event separated by a valley is kept even if within a pulse
      width). Line: ses <kic> <dur_h> <rank> <ses> <time_mjd> <edge>, edge = 1 when the pulse window
-     (+-half a pulse width) touches a gap, a fill or the series end, so its SES leans on filled or padded
+     (+-half a pulse width, inclusive) contains a gap/fill sample or reaches the first or last sample, so its SES leans on filled or padded
      data (kept, not dropped: a real pulse can sit at a gap edge; downstream decides). */
   int ses_n = 0;
   if (getenv("KR_SES_PEAKS")) {
@@ -347,14 +356,31 @@ int main(int argc, char **argv) {
         long bi = -1; double bv = -1e30;
         for (long i = 0; i < 3 * n; i++)
           if (!used[i] && !isnan(sv[i]) && sv[i] > bv) { bv = sv[i]; bi = i; }
-        if (bi < 0) break;
-        int edge = (bi - hw < 0) || (bi + hw >= 3 * n);
+        if (bi < 0 || !(bv > 0)) break;          /* only dips (positive SES) are single events */
+        int edge = (bi - hw <= 0) || (bi + hw >= 3 * n - 1);
         for (long i = bi - hw < 0 ? 0 : bi - hw; !edge && i <= bi + hw && i < 3 * n; i++) if (isnan(sv[i])) edge = 1;
         printf("ses %ld %.2f %d %.4f %.6f %d\n", kic, durs[k], r + 1, bv, orig[k] + ((double)bi / 3) / cpd, edge);
-        double lv = bv > 0 ? 0.5 * bv : bv;
-        long a = bi, b = bi;
-        while (a > 0 && (bi - (a - 1) <= hw || (!isnan(sv[a - 1]) && sv[a - 1] > lv))) a--;
-        while (b < 3 * n - 1 && ((b + 1) - bi <= hw || (!isnan(sv[b + 1]) && sv[b + 1] > lv))) b++;
+        /* Suppress this event: at least +-hw; beyond that, while SES stays above half the peak, bridging
+           dips below it shorter than one pulse width (ringing of one event); never more than hw + 4 pulse
+           widths each side (a high SES floor must not swallow other events). */
+        double lv = 0.5 * bv;
+        long cap = hw + 4 * w, a = bi, b = bi;
+#define ABOVE(j) (!isnan(sv[j]) && sv[j] > lv)
+        while (a > 0 && bi - (a - 1) <= cap) {
+          long j = a - 1, kk, hit = -1;
+          if (bi - j <= hw || ABOVE(j)) { a = j; continue; }
+          for (kk = j; kk >= 0 && j - kk < w && bi - kk <= cap; kk--) if (ABOVE(kk)) { hit = kk; break; }
+          if (hit < 0) break;
+          a = hit;
+        }
+        while (b < 3 * n - 1 && (b + 1) - bi <= cap) {
+          long j = b + 1, kk, hit = -1;
+          if (j - bi <= hw || ABOVE(j)) { b = j; continue; }
+          for (kk = j; kk < 3 * n && kk - j < w && kk - bi <= cap; kk++) if (ABOVE(kk)) { hit = kk; break; }
+          if (hit < 0) break;
+          b = hit;
+        }
+#undef ABOVE
         for (long i = a; i <= b; i++) used[i] = 1;
       }
     }

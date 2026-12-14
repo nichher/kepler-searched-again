@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Sets up this WSL Ubuntu as a self-hosted GitHub Actions runner for nichher/kepler-tps-rewrite,
-# labelled "laptop", running as a systemd service so it survives restarts.
-# Run inside WSL Ubuntu:   bash setup_laptop_runner.sh
+# Sets up this Ubuntu machine (WSL on the laptop, or a cloud VM) as a self-hosted GitHub Actions runner
+# for nichher/kepler-tps-rewrite, running as a systemd service so it survives restarts.
+# Laptop:      bash setup_laptop_runner.sh                     (labels laptop,wsl,cpu)
+# Oracle VM:   RUNNER_LABELS=oracle,cpu bash setup_laptop_runner.sh
 # It will ask for the registration token: copy it from
 #   GitHub repo -> Settings -> Actions -> Runners -> New self-hosted runner
 # (the long string after --token). Paste it only into this terminal, never into chat.
 set -euo pipefail
+RUNNER_LABELS=${RUNNER_LABELS:-laptop,wsl,cpu}
 REPO_URL=https://github.com/nichher/kepler-tps-rewrite
 DIR="$HOME/actions-runner"
 
@@ -35,7 +37,7 @@ fi
 echo "== 4/5 register (paste the token from the GitHub 'New self-hosted runner' page)"
 read -rsp "Registration token: " TOKEN; echo
 ./config.sh --unattended --url "$REPO_URL" --token "$TOKEN" \
-  --name "laptop-$(hostname)" --labels laptop,wsl,cpu --work _work --replace
+  --name "${RUNNER_LABELS%%,*}-$(hostname)" --labels "${RUNNER_LABELS:-laptop,wsl,cpu}" --work _work --replace
 unset TOKEN
 
 echo "== 5/5 install as a service"
@@ -44,4 +46,4 @@ sudo ./svc.sh start
 sudo ./svc.sh status | head -5
 echo
 echo "Done. Cores: $(nproc), RAM: $(free -g | awk '/Mem/{print $2}') GB."
-echo "Check GitHub -> Settings -> Actions -> Runners: 'laptop-$(hostname)' should show Idle."
+echo "Check GitHub -> Settings -> Actions -> Runners: '${RUNNER_LABELS%%,*}-$(hostname)' should show Idle."

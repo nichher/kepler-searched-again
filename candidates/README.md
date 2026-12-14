@@ -1,0 +1,24 @@
+# Candidate log
+
+Single/double-transit search (priority 3) on the p10ks run (4,849 searched stars of the 10k pilot):
+`tools/analysis/single_events.py` (glitch-masked with `shared_glitches.py`, DR25 TCE/KOI transits removed)
+-> 529 single / 38 double events -> 409 isolated singles -> top 80 singles and 25 doubles looked at with
+`tools/analysis/vet_events.py`.
+
+## Recovered (validation): all three of the top-ranked events are published long-period candidates
+| KIC | Ours | Published |
+|---|---|---|
+| 6191521 (Kepler-700 c, KOI-847 c) | 2 transits, MJD 55215.40 and 56321.72, P = 1106.32 d, ~3,800 ppm, ~15 h | P = 1106.343 d (Uehara+2016, ApJ 822, 2); P = 1106.238 d, t0 = 382.951 BKJD, 9.6 R_earth (Kawahara & Masuda 2019, Table 3) |
+| 9662267 | 2 transits, MJD 55314.38 and 55780.58, P = 466.19 d, ~1,230 ppm, ~9 h | P = 466.192 d, t0 = 481.886 BKJD, ~4.4 R_earth (Kawahara & Masuda 2019, Table 3, clean sample) |
+| 6342758 | 1 transit, MJD 55386.39, 8,340 ppm, ~6 h; our coverage test allows only P >= 272.6 d | t0 = 553.896 BKJD, P ~ 1.4 (+0.7/-0.3) x 10^3 d, 12 R_earth, b = 0.96 (Kawahara & Masuda 2019, Table 5: flagged, grazing or too large) |
+
+Kawahara & Masuda 2019 = "Transiting Planets near the Snow Line from Kepler. I. Catalog", AJ 157, 218
+(arXiv:1904.04980): 67 candidates with P >~ 2 yr. Times agree with ours to < 0.01 d.
+None of these is new; they validate the single/double finder end to end (timing, depth, period).
+To find new ones: cross-match every candidate against Kawahara & Masuda 2019, Uehara+2016,
+Foreman-Mackey+2016, Wang+2015 (Planet Hunters) and Herman+2019 before looking further.
+
+## Rejected (patterns to filter automatically)
+- 2-cadence dips with a quality-flagged cadence (cosmic ray / momentum dump): KIC 4551822, 9653189, 10679824.
+- Whitening ringing of a very deep known eclipse days away (KIC 8056313): known-signal window now widened for MES > 30.
+- Events at a data-gap edge (KIC 11651634): use the edge flag (new kr_search) or vet_events gap_near.

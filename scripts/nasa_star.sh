@@ -23,6 +23,10 @@ t1=$(now)
 python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/export.log" 2>&1 || fail export
 rm -rf "$W/fits"
 cat > "$W/run.m" <<M
+1;  % script file: functions must be defined before they are used
+function v = fieldnum(s, f)
+  if isfield(s, f) && ~isempty(s.(f)) && isnumeric(s.(f)), v = double(s.(f)(1)); else, v = NaN; end
+end
 addpath('$PWD/tests/octave/gate3b');
 setenv('KEPLER_PIPELINE', '$NASA');
 pkg load statistics
@@ -45,9 +49,6 @@ if best > 0
 end
 fprintf(fid, 'search_s %.1f\n', ts);
 fclose(fid);
-function v = fieldnum(s, f)
-  if isfield(s, f) && ~isempty(s.(f)) && isnumeric(s.(f)), v = double(s.(f)(1)); else, v = NaN; end
-end
 M
 TIMECMD=(); [ -x /usr/bin/time ] && TIMECMD=(/usr/bin/time -f "rss_kb %M" -o "$W/octave.rss")   # absent on some hosts
 timeout -k 30 "${OCT_TIMEOUT:-5400}" "${TIMECMD[@]}" octave-cli -q "$W/run.m" \

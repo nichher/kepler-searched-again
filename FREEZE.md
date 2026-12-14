@@ -154,3 +154,19 @@ with their date and reason; results are reported against the plan below, not a p
   window touches a gap/fill/series end; strict parsing 0..1000; checked allocations (exit 3 on OOM); GPU
   lock on by default (/tmp/kr_gpulock; KR_GPU_LOCK_DIR=none to disable). shared_glitches.py reads 6 or 7
   fields, --no-edge to drop edge events.
+
+## 2026-12-14 — MAI-2 review 5: fixes to review-4 changes
+- export_tps.py (KR_INVERT): NASA fills intra-segment gaps by linear interpolation before taking the
+  segment median (fill_optional_field_values.m), not zeros. Reflection point now = median of the linearly
+  filled segment; since linear fill commutes with reflection, NASA's normalized inverted series is the exact
+  negative of the normal one (synthetic check with a 30% interior gap: 1e-16). Inverted flux written %.17g.
+  p10ki2 (running) uses the zero-filled median: scale error ~ the gap fraction x flux trend (small for
+  ordinary quarters); detections unaffected.
+- kr_search.cu SES: stop at the first non-positive peak (dips only); suppression bridges sub-pulse-width
+  dips (one event's ringing) and is capped at hw + 4 pulse widths each side; edge inclusive at both ends;
+  default GPU lock dir per user (/tmp/kr-gpu-<uid>, 0700, owner-checked), lock files O_NOFOLLOW 0600.
+- res_git.sh: conflict resolution only in a real rebase stop; CSV union needs both sides present with the
+  same header, normalizes CR/trailing blanks; vast.yml artifact also keeps ledger.csv and per-machine logs.
+- New: tools/analysis/single_events.py (single/double-transit candidates from ses lines, glitch-masked,
+  known TCE/KOI transits removed with a wider window around strong signals) and
+  tools/analysis/vet_events.py (light-curve plots + shape metrics around events).
