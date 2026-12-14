@@ -38,12 +38,13 @@ function out = run_nasa_tps(input_mat, which_code)
   if prof, profile clear; profile on; end
   [tpsResults, alerts] = compute_multiple_event_statistic(obj, tpsResults, alerts);
   if prof
-    profile off; P = profile('info'); T = P.FunctionTable;
-    [~, o] = sort([T.TotalTime], 'descend');
-    fprintf('PROFILE (search): function, total s, self s, calls\n');
-    for i = o(1:min(40, numel(o)))
-      fprintf('PROFILE %-60s %9.2f %9.2f %10d\n', T(i).FunctionName, T(i).TotalTime, T(i).SelfTime, T(i).NumCalls);
-    end
+    profile off; P = profile('info');
+    fprintf('PROFILE (search)\n');
+    txt = evalc('profshow(P, 45)');
+    lines = strsplit(txt, "\n");
+    for i = 1:numel(lines), fprintf('PROFILE %s\n', lines{i}); end
+    T = P.FunctionTable; [~, o] = sort([T.TotalTime], 'descend');
+    for i = o(1:min(45, numel(o))), fprintf('PROFILE-TOTAL %-60s %9.2f %10d\n', T(i).FunctionName, T(i).TotalTime, T(i).NumCalls); end
   end
   out.tpsResults = tpsResults; out.alerts = alerts;
   fprintf('TPS: done in %.0f s\n', toc(t));
