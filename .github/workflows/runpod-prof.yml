@@ -41,13 +41,20 @@ jobs:
             [ $ok = 1 ] || { echo "container never came up"; del $id; continue; }
             r=$(exp $id "echo $HC | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && nproc"); exp $id "nvidia-smi | head -4; ls /usr/local/cuda/compat 2>/dev/null | head -3" | jq -r .stdout
             echo "$r" | jq -r '.stdout, .stderr'
-            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then echo "GPU=$gpu ($cloud)" >> $GITHUB_ENV; exit 0; fi
+            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then
+              echo "GPU=$gpu ($cloud)" >> $GITHUB_ENV
+              p=$(exp $id "cd /root && (command -v ncu || ls /usr/local/cuda/bin/ncu) && /usr/local/cuda/bin/ncu --metrics gpu__time_duration.sum ./hc 2>&1 | tail -6")
+              echo "$p" | jq -r '.stdout, .stderr'
+              if echo "$p" | jq -r .stdout | grep -q ERR_NVGPUCTRPERM; then echo "PROFILER: NOT PERMITTED"; echo "STOP=1" >> $GITHUB_ENV; else echo "PROFILER: PERMITTED (or check inconclusive)"; fi
+              exit 0
+            fi
             echo "GPU health check failed on $id -> deleting and trying again"; del $id
           done
           echo "no healthy GPU found"; exit 1
       - name: Upload code
+        if: env.STOP != '1'
         run: |
-          tar czf src.tgz src tools/kr_search.cu tools/fold_gpu_check.cu tests/data/k7_stitch scripts/gpu_prof.sh
+          tar czf src.tgz src/kfold.c src/kfold.h src/whiten.c src/whiten.h src/kfold_cuda.cu src/kfold_cuda.h src/kfold_cuda_screen.cu tools/kr_search.cu tests/data/k7_stitch scripts/gpu_prof.sh
           base64 -w0 src.tgz | fold -w 3800 > chunks.txt; echo "$(wc -l < chunks.txt) chunks"
           ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
           ex 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
@@ -57,6 +64,7 @@ jobs:
           echo "$r" | jq -r '.stdout, .stderr'
           echo "$r" | jq -e --arg w "$want" '.exitCode == 0 and (.stdout | startswith($w))' >/dev/null || { echo "upload check failed (want $want)"; exit 1; }
       - name: Run benchmark (detached on the pod, polled)
+        if: env.STOP != '1'
         run: |
           ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
           ex "cd /root/kepler && nohup bash scripts/gpu_prof.sh > /root/run.log 2>&1 &" | jq -c '{exitCode}'
