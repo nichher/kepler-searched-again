@@ -119,3 +119,10 @@ with their date and reason; results are reported against the plan below, not a p
   strongest single events, 683.4 d and 727.7 d apart; KIC 8145411 one strong pulse (SES 8.3), the second
   weak. Budget for the new research directions (self-lensing, glitch mask, single transits, extensions,
   anomalies): $500 (Nick, 2026-12-14).
+- 2026-12-14: GPU fold_periods stand-in hardened after the MAI-2 review (out-of-range periods/step, float
+  underflow, histogram parameters, results beyond NASA's +-1e7 initial extrema and allocation/lock failures go
+  to NASA's fold; one cleanup path). MAI-2 traced every use of the three diagnostic outputs in NASA's TPS:
+  stored and exported only, never read by a detection, veto, candidate status or TCE value. Local check on a
+  NASA-style grid (tests/octave/foldmex): identical best-phase lags on 23,972 periods; MES differs at 6 periods
+  through exact half-cadence ties (documented phase-arithmetic difference); NASA's fold_phases refolds every
+  candidate period, so reported TCE values come from NASA's own code.
