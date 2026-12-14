@@ -64,6 +64,19 @@ int main(void) {
   }
   printf("fold gpu check: exact-tie and unique-extremum lags differing from the CPU: %d\n", bad_ties);
   if (bad_ties) return 1;
+  /* the certified screening fold (KR_FOLD_SCREEN): must give the CPU's extrema, lags included */
+  {
+    double ms4 = 0; int bad4 = 0; double rel4 = 0;
+    float *mx4 = (float *)malloc(np * 4), *mn4 = (float *)malloc(np * 4); kf_q *lx4 = (kf_q *)malloc(np * 8);
+    if (kf_fold_periods(c, w, n, pq, np, step, 3, mx, lx, mn, NULL, NULL, NULL, NULL, NULL)) { puts("cpu fold failed"); return 2; }
+    if (kfg_fold_periods_screen(c, w, n, pq, np, step, 3, mx4, lx4, mn4, NULL, NULL, NULL, NULL, NULL, &ms4)) { puts("screen fold failed"); return 2; }
+    for (int32_t p = 0; p < np; p++) {
+      double r = fabs((double)mx4[p] - mx[p]) / fmax(1.0, fabs(mx[p])); if (r > rel4) rel4 = r;
+      if (lx4[p] != lx[p] || r > 1e-6 || fabs((double)mn4[p] - mn[p]) > 1e-6 * fmax(1.0, fabs(mn[p]))) bad4++;
+    }
+    printf("fold gpu check: screening fold vs CPU: %d periods differ (max relative MES difference %.2g), %.1f ms\n", bad4, rel4, ms4);
+    if (bad4 && getenv("KR_FOLD_SCREEN") && atoi(getenv("KR_FOLD_SCREEN"))) return 1;   /* gate only when the search uses it */
+  }
   printf("fold gpu check: %d periods; lean vs diagnostic GPU paths differ at %d; GPU vs CPU beyond tolerance at %d"
          " (near-ties resolved differently: %d; max relative MES difference %.2g); best P %.3f samples MES %.3f;"
          " kernels %.1f / %.1f ms\n", np, bad_paths, bad, ties, maxrel, pd[best], mx[best], ms2, ms3);

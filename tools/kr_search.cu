@@ -349,7 +349,9 @@ int main(int argc, char **argv) {
 #ifdef FOLD_CPU
       int rc = kf_fold_periods(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL);
 #else
-      int rc = kfg_fold_periods(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL, &ms);
+      int rc = getenv("KR_FOLD_SCREEN") && atoi(getenv("KR_FOLD_SCREEN"))
+        ? kfg_fold_periods_screen(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL, &ms)
+        : kfg_fold_periods(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL, &ms);
 #endif
       fold_s += now_s() - tf;
       if (rc) { fprintf(stderr, "%ld %.2f: fold failed\n", kic, dur); return 1; }
