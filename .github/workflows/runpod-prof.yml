@@ -21,7 +21,7 @@ jobs:
         run: |
           exp() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$1/exec; }
           del() { curl -s -o /dev/null -w "deleted $1: HTTP %{http_code}\n" -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$1; }
-          printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > hc.cu
+          printf '#include <cstdio>\n__global__ void k(float*p){p[threadIdx.x]+=1.0f;}\nint main(){float*p;cudaError_t e=cudaMalloc(&p,1<<20);k<<<1,32>>>(p);cudaDeviceSynchronize();printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > hc.cu
           HC=$(base64 -w0 hc.cu)
           # (cloud|cuda filter|gpu): compatible-driver hosts first; then any host (the health check below
           # deletes a pod within ~1 minute if its driver breaks the container); secure cloud last.
@@ -43,9 +43,9 @@ jobs:
             echo "$r" | jq -r '.stdout, .stderr'
             if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then
               echo "GPU=$gpu ($cloud)" >> $GITHUB_ENV
-              p=$(exp $id "cd /root && (command -v ncu || ls /usr/local/cuda/bin/ncu) && /usr/local/cuda/bin/ncu --metrics gpu__time_duration.sum ./hc 2>&1 | tail -6")
+              p=$(exp $id "cd /root && (command -v ncu || ls /usr/local/cuda/bin/ncu) && /usr/local/cuda/bin/ncu --metrics gpu__time_duration.sum ./hc 2>&1 | tail -8")
               echo "$p" | jq -r '.stdout, .stderr'
-              if echo "$p" | jq -r .stdout | grep -q ERR_NVGPUCTRPERM; then echo "PROFILER: NOT PERMITTED"; echo "STOP=1" >> $GITHUB_ENV; else echo "PROFILER: PERMITTED (or check inconclusive)"; fi
+              if echo "$p" | jq -r .stdout | grep -q ERR_NVGPUCTRPERM; then echo "PROFILER: NOT PERMITTED"; echo "STOP=1" >> $GITHUB_ENV; elif echo "$p" | jq -r .stdout | grep -q "gpu__time_duration"; then echo "PROFILER: PERMITTED"; else echo "PROFILER: INCONCLUSIVE"; echo "STOP=1" >> $GITHUB_ENV; fi
               exit 0
             fi
             echo "GPU health check failed on $id -> deleting and trying again"; del $id
