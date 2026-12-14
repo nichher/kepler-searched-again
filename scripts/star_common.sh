@@ -19,7 +19,7 @@ flock -n 9 || { echo "$KIC: already running in another process" >&2; exit 3; }
 if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$KIC.txt" ] && head -1 "$OUT/stars/$KIC.txt" | grep -qE '^status [0-9]+ (ok|partial)'; then
   echo "$KIC: result exists (FORCE=1 to rerun)" >&2; exit 0
 fi
-W=/root/work/$KIC
+W=${WORK_ROOT:-/root/work}/$KIC
 rm -rf "$W"; mkdir -p "$W/fits"
 now() { date +%s.%N; }
 finish() {   # finish "STATUS ...": write the result file whole, then clean up

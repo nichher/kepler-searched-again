@@ -49,7 +49,8 @@ function v = fieldnum(s, f)
   if isfield(s, f) && ~isempty(s.(f)) && isnumeric(s.(f)), v = double(s.(f)(1)); else, v = NaN; end
 end
 M
-timeout -k 30 "${OCT_TIMEOUT:-5400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.rss" octave-cli -q "$W/run.m" \
+TIMECMD=(); [ -x /usr/bin/time ] && TIMECMD=(/usr/bin/time -f "rss_kb %M" -o "$W/octave.rss")   # absent on some hosts
+timeout -k 30 "${OCT_TIMEOUT:-5400}" "${TIMECMD[@]}" octave-cli -q "$W/run.m" \
   > "$W/octave.log" 2>&1 || fail octave
 t2=$(now)
 grep -q '^nasa ' "$W/fold.txt" 2>/dev/null || fail octave-output
