@@ -7,13 +7,13 @@
 #   searching; copy the results back (pod_batch.sh batches, run log) into res/results/$STAGE/<label>-<id>/
 #   and destroy the machine. Guards: the machine destroys itself after HOURS (onstart, with its own
 #   container key), and this script destroys it on every exit path (trap).
-# Usage: vast_bench.sh GPU STARLIST    env: STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV
+# Usage: vast_bench.sh GPU STARLIST [RANK]    env: STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV
 set -u -o pipefail
-GPU=$1; LIST=$2; LABEL="kepler-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')"
+GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="kepler-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
 V() { vastai "$@"; }
 log() { echo "[$LABEL] $*"; }
 q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c '.[0] // empty')
+offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" '.[$r] // empty')   # RANK-th cheapest: several machines of one type
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
