@@ -1,6 +1,6 @@
 # Verification report: stage `p10kb`
 
-Generated 2026-12-14 00:12 UTC by `tools/analysis/pilot_report.py`. Recovery rules: FREEZE.md. Candidates are unvetted detections, not planets.
+Generated 2026-12-14 00:14 UTC by `tools/analysis/pilot_report.py`. Recovery rules: FREEZE.md. Candidates are unvetted detections, not planets.
 
 ## 1. Accounting
 
