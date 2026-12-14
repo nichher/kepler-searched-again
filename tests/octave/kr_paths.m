@@ -16,6 +16,9 @@ function kr_paths(which_code)
   if strcmp(getenv('KR_GAPFILL_MEX'), '1')               % C port of fill_short_gaps (src/gapfill.c)
     addpath(fullfile(root, 'build', 'mex_gapfill'), '-begin');
   end
+  if strcmp(getenv('KR_GPU_FOLD'), '1')                  % fold_periods on the GPU (src/mex/fold_periods_gpu.c)
+    addpath(fullfile(root, 'build', 'mex_gpu'), '-begin');
+  end
   addpath(fullfile(here, 'shims'), '-begin');            % Octave stand-ins (robustfit)
   if strcmp(which_code, 'fixed')
     addpath(fullfile(root, 'build', 'fixed', 'matlab'), '-begin');

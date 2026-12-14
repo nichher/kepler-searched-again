@@ -1,0 +1,27 @@
+#!/bin/bash
+# On a rented GPU machine (scripts/vast_gpu_test.sh with TEST_SCRIPT=scripts/gpu_nasa_tps_test.sh):
+# NASA's full TPS (unmodified m-files, Octave) with fold_periods on the GPU (src/mex/fold_periods_gpu.c),
+# on a few stars with known DR25 TCEs, all stars at once (one Octave each, GPU shared through slot locks).
+# Prints per-star time, each duration's result and the overall detection, then NASA's own CPU fold
+# on one duration of Kepler-7 against the GPU drop-in (same periods, same inputs).
+set -o pipefail
+export DEBIAN_FRONTEND=noninteractive
+STARS=${STARS:-"5780885 11904151 6541920 9002278 11442793 10666592"}
+apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl ca-certificates \
+  octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy libfftw3-dev liblapack-dev libblas-dev bc >/dev/null 2>&1
+octave-cli --version | head -1; nvidia-smi --query-gpu=name --format=csv,noheader; nproc
+scripts/get_nasa_code.sh >/dev/null 2>&1 || { echo "get_nasa_code failed"; exit 1; }
+make mex >/dev/null 2>&1; make gapfill-mex >/dev/null 2>&1; make mex-gpu 2>&1 | grep -E "error|Error" ; ls build/mex_gpu
+export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GPU_FOLD=1 OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=/tmp/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}
+mkdir -p /tmp/gpulock build/gate3b
+t0=$(date +%s)
+for k in $STARS; do
+  ( s=$(date +%s); mkdir -p build/gate3b/$k; scripts/gate3b_nasa_tps.sh $k > build/gate3b/$k/log.txt 2>&1; echo "$k exit $? $(( $(date +%s) - s )) s" >> build/gate3b/status.txt ) &
+done
+wait
+echo "== all stars done in $(( $(date +%s) - t0 )) s wall"
+cat build/gate3b/status.txt
+for k in $STARS; do
+  echo "== KIC $k"; grep -E "^TPS:|fold_periods_gpu|error|Error" build/gate3b/$k/log.txt | head -12
+  cat build/gate3b/$k/summary.txt 2>/dev/null
+done
