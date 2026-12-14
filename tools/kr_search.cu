@@ -18,7 +18,8 @@
  *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> invalid_durations <k>
  *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
  *     needed) | unsupported-zero-crossing. Only "ok" results are final.
- * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold). */
+ * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold).
+ * ses lines (KR_SES_PEAKS=N only): the N strongest single events per duration, see below. */
 #include "../src/kfold.h"
 #include "../src/whiten.h"
 #ifndef FOLD_CPU
@@ -308,6 +309,31 @@ int main(int argc, char **argv) {
   if (isnan(t0s)) t0s = t0 - 0.5 / cpd;
   double *orig = (double *)malloc((size_t)ndur * sizeof(double));
   for (long k = 0; k < ndur; k++) orig[k] = ((long)lround(durs[k] * cph) % 2) ? t0 : t0s;
+  /* Optional single-event list (KR_SES_PEAKS=N, off by default): per duration, the N strongest
+     single-event statistics SES = corr / sqrt(norm^2) of the deemphasized fold inputs (before any
+     search pass masks), greedily separated by at least one pulse width; raw material for the
+     single/double-transit search. Line: ses <kic> <dur_h> <rank> <ses> <time_mjd> */
+  int ses_n = getenv("KR_SES_PEAKS") ? atoi(getenv("KR_SES_PEAKS")) : 0;
+  if (ses_n > 0) {
+    unsigned char *used = (unsigned char *)malloc((size_t)3 * n);
+    for (long k = 0; k < ndur; k++) {
+      if (!cfs[k]) continue;
+      long sep = (long)lround(durs[k] * cph) * 3;
+      memset(used, 0, (size_t)3 * n);
+      for (int r = 0; r < ses_n; r++) {
+        long bi = -1; double bv = -1e30;
+        for (long i = 0; i < 3 * n; i++) {
+          if (used[i] || !(nfs[k][i] > 0)) continue;
+          double v = cfs[k][i] / sqrt((double)nfs[k][i]);
+          if (v > bv) { bv = v; bi = i; }
+        }
+        if (bi < 0) break;
+        printf("ses %ld %.2f %d %.4f %.6f\n", kic, durs[k], r + 1, bv, orig[k] + ((double)bi / 3) / cpd);
+        for (long i = bi - sep < 0 ? 0 : bi - sep; i <= bi + sep && i < 3 * n; i++) used[i] = 1;
+      }
+    }
+    free(used);
+  }
   /* Search passes (DV's multiple-planet search, approximated): fold every duration and take the
      strongest detection; when its MES reaches the threshold, every fold-input sample whose pulse
      overlaps a window of 1.5 x the detected duration around one of its transits gets zero weight,
