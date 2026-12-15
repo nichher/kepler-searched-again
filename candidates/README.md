@@ -22,3 +22,15 @@ Foreman-Mackey+2016, Wang+2015 (Planet Hunters) and Herman+2019 before looking f
 - 2-cadence dips with a quality-flagged cadence (cosmic ray / momentum dump): KIC 4551822, 9653189, 10679824.
 - Whitening ringing of a very deep known eclipse days away (KIC 8056313): known-signal window now widened for MES > 30.
 - Events at a data-gap edge (KIC 11651634): use the edge flag (new kr_search) or vet_events gap_near.
+
+## Self-lensing search (flipped light curves), p10ki2: 4,349 searched stars
+- 2,252 stars (52%) have a periodic brightening detection; 409 robust (>= 3 events, MES without the
+  largest >= 7.1); NASA's DR25 inverted run has TCEs on 231 of these stars (5.3%, its vetoes remove most);
+  157 overlap, 105 at the same period (or 2x, 1/2x, 3x, 1/3x).
+- Kept P > 10 d with consistent events (MES w/o largest >= half the MES): 184; no event in a shared
+  glitch interval (normal + flipped glitch lists): 53; no event time shared with another candidate: 26.
+- Top 6 by eye (plots/selflensing_top6_p10ki2.png): one detached EB (9851142, events are the ringing next
+  to deep eclipses), three repeated stellar flares (6697041, 5094011, 4136992: fast rise, slow decay),
+  two pulsating/variable stars. No self-lensing-like pulse (symmetric, flat-topped, few hours, ~0.1%).
+- Needed next: a symmetry test (flares rise faster than they fade), removal of stars with known EB or
+  DR25 TCE periods near the event times, and a variability veto, before looking at the rest.
