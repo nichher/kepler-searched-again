@@ -103,6 +103,8 @@ def vet(c, files):
         m = intr & (epn == n)
         if m.sum() >= 0.5 * nin:
             d, k = box(res, m)
+            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
+                continue
             e = sig1 * math.sqrt(nin / k)
             tr.append((n, d, e))
     out['n_tr'] = len(tr)
@@ -158,7 +160,9 @@ def vet(c, files):
         r = x - detrend(t, x, qt, mask, win)
         dshift, k = box(-r, intr)          # box() returns minus the mean
         en = noise_per_window(r, oot & np.isfinite(r), nin)
-        ecen = en * math.sqrt(nin / max(k, 1)) / math.sqrt(max(len(tr), 1)) if np.isfinite(en) else np.nan
+        # en is the error of one transit-length mean; k in-transit cadences over all transits make
+        # k / nin such means. (Dividing again by sqrt(n_tr) counted the transits twice.)
+        ecen = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
         out[name] = round(dshift * 1e3, 3)
         if np.isfinite(ecen) and ecen > 0:
             sigs.append(dshift / ecen)
