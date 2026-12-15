@@ -29,9 +29,12 @@ transits; window max(1 d, 4 x duration)):
                         the same star (another planet, an EB) are cut out before anything is measured
                         (+-1 duration around each; entries at the candidate's period or 2x, 1/2x skipped)
   crowdsap              median CROWDSAP of the quarters (target's share of the aperture flux)
-Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig >= 5 and
-sec_depth > 0.1 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3 and cen_offset_pix > 1), 0 < depth
-< 50,000 ppm. Each failed test is named in `fails`. A pass is a candidate for a human look, not a planet.
+Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
+>= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3
+and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
+centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3 (look at a difference image).
+Tuned on s20k (Dec 15 2026): 185 of 195 confirmed DR25 planets pass (v1: 98), 197 of 245 DR25 false
+positives fail, with --known = all DR25 KOIs. A pass is a candidate for a human look, not a planet.
 """
 import argparse, csv, math, os, sys
 import numpy as np
@@ -254,18 +257,25 @@ def vet(c, files, others=()):
 def verdict(o, min_events):
     if o.get('fails') == 'no-data':
         return
-    f = []
+    f, warn = [], []
     g = lambda k: o.get(k, np.nan)
+    s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
     if not g('snr') >= 7: f.append('snr')
     if o['n_tr'] < min_events: f.append('few-transits')
     if g('odd_even_sig') >= 3: f.append('odd-even')
-    if g('sec_sig') >= 5 and g('sec_depth_ppm') > 0.1 * g('depth_ppm'): f.append('secondary')
+    # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
+    # transit depth, eclipsing-binary secondaries usually far more
+    if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'): f.append('secondary')
     if not g('chi2_p_clip') > 1e-3: f.append('inconsistent-depths')
     if not g('max_frac') < 0.5: f.append('one-event')
     if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
-    if g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: f.append('centroid-offset')
+    # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+    # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+    # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+    if g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
+    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
     if not 0 < g('depth_ppm') < 50000: f.append('depth')
-    o['fails'] = ' '.join(f); o['pass'] = int(not f)
+    o['fails'] = ' '.join(f); o['warn'] = ' '.join(warn); o['pass'] = int(not f)
 
 
 def plot(path, o, p):
