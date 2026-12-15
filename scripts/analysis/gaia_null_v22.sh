@@ -10,7 +10,7 @@ def get(url):
     except Exception as e: return f'error: {e}\n'
 for k in (7287677, 7047824, 5631257):
     a = get('https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' + urllib.parse.urlencode(
-        {'query': f'select ra, dec from q1_q17_dr25_stellar where kepid={k}', 'format': 'csv'}))
+        {'query': f'select ra, dec from keplerstellar where kepid={k} and st_delivname='q1_q17_dr25_stellar'', 'format': 'csv'}))
     print(k, a.strip().replace('\n', ' | '))
     try: ra, dec = map(float, a.strip().splitlines()[1].split(','))
     except Exception: continue
@@ -21,10 +21,3 @@ for k in (7287677, 7047824, 5631257):
         {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': adql}))
     open(f'{out}/gaia_{k}.csv', 'w').write(t); print(t[:2000])
 PY
-while read k P E D; do
-  python3 scripts/analysis/vet_null.py $k $P $E $D 2>&1 | tee "$OUT/${k}_null.txt" | tail -60
-done <<'L'
-7287677 24.24789803 54982.027882 4.5
-7047824 8.46619268 54967.760508 1.5
-5631257 5.02693458 54965.548689 2.5
-L
