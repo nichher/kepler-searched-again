@@ -531,3 +531,18 @@ with their date and reason; results are reported against the plan below, not a p
   G=20.5 star at 5.2". Kept as "probably a background source", not followed.
 - KIC 5631257 5.03 d, 62 ppm: the target is a Gaia multiple (RUWE 15.8, multi-peak 59%) with a G=19.5
   star at 2.0"; source cannot be told apart. Kept as weak, not followed.
+
+## 2026-12-15 17:20 UTC: KIC 7287677 transit fit; published DR25 limits reviewed (docs/dr25_known_issues.md)
+- KIC 7287677 24.25 d fit (analysis run 49598077929): 122 ppm, delta chi2 68.7 over no transit, T14 5.5 h,
+  flat in b up to 0.9. The implied stellar density at b=0 is 1.25 g/cc against DR25's 2.24; the star's own KOI
+  (K04815.01, same fit) gives 2.9 at b=0 and matches DR25 near b=0.35. So the new signal lasts about 20%
+  longer than a circular orbit around this star allows. Possible causes: eccentric orbit, or a source other
+  than the target (but the pixels and Gaia say on target). Not a failure; a point to report with it.
+- Nick asked for a search of published DR25 issues. Result in docs/dr25_known_issues.md (11 items with
+  sources). No unfixed DR25 bug is documented; the misses come from design choices: vetoes, a 35 h per-star
+  time limit (2,497 stars did not finish), multi-planet masking (later planets lose 5.5-15.9%), 0.5 d / 15 h
+  limits, harmonic removal under 3 d, strict periodicity, and Robovetter rejections (Kepler-1649 c).
+- Decisions: (1) planet-host stage stays first (gated on rwk1); (2) new small check: DR25 false positives
+  flagged only "not transit-like" that pass v2.2 (K01628.03, K07093.01, K02215.01 first); (3) vetter v3
+  candidate rules: V-shape test (15 DR25 EB false positives pass v2.2), periods near 372 d, sensitivity-drop
+  steps, each tested on the confirmed and FP sets before use; (4) find the DR25 timed-out star list.
