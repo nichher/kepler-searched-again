@@ -16,6 +16,11 @@ source pilot.conf; source scripts/runpod_lib.sh; source scripts/res_git.sh
 MAX_RATE=${MAX_RATE:-0.40}; BUDGET=${BUDGET:-200}; BUDGET_TAG=${BUDGET_TAG:-main}; STOP_MARGIN_MIN=${STOP_MARGIN_MIN:-60}
 echo "Runpod: $(rp_balance)"
 existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
+# CLEAR_STAGE=1: the stage's old pods are known dead (e.g. a cancelled launch); delete them first
+if [ -n "$existing" ] && [ "${CLEAR_STAGE:-0}" = 1 ]; then
+  echo "$existing" | while read -r id _; do rp_del "$id"; done; sleep 5
+  existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
+fi
 [ -z "$existing" ] || { echo "stage $STAGE already has pods; collect or delete them, or use a new STAGE:"; echo "$existing"; exit 1; }
 res_setup
 LEDGER=res/ledger.csv
