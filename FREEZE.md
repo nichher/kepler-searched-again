@@ -234,3 +234,11 @@ with their date and reason; results are reported against the plan below, not a p
   - Stage s20k: shuffled IDs 10101-30100 (data/lists/s20k.txt, random.Random(20261213), reproduces
     pilot10k exactly), 10 x RTX 3090.
   - The remaining ~170,000 stars follow once s20k's accounting and cost match the pilot.
+- Pilot complete (p10kr2 added, 2026-12-14 23:00): 9,982 of 10,000 stars ok, 18 failed. By the frozen rule
+  749 of 1,696 TCEs (44%); by disposition on searched stars: confirmed 161/162 (99.4%), candidates 69/78,
+  false-positive KOIs 209/235, never-a-KOI 310/1,221. $0.32 per 1,000 stars. pilot_report.py now prints
+  the disposition split and lists every missed confirmed planet or candidate.
+- vet_periodic.py (new) vets periodic detections: odd/even, secondary, per-transit consistency, SAP/PDC,
+  shape, and the source offset from the centroid shift. Checked on Kepler-7 b and Kepler-10 c (pass) and
+  EB KIC 6153219 (fails). Kepler-90's long-period planet fails 'secondary' because the other planets'
+  transits fall at other phases: a known limitation on multi-planet stars.
