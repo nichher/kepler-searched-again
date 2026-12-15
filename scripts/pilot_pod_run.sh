@@ -54,6 +54,7 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
+touch /root/searching   # launcher: setup, CUDA and the bit-exact gate passed on this pod
 # one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
 [ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
