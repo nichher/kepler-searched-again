@@ -308,13 +308,13 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-def verdict(o, min_events):
+def verdict(o, min_events, min_snr=7.0):
     if o.get('fails') == 'no-data':
         return
     f, warn = [], []
     g = lambda k: o.get(k, np.nan)
     s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
-    if not g('snr') >= 7: f.append('snr')
+    if not g('snr') >= min_snr: f.append('snr')
     if o['n_tr'] < min_events: f.append('few-transits')
     if g('odd_even_sig') >= 3: f.append('odd-even')
     # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
@@ -370,6 +370,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
     ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
+    ap.add_argument('--min-snr', type=float, default=7.0, help='snr floor (7; ~5.5 only for a calibrated sub-threshold stage)')
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
     known = {}
@@ -385,7 +386,7 @@ def main():
     for c in rows:
         try:
             o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
-            verdict(o, a.min_events)
+            verdict(o, a.min_events, a.min_snr)
             if p is not None:
                 plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
         except Exception as ex:
