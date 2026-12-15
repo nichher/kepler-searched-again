@@ -24,8 +24,11 @@ python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/exp
 rm -rf "$W/fits"
 cat > "$W/run.m" <<M
 1;  % script file: functions must be defined before they are used
+function n = ntran(s)   % transits combined into the MES (NASA: nnz of sesCombinedToYieldMes)
+  if isfield(s, 'sesCombinedToYieldMes') && ~isempty(s.sesCombinedToYieldMes), n = nnz(s.sesCombinedToYieldMes); else, n = NaN; end
+end
 function v = fieldnum(s, f)
-  if isfield(s, f) && ~isempty(s.(f)) && isnumeric(s.(f)), v = double(s.(f)(1)); else, v = NaN; end
+  if isfield(s, f) && ~isempty(s.(f)) && (isnumeric(s.(f)) || islogical(s.(f))), v = double(s.(f)(1)); else, v = NaN; end
 end
 addpath('$PWD/tests/octave/gate3b');
 setenv('KEPLER_PIPELINE', '$NASA');
@@ -40,7 +43,7 @@ for i = 1:numel(r)
   fprintf(fid, 'nasa %d %.2f %.4f %.8f %.6f %g %.4f %.4f %.4f %g %.4f\n', $KIC, r(i).trialTransitPulseInHours, ...
     r(i).maxMultipleEventStatistic, r(i).detectedOrbitalPeriodInDays, r(i).timeOfFirstTransitInMjd, ...
     fieldnum(r(i), 'isPlanetACandidate'), fieldnum(r(i), 'robustStatistic'), fieldnum(r(i), 'chiSquare2'), ...
-    fieldnum(r(i), 'chiSquareGof'), fieldnum(r(i), 'numSesInMes'), fieldnum(r(i), 'maxSingleEventStatistic'));
+    fieldnum(r(i), 'chiSquareGof'), ntran(r(i)), fieldnum(r(i), 'maxSingleEventStatistic'));
   if isequal(fieldnum(r(i), 'isPlanetACandidate'), 1) && r(i).maxMultipleEventStatistic > bmes, bmes = r(i).maxMultipleEventStatistic; best = i; end
 end
 if best > 0
