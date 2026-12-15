@@ -17,6 +17,9 @@ KIC=$1; OUT=$2
 export LC_ALL=C   # decimal points everywhere (Octave, awk, bc, Python)
 source "$(dirname "$0")/star_common.sh"
 NASA=$(realpath "${KEPLER_PIPELINE:-third_party/kepler-pipeline}")
+# NASA bug #7 must be patched (scripts/get_nasa_code.sh does it); unpatched, every star dies after its first detection
+grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$NASA/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m" \
+  || fail nasa-code-unpatched-run-get_nasa_code.sh
 t0=$(now)
 download
 t1=$(now)

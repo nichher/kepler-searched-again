@@ -26,11 +26,33 @@ This tool separates them with five checks, per event and stacked over all events
      3 sigma in at least 2 events, and those significant events must be a majority of the
      events with data (covered events showing nothing count against it; events in gaps are
      already excluded). Per-event SNR is box amplitude over its white+red-noise error,
-     inflated in quadrature by var_amp/4 (out-of-event variability on pulse timescales,
-     p95-p5 converted to an approximate sigma), so bumps riding on stellar wiggles do not
-     count as significant pulses. Raw and gate SNRs are both reported.
+     inflated in quadrature by var_amp/3.29 (out-of-event variability on pulse timescales;
+     var_amp is a p95-p5 range, and 2*1.645 = 3.29 is the Gaussian range-to-sigma
+     conversion), so bumps riding on stellar wiggles do not count as significant pulses. Raw and gate SNRs are both reported. A second,
+     many-event path covers the opposite regime (a real pulse too faint per event for
+     the majority rule, e.g. KOI-3278: ~1-2 sigma per event over 16 events): with at
+     least 6 events with data, slb-like is also reachable when the inverse-variance
+     stacked amplitude (per-event gate errors, i.e. white+red noise with var_amp/3.29
+     added in quadrature) is at least 5 sigma, the per-event amplitudes are consistent
+     with one constant pulse (chi2 against the weighted mean, p > 0.01, so a few big
+     events plus empty covered events fail), at least 2/3 of the events have positive
+     amplitude, and the stacked SNR excluding the single highest-SNR event is still at
+     least 3 sigma (no one event drives the stack). The many-event path only rescues a
+     candidate that fails the majority rule; the eclipse, peak-amplitude, variability,
+     flare-shape and symmetry checks above/below apply unchanged, so it cannot override
+     an eb/flare/variable verdict. Stacked amplitude, SNR, chi2/p, positive fraction,
+     binomial sign p-value and leave-best-out SNR are reported for every candidate.
+     The amp_snr >= 3 detection gate uses one conservative noise error (the largest of
+     the median per-event error / sqrt(nev), the stacked red noise and the stacked
+     white noise), not the most optimistic of several; event-to-event amplitude
+     scatter is deliberately excluded from it, since the consistency checks above are
+     what judge scatter. If var_amp cannot be measured (too few variability bins),
+     the gate error falls back to the median per-event error instead of silently
+     dropping the variability term, and var_fallback is set in the metrics.
 Input: CSV with columns kic, P (days), ep (epoch of one pulse, MJD), dur (hours), nev
-(nev optional; common aliases P_d/period, ep_mjd/epoch, dur_h are accepted). Light curves
+(nev optional; common aliases P_d/period, ep_mjd/epoch, dur_h are accepted). Rows with
+non-finite P/ep/dur, P <= 0 or dur <= 0 (or unparseable/missing values) are reported
+unclear with the reason and skipped; they do not stop the run. Light curves
 come from vet_events.fetch()/load() (long-cadence PDCSAP, per-quarter median normalised,
 times in MJD), downloaded into --cache. The epoch is refined by up to one duration on the
 stacked pulse (TPS epochs can be off by a cadence or two); the shift is reported.
@@ -41,6 +63,7 @@ Usage: slb_shape.py candidates.csv --cache lc_cache --outdir slb --plot
 import argparse, csv, math, os, sys
 import numpy as np
 from scipy.optimize import least_squares
+from scipy import stats
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -99,7 +122,11 @@ def box_amp(dt, r, sig, red, lo, hi):
         return np.nan, np.nan, int(m.sum())
     err = sig / math.sqrt(m.sum())
     if np.isfinite(red):
-        err = max(err, red)   # red is already the sigma of a dur-long mean; conservative
+        # red is the measured scatter of dur-long baseline bin means, so it already
+        # contains the white-noise contribution sig/sqrt(nb) in quadrature; combining
+        # white and red in quadrature would double-count the white part. max() keeps
+        # red when it dominates and guards against a chance-underestimated red.
+        err = max(err, red)
     return float(np.mean(r[m])), float(err), int(m.sum())
 def trapezoid(dt, amp, cen, width, flat):
     """Symmetric trapezoid: total width `width`, flat top `flat` (0..1 of width)."""
@@ -135,7 +162,21 @@ def fit_shape(dt, r, sig, dur):
                 trap_width_h=float(abs(ft.x[2]) * 24), trap_flat=float(np.clip(ft.x[3], 0, 0.95)),
                 flare_amp=float(ff.x[0]), flare_tau_rise_h=float(abs(ff.x[2]) * 24),
                 flare_tau_decay_h=float(abs(ff.x[3]) * 24), n_stack=int(x.size))
+def _bad_input(P, ep, dur_h):
+    """Reason string if P/ep/dur_h cannot be analysed, else None."""
+    if not (np.isfinite(P) and np.isfinite(ep) and np.isfinite(dur_h)):
+        return f'non-finite P/ep/dur (P={P}, ep={ep}, dur_h={dur_h})'
+    if P <= 0:
+        return f'P <= 0 (P={P})'
+    if dur_h <= 0:
+        return f'dur <= 0 (dur_h={dur_h})'
+    return None
 def analyse(t, f, q, P, ep, dur_h):
+    bad = _bad_input(P, ep, dur_h)
+    if bad:
+        return dict(verdict='unclear', reason=f'invalid input: {bad}', nev=0)
+    if t is None or np.size(t) == 0 or not np.isfinite(t).any():
+        return dict(verdict='unclear', reason='no usable data', nev=0)
     dur = dur_h / 24
     tcs = event_times(t, P, ep)
     ev = [detrend_event(t, f, q, tc, dur) for tc in tcs]
@@ -179,10 +220,12 @@ def analyse(t, f, q, P, ep, dur_h):
     dof_cons = int(good.sum() - 1)
     # stacked asymmetry / tail (all events' points pooled)
     DT = np.concatenate([d for _, d, _, _, _ in ev]); R = np.concatenate([r for _, _, r, _, _ in ev])
-    red = float(np.nanmedian([x[4] for x in ev])) / math.sqrt(len(ev))
-    rise, rerr, _ = box_amp(DT, R, sig, red, -1.5 * dur, -0.5 * dur)
-    dec, derr, _ = box_amp(DT, R, sig, red, 0.5 * dur, 1.5 * dur)
-    tail, terr, _ = box_amp(DT, R, sig, red, dur, 2 * dur)
+    # named red_stack, not red: the half-orbit loop below reuses `red` per window,
+    # and amp_snr further down needs this stacked value, not the last dip window's
+    red_stack = float(np.nanmedian([x[4] for x in ev])) / math.sqrt(len(ev))
+    rise, rerr, _ = box_amp(DT, R, sig, red_stack, -1.5 * dur, -0.5 * dur)
+    dec, derr, _ = box_amp(DT, R, sig, red_stack, 0.5 * dur, 1.5 * dur)
+    tail, terr, _ = box_amp(DT, R, sig, red_stack, dur, 2 * dur)
     asym = (dec - rise) / amp if amp > 0 else np.nan
     asym_err = math.hypot(rerr, derr) / amp if amp > 0 else np.nan
     tail_frac = tail / amp if amp > 0 else np.nan
@@ -243,18 +286,74 @@ def analyse(t, f, q, P, ep, dur_h):
         ib = np.digitize(DT[pk], edges)
         bm = [np.median(R[pk][ib == i]) for i in range(1, len(edges)) if (ib == i).sum() >= 2]
         peak = float(np.max(bm)) if bm else np.nan
-    var_sig = var_amp / 4 if np.isfinite(var_amp) else 0.0
+    # var_amp is a p95-p5 range; /3.29 (= 2*1.645) is the Gaussian sigma conversion
+    # (/4 underestimated sigma by ~18%). If var_amp is NaN (too few variability bins)
+    # do not silently drop the term: fall back to the median per-event error, so the
+    # gate error still inflates by ~sqrt(2), and flag it in the metrics.
+    var_fallback = not np.isfinite(var_amp)
+    if var_fallback:
+        var_sig = float(np.median(aerrs[good])) if good.any() else 0.0
+    else:
+        var_sig = var_amp / 3.29
     for r in rows:
         r['snr_gate'] = (r['amp'] / math.hypot(r['amp_err'], var_sig)
                          if np.isfinite(r['amp_err']) and r['amp_err'] > 0 else np.nan)
     nev_sig = int(np.sum(np.array([r['snr_gate'] for r in rows], dtype=float) >= 3))
-    out = dict(peak_ppm=peak * 1e6, nev=len(ev), nev_sig=nev_sig,
+    # many-event stack: inverse-variance weighted mean of the per-event amplitudes with
+    # gate errors (white+red noise, var_amp/3.29 added in quadrature, as for snr_gate).
+    # Computed for every candidate so the numbers are always reported; verdict() only
+    # uses it as a second path to slb-like when nev >= 6 and the majority rule fails.
+    many_stack = dict(nev_stack=int(good.sum()), stack_amp_ppm=np.nan, stack_err_ppm=np.nan, stack_snr=np.nan,
+                 stack_chi2=np.nan, stack_dof=0, stack_chi2_p=np.nan,
+                 n_positive=0, frac_positive=np.nan, sign_binom_p=np.nan,
+                 stack_snr_excl_best=np.nan, many_event_pass=False)
+    if good.sum() == 1:
+        many_stack.update(stack_amp_ppm=float(amps[good][0] * 1e6),
+                     stack_err_ppm=float(math.hypot(aerrs[good][0], var_sig) * 1e6),
+                     n_positive=int(amps[good][0] > 0),
+                     frac_positive=float(amps[good][0] > 0))
+        many_stack['stack_snr'] = many_stack['stack_amp_ppm'] / many_stack['stack_err_ppm']
+    if good.sum() >= 2:
+        a_g = amps[good]
+        e_g = np.hypot(aerrs[good], var_sig)
+        w = 1.0 / e_g ** 2
+        mu = float(np.sum(w * a_g) / np.sum(w))
+        mu_err = float(1.0 / math.sqrt(np.sum(w)))
+        chi2_stack = float(np.sum(((a_g - mu) / e_g) ** 2))
+        dof_stack = int(good.sum() - 1)
+        n_pos = int(np.sum(a_g > 0))
+        # leave-best-out: drop the event with the highest gate SNR and restack
+        keep = np.ones(a_g.size, dtype=bool)
+        keep[int(np.argmax(a_g / e_g))] = False
+        w_loo = 1.0 / e_g[keep] ** 2
+        mu_loo = float(np.sum(w_loo * a_g[keep]) / np.sum(w_loo))
+        snr_loo = mu_loo * math.sqrt(np.sum(w_loo))
+        many_stack = dict(nev_stack=int(good.sum()), stack_amp_ppm=mu * 1e6, stack_err_ppm=mu_err * 1e6,
+                     stack_snr=mu / mu_err, stack_chi2=chi2_stack, stack_dof=dof_stack,
+                     stack_chi2_p=float(stats.chi2.sf(chi2_stack, dof_stack)),
+                     n_positive=n_pos, frac_positive=n_pos / a_g.size,
+                     sign_binom_p=float(stats.binomtest(
+                         n_pos, a_g.size, 0.5, alternative='greater').pvalue),
+                     stack_snr_excl_best=float(snr_loo),
+                     many_event_pass=bool(good.sum() >= 6 and mu / mu_err >= 5
+                                          and stats.chi2.sf(chi2_stack, dof_stack) > 0.01
+                                          and n_pos / a_g.size >= 2 / 3
+                                          and snr_loo >= 3))
+    out = dict(peak_ppm=peak * 1e6, nev=len(ev), nev_sig=nev_sig, **many_stack,
                event_snr=';'.join(f"{r['snr']:.1f}" for r in rows),
                event_snr_gate=';'.join(f"{r['snr_gate']:.1f}" for r in rows), shift_h=round(shift * 24, 2), amp_ppm=amp * 1e6,
                amp_err_ppm=amp_err * 1e6,
-               amp_snr=float(np.nanmax([amp / amp_err if amp_err > 0 else np.nan,
-                                        amp / (red if np.isfinite(red) and red > 0 else np.nan),
-                                        amp / (sig / math.sqrt(max((np.abs(DT) <= dur / 2).sum(), 1)))])),
+               # one conservative noise error for the detection gate: the largest of
+               # median per-event error/sqrt(nev), stacked red, stacked white. Not
+               # amp_err, whose scatter term would make inconsistent flares fail the
+               # gate as 'unclear' instead of reaching the flare/consistency checks.
+               amp_snr=float(amp / max(
+                   float(np.median(aerrs[good]) / math.sqrt(good.sum())) if good.any() else 0.0,
+                   red_stack if np.isfinite(red_stack) else 0.0,
+                   sig / math.sqrt(max((np.abs(DT) <= dur / 2).sum(), 1))))
+               if good.any() else np.nan,
+               var_amp_ppm=var_amp * 1e6, var_sig_ppm=var_sig * 1e6,
+               var_fallback=bool(var_fallback),
                asym=asym, asym_err=asym_err, tail_frac=tail_frac, tail_err=tail_err,
                chi2_cons=chi2_cons, dof_cons=dof_cons, var_ratio=var_ratio,
                dip_ppm=dip * 1e6, dip_sig=dip_sig, deep_ppm=deep * 1e6, deep_frac=deep_frac,
@@ -291,17 +390,27 @@ def verdict(m):
     if flare_shape and (m['asym'] > 0.1 or m['tail_frac'] > 0.05 or inconsistent):
         return 'flare', (f"flare template better by dchi2={m['dchi2']:.0f}, "
                          f"asym {m['asym']:.2f}+-{m['asym_err']:.2f}, tail {m['tail_frac']:.2f}")
-    if m.get('nev_sig', 0) < 2 or 2 * m.get('nev_sig', 0) <= m.get('nev', 0):
+    many = bool(m.get('many_event_pass'))
+    many_str = (f"many-event stack {m.get('stack_amp_ppm', np.nan):.0f}"
+                f"+-{m.get('stack_err_ppm', np.nan):.0f} ppm, SNR {m.get('stack_snr', np.nan):.1f}, "
+                f"consistency chi2 {m.get('stack_chi2', np.nan):.0f}/{m.get('stack_dof', 0)} "
+                f"(p={m.get('stack_chi2_p', np.nan):.3g}), "
+                f"{m.get('n_positive', 0)}/{m.get('nev_stack', m.get('nev', 0))} events positive, "
+                f"stack SNR excl. best event {m.get('stack_snr_excl_best', np.nan):.1f}")
+    if (m.get('nev_sig', 0) < 2 or 2 * m.get('nev_sig', 0) <= m.get('nev', 0)) and not many:
+        extra = f"; many-event path failed ({many_str})" if m.get('nev', 0) >= 6 else ''
         return 'unclear', (f"pulse not repeating: {m.get('nev_sig', 0)} of {m.get('nev', 0)} events "
                            f"above 3 sigma (gate SNR {m.get('event_snr_gate', '?')}); "
-                           f"need >= 2 and a majority")
+                           f"need >= 2 and a majority{extra}")
     if (abs(m['asym']) < 0.35 and (abs(asym_sig) < 4 or m['dchi2'] < -50)
             and m["tail_frac"] < 0.5
             and (not np.isfinite(m['dchi2']) or m['dchi2'] < 25)
             and (not np.isfinite(m['var_ratio']) or m['var_ratio'] < 3)):
-        return 'slb-like', (f"symmetric (asym {m['asym']:.2f}+-{m['asym_err']:.2f}), "
+        via = f"{many_str}; " if many and 2 * m.get('nev_sig', 0) <= m.get('nev', 0) else ''
+        vnote = '; var_amp fallback (too few variability bins)' if m.get('var_fallback') else ''
+        return 'slb-like', (f"{via}symmetric (asym {m['asym']:.2f}+-{m['asym_err']:.2f}), "
                             f"tail {m['tail_frac']:.2f}, dchi2 {m['dchi2']:.0f}, "
-                            f"var {m['var_ratio']:.1f}x, no half-orbit eclipse")
+                            f"var {m['var_ratio']:.1f}x, no half-orbit eclipse{vnote}")
     return 'unclear', (f"asym {m['asym']:.2f}+-{m['asym_err']:.2f}, tail {m['tail_frac']:.2f}, "
                        f"dchi2 {m['dchi2']:.0f}, var {m['var_ratio']:.1f}x, dip {m['dip_sig']:.1f} sigma")
 def plot_stack(path, kic, m, dur_h):
@@ -331,10 +440,20 @@ def main():
     rows = list(csv.DictReader(open(a.csv)))
     out = []
     for r in rows:
-        kic = int(_col(r, 'kic', 'KIC'))
-        P = float(_col(r, 'P', 'P_d', 'period', 'period_d'))
-        ep = float(_col(r, 'ep', 'ep_mjd', 'epoch', 'epoch_mjd', 't0_mjd'))
-        dur_h = float(_col(r, 'dur', 'dur_h', 'duration_h'))
+        try:
+            kic = int(_col(r, 'kic', 'KIC'))
+            P = float(_col(r, 'P', 'P_d', 'period', 'period_d'))
+            ep = float(_col(r, 'ep', 'ep_mjd', 'epoch', 'epoch_mjd', 't0_mjd'))
+            dur_h = float(_col(r, 'dur', 'dur_h', 'duration_h'))
+            bad = _bad_input(P, ep, dur_h)
+            if bad:
+                raise ValueError(bad)
+        except Exception as e:
+            kic_raw = r.get('kic') or r.get('KIC') or '?'
+            print(f'KIC {kic_raw}: unclear — invalid input: {e}')
+            out.append(dict(kic=kic_raw, verdict='unclear',
+                            reason=f'invalid input: {e}'))
+            continue
         try:
             t, pdc, sap, q, qt = load(fetch(kic, a.cache))
         except Exception as e:
@@ -346,7 +465,10 @@ def main():
             plot_stack(os.path.join(a.outdir, f'{kic}.png'), kic, m, dur_h)
         print(f"KIC {kic}: {m['verdict']} — {m['reason']} "
               f"(nev {m.get('nev')}, nev_sig {m.get('nev_sig')}, gate SNR {m.get('event_snr_gate', '?')}, "
-              f"amp {m.get('amp_ppm', float('nan')):.0f} ppm)")
+              f"amp {m.get('amp_ppm', float('nan')):.0f} ppm, "
+              f"stack {m.get('stack_amp_ppm', float('nan')):.0f}+-{m.get('stack_err_ppm', float('nan')):.0f} ppm "
+              f"SNR {m.get('stack_snr', float('nan')):.1f}, chi2 p {m.get('stack_chi2_p', float('nan')):.3g}, "
+              f"{m.get('n_positive')}/{m.get('nev')} positive)")
         keep = {k: v for k, v in m.items() if k not in ('per_event', 'stack')}
         out.append(dict(kic=kic, P=P, ep=ep, dur_h=dur_h, **keep))
     keys = sorted({k for r in out for k in r})
