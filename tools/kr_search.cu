@@ -40,6 +40,11 @@
    records a failure) instead of a crash or a truncated output file. */
 static void *xmalloc(size_t b) { void *p = malloc(b ? b : 1); if (!p) { fprintf(stderr, "kr_search: out of memory (%zu bytes)\n", b); exit(3); } return p; }
 static void *xcalloc(size_t n, size_t b) { void *p = calloc(n ? n : 1, b ? b : 1); if (!p) { fprintf(stderr, "kr_search: out of memory (%zu x %zu bytes)\n", n, b); exit(3); } return p; }
+/* any finite sample in sv[lo..hi] below thr (a valley between two SES peaks) */
+static int ses_valley(const double *sv, long lo, long hi, double thr) {
+  for (long i = lo; i <= hi; i++) if (!isnan(sv[i]) && sv[i] < thr) return 1;
+  return 0;
+}
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 
 static double *read_f64(const char *dir, const char *name, long *n) {
@@ -368,7 +373,7 @@ int main(int argc, char **argv) {
         long cap = hw + 4 * w, a = bi, b = bi;
 #define ABOVE(j) (!isnan(sv[j]) && sv[j] > lv)
         /* VALLEY(lo, hi): SES drops below a quarter of the peak somewhere in [lo, hi] -> two events */
-#define VALLEY(lo, hi) ({ int v_ = 0; for (long q_ = (lo); q_ <= (hi); q_++) if (!isnan(sv[q_]) && sv[q_] < 0.25 * bv) { v_ = 1; break; } v_; })
+#define VALLEY(lo, hi) ses_valley(sv, (lo), (hi), 0.25 * bv)
         while (a > 0 && bi - (a - 1) <= cap) {
           long j = a - 1, kk, hit = -1;
           if (bi - j <= hw || ABOVE(j)) { a = j; continue; }
