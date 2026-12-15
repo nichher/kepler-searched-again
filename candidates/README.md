@@ -1,6 +1,6 @@
 # Candidate log
 
-## Current status (2026-12-15 15:15 UTC, after two outside reviews; details in the dated entries below)
+## Current status (2026-12-15 15:10 UTC, after two outside reviews; details in the dated entries below)
 None of these is a planet candidate yet. Each line says what would change that.
 - KIC 11259686 (Kepler-512), 18.524 d, 88 ppm, 1.5 h: signal of interest, likely a blended eclipsing binary
   on the G=18.6 star 1.68 arcsec away; needs resolved photometry of that star. The free Kepler tests cannot
@@ -11,6 +11,7 @@ None of these is a planet candidate yet. Each line says what would change that.
   transit times wander by about 30 min, far inside the 5.8 h mask. Ephemeris P 18.52379 +- 0.00012 d,
   mid-time MJD 55684.502 +- 0.08 h; a 2027 transit is predicted to +-0.9 h (1 sigma). If the neighbour is
   the source it dims by about 2.2%, which a seeing-limited 2-4 m telescope can see in a timed observation.
+  Gaia DR4: the neighbour is only flagged possibly variable (no EB or transit solution), RUWE 1.43; no decision.
 - KIC 12166755, 22.912 d, ~380 ppm: weak; more likely the star than a planet. The GP rotation period (22.93 d)
   matches the signal period to 0.1%, the host is a 0.26 arcsec Gaia pair (RUWE 3.79), and the 40,000 random
   trials do not count the search that found it. Test: a fit with the rotation period held away from 22.9 d,
