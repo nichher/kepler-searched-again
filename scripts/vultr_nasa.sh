@@ -7,7 +7,11 @@
 # State between steps: $GITHUB_ENV (VM_ID, KEY_ID, VM_IP, ...) and $RUNNER_TEMP.
 set -uo pipefail
 T=${RUNNER_TEMP:-/tmp}
-LABEL=kr-nasa-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}   # instance label = ssh key name
+# label prefix: kr-nasa (this script) or kr-glow (scripts/vultr_glow.sh sources this file with KR_PREFIX=kr-glow);
+# cleanup, destroy and the leftover checks only ever touch instances and keys with this run's prefix
+PFX=${KR_PREFIX:-kr-nasa}
+[[ "$PFX" =~ ^kr-(nasa|glow)$ ]] || { echo "ERROR: bad KR_PREFIX" >&2; exit 1; }
+LABEL=$PFX-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}   # instance label = ssh key name
 TAG=kr-auto
 KEYF=$T/kr_vm_key
 SSHO=(-i "$KEYF" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$T/kr_known_hosts"
@@ -43,9 +47,9 @@ api() {
 }
 lastcode() { cat "$T/api.code" 2>/dev/null || echo 000; }
 balance() { api GET account | jq -r '"account: balance \(.account.balance) (negative = credit left), pending charges \(.account.pending_charges)"' || true; }
-ours() {     # instances of this automation: tag kr-auto and label kr-nasa-*; "id label status created"
-  api GET "instances?per_page=500" | jq -r --arg t "$TAG" \
-    '.instances[]? | select(((.tags // []) | index($t)) and (.label | startswith("kr-nasa-"))) | "\(.id) \(.label) \(.status) \(.date_created)"'
+ours() {     # instances of this automation: tag kr-auto and label $PFX-*; "id label status created"
+  api GET "instances?per_page=500" | jq -r --arg t "$TAG" --arg p "$PFX-" \
+    '.instances[]? | select(((.tags // []) | index($t)) and (.label | startswith($p))) | "\(.id) \(.label) \(.status) \(.date_created)"'
 }
 destroy_id() {   # destroy one instance, retrying while it is still being built (locked)
   local id=$1 i
@@ -116,7 +120,7 @@ cmd_cleanup() {   # leftovers of earlier crashed runs (never this run's)
     echo "leftover instance from an earlier run: $label ($id, $rest)"
     destroy_id "$id" && n=$((n + 1)) || bad=$((bad + 1))
   done < <(ours || echo "LISTFAIL")
-  for key in $(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '.ssh_keys[]? | select((.name | startswith("kr-nasa-")) and .name != $l) | .id'); do
+  for key in $(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" --arg p "$PFX-" '.ssh_keys[]? | select((.name | startswith($p)) and .name != $l) | .id'); do
     api DELETE "ssh-keys/$key" > /dev/null && echo "deleted leftover ssh key $key"
   done
   echo "cleanup: destroyed $n leftover instance(s)"
@@ -236,6 +240,9 @@ cmd_destroy() {   # if: always(); destroys by id and by label, deletes the key, 
   [ -z "$left" ] || { echo "ERROR: instances with tag $TAG remain: destroy them in the Vultr console" >&2; exit 1; }
   exit $rc
 }
+
+# sourced as a library (scripts/vultr_glow.sh): functions only
+[ "${KR_LIB:-0}" = 1 ] && return 0
 
 case "${1:-}" in
   settings|cleanup|create|start|poll|fetch|destroy) "cmd_$1";;
