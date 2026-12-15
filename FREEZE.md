@@ -546,6 +546,6 @@ with their date and reason; results are reported against the plan below, not a p
   flagged only "not transit-like" that pass v2.2 (K01628.03, K07093.01, K02215.01 first); (3) vetter v3
   candidate rules: V-shape test (15 DR25 EB false positives pass v2.2), periods near 372 d, sensitivity-drop
   steps, each tested on the confirmed and FP sets before use; (4) find the DR25 timed-out star list.
-- 17:16 UTC: rescue check done. K01628.03 and K07093.01 are already CANDIDATE in the current cumulative KOI
+- 17:14 UTC: rescue check done. K01628.03 and K07093.01 are already CANDIDATE in the current cumulative KOI
   table (DR25 table said false positive); K02215.01 is a 61 h, 29 Earth-radius signal: not a planet. Nothing
-  new. Lesson: "new" must be checked against the current cumulative table too, not only DR25.
+  new. Our "new" list already uses the cumulative table (all_known_signals.csv, 9,564 KOI rows).

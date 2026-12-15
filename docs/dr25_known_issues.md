@@ -45,7 +45,7 @@ Data: collected/analysis/20261215T171135Z/dr25_koi_fp.csv (4,020 DR25 false posi
 
 ## What changes
 1. Planet-host stage (item 3) stays the top new search, gated on rwk1. The literature backs it.
-2. Rescue check of DR25 false positives flagged only "not transit-like" (item 8), done 17:16 UTC (analysis run
+2. Rescue check of DR25 false positives flagged only "not transit-like" (item 8), done 17:14 UTC (analysis run
    49599507560): K01628.03 and K07093.01 are already CANDIDATE in NASA's current cumulative KOI table, so not
    new; K02215.01 lasts 61 h with a 29 Earth-radius depth (a star, not a planet). Nothing new from these three.
    (That run's difference images used MJD = BKJD + 54833, half a day off; only K02215.01's 61 h transit survives
