@@ -18,7 +18,7 @@ download() {   # KBonus file -> pseudo llc quarters in $W/fits (+ a copy in the 
     || curl -fsSL --retry 3 --retry-delay 5 --max-time 600 -o "$W/kb.fits" "https://archive.stsci.edu/hlsps/kbonus-bkg/$path" \
     || fail download
   c=${KB_CACHE:-/root/kbcache}/$KICP
-  python3 -I tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-auto}" > "$W/convert.log" 2>&1 || fail convert
+  python3 tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-auto}" > "$W/export.log" 2>&1 || fail convert
   rm -f "$W/kb.fits"
   mkdir -p "$c" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$c/" && rm -f "$W/fits/MANIFEST"
   NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus
