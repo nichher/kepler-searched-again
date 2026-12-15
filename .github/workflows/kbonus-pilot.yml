@@ -1,0 +1,56 @@
+name: KBonus background-star pilot (free runners, CPU fold, no spend)
+# push to branch stretch/background-stars that changes kbonus.conf -> 20 shards of LIST through
+# scripts/kbonus_star.sh (unchanged TPS path, CPU build of kr_search). Results: artifacts kbonus-<TAG>-<MODE>-<shard>.
+on:
+  push:
+    branches: [stretch/background-stars]
+    paths: [kbonus.conf]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal libfftw3-dev bc time
+          python3 -m pip install --quiet --break-system-packages numpy astropy scipy
+      - name: Cache NASA code
+        uses: actions/cache@v4
+        with:
+          path: third_party/kepler-pipeline
+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+      - name: Fetch NASA code and build (mex + CPU kr_search)
+        run: |
+          scripts/get_nasa_code.sh
+          make all
+          gcc -O3 -march=native -fopenmp -c src/kfold.c -o /tmp/kfold.o
+          gcc -O3 -c src/whiten.c -o /tmp/whiten.o
+          g++ -O3 -march=native -std=c++17 -fopenmp -DFOLD_CPU -x c++ tools/kr_search.cu -x none /tmp/kfold.o /tmp/whiten.o -o build/kr_search_cpu_kb -lfftw3 -lm
+      - name: Search the shard
+        run: |
+          set -u; source kbonus.conf
+          [ "$MODE" = invert ] && export KR_INVERT=1
+          export KB_LIST=$LIST KB_FLUX KB_CACHE=$RUNNER_TEMP/kbcache WORK_ROOT=$RUNNER_TEMP/work KR_SEARCH_BIN=./build/kr_search_cpu_kb SEARCH_TIMEOUT=3000
+          export STOP_NEW=$(( $(date +%s) + 315 * 60 ))
+          out=res/$TAG-$MODE; mkdir -p "$out"
+          grep -v '^#' "$LIST" | awk -v n="$SHARDS" -v i="${{ matrix.shard }}" '(NR - 1) % n == i { print $1 }' > /tmp/shard.txt
+          echo "$(wc -l < /tmp/shard.txt) sources, $(nproc) CPUs"
+          while read -r p; do scripts/kbonus_star.sh "$p" "$out" || true; head -1 "$out/stars/$p.txt" 2>/dev/null | cut -c1-200; done < /tmp/shard.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kbonus-shard-${{ matrix.shard }}
+          path: res
+          retention-days: 30
