@@ -505,3 +505,19 @@ with their date and reason; results are reported against the plan below, not a p
   rates come from scaling and from our pilot inverted runs on stars without KOIs; they set expectations only.
   Our own inverted-host run decides. 15-48 h durations, all-star USPs, giants and crowded apertures stay
   out of the main budget, as before.
+
+## 2026-12-15 16:58 UTC: plot triage of the 20 new v2.2 passes (Oracle run 49594887435)
+- Already known candidates, recovered again by v2.2: KIC 11259686 (Kepler-512, 18.52 d) and KIC 12166755 (22.9 d).
+- Second signals around planet hosts, box-shaped, depths consistent transit to transit, centroid about
+  4 sigma (under 1 px): KIC 7287677 24.25 d 130 ppm (host K04815.01 at 18.37 d, ratio 1.32, no alias) and
+  KIC 7047824 8.47 d 164 ppm (host K02806.01 at 24.75 d, ratio 2.92, no alias). Plus KIC 5631257 5.03 d
+  62 ppm (no host; chi2 p 0.08, weak). These three go to stacked difference images and null epochs
+  (analysis-run, scripts/analysis/pdiff_v22_top.sh).
+- Not taken further (plot look): 9970558 (367.5 d, Kepler's orbit, centroid 11 sigma), 10161309 (step and
+  slow recovery, centroid 36 sigma: pixel sensitivity drop), 4355503 (jumps in the light curve), 5024146
+  (EB, depths 0 or 110,000 ppm), 3661206 (rotation-like phase curve), 5868059 (3 events, one half-depth),
+  7257373 (depth scatter, secondary 42 sigma), and the weak, outlier-heavy ones 4838376, 12307455,
+  11182570, 12109451, 3330643, 7021194, 4574195, 9150898 (depths 17-110 ppm, chi2 p 1e-7 to 1e-88 or
+  centroid 7-12 sigma).
+- Lesson for the vetter: half of these would go with "centroid sig > 6 and depth < 150 ppm" or a long-period
+  check against Kepler's 372 d orbit; held until tested on the confirmed set.
