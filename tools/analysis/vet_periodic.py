@@ -9,9 +9,9 @@ Per candidate (PDCSAP, quality == 0, each quarter detrended by a running median 
 transits; window max(1 d, 4 x duration)):
   depth_ppm, snr        box depth in the transit window; error from the scatter of out-of-transit
                         means over windows of the transit's length (white + red noise)
-  odd_even_sig          |depth(odd) - depth(even)| / error: an EB at twice the period
+  odd_even_sig          |depth(odd) - depth(even)| / error (same floor): an EB at twice the period
   sec_depth_ppm, sec_sig, sec_phase   deepest box dip at phases 0.1-0.9 (secondary eclipse)
-  n_tr, chi2_p          transits with >= 50 % coverage; consistency of their depths (chi2 p-value)
+  n_tr, chi2_p          transits with >= 50 % coverage; consistency of their depths (chi2 p-value; per-transit error floor 10 % of the depth)
   max_frac              largest single transit's share of the total depth SNR^2 (1 event driving it)
   sap_ratio             SAP depth / PDC depth (PDC artefacts give ~0 or >> 1)
   shape                 depth in the outer half of the window / depth in the central half
@@ -20,7 +20,7 @@ transits; window max(1 d, 4 x duration)):
                         each quarter detrended like the flux); a significant shift means the dip
                         is probably on another star
 Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig >= 5 and
-sec_depth > 0.1 depth), chi2_p > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, cen_sig < 3, 0 < depth
+sec_depth > 0.1 depth), chi2_p_drop1 > 1e-3 (worst transit dropped), max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3 and cen_offset_pix > 1), 0 < depth
 < 50,000 ppm. Each failed test is named in `fails`. A pass is a candidate for a human look, not a planet.
 """
 import argparse, csv, math, os, sys
@@ -111,8 +111,19 @@ def vet(c, files):
     d = np.array([x[1] for x in tr]); e = np.array([x[2] for x in tr]); w = 1 / e ** 2
     depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
     out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
+    # consistency tests use an error floor of 10 % of the depth per transit: at high SNR the
+    # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
+    e = np.hypot(e, 0.10 * abs(depth)); w = 1 / e ** 2
+    tr = [(n, dd, ee) for (n, dd, _), ee in zip(tr, e)]
     chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
     out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
+    # one bad transit (partial coverage, a flare, a detrending edge) is tolerated: p after dropping the worst
+    if dof > 1:
+        worst = int(np.argmax(w * (d - depth) ** 2)); k2 = np.ones(len(d), bool); k2[worst] = False
+        dm = np.sum(w[k2] * d[k2]) / np.sum(w[k2])
+        out['chi2_p_drop1'] = float(stats.chi2.sf(float(np.sum(w[k2] * (d[k2] - dm) ** 2)), dof - 1))
+    else:
+        out['chi2_p_drop1'] = out['chi2_p']
     s2 = w * d * np.abs(d); out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
     # odd / even
     odd = np.array([x[0] % 2 == 1 for x in tr])
@@ -128,7 +139,7 @@ def vet(c, files):
         m = np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P
         dd, k = box(res, m)
         if k >= nin:
-            es = sig1 * math.sqrt(nin * len(tr) / k) if k else np.nan
+            es = sig1 * math.sqrt(nin / k) if k else np.nan
             if np.isfinite(dd) and dd / es > best[0]:
                 best = (dd / es, dd, p0)
     out['sec_sig'] = round(best[0], 2); out['sec_depth_ppm'] = round(best[1] * 1e6, 1) if np.isfinite(best[1]) else np.nan
@@ -152,6 +163,12 @@ def vet(c, files):
         if np.isfinite(ecen) and ecen > 0:
             sigs.append(dshift / ecen)
     out['cen_sig'] = round(float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan), 2)
+    # implied offset of the dimming source from the target, in pixels (shift / fractional depth);
+    # 1 Kepler pixel = 3.98 arcsec. Only an offset that is both significant and large means another star.
+    if depth > 0 and np.isfinite(out.get('cen_dx_mpix', np.nan)) and np.isfinite(out.get('cen_dy_mpix', np.nan)):
+        out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
+    else:
+        out['cen_offset_pix'] = np.nan
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
@@ -164,10 +181,10 @@ def verdict(o, min_events):
     if o['n_tr'] < min_events: f.append('few-transits')
     if g('odd_even_sig') >= 3: f.append('odd-even')
     if g('sec_sig') >= 5 and g('sec_depth_ppm') > 0.1 * g('depth_ppm'): f.append('secondary')
-    if not g('chi2_p') > 1e-3: f.append('inconsistent-depths')
+    if not g('chi2_p_drop1') > 1e-3: f.append('inconsistent-depths')
     if not g('max_frac') < 0.5: f.append('one-event')
     if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
-    if g('cen_sig') >= 3: f.append('centroid-shift')
+    if g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: f.append('centroid-offset')
     if not 0 < g('depth_ppm') < 50000: f.append('depth')
     o['fails'] = ' '.join(f); o['pass'] = int(not f)
 
