@@ -9,17 +9,22 @@ quality flags red x, the event window shaded). Each model answers with one JSON 
 
 --models: comma-separated OpenRouter ids, or "auto:N" = the N free image models with the longest context
 plus the 3 cheapest paid image models under $0.5 per million input tokens, or a mix ("auto:4,qwen/x").
+Google Gemini directly (free tier, key in GEMINI_API_KEY): "gemini:<model>" (e.g. gemini:gemini-2.5-flash)
+or "gemini:auto[:N]" = the N newest Flash models the key can use. Gemini calls are sequential, about 8 per
+minute, and back off on 429 as the API's retryDelay says (free-tier rate limits).
 --labels: CSV with plot,claude_label; when given, OUT_PREFIX_score.md ranks the models. The score that
 matters is binary: transit-like vs everything else. A model is useful as a first pass only if it misses
 no transit-like plot (recall 1.0) while rejecting as many others as possible.
 --votes K: also report a majority vote of the K best-scoring models.
 Outputs: OUT_PREFIX.csv (one row per plot and model) and, with labels, OUT_PREFIX_score.md.
-The key comes from OPENROUTER_API_KEY and is never printed. --max-cost stops paid calls past that spend.
+Keys come from OPENROUTER_API_KEY / GEMINI_API_KEY (sent in a header, never in a URL) and are never printed. --max-cost stops paid calls past that spend.
 """
-import argparse, base64, collections, csv, glob, json, os, sys, threading, time, urllib.error, urllib.request
+import argparse, base64, collections, csv, glob, json, os, re, sys, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 API = 'https://openrouter.ai/api/v1'
+GEMINI = 'https://generativelanguage.googleapis.com/v1beta'
+GEMINI_GAP_S = 7.5        # free tier: about 10 requests per minute per model; stay under it
 VERDICTS = ['transit-like', 'step', 'variability', 'outlier', 'gap-edge', 'unclear']
 PROMPT = """You are vetting a Kepler light-curve plot for a possible single planetary transit.
 Left panel: +-3 days around the event; right panel: close-up. Blue = PDCSAP flux, grey = SAP flux
@@ -34,10 +39,12 @@ Look carefully before answering. Reply with ONLY a JSON object, no other text:
 {"verdict": "...", "confidence": 0.0-1.0, "why": "<= 25 words"}"""
 
 
-def get(url, key=None, body=None, timeout=90):
+def get(url, key=None, body=None, timeout=90, gemini_key=None):
     h = {'Content-Type': 'application/json', 'X-Title': 'kepler-tps-rewrite'}
     if key:
         h['Authorization'] = 'Bearer ' + key
+    if gemini_key:
+        h['x-goog-api-key'] = gemini_key
     req = urllib.request.Request(url, data=json.dumps(body).encode() if body else None, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
@@ -48,13 +55,41 @@ def image_models():
     return [m for m in data if 'image' in (m.get('architecture', {}).get('input_modalities') or [])]
 
 
+def gemini_models(n):
+    """The n newest Flash models this key can call generateContent on (no TTS / image / live / audio)."""
+    key = os.environ.get('GEMINI_API_KEY')
+    if not key:
+        print('gemini: no GEMINI_API_KEY, skipped', flush=True); return []
+    names, tok = [], ''
+    for _ in range(10):
+        r = get(GEMINI + '/models?pageSize=200' + (f'&pageToken={tok}' if tok else ''), gemini_key=key)
+        for m in r.get('models', []):
+            nm = m['name'].split('/', 1)[-1]
+            if 'generateContent' in (m.get('supportedGenerationMethods') or []) and 'flash' in nm \
+                    and not re.search(r'tts|image|live|audio|embed|thinking-exp|native', nm):
+                names.append(nm)
+        tok = r.get('nextPageToken') or ''
+        if not tok:
+            break
+    ver = lambda nm: [float(x) for x in re.findall(r'(\d+(?:\.\d+)?)', nm)[:1]] or [0.0]
+    # newest version first; within a version the plain name before -lite / -preview / dated variants
+    names.sort(key=lambda nm: (-ver(nm)[0], 'lite' in nm, 'preview' in nm or 'exp' in nm, len(nm)))
+    print('gemini models available:', ' '.join(names), flush=True)
+    return ['gemini:' + nm for nm in names[:n]]
+
+
 def resolve(spec):
     out, models = [], None
     for s in spec.split(','):
         s = s.strip()
         if not s:
             continue
-        if s.startswith('auto'):
+        if s.startswith('gemini:auto'):
+            try:
+                out += gemini_models(int(s.split(':')[2]) if s.count(':') == 2 else 2)
+            except Exception as e:
+                print('gemini: model list failed:', type(e).__name__, str(e)[:80], flush=True)
+        elif s.startswith('auto'):
             n = int(s.split(':')[1]) if ':' in s else 3
             models = models or image_models()
             free = sorted([m for m in models if m['id'].endswith(':free')], key=lambda m: -(m.get('context_length') or 0))
@@ -90,7 +125,55 @@ class Spend:
 DEADLINE = [float('inf')]   # time.time() after which no new request starts (--minutes)
 
 
+def is_free(model):
+    return model.endswith(':free') or model.startswith('gemini:')
+
+
+def retry_delay(e):
+    """seconds from a Gemini 429 body (RetryInfo retryDelay "31s"), else None"""
+    try:
+        body = json.loads(e.read().decode())
+        for d in body.get('error', {}).get('details', []):
+            if 'retryDelay' in d:
+                return float(str(d['retryDelay']).rstrip('s'))
+    except Exception:
+        pass
+    return None
+
+
+def ask_gemini(model, b64):
+    key = os.environ.get('GEMINI_API_KEY')
+    if not key:
+        return {'verdict': 'error', 'why': 'no GEMINI_API_KEY'}
+    body = {'contents': [{'parts': [{'text': PROMPT}, {'inline_data': {'mime_type': 'image/png', 'data': b64}}]}],
+            'generationConfig': {'temperature': 0, 'maxOutputTokens': 8192, 'responseMimeType': 'application/json'}}
+    last = ''
+    for attempt in range(5):
+        if time.time() > DEADLINE[0]:
+            return {'verdict': 'skipped', 'why': 'time limit'}
+        try:
+            r = get(f"{GEMINI}/models/{model.split(':', 1)[1]}:generateContent", body=body, gemini_key=key)
+            cand = (r.get('candidates') or [{}])[0]
+            txt = ''.join(p.get('text', '') for p in (cand.get('content') or {}).get('parts', []) if not p.get('thought'))
+            if not txt.strip():
+                last = f"empty reply (finish {cand.get('finishReason')})"
+                time.sleep(GEMINI_GAP_S); continue
+            return parse(txt)
+        except urllib.error.HTTPError as e:
+            last = f'HTTP {e.code}'
+            wait = retry_delay(e) if e.code == 429 else None
+            time.sleep(min(70, (wait or 20 * (attempt + 1)) + 2) if e.code in (429, 503) else 5)
+        except Exception as e:
+            last = type(e).__name__ + ': ' + str(e)[:100]
+            time.sleep(5 * (attempt + 1))
+    return {'verdict': 'error', 'why': last[:120]}
+
+
 def ask(model, png, key, spend):
+    if model.startswith('gemini:'):
+        if time.time() > DEADLINE[0]:
+            return {'verdict': 'skipped', 'why': 'time limit'}
+        return ask_gemini(model, base64.b64encode(open(png, 'rb').read()).decode())
     if not model.endswith(':free') and spend.over():
         return {'verdict': 'skipped', 'why': 'max-cost reached'}
     if time.time() > DEADLINE[0]:
@@ -125,11 +208,11 @@ def ask(model, png, key, spend):
 
 
 def run_model(model, pngs, key, spend):
-    free = model.endswith(':free')
+    free = is_free(model)
 
     def one(p):
         if free:
-            time.sleep(3.5)  # free models: about 20 requests per minute
+            time.sleep(GEMINI_GAP_S if model.startswith('gemini:') else 3.5)  # free tiers: rate limits per minute
         ans = ask(model, p, key, spend)
         return dict(plot=os.path.basename(p), model=model, **{k: ans.get(k) for k in ('verdict', 'confidence', 'why')})
 
@@ -188,7 +271,7 @@ def main():
     ap.add_argument('--minutes', type=float, default=35, help='start no request after this many minutes')
     a = ap.parse_args()
     DEADLINE[0] = time.time() + 60 * a.minutes
-    key = os.environ['OPENROUTER_API_KEY']
+    key = os.environ.get('OPENROUTER_API_KEY', '')
     models = resolve(a.model or a.models)
     print('models:', ' '.join(models), flush=True)
     pngs = sorted(glob.glob(os.path.join(a.pngdir, '*.png')))[:a.max]

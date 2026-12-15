@@ -1,7 +1,8 @@
 #!/bin/bash
 # Run one LLM job through OpenRouter (key in OPENROUTER_API_KEY; never printed).
 # Usage: llm/run.sh JOB   -> llm/out/JOB.md (+ JOB.usage.json); job settings in llm/jobs/JOB.conf:
-#   MODEL (an OpenRouter model id, or "free" = best available free model), PROMPT (file),
+#   MODEL (an OpenRouter model id, "free" = best available free model, or "gemini:<model>" = Google Gemini
+#   directly with the free-tier key in GEMINI_API_KEY, e.g. gemini:gemini-2.5-flash), PROMPT (file),
 #   FILES (paths; "NASA:<path>" = file under third_party/kepler-pipeline/source-code/matlab),
 #   MAX_TOKENS, REASONING (low|medium|high, optional), NUMBER_LINES (1 = prefix line numbers)
 set -euo pipefail
@@ -34,6 +35,24 @@ for f in $FILES; do
 done
 echo "prompt: $(wc -c < "$body") bytes"
 ok=0
+if [[ $MODEL == gemini:* ]]; then
+  GM=${MODEL#gemini:}
+  req=$(jq -n --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" \
+    '{contents: [{parts: [{text: $u}]}], generationConfig: {maxOutputTokens: $mt, temperature: 0.2}}')
+  printf '%s' "$req" > "llm/out/$JOB.request.json"
+  for attempt in 1 2 3 4; do   # free tier: back off on 429 / 503
+    resp=$(curl -sS -m 900 "https://generativelanguage.googleapis.com/v1beta/models/$GM:generateContent" \
+      -H "x-goog-api-key: $GEMINI_API_KEY" -H 'Content-Type: application/json' --data-binary "@llm/out/$JOB.request.json") || resp='{}'
+    echo "$resp" | jq -e '[.candidates[0].content.parts[]? | select(.thought | not) | .text] | join("") | length > 0' >/dev/null 2>&1 && { ok=1; break; }
+    echo "$MODEL attempt $attempt failed: $(echo "$resp" | jq -c '(.error.status // .candidates[0].finishReason // .)' | head -c 300)"; sleep $((30 * attempt))
+  done
+  rm -f "llm/out/$JOB.request.json"
+  echo "model used: $MODEL (ok=$ok)"
+  echo "$resp" | jq -r '[.candidates[0].content.parts[]? | select(.thought | not) | .text] | join("")' > "llm/out/$JOB.md"
+  echo "$resp" | jq --arg m "$MODEL" '{model: $m, usage: .usageMetadata}' > "llm/out/$JOB.usage.json"
+  cat "llm/out/$JOB.usage.json"
+  [ -s "llm/out/$JOB.md" ]; exit
+fi
 for MODEL in $CANDIDATES; do
   req=$(jq -n --arg m "$MODEL" --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" --arg r "${REASONING:-}" \
     '{model: $m, messages: [{role: "user", content: $u}], max_tokens: $mt, usage: {include: true}}
