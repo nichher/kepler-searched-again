@@ -429,8 +429,8 @@ with their date and reason; results are reported against the plan below, not a p
   installs of named Ubuntu archive packages through one root-owned helper; the workflow uses it for
   octave-signal. Its signal check also passed when the package was missing (the pipe hid the exit code).
 
-## 2026-12-15 15:40 UTC: known-signal list was incomplete; main03; ora1; uspk1; launches
-- Correction: "none matching a KOI or TCE period" for the s20k and pilot vetter passes was checked against
+## 2026-12-15 15:35 UTC: known-signal list was incomplete; main03; ora1; uspk1; launches
+- Correction: "none matching a KOI or TCE period" for the s20k and pilot vetter passes were checked against
   DR25's 8,054 KOIs only. The cumulative table has 9,564 KOIs (every delivery), and there are Q1-Q16 and DR24
   TCE lists too. Now in data/known/all_known_signals.csv with tools/analysis/xmatch_known.py (plus the Kirk 2016
   EB catalogue). Of the 47 s20k passes, 16 match a known signal: K04084.02 (3937814, 10.73 d), K05283.01
