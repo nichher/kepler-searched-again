@@ -101,7 +101,11 @@ int main(void) {
     if (kfg_fold_periods_screen(c, w, n, ps, ns, step, 3, a2, l2, b2, k2, NULL, NULL, NULL, NULL, &ms5)) { puts("screen fold failed (short periods)"); return 2; }
     for (int32_t p = 0; p < ns; p++) {
       double tol = 2e-5 * fmax(1.0, fabs(a1[p]));
-      if (fabs((double)a2[p] - a1[p]) > tol || fabs((double)b2[p] - b1[p]) > 2e-5 * fmax(1.0, fabs(b1[p]))) bad5++;
+      if (fabs((double)a2[p] - a1[p]) > tol || fabs((double)b2[p] - b1[p]) > 2e-5 * fmax(1.0, fabs(b1[p]))) { bad5++; continue; }
+      if (l2[p] != l1[p]) {                    /* near-tie? the CPU's MES at the GPU's lag must be the max too */
+        double m = 0; kf_find_ses(c, w, n, ps[p], l2[p], idx, ses, n + 2, &m);
+        if (fabs(m - a1[p]) > tol) bad5++;
+      }
     }
     printf("fold gpu check: short periods (8-20 samples, up to %d transits): %d of %d beyond tolerance, %.1f ms\n", (int)(n / 8), bad5, ns, ms5);
     if (bad5) return 1;
