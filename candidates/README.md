@@ -110,6 +110,16 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     (scripts/analysis/peak_windows.py, rot_scan.py; searched only ~2 d of period). So the 22.91 d signal is not
     distinguishable from this spotted star's own noise peaks. Status: weak candidate, probably noise; a
     rotation-aware (GP) depth and null test is Kitty's task 13.
+  - UPGRADED BACK 2026-12-15 10:50 UTC (spot-aware depth; weak candidate, alive): Kitty's
+    tools/analysis/gp_depth.py (task 13) fits the depth with a rotation GP (MAP rotation period 22.93 d,
+    3,123 ppm amplitude) in +-1.5 d windows: 384 +- 51 ppm (7.5 sigma), per year 255 +- 113, 304 +- 111,
+    488 +- 94, 430 +- 97 ppm (now consistent, chi2 ~3 for 3 dof). The four noise peaks above drop to
+    92-195 ppm (1.9-4.4 sigma) in the same fit (19.108, 22.824, 23.319, 30.206 d), and 40,000 random
+    period/epoch trials (5-60 d, tools/analysis/gp_random_trials.py) give SNR mean 0.0, std 1.07, maximum
+    4.2, none at 5. So in a model that knows about the spots, the 22.91 d signal stands well clear of this
+    star's noise. Still open: P sits on the 22.9-23.5 d rotation period (a feature locked to rotation for 4
+    years is unlikely, since spots live weeks to months, and a sharp 2.5 h dip is not spot-shaped), and the
+    blended-EB risk below.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
