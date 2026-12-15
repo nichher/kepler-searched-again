@@ -120,3 +120,13 @@ T14/2. p_b0 = shortest circular period matching the duration at b = 0 (DR25 dens
 | 7694531 | 292 | 89 / 145 / 237 | 37% (1,221 d; only 9 quarters) |
 So KIC 10284655 needs P >= 602 d at the central density (>= 434 d whatever the density), and between 602 d and
 1,027 d only narrow windows hide.
+
+### KIC 10284655: last archive checks (2026-12-15, Kitty task 10; not re-checked by Claude)
+- Spacecraft: all 31 cadences in the 15 h window are quality 0; nearest momentum dump -29.5 h, monthly download
+  ended 79.5 h before mid-transit (thermal settling after downloads lasts ~3 d, so the event is near the tail of it;
+  PDC corrects it and the dip is a 15 h box, not a multi-day ramp). A sub-threshold Argabrightening cadence at -2 h
+  is unflagged on this target and shows no spike.
+- No spectrum in LAMOST-Kepler, APOGEE DR17, CKS, SDSS, DESI DR1 or Gaia RVS; Gaia DR3 binarity indicators all clean
+  (RUWE 1.02, ipd_frac_multi_peak 0, no NSS solution). No high-resolution imaging (never a KOI). DR25 Teff/radius are
+  photometric/isochrone values and disagree with Gaia GSP-Phot (5549 K, 1.22 Rsun).
+- Verdict: nothing kills it; one moderate-resolution spectrum would be the most useful follow-up.
