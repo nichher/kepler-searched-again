@@ -45,8 +45,11 @@ Data: collected/analysis/20261215T171135Z/dr25_koi_fp.csv (4,020 DR25 false posi
 
 ## What changes
 1. Planet-host stage (item 3) stays the top new search, gated on rwk1. The literature backs it.
-2. Rescue check of DR25 false positives flagged only "not transit-like" (item 8), starting with K01628.03,
-   K07093.01 and K02215.01: our vetter, a stacked difference image, and the current KOI table status.
+2. Rescue check of DR25 false positives flagged only "not transit-like" (item 8), done 17:16 UTC (analysis run
+   49599507560): K01628.03 and K07093.01 are already CANDIDATE in NASA's current cumulative KOI table, so not
+   new; K02215.01 lasts 61 h with a 29 Earth-radius depth (a star, not a planet). Nothing new from these three.
+   (That run's difference images used MJD = BKJD + 54833, half a day off; only K02215.01's 61 h transit survives
+   that, so its pixel result stands and the other two are void.)
 3. Vetter v3 candidates (items 9, 10, and the EB gap above): V-shape test, period near 372 d, sensitivity-drop
    steps. Tested on the confirmed and FP sets before use.
 4. Get the DR25 timed-out star list (item 2); the stellar table query for TPS columns returned nothing.
