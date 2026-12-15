@@ -200,3 +200,14 @@ with their date and reason; results are reported against the plan below, not a p
   many inputs" (the waveletClass private helper, called from augment_outlier_vectors). Octave 8.4
   (Vast, RockPro64) is fine. Under test: lap2 without the fast shims.
 - vet_events writes a per-star checkpoint (metrics.partial.jsonl) and resumes after a kill.
+- MAI-2 review 7 (slb_shape, vet_events, self-hosted workflows), 2026-12-14.
+  - vet_events: checkpoint v2 (one line per candidate, keyed by mode, KIC and every event time and
+    duration; accepted only when complete), fsync, out-dir lock, duplicate input rows skipped.
+  - vet_events: one-sided or gap-adjacent events no longer pass; they get review=1 if SNR >= 7. On
+    round 2 this removes exactly the 3 passes rejected by eye (11231635, 11968678, 6294922).
+  - Self-hosted workflows: permissions contents: read, checkout persist-credentials: false.
+  - MAI-2 said fork-PR approval is unnecessary here. That is wrong: a fork PR can add its own
+    workflow file that targets the self-hosted labels, so keep "require approval for all outside
+    collaborators" on.
+  - The slb_shape findings (conservative stacked SNR, quadrature errors, the var_amp quantile, a
+    many-event rule, input validation) go to Kitty (task 6/8), who owns that file.
