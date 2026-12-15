@@ -1,0 +1,468 @@
+You are an independent senior reviewer (time-series photometry, exoplanet transit vetting, statistics,
+Python/numpy). Find real problems; do not pad the list. Every finding needs: severity (critical / high /
+medium / low), file and line numbers (the listings are numbered), what goes wrong and when (a concrete
+light curve or scenario), and the smallest fix. Say "verified correct" briefly for parts you checked and
+found right. If unsure whether something is a bug, say what test input would settle it.
+
+## Context
+A hobby project reruns NASA's Kepler transit search on ~200,000 stars. tools/analysis/vet_periodic.py
+is a small Robovetter-like vetter for the periodic detections (PDCSAP light curves, per-quarter running
+median detrend that skips the transit windows). Version 1 passed only 98 of 195 confirmed DR25 planets
+the search recovered. Version 2 (this file) was changed to:
+- calibrate the per-transit depth errors on 4 empty phases (each detrended with its own window
+  masked, like the transit): null_chi2red = median reduced chi2 there; the consistency chi2 and the
+  odd/even and secondary significances are divided by max(1, null_chi2red);
+- clip up to max(1, 2 %) of transits more than 4.5 sigma off before the consistency p-value;
+- cut other known transits (all DR25 KOIs except the candidate's own period and 2x/0.5x/3x/1/3x)
+  out of the light curve (--known);
+- secondary eclipse fails only at >= 5 calibrated sigma AND > 3 % of the transit depth;
+- flux-weighted centroid offset fails only past 3 px; 1-3 px significant is a warning.
+Result on s20k stars: 185/195 confirmed planets pass, 197/245 DR25 false positives fail. The thresholds
+were tuned on these same two sets. llm/facts/vet_v2_confirmed_fails.csv lists the 10 confirmed planets
+v2 still rejects, with all metrics.
+
+## Questions
+1. Bugs or statistical errors in v2 (calibration, clipping, masking, odd/even and secondary scaling,
+   centroid offset formula and its units, edge cases: few transits, long durations vs period, gaps).
+2. For each of the 10 rejected confirmed planets: is the rejection a vetter weakness or a fair flag (for
+   example strong TTVs, a real occultation, low SNR)? Which single change would rescue the most of them
+   without letting false positives through?
+3. Is the centroid test sound? The offset is (in-transit minus out-of-transit flux-weighted centroid
+   shift, averaged over all quarters) / fractional depth. Kepler rotates every quarter, so the CCD
+   row/column directions change by season. What is the right way to do this with MOM_CENTR1/2 only?
+4. Overfitting risk from tuning on the same 195 + 245 objects, and a cheap way to check it.
+Be concrete; cite line numbers.
+
+
+===== FILE: tools/analysis/vet_periodic.py (339 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vet periodic detections (pilot_report.py candidates.csv) on the Kepler light curves: a small
+     3	Robovetter-like set of tests, one plot and one metrics row per candidate.
+     4	
+     5	Usage: vet_periodic.py CANDIDATES.csv --outdir DIR [--cache lc_cache] [--top N] [--min-events 3]
+     6	Input columns: kic, period_d, epoch_mjd, duration_h (others are carried through).
+     7	
+     8	Per candidate (PDCSAP, quality == 0, each quarter detrended by a running median that skips the
+     9	transits; window max(1 d, 4 x duration)):
+    10	  depth_ppm, snr        box depth in the transit window; error from the scatter of out-of-transit
+    11	                        means over windows of the transit's length (white + red noise)
+    12	  odd_even_sig          |depth(odd) - depth(even)| / error (same floor): an EB at twice the period
+    13	  sec_depth_ppm, sec_sig, sec_phase   deepest box dip at phases 0.1-0.9 (secondary eclipse)
+    14	  n_tr, chi2_p          transits with >= 50 % coverage; consistency of their depths (chi2 p-value; per-transit error floor 10 % of the depth)
+    15	  max_frac              largest single transit's share of the total depth SNR^2 (1 event driving it)
+    16	  sap_ratio             SAP depth / PDC depth (PDC artefacts give ~0 or >> 1)
+    17	  shape                 depth in the outer half of the window / depth in the central half
+    18	                        (box ~1, U-shaped transit ~0.6-0.9, V-shaped grazing EB lower)
+    19	  cen_sig, cen_dx_mpix, cen_dy_mpix   flux-weighted centroid shift in transit vs out (MOM_CENTR1/2,
+    20	                        each quarter detrended like the flux); a significant shift means the dip
+    21	                        is probably on another star
+    22	  null_chi2red, chi2_p_cal, chi2_p_clip, n_clip   the same per-transit depth test at 4 empty phases
+    23	                        (each detrended with its own window masked, like the transit): the median
+    24	                        reduced chi2 there calibrates the per-transit errors, which the out-of-transit
+    25	                        scatter underestimates (~1.3x in chi2 on confirmed planets). chi2_p_cal uses
+    26	                        the calibrated errors; chi2_p_clip also drops transits more than 4.5 sigma off,
+    27	                        at most max(1, 2 %) of them
+    28	  n_other, n_masked_other   --known CSV (kic, period_d, epoch_mjd, duration_h): other known transits on
+    29	                        the same star (another planet, an EB) are cut out before anything is measured
+    30	                        (+-1 duration around each; entries at the candidate's period or 2x, 1/2x skipped)
+    31	  crowdsap              median CROWDSAP of the quarters (target's share of the aperture flux)
+    32	Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
+    33	>= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3
+    34	and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
+    35	centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3 (look at a difference image).
+    36	Tuned on s20k (Dec 15 2026): 185 of 195 confirmed DR25 planets pass (v1: 98), 197 of 245 DR25 false
+    37	positives fail, with --known = all DR25 KOIs. A pass is a candidate for a human look, not a planet.
+    38	"""
+    39	import argparse, csv, math, os, sys
+    40	import numpy as np
+    41	from astropy.io import fits
+    42	from scipy import stats
+    43	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    44	from vet_events import fetch, BKJD_TO_MJD, CAD  # noqa: E402
+    45	import matplotlib
+    46	matplotlib.use('Agg')
+    47	import matplotlib.pyplot as plt  # noqa: E402
+    48	
+    49	
+    50	def load_lc(files):
+    51	    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy', 'crowd')}
+    52	    for f in files:
+    53	        with fits.open(f) as h:
+    54	            d = h[1].data; qn = h[0].header.get('QUARTER', -1)
+    55	            cols['crowd'].append(np.full(len(d), float(h[1].header.get('CROWDSAP', np.nan) or np.nan)))
+    56	            t = np.asarray(d['TIME'], float) + BKJD_TO_MJD
+    57	            for k, c in (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX')):
+    58	                x = np.asarray(d[c], float); m = np.nanmedian(x); cols[k].append(x / m if m else x)
+    59	            for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
+    60	                cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
+    61	            cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
+    62	    return {k: np.concatenate(v) for k, v in cols.items()}
+    63	
+    64	
+    65	def detrend(t, x, qt, intr, win_d):
+    66	    """x / running median (or x - running median for centroids: caller decides), per quarter,
+    67	    with in-transit cadences excluded from the median."""
+    68	    import pandas as pd
+    69	    trend = np.full(x.size, np.nan)
+    70	    w = max(5, int(round(win_d / CAD)) | 1)
+    71	    for qn in np.unique(qt):
+    72	        s = qt == qn
+    73	        y = x[s].copy(); y[intr[s]] = np.nan
+    74	        trend[s] = pd.Series(y).rolling(w, center=True, min_periods=max(3, w // 4)).median().to_numpy()
+    75	    return trend
+    76	
+    77	
+    78	def box(res, m):
+    79	    v = res[m]; v = v[np.isfinite(v)]
+    80	    return (-np.mean(v), v.size) if v.size else (np.nan, 0)
+    81	
+    82	
+    83	def noise_per_window(res, oot, n):
+    84	    """error of the mean of n consecutive cadences: max(white/sqrt(n), scatter of n-cadence means)"""
+    85	    v = res[oot & np.isfinite(res)]
+    86	    if v.size < 10 * max(n, 1):
+    87	        return np.nan
+    88	    white = 1.4826 * np.median(np.abs(v - np.median(v))) / math.sqrt(max(n, 1))
+    89	    k = v.size // max(n, 1)
+    90	    means = v[:k * n].reshape(k, n).mean(1) if n > 1 else v
+    91	    red = 1.4826 * np.median(np.abs(means - np.median(means)))
+    92	    return max(white, red)
+    93	
+    94	
+    95	NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
+    96	
+    97	
+    98	def other_mask(t, P, others):
+    99	    """Cadences within +-1 duration of another known transit on the star (other planets, an EB).
+   100	    Entries at the candidate's own period, or 2x / 1/2x / 3x / 1/3x of it, are the same signal: skipped."""
+   101	    m = np.zeros(t.size, bool); used = 0
+   102	    for (Po, epo, duro) in others:
+   103	        r = Po / P
+   104	        if any(abs(r / k - 1) < 0.005 for k in (1, 2, 0.5, 3, 1 / 3)):
+   105	            continue
+   106	        used += 1
+   107	        m |= np.abs((t - epo + 0.5 * Po) % Po - 0.5 * Po) < 1.0 * duro
+   108	    return m, used
+   109	
+   110	
+   111	def event_depths(res, ph, epn, dur, nin, sig1):
+   112	    intr = np.abs(ph) < 0.5 * dur
+   113	    tr = []
+   114	    for n in np.unique(epn[intr]):
+   115	        m = intr & (epn == n)
+   116	        if m.sum() >= 0.5 * nin:
+   117	            d, k = box(res, m)
+   118	            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
+   119	                continue
+   120	            tr.append((n, d, sig1 * math.sqrt(nin / k)))
+   121	    return tr
+   122	
+   123	
+   124	def chi2_wm(d, w):
+   125	    dm = np.sum(w * d) / np.sum(w)
+   126	    return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
+   127	
+   128	
+   129	def vet(c, files, others=()):
+   130	    P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
+   131	    lc = load_lc(files)
+   132	    t, q, qt = lc['t'], lc['q'], lc['qt']
+   133	    good = (q == 0) & np.isfinite(t) & np.isfinite(lc['pdc'])
+   134	    om, n_other = other_mask(t, P, others)
+   135	    n_masked = int((good & om).sum())
+   136	    good &= ~om
+   137	    for k in lc:
+   138	        lc[k] = lc[k][good]
+   139	    t, qt = lc['t'], lc['qt']
+   140	    ph = (t - ep + 0.5 * P) % P - 0.5 * P              # days from the nearest transit centre
+   141	    epn = np.round((t - ep) / P).astype(int)           # transit number
+   142	    intr = np.abs(ph) < 0.5 * dur
+   143	    mask = np.abs(ph) < 1.0 * dur                       # excluded from the trend
+   144	    win = max(1.0, 4 * dur)
+   145	    res = lc['pdc'] / detrend(t, lc['pdc'], qt, mask, win) - 1
+   146	    sres = lc['sap'] / detrend(t, lc['sap'], qt, mask, win) - 1
+   147	    oot = ~mask & np.isfinite(res)
+   148	    nin = max(1, int(round(dur / CAD)))
+   149	    sig1 = noise_per_window(res, oot, nin)              # error of one transit's mean depth
+   150	    out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2),
+   151	               n_other=n_other, n_masked_other=n_masked)
+   152	    cr = lc.get('crowd')
+   153	    out['crowdsap'] = round(float(np.nanmedian(cr)), 3) if cr is not None and np.isfinite(cr).any() else np.nan
+   154	    # per-transit depths
+   155	    tr = event_depths(res, ph, epn, dur, nin, sig1) if np.isfinite(sig1) else []
+   156	    out['n_tr'] = len(tr)
+   157	    if not tr or not np.isfinite(sig1):
+   158	        out.update(fails='no-data', **{'pass': 0}); return out, None
+   159	    d = np.array([x[1] for x in tr]); e = np.array([x[2] for x in tr]); w = 1 / e ** 2
+   160	    depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
+   161	    out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
+   162	    # consistency tests use an error floor of 10 % of the depth per transit: at high SNR the
+   163	    # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
+   164	    floor = 0.10 * abs(depth)
+   165	    e = np.hypot(e, floor); w = 1 / e ** 2
+   166	    tr = [(n, dd, ee) for (n, dd, _), ee in zip(tr, e)]
+   167	    chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
+   168	    out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
+   169	    # one bad transit (partial coverage, a flare, a detrending edge) is tolerated: p after dropping the worst
+   170	    if dof > 1:
+   171	        worst = int(np.argmax(w * (d - depth) ** 2)); k2 = np.ones(len(d), bool); k2[worst] = False
+   172	        dm = np.sum(w[k2] * d[k2]) / np.sum(w[k2])
+   173	        out['chi2_p_drop1'] = float(stats.chi2.sf(float(np.sum(w[k2] * (d[k2] - dm) ** 2)), dof - 1))
+   174	    else:
+   175	        out['chi2_p_drop1'] = out['chi2_p']
+   176	    # calibrate the per-transit errors on empty phases, each detrended with its own window masked
+   177	    # (the transit's trend is interpolated across a masked window, out-of-transit cadences are not,
+   178	    # so the out-of-transit scatter underestimates a masked window's error)
+   179	    reds = []
+   180	    for f in NULL_PHASES:
+   181	        if min(f, 1 - f) * P < 2 * dur:
+   182	            continue
+   183	        epk = ep + f * P
+   184	        phk = (t - epk + 0.5 * P) % P - 0.5 * P
+   185	        mk = mask | (np.abs(phk) < 1.0 * dur)
+   186	        resk = lc['pdc'] / detrend(t, lc['pdc'], qt, mk, win) - 1
+   187	        trk = event_depths(resk, phk, np.round((t - epk) / P).astype(int), dur, nin, sig1)
+   188	        if len(trk) >= 3:
+   189	            ek = np.hypot(np.array([x[2] for x in trk]), floor)
+   190	            c2, dk = chi2_wm(np.array([x[1] for x in trk]), 1 / ek ** 2)
+   191	            reds.append(c2 / dk)
+   192	    s2 = float(np.median(reds)) if reds else np.nan
+   193	    out['null_chi2red'] = round(s2, 3) if reds else np.nan
+   194	    scale = max(1.0, s2) if reds else 1.0
+   195	    out['chi2_p_cal'] = float(stats.chi2.sf(chi2 / scale, dof)) if dof > 0 else 1.0
+   196	    keep = np.ones(len(d), bool); nmax = max(1, int(math.ceil(0.02 * len(d))))
+   197	    while keep.sum() > 2 and (~keep).sum() < nmax:
+   198	        dm = np.sum(w[keep] * d[keep]) / np.sum(w[keep])
+   199	        z2 = np.where(keep, w * (d - dm) ** 2 / scale, -1)
+   200	        if z2.max() <= 4.5 ** 2:
+   201	            break
+   202	        keep[int(np.argmax(z2))] = False
+   203	    out['n_clip'] = int((~keep).sum())
+   204	    c2, dk = chi2_wm(d[keep], w[keep])
+   205	    out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
+   206	    s2 = w * d * np.abs(d); out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
+   207	    # odd / even
+   208	    odd = np.array([x[0] % 2 == 1 for x in tr])
+   209	    def wm(sel):
+   210	        if not sel.any(): return np.nan, np.nan
+   211	        ww = w[sel]; return np.sum(ww * d[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))
+   212	    (do, eo), (de, ee) = wm(odd), wm(~odd)
+   213	    # errors scaled by the empty-phase calibration, like the depth-consistency test
+   214	    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale), 2) if np.isfinite(do + de) else np.nan
+   215	    # secondary eclipse: deepest box dip at phases 0.1-0.9
+   216	    phase = ((t - ep) / P) % 1.0
+   217	    best = (0.0, np.nan, np.nan)
+   218	    for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
+   219	        m = np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P
+   220	        dd, k = box(res, m)
+   221	        if k >= nin:
+   222	            es = sig1 * math.sqrt(nin / k) if k else np.nan
+   223	            if np.isfinite(dd) and dd / es > best[0]:
+   224	                best = (dd / es, dd, p0)
+   225	    out['sec_sig'] = round(best[0], 2); out['sec_depth_ppm'] = round(best[1] * 1e6, 1) if np.isfinite(best[1]) else np.nan
+   226	    out['sec_phase'] = round(best[2], 3) if np.isfinite(best[2]) else np.nan
+   227	    # SAP / PDC
+   228	    sd, _ = box(sres, intr); out['sap_ratio'] = round(sd / depth, 2) if depth > 0 else np.nan
+   229	    # shape: outer half vs central half of the window
+   230	    dc, _ = box(res, np.abs(ph) < 0.25 * dur); do2, _ = box(res, intr & (np.abs(ph) >= 0.25 * dur))
+   231	    out['shape'] = round(do2 / dc, 2) if dc and np.isfinite(dc) and dc > 0 else np.nan
+   232	    # centroid shift (milli-pixels), in transit vs out, per-quarter detrended
+   233	    sigs = []
+   234	    for key, name in (('cx', 'cen_dx_mpix'), ('cy', 'cen_dy_mpix')):
+   235	        x = lc[key]
+   236	        if np.isfinite(x).sum() < 100:
+   237	            out[name] = np.nan; continue
+   238	        r = x - detrend(t, x, qt, mask, win)
+   239	        dshift, k = box(-r, intr)          # box() returns minus the mean
+   240	        en = noise_per_window(r, oot & np.isfinite(r), nin)
+   241	        # en is the error of one transit-length mean; k in-transit cadences over all transits make
+   242	        # k / nin such means. (Dividing again by sqrt(n_tr) counted the transits twice.)
+   243	        ecen = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
+   244	        out[name] = round(dshift * 1e3, 3)
+   245	        if np.isfinite(ecen) and ecen > 0:
+   246	            sigs.append(dshift / ecen)
+   247	    out['cen_sig'] = round(float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan), 2)
+   248	    # implied offset of the dimming source from the target, in pixels (shift / fractional depth);
+   249	    # 1 Kepler pixel = 3.98 arcsec. Only an offset that is both significant and large means another star.
+   250	    if depth > 0 and np.isfinite(out.get('cen_dx_mpix', np.nan)) and np.isfinite(out.get('cen_dy_mpix', np.nan)):
+   251	        out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
+   252	    else:
+   253	        out['cen_offset_pix'] = np.nan
+   254	    return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
+   255	
+   256	
+   257	def verdict(o, min_events):
+   258	    if o.get('fails') == 'no-data':
+   259	        return
+   260	    f, warn = [], []
+   261	    g = lambda k: o.get(k, np.nan)
+   262	    s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
+   263	    if not g('snr') >= 7: f.append('snr')
+   264	    if o['n_tr'] < min_events: f.append('few-transits')
+   265	    if g('odd_even_sig') >= 3: f.append('odd-even')
+   266	    # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
+   267	    # transit depth, eclipsing-binary secondaries usually far more
+   268	    if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'): f.append('secondary')
+   269	    if not g('chi2_p_clip') > 1e-3: f.append('inconsistent-depths')
+   270	    if not g('max_frac') < 0.5: f.append('one-event')
+   271	    if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+   272	    # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+   273	    # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+   274	    # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+   275	    if g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
+   276	    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
+   277	    if not 0 < g('depth_ppm') < 50000: f.append('depth')
+   278	    o['fails'] = ' '.join(f); o['warn'] = ' '.join(warn); o['pass'] = int(not f)
+   279	
+   280	
+   281	def plot(path, o, p):
+   282	    fig, ax = plt.subplots(1, 3, figsize=(15, 3.6))
+   283	    ph = p['ph'] * 24; s = np.abs(ph) < 3 * p['dur'] * 24
+   284	    ax[0].plot(ph[s], p['res'][s] * 1e6, '.', ms=1.5, color='0.6')
+   285	    edges = np.linspace(-3 * p['dur'] * 24, 3 * p['dur'] * 24, 61)
+   286	    idx = np.digitize(ph[s], edges); rr = p['res'][s]
+   287	    bm = [np.nanmedian(rr[idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(edges))]
+   288	    ax[0].plot(0.5 * (edges[1:] + edges[:-1]), bm, 'o-', ms=3, color='C0')
+   289	    ax[0].axvspan(-12 * p['dur'], 12 * p['dur'], color='C1', alpha=0.15)
+   290	    ax[0].set_title(f"KIC {o['kic']} P={o['period_d']:.5f} d, depth {o.get('depth_ppm')} ppm, SNR {o.get('snr')}", fontsize=9)
+   291	    ax[0].set_xlabel('hours from transit'); ax[0].set_ylabel('ppm')
+   292	    n = [x[0] for x in p['tr']]; d = [x[1] * 1e6 for x in p['tr']]; e = [x[2] * 1e6 for x in p['tr']]
+   293	    ax[1].errorbar(n, d, e, fmt='o', ms=3); ax[1].axhline(p['depth'] * 1e6, color='C1')
+   294	    ax[1].set_title(f"per transit: chi2 p {o.get('chi2_p', float('nan')):.2g}, odd/even {o.get('odd_even_sig')} sig, max share {o.get('max_frac')}", fontsize=9)
+   295	    ax[1].set_xlabel('transit number')
+   296	    ph1 = p['phase']; bins = np.linspace(0, 1, 201); idx = np.digitize(ph1, bins)
+   297	    bm = [np.nanmedian(p['res'][idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(bins))]
+   298	    ax[2].plot(0.5 * (bins[1:] + bins[:-1]), bm, '.-', ms=2)
+   299	    if np.isfinite(p['sec'][2]): ax[2].axvline(p['sec'][2], color='C3', alpha=0.4)
+   300	    ax[2].set_title(f"full phase: sec {o.get('sec_depth_ppm')} ppm ({o.get('sec_sig')} sig); centroid {o.get('cen_sig')} sig; {o.get('fails') or 'PASS'}", fontsize=9)
+   301	    ax[2].set_xlabel('phase'); fig.tight_layout(); fig.savefig(path, dpi=85); plt.close(fig)
+   302	
+   303	
+   304	def main():
+   305	    ap = argparse.ArgumentParser()
+   306	    ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
+   307	    ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
+   308	    ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
+   309	    a = ap.parse_args()
+   310	    known = {}
+   311	    if a.known:
+   312	        for r in csv.DictReader(open(a.known)):
+   313	            try:
+   314	                known.setdefault(str(int(r['kic'])), []).append((float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24))
+   315	            except (ValueError, KeyError):
+   316	                continue
+   317	    os.makedirs(a.outdir, exist_ok=True)
+   318	    rows = list(csv.DictReader(open(a.csv)))[:a.top]
+   319	    outs = []
+   320	    for c in rows:
+   321	        try:
+   322	            o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
+   323	            verdict(o, a.min_events)
+   324	            if p is not None:
+   325	                plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
+   326	        except Exception as ex:
+   327	            o = dict(kic=c['kic'], period_d=c['period_d'], fails=f'error: {str(ex)[:80]}', **{'pass': 0})
+   328	        outs.append(o)
+   329	        print(o['kic'], o.get('period_d'), o.get('fails') or 'PASS', file=sys.stderr, flush=True)
+   330	    keys = []
+   331	    for o in outs:
+   332	        keys += [k for k in o if k not in keys]
+   333	    with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
+   334	        w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(outs)
+   335	    print(f"{sum(o.get('pass', 0) for o in outs)} of {len(outs)} pass", file=sys.stderr)
+   336	
+   337	
+   338	if __name__ == '__main__':
+   339	    main()
+
+
+===== FILE: tests/py/test_vet_periodic.py (75 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""vet_periodic on synthetic light curves (no network): a real 400 ppm transit passes, and the
+     3	centroid statistic is about 1 when the centroid is pure noise (it was ~sqrt(n_tr) too large)."""
+     4	import math, os, sys
+     5	import numpy as np
+     6	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+     7	import vet_periodic as vp  # noqa: E402
+     8	
+     9	
+    10	def fake_lc(seed, depth=400e-6, P=5.0, ep=55000.3, dur_h=3.0, cen_shift=0.0, other=None, red=0.0):
+    11	    rng = np.random.default_rng(seed)
+    12	    t = np.concatenate([55000 + 93 * q + np.arange(0, 88, vp.CAD) for q in range(4)])
+    13	    qt = np.concatenate([np.full(np.arange(0, 88, vp.CAD).size, q) for q in range(4)])
+    14	    ph = (t - ep + 0.5 * P) % P - 0.5 * P
+    15	    intr = np.abs(ph) < 0.5 * dur_h / 24
+    16	    pdc = 1 + 150e-6 * rng.standard_normal(t.size); pdc[intr] -= depth
+    17	    if red:   # correlated noise on ~1 h scales (AR(1)): the out-of-transit scatter alone underestimates it
+    18	        x = np.zeros(t.size); a = math.exp(-vp.CAD / (1 / 24)); g = rng.standard_normal(t.size) * red * math.sqrt(1 - a * a)
+    19	        for i in range(1, t.size):
+    20	            x[i] = a * x[i - 1] + g[i]
+    21	        pdc += x
+    22	    if other:   # a second planet (P2, ep2, dur2_h, depth2)
+    23	        P2, ep2, d2, dep2 = other
+    24	        pdc[np.abs((t - ep2 + 0.5 * P2) % P2 - 0.5 * P2) < 0.5 * d2 / 24] -= dep2
+    25	    sap = pdc + 20e-6 * rng.standard_normal(t.size)
+    26	    cx = 500 + 1e-3 * rng.standard_normal(t.size); cy = 300 + 1e-3 * rng.standard_normal(t.size)
+    27	    cx[intr] += cen_shift
+    28	    return dict(t=t, pdc=pdc, sap=sap, q=np.zeros(t.size, int), qt=qt, cx=cx, cy=cy)
+    29	
+    30	
+    31	def run(lc, P=5.0, ep=55000.3, dur_h=3.0, others=()):
+    32	    vp.load_lc = lambda files: {k: v.copy() for k, v in lc.items()}
+    33	    out, _ = vp.vet(dict(kic='1', period_d=P, epoch_mjd=ep, duration_h=dur_h), [], others)
+    34	    vp.verdict(out, 3)
+    35	    return out
+    36	
+    37	
+    38	def test_transit_passes():
+    39	    o = run(fake_lc(1))
+    40	    assert o['n_tr'] > 60, o
+    41	    assert abs(o['depth_ppm'] - 400) < 60, o
+    42	    assert o['pass'] == 1, o
+    43	
+    44	
+    45	def test_null_centroid_near_one():
+    46	    sig = [run(fake_lc(s))['cen_sig'] for s in range(12)]
+    47	    med = float(np.median(sig))
+    48	    # hypot of two unit normals: median ~1.18. The old error gave ~sqrt(70) ~ 8 times more.
+    49	    assert 0.5 < med < 2.5, sig
+    50	
+    51	
+    52	def test_real_centroid_shift_detected():
+    53	    o = run(fake_lc(3, cen_shift=2e-4))
+    54	    assert o['cen_sig'] > 5, o
+    55	
+    56	
+    57	def test_other_planet_masked():
+    58	    # a deeper second planet whose transits sometimes fall in the first one's windows
+    59	    lc = fake_lc(4, other=(3.1, 55001.0, 4.0, 1500e-6))
+    60	    o = run(lc, others=[(3.1, 55001.0, 4.0 / 24), (5.0, 55000.3, 3.0 / 24)])   # the second entry is the candidate itself
+    61	    assert o['n_other'] == 1 and o['n_masked_other'] > 0, o
+    62	    assert o['pass'] == 1 and abs(o['depth_ppm'] - 400) < 60, o
+    63	
+    64	
+    65	def test_null_calibration_tracks_red_noise():
+    66	    white = run(fake_lc(5))['null_chi2red']
+    67	    red = run(fake_lc(5, red=150e-6))['null_chi2red']
+    68	    assert 0.6 < white < 1.6, white
+    69	    assert red > white, (white, red)
+    70	
+    71	
+    72	if __name__ == '__main__':
+    73	    for name, f in list(globals().items()):
+    74	        if name.startswith('test_'):
+    75	            f(); print('ok', name)
+
+
+===== FILE: llm/facts/vet_v2_confirmed_fails.csv (11 lines) =====
+     1	kic,koi,period_d,duration_h,n_tr,depth_ppm,snr,null_chi2red,chi2_p,chi2_p_cal,chi2_p_clip,n_clip,odd_even_sig,sec_sig,sec_depth_ppm,sec_phase,max_frac,sap_ratio,shape,cen_sig,cen_offset_pix,crowdsap,n_other,fails,warn
+     2	3937814,K04084.01,214.88654883,10.5,7,626.9,16.05,0.937,0.00020261972900571248,0.00020261972900571248,0.00020276944677106082,0,1.85,3.44,136.5,0.716,0.265,0.94,0.68,10.4,0.772,0.999,1,inconsistent-depths,
+     3	5177859,K04246.01,6.98473329,2.5,186,21.5,5.62,123.4,0.0,0.07629258959717497,0.9988081286242754,1,0.57,17.45,67.0,0.122,1.0,1.64,0.3,14.18,3.425,1.0,1,snr one-event centroid-offset,
+     4	9451706,K00271.02,29.39312938,7.5,45,265.4,61.43,2.574,1.756132238258633e-31,4.066047270111934e-06,4.072451116920323e-06,0,0.44,3.46,15.2,0.238,0.081,0.94,0.64,103.53,1.405,1.0,2,inconsistent-depths,centroid-check
+     5	6584273,K03287.01,51.10998908,7.5,20,298.4,25.46,1.446,1.739005955016011e-32,2.4212242846193343e-20,0.8529862874793117,1,2.74,2.56,30.8,0.387,0.091,0.9,0.78,104.12,5.595,1.0,0,centroid-offset,
+     6	7532973,K01450.01,2.14463298,3.0,618,17611.0,149.76,0.308,1.0,1.0,1.0,0,0.28,27.46,3252.4,0.508,0.003,1.0,0.83,115.28,0.031,1.0,0,secondary,
+     7	9650808,K01970.02,125.60582402,7.5,9,740.1,21.94,0.687,0.019480916094149158,0.019480916094149158,0.019504836968054037,0,3.21,2.64,81.8,0.384,0.195,1.06,0.65,2.38,0.169,1.0,1,odd-even,
+     8	10358759,K00738.01,10.33930106,3.5,96,811.8,41.06,0.866,0.00019219881366054186,0.00019219881366054186,0.00019219918209311814,0,0.93,2.15,42.6,0.735,0.025,0.83,0.58,12.44,0.433,0.988,1,inconsistent-depths,
+     9	10187017,K00082.03,27.45368799,3.5,39,127.4,28.38,8.432,3.910156662290536e-142,1.1459620955839686e-06,0.9175439921074549,1,0.65,9.53,40.0,0.506,0.521,1.15,0.65,7.47,0.48,1.0,5,one-event,
+    10	10187017,K00082.04,7.07131582,2.5,163,61.3,22.5,5.416,9.752463649532717e-147,0.0060922718408282575,0.25124896212091596,1,1.31,4.22,11.7,0.837,0.156,0.87,0.78,57.26,4.592,1.0,5,centroid-offset,
+    11	10187017,K00082.05,5.28690926,3.0,226,16.5,7.59,10.798,0.0,0.24111108655208688,0.9999996056079009,2,0.34,4.79,10.5,0.88,1.0,1.41,0.39,7.99,2.012,1.0,5,one-event,centroid-check
