@@ -91,7 +91,8 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     the systematic floor on Kepler-7 b is ~0.25-0.3 arcsec). Plot: plots/KIC12166755_pdiff.png.
     The vet plot's "centroid 5.55 sig" is not a warning: the flux-weighted centroid moves 0.15 px (0.6 arcsec)
     per unit depth, matching the pixel fit, and across all 1,713 rows of the same vetting run that statistic has a
-    median of 18 (its error ignores correlated pointing noise), so only the offset in pixels is used.
+    median of 18: its error counted the transits twice (fixed on 2026-12-15, branch vet-cen; the corrected
+    value for this candidate is ~0.8 sigma). None of the 18 pilot rows that lose the centroid flag would pass.
     Looked at by eye (vet plot): a shallow box-like dip of ~350 ppm, steady across all 47 transits.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
