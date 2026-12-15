@@ -29,3 +29,6 @@ dipper 86, deep_single 33, wide_dip 253, busy 60. Looked at:
   eclipsing binary (6153219). No Boyajian-like irregular deep dimming.
 - Fix needed: score dips against the star's own variability (depth / rolling scatter on the dip's
   timescale), not absolute SES, before a dipper can be listed.
+- After scoring against each star's own noise floor (--contrast 2.5): dipper 4, deep_single 38,
+  wide_dip 136, busy 25. The 4 dippers: early-mission/quarter-edge systematics (4989869, 9017538) and
+  strongly variable stars (5641933, 11068340). Still no real dipper; deep_single/wide_dip vetting running.
