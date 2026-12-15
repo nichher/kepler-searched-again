@@ -1,5 +1,26 @@
 # Candidate log
 
+## Current status (2026-12-15 15:15 UTC, after two outside reviews; details in the dated entries below)
+None of these is a planet candidate yet. Each line says what would change that.
+- KIC 11259686 (Kepler-512), 18.524 d, 88 ppm, 1.5 h: signal of interest, likely a blended eclipsing binary
+  on the G=18.6 star 1.68 arcsec away; needs resolved photometry of that star. The free Kepler tests cannot
+  decide (15:10 UTC, candidates/k512/): the neighbour's share of the aperture light changes only 0.86-0.98
+  between seasons, so season depths (76/105/82/127 ppm) fit a constant and a blend equally; the two-source
+  fit of the difference image favours the target at the fitted PSF width (likelihood ratio ~1,500) but flips
+  to the neighbour with a 1.6x wider PSF, so it measures the PSF model, not the source. Kepler-512 b's
+  transit times wander by about 30 min, far inside the 5.8 h mask. Ephemeris P 18.52379 +- 0.00012 d,
+  mid-time MJD 55684.502 +- 0.08 h; a 2027 transit is predicted to +-0.9 h (1 sigma). If the neighbour is
+  the source it dims by about 2.2%, which a seeing-limited 2-4 m telescope can see in a timed observation.
+- KIC 12166755, 22.912 d, ~380 ppm: weak; more likely the star than a planet. The GP rotation period (22.93 d)
+  matches the signal period to 0.1%, the host is a 0.26 arcsec Gaia pair (RUWE 3.79), and the 40,000 random
+  trials do not count the search that found it. Test: a fit with the rotation period held away from 22.9 d,
+  and Gaia DR4 radial velocities for both stars.
+- KIC 10284655, single transit at MJD 55990.74, ~1,150 ppm, ~15 h: probably real. To check: other stars on the
+  same CCD channel at MJD 55990.7 (it falls 79.5 h after a data download), and Gaia stellar parameters
+  (5549 K, 1.22 Rsun) in place of the KIC values for the period limits; the 15 h duration is the edge of the
+  DR25 duration grid.
+- KIC 5868059: one clean event (Q16, MJD ~56366.9) on the target; a single transit, not a 695.6 d period.
+
 Single/double-transit search (priority 3) on the p10ks run (4,849 searched stars of the 10k pilot):
 `tools/analysis/single_events.py` (glitch-masked with `shared_glitches.py`, DR25 TCE/KOI transits removed)
 -> 529 single / 38 double events -> 409 isolated singles -> top 80 singles and 25 doubles looked at with
@@ -100,6 +121,26 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     mildly worse (delta chi2 2.6) but need a host density of 0.09-0.17 g/cc, i.e. an evolved star, not a
     K dwarf. Kepler-7 b with the same script: b 0, a/R* 7.9, k 0.079 (literature ~0.5, 6.6, 0.083: the
     straight-line detrending biases the shape a little). Plot: plots/KIC12166755_fit.png.
+  - DOWNGRADED 2026-12-15 (rotation and look-elsewhere): the star rotates in 23.2-23.5 d (McQuillan 2014: 23.50 d,
+    8,374 ppm; Santos 2019: 23.21 d; found by Kitty, task 12). scripts/analysis/rotation_check.py: depth does not
+    track the local flux slope or level (p 0.6-0.9) and the signal is sharp in trial period (FWHM 0.003 d, as
+    expected for a real transit), but the depth changes from year to year (Q1-4 24 +- 95, Q5-8 376 +- 99,
+    Q9-12 524 +- 70, Q13-17 267 +- 82 ppm; chi2 19 for 3 dof; Kepler-7 b gives 4.4). And the light curve makes
+    peaks just as strong at unrelated periods: with the same per-transit depths, P 23.397 d (next to the rotation
+    period) gives white SNR 7.6 and empirical SNR 5.8 against the candidate's 7.9 and 5.3, and 22.824 d gives 7.3
+    (scripts/analysis/peak_windows.py, rot_scan.py; searched only ~2 d of period). So the 22.91 d signal is not
+    distinguishable from this spotted star's own noise peaks. Status: weak candidate, probably noise; a
+    rotation-aware (GP) depth and null test is Kitty's task 13.
+  - UPGRADED BACK 2026-12-15 10:50 UTC (spot-aware depth; weak candidate, alive): Kitty's
+    tools/analysis/gp_depth.py (task 13) fits the depth with a rotation GP (MAP rotation period 22.93 d,
+    3,123 ppm amplitude) in +-1.5 d windows: 384 +- 51 ppm (7.5 sigma), per year 255 +- 113, 304 +- 111,
+    488 +- 94, 430 +- 97 ppm (now consistent, chi2 ~3 for 3 dof). The four noise peaks above drop to
+    92-195 ppm (1.9-4.4 sigma) in the same fit (19.108, 22.824, 23.319, 30.206 d), and 40,000 random
+    period/epoch trials (5-60 d, tools/analysis/gp_random_trials.py) give SNR mean 0.0, std 1.07, maximum
+    4.2, none at 5. So in a model that knows about the spots, the 22.91 d signal stands well clear of this
+    star's noise. Still open: P sits on the 22.9-23.5 d rotation period (a feature locked to rotation for 4
+    years is unlikely, since spots live weeks to months, and a sharp 2.5 h dip is not spot-shaped), and the
+    blended-EB risk below.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
@@ -109,3 +150,54 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   - Not a KOI and no DR25 TCE. Weak flags: odd/even 2.2 sigma, a 136 ppm dip at phase 0.34 (2.9 sigma).
   - Remaining risk: one star of the pair could be an eclipsing binary seen grazing and diluted. Next: literature
     and archive checks (Kitty), the shape (V or U) from a fit, and whether the pair is bound (Gaia parallaxes).
+
+### Single transits: period limits from the real Kepler coverage (2026-12-15, Kitty task 11, tools/analysis/single_periods.py)
+A period "hides" if every other predicted transit falls outside the baseline or has no quality-0 cadence within
+T14/2. p_b0 = shortest circular period matching the duration at b = 0 (DR25 density).
+| KIC | p_gap_min (d) | p_b0 at DR25 density -1 sigma / central / +1 sigma (d) | log-uniform share of [p_gap_min, P_vacuous] that hides |
+|---|---|---|---|
+| 10284655 | 434 | 282 / 602 / 728 | 7% (P_vacuous 1,027 d) |
+| 7541738 | 530 | 187 / 329 / 420 | 8% (942 d) |
+| 7694531 | 292 | 89 / 145 / 237 | 37% (1,221 d; only 9 quarters) |
+So KIC 10284655 needs P >= 602 d at the central density (>= 434 d whatever the density), and between 602 d and
+1,027 d only narrow windows hide.
+
+### KIC 10284655: last archive checks (2026-12-15, Kitty task 10; not re-checked by Claude)
+- Spacecraft: all 31 cadences in the 15 h window are quality 0; nearest momentum dump -29.5 h, monthly download
+  ended 79.5 h before mid-transit (thermal settling after downloads lasts ~3 d, so the event is near the tail of it;
+  PDC corrects it and the dip is a 15 h box, not a multi-day ramp). A sub-threshold Argabrightening cadence at -2 h
+  is unflagged on this target and shows no spike.
+- No spectrum in LAMOST-Kepler, APOGEE DR17, CKS, SDSS, DESI DR1 or Gaia RVS; Gaia DR3 binarity indicators all clean
+  (RUWE 1.02, ipd_frac_multi_peak 0, no NSS solution). No high-resolution imaging (never a KOI). DR25 Teff/radius are
+  photometric/isochrone values and disagree with Gaia GSP-Phot (5549 K, 1.22 Rsun).
+- Verdict: nothing kills it; one moderate-resolution spectrum would be the most useful follow-up.
+
+## Periodic vetting, s20k (2026-12-15; vet run 49521857749, 2,968 robust detections with >= 3 events)
+5 passed (plots in branch collected, collected/49521857749/). NASA Exoplanet Archive check (cumulative
+KOI, DR24 KOI and Q1-Q16 TCE tables, analysis run collected/analysis/20261215T111532Z):
+- 3937814, 10.729 d, 197 ppm: KOI-4084.02, a known candidate (DR24/cumulative; not a DR25 TCE). Rediscovery.
+- 9837828, 6.809 d, 753 ppm: KOI-4670.01, known candidate (Q1-Q16 TCE); only 3 quarters of data and a
+  catalog radius of 89 Earth radii, so not a planet as listed. Rediscovery.
+- 11259686, 18.524 d, 90 ppm, 1.5 h: no KOI or TCE at this period; the star hosts Kepler-512 b (34.436 d,
+  found and masked in pass 1). Weak: the strongest event (transit 8, ~550 ppm, 36% of the signal) is 1.3 h
+  from a Kepler-512 b transit, depths are inconsistent (chi2 p 1.7e-8) and 1.5 h is short for an 18.5 d
+  orbit around a 1.36 Rsun star (grazing at best). Next: refit with b's transits masked wider.
+  UPDATE 12:45 UTC (Kitty task 18, reproduced by Claude): with b's transits masked (gp_depth --mask, factor 2
+  or 3) the depth is 88+-10 ppm, 9.2 sigma; 40 null shifts max 24 ppm; 10,000 random ephemerides (5-60 d)
+  max SNR 3.5. gp_vet: odd/even -0.7 sigma, no secondary at phase 0.5 (2+-10 ppm), but V-shaped (trapezoid
+  beats box by delta chi2 14) and T14 1.5 h vs 6.2 h central, so b = 0.97 if on this star. Per year
+  119/99/47/98 ppm (Q9-12 about 2 sigma low). Pixel difference image (13 quarter groups): 99+-18 ppm on the
+  target's pixels, image correlation mostly 0.6-0.9; the inverse-variance offset is dominated by one
+  two-transit group and is not trustworthy. Gaia DR3: a G=18.56 source 1.68 arcsec away (5.95 mag fainter,
+  no parallax), too close to separate with Kepler pixels; a 2% eclipse on it would mimic 88 ppm. Status:
+  candidate (KIC 11259686, P 18.52384 d), not in any KOI/TCE list; main risk is a blended eclipsing binary.
+  Needs high-resolution imaging or the faint star's colour to go further.
+- 5868059, 695.6 d, 337 ppm, 12.5 h, 3 events: no KOI, TCE or Kepler planet on the star. Depths 170/435/435
+  ppm and a 6.6-sigma centroid shift during transit. Pixel-level look (diff_image_periodic.py, 11:55 UTC):
+  each event is in a different quarter. Q16 (418+-52 ppm) is on the target (PSF offset 1.3 arcsec, image
+  correlation 0.79); Q9 (464 ppm) is a plus/minus pixel pair 3.6 arcsec away with correlation 0.02, which
+  looks like a pointing jump, not a dimming; Q1 (228+-125 ppm) is too weak to place. So the 695.6 d period
+  rests on one clean event: treat the Q16 dip (MJD ~56366.9) as a single-transit candidate on the target.
+- 9466571, 370.5 d, 912 ppm, 3 events: no KOI or TCE; the events sit at data-gap edges with sparse
+  points, depths 300/1000/1400 ppm and a 7.7-sigma centroid shift. Most likely systematics.
+No new planet candidate from s20k yet; 11259686 and 5868059 stay on the follow-up list.

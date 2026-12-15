@@ -72,7 +72,7 @@ IN dpkg --configure -a || true
 IN apt-get update -q
 for try in 1 2 3; do
   IN apt-get install -y -q --fix-missing --no-install-recommends build-essential git curl ca-certificates sudo \
-   octave octave-dev octave-statistics libicu74 libkrb5-3 zlib1g liblttng-ust1t64 && break
+   octave octave-dev octave-statistics octave-signal libicu74 libkrb5-3 zlib1g liblttng-ust1t64 && break
   [ $try = 3 ] && { echo "apt install failed 3 times"; exit 1; }
   echo "apt install failed (try $try); retrying in 20 s"; sleep 20; IN apt-get update -q || true
 done

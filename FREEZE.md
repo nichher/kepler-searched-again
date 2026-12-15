@@ -273,3 +273,126 @@ with their date and reason; results are reported against the plan below, not a p
   pilot median 18). The centroid-offset fail still also needs cen_offset_pix > 1. No pilot pass changes.
 - diff_image_periodic.py errors now come from a bootstrap over whole transits (one trend fit per transit makes its
   cadences correlated); found by the free-model code review. KIC 12166755: 369 +- 65 ppm, PSF offset 0.73" (1.1 sigma).
+- KIC 12166755 downgraded to "weak, probably noise": the star rotates in ~23.2-23.5 d and its light curve gives
+  box peaks as strong as the 22.91 d candidate at unrelated periods (23.397 d, 22.824 d). New check for every
+  periodic candidate before calling it real: scripts/analysis/peak_windows.py at a few nearby windows (and the
+  rotation period if known); the candidate must stand clearly above them. A fixed-period random-epoch null test
+  (vet_null.py) is not enough because it ignores the search over period.
+- 2026-12-15 09:05 UTC: ultra-short-period searches (KR_MIN_PERIOD < ~0.35 d) now fold on the GPU. injB2 and
+  injC2 searched 0 of their stars: periods with more than 4,096 transits per phase made the screening fold fall
+  back to the CPU reference, and every star hit the 30-minute search timeout. Such calls now use the exact GPU
+  fold (kfg_fold_periods, within 2e-5 of the CPU); fold_gpu_check tests 8-20-sample periods on every pod. The
+  DR25 grid (P >= 0.5 d) never reaches this path, so the main run is unchanged. Reruns: injB3, injC3.
+- 2026-12-15 09:05 UTC: vision triage calibration (llm/vt_pilot, 30 labelled plots, $0.018 for all models):
+  deepseek-v4.1-flash 77% 6-class, keeps 4 of 5 transit-like plots (misses single-transit 7541738), rejects
+  96% of the rest; best free model (meta muse-ember-1.1) 63%, 4/5, 88%; other free vision models answer too
+  rarely to use. Decision: the vision model only orders plots for a person to look at (transit-like first);
+  it never removes a candidate.
+- 2026-12-15 09:13 UTC: code review with OpenRouter models. A free model (nemotron-3-ultra, $0) reviewed the USP
+  fold fix usefully: no state left behind on the fallback path, kernel time correct, and the new test did not
+  check lags (fixed). DeepSeek flash spent its whole 12k-token budget reasoning and returned nothing; for
+  review jobs give it REASONING=low or more tokens. Free-model reviews are a cheap first pass before MAI-2.
+- 2026-12-15 10:45 UTC: s20k matches the pilot, so the full run starts (rule above). s20k on 7 of 10 RTX 3090s
+  (3 found no offer under $0.30/h; fixed in scripts/vast_bench.sh): 13,890 ok, 38 failed, 6,072 not run.
+  Same as the pilot: 43.4% of DR25 TCEs on searched stars recovered (pilot 41.6%), best MES >= 7.1 on 45.3%
+  of non-TCE stars (pilot 44.2%) and 98.4% of TCE hosts (98.4%), $0.39 per 1,000 stars (pilot $0.39 in the
+  same report). The 6,000 stars of shards 7-9 run now (run 49518817206, same settings, stage s20k).
+  - Rest of the run: shuffled IDs 30101-200038 as data/lists/main01..main09 (20,000 each, main09 9,938),
+    stages main01..main09, with the pilot configuration unchanged (KR_PASSES=6, KR_SES_PEAKS=30, no
+    clipping; injC3 decides clipping only for a later, separate pass). RTX 3090 first, A4000/A5000 when 3090
+    offers run out, MAX_RATE $0.30/h. Projection about $70 for 170,000 stars, inside the $200 rule.
+- 2026-12-15 10:45 UTC: KIC 12166755 upgraded back to "weak candidate, alive". Kitty's spot-aware fit
+  (tools/analysis/gp_depth.py, task 13) gives 384 +- 51 ppm (7.5 sigma) at the candidate ephemeris and only
+  92-195 ppm (1.9-4.4 sigma) at the four noise peaks that matched it in white-noise SNR (19.108, 22.824,
+  23.319, 30.206 d); the per-year depths now agree (255, 304, 488, 430 ppm; chi2 ~3 for 3 dof, was 19).
+  40,000 random period/epoch trials (5-60 d) in the same fit: SNR std 1.07, max 4.2, none at 5
+  (tools/analysis/gp_random_trials.py). Remaining worry: P 22.91 d sits on the 22.9-23.5 d rotation period.
+
+## 2026-12-15 11:30 UTC — injB3/injC3 (ultra-short-period injections) and the clipping decision
+- injB3 (P >= 0.2 d grid, durations from 0.5 h): 254/300 recovered, 253 at the true period. injA (DR25
+  grid) recovered 222/300 but every one below 0.5 d at 2x or 3x the period.
+- injC3 (injB + KR_CLIP_SINGLE=6): 253/299 (one star timed out); two stars flip, one each way.
+- Decision: single-cadence clipping stays off. The main run's frozen configuration is unchanged. A
+  separate ultra-short-period pass (KR_MAX_PERIOD=2, KR_DUTY_MAX=0.35, durations 0.5-2 h) goes ahead
+  as research work after a timing pilot; table in docs/extensions.md.
+
+## 2026-12-15 11:45 UTC — main03 launched; ultra-short-period timing pilot
+- main03 (shuffled IDs 70101-90100) launched alongside main01/main02, run 49528594372, mixed GPU types.
+- uspk1 (research budget, tag research): the 995 stars of data/usp_known.csv with KR_MIN_PERIOD=0.15
+  KR_MAX_PERIOD=2 KR_DUTY_MAX=0.35 KR_DURATIONS=0.5-2 h, KR_PASSES=3 (2.77M periods vs 3.84M for DR25).
+  Measures cost per star and recovery of known ultra-short-period planets before any all-star USP pass.
+  Run 49528731797.
+
+## 2026-12-15 12:45 UTC — KIC 11259686 (Kepler-512) 18.52 d signal promoted to candidate
+- Survives masking Kepler-512 b (88+-10 ppm, 9.2 sigma; random-ephemeris trials max 3.5 sigma); on the target's
+  pixels; V-shaped and grazing-short (b ~0.97). Main risk: Gaia G=18.56 star 1.68 arcsec away (blended EB).
+  Details in candidates/README.md. gp_depth --mask (Kitty task 18) merged.
+
+## 2026-12-15 14:20 UTC — vetter v2 (the vetter was rejecting half the real planets); Gemini; RockPro64
+- Check (brainstorm #2): vet_periodic v1 on the 195 confirmed DR25 planets the search recovered on s20k
+  stars passed only 98 (vet run 49549752634). Causes: the depth-consistency chi2 used the out-of-transit
+  scatter, which underestimates a masked transit window's error (median reduced chi2 on empty phases 1.38),
+  so with hundreds of transits real planets failed; other planets of the same system fell in the windows;
+  flux-weighted centroid shifts of 1-3 px are common on confirmed planets.
+- Decision: vet_periodic v2 (a2daac9) is the vetter from now on: errors calibrated on 4 empty phases,
+  up to 2 % of transits clipped at 4.5 sigma, other DR25 KOIs cut out (--known
+  data/known/dr25_koi_ephem.csv), secondary > 3 % of the depth at 5 calibrated sigma, centroid offset
+  fails only past 3 px (1-3 px = warn centroid-check, look at a difference image). Local test: 185/195
+  confirmed pass (5.1 % fail; the rest are TTV systems, very low SNR, one EB-like secondary), 197/245
+  DR25 false positives on s20k stars still fail. Thresholds were tuned on these two sets.
+- Every earlier vet result (pilot 1,728, p10kr2, s20k 2,968) is re-vetted with v2; the pilot set is
+  running now (vet-run), s20k after its report is rebuilt with shards 7-9.
+- RockPro64 rk1 (run 49548308067): both stars failed in 36 s with "package signal is not installed"
+  (Octave). The board needs Octave's signal package; installing it there is Nick's call.
+- Gemini: Nick added a free-tier key; the workflow cannot see it under any usual Actions secret name, so
+  Gemini Flash is calibrated through OpenRouter (or-gemini) meanwhile.
+
+## 2026-12-15 15:00 UTC: second planets, MES check, quality flags, RockPro64, outside reviews
+- KIC 7132798 (K00220.02, the one confirmed planet the pilot missed): kr_search found it in pass 2 at the
+  right period, but at MES 6.98 (below 7.1), while the same ephemeris on the unmasked inputs gives 21.7 and
+  DR25 16.8. Cause: masking zeroes the fold inputs but the whitening still sees planet 1 (MES 400) in the
+  flux, so the noise estimate is inflated for every later pass. Across pilot + s20k, later DR25 TCEs come back
+  at a median 0.96 of NASA's MES, against 1.005 for first TCEs found in pass 1.
+- Decision: kr_search gets KR_REWHITEN=1 (off by default, frozen runs unchanged): after each detection its
+  transits are replaced in the flux by a straight line between the medians on either side (+-0.75 D + 1
+  cadence), the star is whitened again and all detections so far are masked. KIC 7132798, same dump, CPU
+  build: K00220.02 at MES 18.31 (3.0 h, P 4.12518 d). Pass 3 then found a 3-event 214 d signal dominated by
+  one event (MES without it 3.4): not robust, filtered as usual.
+- Research stage rwk1 (vast run 49564746073, research budget): the 1,012 KOI hosts of pilot10k + s20k
+  (data/lists/rw_koi1012.txt) with KR_REWHITEN=1 and 10 passes. Passes 1-6 measure re-whitening alone against
+  the masked runs (later-TCE recovery is 19.9% there); passes 7-10 measure more rounds. If later-TCE recovery
+  rises clearly with no rise in non-robust detections, KR_REWHITEN=1 becomes the setting for main04 onward and
+  the earlier stages' KOI hosts get a rerun.
+- Our MES vs DR25 MES, 2,115 recovered TCEs of pilot + s20k (tools/analysis/pilot_recovery.py --list now
+  prints our MES): first TCEs found in pass 1, median ratio 1.005 (n 1,347; NASA MES 7.1-8.7: 1.04, 8.7-10:
+  1.02, 10-20: 1.00, >100: 0.98); confirmed planets 0.995 (n 408). Our noise estimate is not pessimistic, so
+  near-threshold losses do not come from a MES scale offset.
+- Quality flags in the vetter: on 197 confirmed planets in the light-curve cache, 8.5% of finite in-transit
+  cadences carry a non-zero SAP_QUALITY, the same as out of transit (8.3%); no planet loses its transit
+  cadences selectively. Most are rolling-band flags (bits 17-18) and bit 13. Dropping them costs every signal
+  about 4% in SNR; keeping rolling-band cadences is a possible vetter v3 change, not urgent.
+- Vetter v2 on the pilot's 1,728 robust detections (vet run 49555545648): 17 pass, none matching a DR25 TCE or
+  KOI period. Several are known patterns (365-375 d annual systematics: 8081145, 11753994; 6953912 and
+  2853889 already rejected by eye), so v2 needs an annual-period flag. The reviews also point out that v2's
+  cut-offs were tuned on the same 195 confirmed / 245 false-positive sets it was scored on; the 95% has to be
+  re-measured on main01 onward before anyone quotes it.
+- RockPro64: Octave runs in the Ubuntu 24.04 chroot at /userdata/ubuntu (scripts/rockpro64_runner.sh), not
+  in Batocera, which has no apt or sudo. The chroot's install list now includes octave-signal; on the existing
+  board it is one root command (in the workflow's error message). Board results stay a side comparison.
+- Two outside reviews (Opus, pasted by Nick): candidate wording changed in candidates/README.md ("Current
+  status"). Kepler-512's 18.5 d signal is a signal of interest, likely a blended EB; 12166755 is weak, more
+  likely rotation; 10284655 needs a same-channel check at MJD 55990.7 and Gaia stellar parameters; 5868059 is
+  a single transit. Further planned from the reviews: a sub-threshold search (MES 6.0-7.1) on multi-planet
+  systems with injections and flipped-light-curve false alarms, and 15-48 h durations only after injections
+  show a gain.
+
+2026-12-15 15:15 UTC: Kepler-512 free tests, Copilot tests
+- Kepler-512 18.52 d (candidates/k512/): season depth vs the neighbour's aperture share (Gaussian PSF with the
+  width fitted to each quarter group's image; Kepler PRF files are not reachable from here) and a target vs
+  neighbour fit of the stacked difference image are both inconclusive at 0.42 px separation (details in
+  candidates/README.md). Decision: no more Kepler-pixel work on it; the next step is resolved photometry of
+  the G=18.6 neighbour during a predicted transit (+-0.9 h in 2027). Kepler-512 b TTVs about 30 min, no leak.
+- PR #10 (Copilot, tests only) merged: 7 tests for tools/analysis/single_events.py. They document that a
+  second transit at half the strength of the first is never reported as a double and that an event inside a
+  known planet's removal window is dropped; both matter for the planned sub-threshold search and are noted for
+  a single_events v2, not changed now.

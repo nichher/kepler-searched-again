@@ -16,7 +16,10 @@ q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 
 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
 offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // empty')   # RANK-th cheapest: several machines of one type
+  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+# Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+# by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+# most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"

@@ -1035,8 +1035,17 @@ int kfg_fold_periods_screen(
             max_mes, max_lag, min_mes, min_lag,
             kernel_ms);
 
-        if (rc == 1)
+        if (rc == 1) {
+            /* Unsupported by the screen: more than MAX_EVENTS transits per phase (periods below about
+               0.35 d over 4 years, ultra-short-period searches) or an over-long phase index. The exact
+               GPU fold (kfg_fold_periods, no event limit; within 2e-5 of the CPU, not bitwise) is used:
+               the CPU reference took over 30 minutes per star there (injB2/injC2, 2026-12-15). */
+            fprintf(stderr, "kfg_fold_periods_screen: unsupported by the screen, exact GPU fold used (%d periods)\n", (int)n_periods);
+            if (kfg_fold_periods(corr, norm2, n, periods, n_periods, step, min_ses,
+                                 max_mes, max_lag, min_mes, min_lag, NULL, NULL, NULL, NULL, kernel_ms) == 0)
+                return 0;
             return reference();
+        }
 
         return rc;
     }
