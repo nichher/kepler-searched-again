@@ -18,7 +18,8 @@
  *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> invalid_durations <k>
  *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
  *     needed) | unsupported-zero-crossing. Only "ok" results are final.
- * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold). */
+ * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold).
+ * ses lines (KR_SES_PEAKS=N only): the N strongest single events per duration, see below. */
 #include "../src/kfold.h"
 #include "../src/whiten.h"
 #ifndef FOLD_CPU
@@ -35,6 +36,15 @@
 #include <unistd.h>
 #include <time.h>
 
+/* Checked allocation: out of memory ends the star with a clear message and exit 3 (the per-star script
+   records a failure) instead of a crash or a truncated output file. */
+static void *xmalloc(size_t b) { void *p = malloc(b ? b : 1); if (!p) { fprintf(stderr, "kr_search: out of memory (%zu bytes)\n", b); exit(3); } return p; }
+static void *xcalloc(size_t n, size_t b) { void *p = calloc(n ? n : 1, b ? b : 1); if (!p) { fprintf(stderr, "kr_search: out of memory (%zu x %zu bytes)\n", n, b); exit(3); } return p; }
+/* any finite sample in sv[lo..hi] below thr (a valley between two SES peaks) */
+static int ses_valley(const double *sv, long lo, long hi, double thr) {
+  for (long i = lo; i <= hi; i++) if (!isnan(sv[i]) && sv[i] < thr) return 1;
+  return 0;
+}
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 
 static double *read_f64(const char *dir, const char *name, long *n) {
@@ -44,7 +54,7 @@ static double *read_f64(const char *dir, const char *name, long *n) {
   if (!f) { fprintf(stderr, "missing %s\n", p); exit(2); }
   fseek(f, 0, SEEK_END); long b = ftell(f); rewind(f);
   *n = b / 8;
-  double *x = (double *)malloc((size_t)(*n > 0 ? *n : 1) * sizeof(double));
+  double *x = (double *)xmalloc((size_t)(*n > 0 ? *n : 1) * sizeof(double));
   if (*n && fread(x, 8, *n, f) != (size_t)*n) { fprintf(stderr, "short read %s\n", p); exit(2); }
   fclose(f);
   return x;
@@ -54,12 +64,16 @@ static double *read_f64(const char *dir, const char *name, long *n) {
 static double *grid(double dur_h, double cph, double cpd, int32_t sr, double rho, int32_t n_lc, int32_t n_sr,
                     double *step, int32_t *np) {
   const double dur_cad = dur_h * cph * sr;
-  double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
+  /* KR_MIN_PERIOD (days, default 0.5 = DR25): stretch goal 4, ultra-short periods. The duty-cycle limit
+     (duration <= 16% of the period) still applies, so short periods need short durations (KR_DURATIONS). */
+  static double minp_d = -1;
+  if (minp_d < 0) { const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5; }
+  double minP = fmax((dur_h / 24.0) / 0.16, minp_d) * cpd * sr;
   double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
   double maxSep = 4.0 * (1.0 - rho) * dur_cad;
   *step = fmin((1.0 - rho) * dur_cad, 1.0);
   int32_t cap = 1 << 21, k = 0;
-  double *p = (double *)malloc(cap * sizeof(double));
+  double *p = (double *)xmalloc(cap * sizeof(double));
   for (double P = minP; P <= maxP && k < cap;) {
     p[k++] = P;
     double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
@@ -80,7 +94,7 @@ static void set_deemphasis_parameter(const int *st, const int *en, int nreg, dou
   double s = 1 / K, inc = -s;
   int m = (int)floor((s - 1) / inc + 1 + 3 * 2.220446049250313e-16 * fmax(1, fabs((s - 1) / inc)));
   if (m < 0) m = 0;
-  double *early = (double *)malloc((size_t)(m > 0 ? m : 1) * sizeof(double));
+  double *early = (double *)xmalloc((size_t)(m > 0 ? m : 1) * sizeof(double));
   for (int i = 0; i < m; i++) early[i] = 1 + i * inc;
   if (m > 1 && early[m - 1] < s) early[m - 1] = s;
   int Ki = (int)K;
@@ -112,12 +126,12 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
   const double *srcs[4] = {gap, fill, outl, pos};
   long ns[4] = {ngap, nfill, nout, npos};
   for (int k = 0; k < 4; k++) for (long i = 0; i < ns[k]; i++) { long c = (long)srcs[k][i]; if (c >= 1 && c <= n) dp[c - 1] = 0; }
-  double *tmp = (double *)malloc((size_t)n * sizeof(double));
+  double *tmp = (double *)xmalloc((size_t)n * sizeof(double));
   if (ndisc > 0) {
     /* set_deemphasis_parameter([d d], ...): one row per discontinuity when d is a column; a row
        vector d makes the single row [d(1) d(2)] (NASA's code, reproduced) */
     int nr = disc_rows ? (int)ndisc : 1;
-    int *a = (int *)malloc(nr * sizeof(int)), *b = (int *)malloc(nr * sizeof(int));
+    int *a = (int *)xmalloc(nr * sizeof(int)), *b = (int *)xmalloc(nr * sizeof(int));
     for (int r = 0; r < nr; r++) {
       if (disc_rows) { a[r] = (int)disc[r]; b[r] = (int)disc[r]; }
       else { a[r] = (int)disc[0]; b[r] = (int)(ndisc > 1 ? disc[1] : disc[0]); }
@@ -130,7 +144,7 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
     for (int i = 0; i < n; i++) if (isnan(dp[i]) || dp[i] > 1) dp[i] = 1;
   }
   /* update_deemphasis_parameter_for_long_gaps */
-  int *gs = (int *)malloc((size_t)n * sizeof(int)), *ge = (int *)malloc((size_t)n * sizeof(int)), ng = 0;
+  int *gs = (int *)xmalloc((size_t)n * sizeof(int)), *ge = (int *)xmalloc((size_t)n * sizeof(int)), ng = 0;
   for (int i = 0; i < n;) {
     if (dp[i] != 0) { i++; continue; }
     int j = i;
@@ -140,13 +154,13 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
   }
   if (ng > 0) {
     int Kl = (int)longK;
-    double *dummy = (double *)malloc((size_t)(Kl + 2) * sizeof(double));
+    double *dummy = (double *)xmalloc((size_t)(Kl + 2) * sizeof(double));
     int da = Kl + 1, db = Kl + 2;
     set_deemphasis_parameter(&da, &db, 1, longK, Kl + 2, dummy);
     double mn = INFINITY;
     for (int i = 0; i < Kl + 2; i++) if (dummy[i] != 0 && dummy[i] < mn) mn = dummy[i];
     free(dummy);
-    int *ka = (int *)malloc(ng * sizeof(int)), *kb = (int *)malloc(ng * sizeof(int)), nk = 0;
+    int *ka = (int *)xmalloc(ng * sizeof(int)), *kb = (int *)xmalloc(ng * sizeof(int)), nk = 0;
     for (int g = 0; g < ng; g++) {
       int s0 = gs[g], e0 = ge[g], need = 0;
       if (!(s0 == 1 && e0 == n)) {
@@ -173,7 +187,19 @@ static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
 static int gpu_slot_acquire(double *wait_s) {
   const char *dir = getenv("KR_GPU_LOCK_DIR");
   *wait_s = 0;
-  if (!dir || !*dir) return -1;
+  /* No lock directory set: still serialize the processes on this machine (default /tmp/kr_gpulock);
+     KR_GPU_LOCK_DIR=none turns locking off (single-process use). */
+  static char defdir[64];
+  if (!dir || !*dir) {   /* per-user default, private to this user */
+    snprintf(defdir, sizeof defdir, "/tmp/kr-gpu-%u", (unsigned)getuid());
+    if (mkdir(defdir, 0700) && errno != EEXIST) { perror(defdir); exit(2); }
+    struct stat st;
+    if (lstat(defdir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+      fprintf(stderr, "%s: not a directory owned by this user\n", defdir); exit(2);
+    }
+    dir = defdir;
+  }
+  if (!strcmp(dir, "none")) return -1;
   int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
   if (n < 1) n = 1;
   double t0 = now_s();
@@ -181,7 +207,7 @@ static int gpu_slot_acquire(double *wait_s) {
   for (;;) {
     for (int i = 0; i < n; i++) {
       snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
-      int fd = open(p, O_RDWR | O_CREAT, 0644);
+      int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
       if (fd < 0) { perror(p); exit(2); }                      /* missing or unwritable lock directory */
       if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
       int e = errno; close(fd);
@@ -232,9 +258,24 @@ int main(int argc, char **argv) {
   double *fill = read_f64(dir, "fillidx.f64", &nfi), *outl = read_f64(dir, "outidx.f64", &nou);
   double *disc = read_f64(dir, "discidx.f64", &nd), *dp0 = read_f64(dir, "deemph0.f64", &ndp);
   double *durs = read_f64(dir, "durations.f64", &ndur);
+  /* KR_DURATIONS="0.5,0.75,1,...,24" (hours): stretch goal 4, a wider trial-duration grid than DR25's
+     1.5-15 h (ultra-short-period planets have sub-hour transits; long-period giants around evolved stars
+     last more than 15 h). Replaces the list from the dump. */
+  if (getenv("KR_DURATIONS") && *getenv("KR_DURATIONS")) {
+    char *buf = strdup(getenv("KR_DURATIONS")), *tok, *sp = NULL; long m = 0;
+    double *nd2 = (double *)xmalloc(64 * sizeof(double));
+    for (tok = strtok_r(buf, ", ", &sp); tok && m < 64; tok = strtok_r(NULL, ", ", &sp)) {
+      double v = atof(tok);
+      if (!(v >= 0.25 && v <= 72)) { fprintf(stderr, "kr_search: bad KR_DURATIONS entry '%s'\n", tok); return 2; }
+      nd2[m++] = v;
+    }
+    free(buf);
+    if (m == 0) { fprintf(stderr, "kr_search: KR_DURATIONS is empty\n"); return 2; }
+    free(durs); durs = nd2; ndur = m;
+  }
   if (n != ncad || nl != n || no != n || ndp != n) { fprintf(stderr, "%ld: inconsistent inputs\n", kic); return 2; }
-  int *lab = (int *)malloc(n * sizeof(int));
-  unsigned char *out = (unsigned char *)malloc(n);
+  int *lab = (int *)xmalloc(n * sizeof(int));
+  unsigned char *out = (unsigned char *)xmalloc(n);
   for (long i = 0; i < n; i++) { lab[i] = (int)qlab[i]; out[i] = oind[i] != 0; }
   double tw0 = now_s();
   wh_layout lay;
@@ -244,21 +285,21 @@ int main(int argc, char **argv) {
   if (!ctx || wh_star_init(&st, ctx, flux, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: whitening init failed\n", kic); return 1; }
   int nb = wh_ctx_nbands(ctx), nq = lay.nq, F = lay.F;
   /* de-emphasis weights (independent of the trial duration with DR25's inputs) */
-  double *dp = (double *)malloc(n * sizeof(double));
+  double *dp = (double *)xmalloc(n * sizeof(double));
   memcpy(dp, dp0, n * sizeof(double));
   deemphasis(dp, (int)n, gap, ng, fill, nfi, outl, nou, pos, np_, disc, nd, disc_c == 1 || nd <= 1, tweak,
              round(cpd * safemode), corrx * maxar);
-  double *wsr_d = (double *)malloc((size_t)3 * n * sizeof(double));
+  double *wsr_d = (double *)xmalloc((size_t)3 * n * sizeof(double));
   for (long i = 0; i < n; i++) { double w = to_weight(dp[i]); for (int j = 0; j < 3; j++) wsr_d[3 * i + j] = w; }
-  double *w = (double *)malloc((size_t)F * nb * nq * sizeof(double));
-  double *ch = (double *)malloc((size_t)3 * n * sizeof(double)), *nh = (double *)malloc((size_t)3 * n * sizeof(double));
-  double *c1 = (double *)malloc(n * sizeof(double)), *n1 = (double *)malloc(n * sizeof(double));
-  double *pulse = (double *)malloc(4096 * sizeof(double));
-  float *cf = (float *)malloc((size_t)3 * n * sizeof(float)), *nf2 = (float *)malloc((size_t)3 * n * sizeof(float));
+  double *w = (double *)xmalloc((size_t)F * nb * nq * sizeof(double));
+  double *ch = (double *)xmalloc((size_t)3 * n * sizeof(double)), *nh = (double *)xmalloc((size_t)3 * n * sizeof(double));
+  double *c1 = (double *)xmalloc(n * sizeof(double)), *n1 = (double *)xmalloc(n * sizeof(double));
+  double *pulse = (double *)xmalloc(4096 * sizeof(double));
+  float *cf = (float *)xmalloc((size_t)3 * n * sizeof(float)), *nf2 = (float *)xmalloc((size_t)3 * n * sizeof(float));
   double maxdrop = 0, maxflare = 0, best_mes = -1, best_p = 0, best_e = 0, best_d = 0, fold_s = 0;
   int status_ok = 1, n_invalid = 0, n_stat_nonfinite = 0, n_valid = 0;
   const char *dumpdir = getenv("KR_DUMP_FOLD");
-  float **cfs = (float **)calloc((size_t)ndur, sizeof(float *)), **nfs = (float **)calloc((size_t)ndur, sizeof(float *));
+  float **cfs = (float **)xcalloc((size_t)ndur, sizeof(float *)), **nfs = (float **)xcalloc((size_t)ndur, sizeof(float *));
   for (long k = 0; k < ndur; k++) {
     double dur = durs[k];
     int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, varx);
@@ -296,7 +337,7 @@ int main(int argc, char **argv) {
       snprintf(p, sizeof p, "%s/d%02ld_norm.f32", dumpdir, k + 1); f = fopen(p, "wb"); fwrite(nf2, 4, 3 * n, f); fclose(f);
     }
     /* keep this duration's fold inputs for the search passes below */
-    cfs[k] = (float *)malloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)malloc((size_t)3 * n * sizeof(float));
+    cfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float));
     memcpy(cfs[k], cf, (size_t)3 * n * sizeof(float)); memcpy(nfs[k], nf2, (size_t)3 * n * sizeof(float));
     int64_t badin = kf_check_inputs(cf, nf2, (int32_t)(3 * n));
     if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
@@ -306,8 +347,73 @@ int main(int argc, char **argv) {
      the middle of the first cadence for an odd pulse width in cadences, its start for an even width
      (older dumps without t0start_mjd: start = middle - half a cadence). */
   if (isnan(t0s)) t0s = t0 - 0.5 / cpd;
-  double *orig = (double *)malloc((size_t)ndur * sizeof(double));
+  double *orig = (double *)xmalloc((size_t)ndur * sizeof(double));
   for (long k = 0; k < ndur; k++) orig[k] = ((long)lround(durs[k] * cph) % 2) ? t0 : t0s;
+  /* Optional single-event list (KR_SES_PEAKS=N, off by default; 1..1000): per duration, the N strongest
+     single-event statistics SES = corr / sqrt(norm^2) of the deemphasized fold inputs (before any
+     search pass masks), one per event. Each pick suppresses its own event: the contiguous samples around
+     it where SES stays above half the peak, and at least half a pulse width each side (so a broad event's
+     lobes are one event, and an independent event separated by a valley is kept even if within a pulse
+     width). Line: ses <kic> <dur_h> <rank> <ses> <time_mjd> <edge>, edge = 1 when the pulse window
+     (+-half a pulse width, inclusive) contains a gap/fill sample or reaches the first or last sample, so its SES leans on filled or padded
+     data (kept, not dropped: a real pulse can sit at a gap edge; downstream decides). */
+  int ses_n = 0;
+  if (getenv("KR_SES_PEAKS")) {
+    char *e; long v = strtol(getenv("KR_SES_PEAKS"), &e, 10);
+    if (*getenv("KR_SES_PEAKS") == '\0' || *e != '\0' || v < 0 || v > 1000) {
+      fprintf(stderr, "kr_search: KR_SES_PEAKS must be an integer 0..1000, got '%s'\n", getenv("KR_SES_PEAKS")); return 2;
+    }
+    ses_n = (int)v;
+  }
+  if (ses_n > 0) {
+    unsigned char *used = (unsigned char *)xmalloc((size_t)3 * n);
+    double *sv = (double *)xmalloc((size_t)3 * n * sizeof(double));
+    for (long k = 0; k < ndur; k++) {
+      if (!cfs[k]) continue;
+      long w = (long)lround(durs[k] * cph) * 3, hw = w / 2 > 3 ? w / 2 : 3;   /* pulse width, samples */
+      for (long i = 0; i < 3 * n; i++) {
+        double v = nfs[k][i] > 0 ? cfs[k][i] / sqrt((double)nfs[k][i]) : NAN;
+        sv[i] = isfinite(v) ? v : NAN;
+      }
+      memset(used, 0, (size_t)3 * n);
+      for (int r = 0; r < ses_n; r++) {
+        long bi = -1; double bv = -1e30;
+        for (long i = 0; i < 3 * n; i++)
+          if (!used[i] && !isnan(sv[i]) && sv[i] > bv) { bv = sv[i]; bi = i; }
+        if (bi < 0 || !(bv > 0)) break;          /* only dips (positive SES) are single events */
+        int edge = (bi - hw <= 0) || (bi + hw >= 3 * n - 1);
+        for (long i = bi - hw < 0 ? 0 : bi - hw; !edge && i <= bi + hw && i < 3 * n; i++) if (isnan(sv[i])) edge = 1;
+        printf("ses %ld %.2f %d %.4f %.6f %d\n", kic, durs[k], r + 1, bv, orig[k] + ((double)bi / 3) / cpd, edge);
+        /* Suppress this event: at least +-hw; beyond that, while SES stays above half the peak, bridging
+           dips below it shorter than one pulse width that stay above a quarter of the peak (ringing of
+           one event; a deeper valley means a separate event); never more than hw + 4 pulse widths each
+           side (a high SES floor must not swallow other events). */
+        double lv = 0.5 * bv;
+        long cap = hw + 4 * w, a = bi, b = bi;
+#define ABOVE(j) (!isnan(sv[j]) && sv[j] > lv)
+        /* VALLEY(lo, hi): SES drops below a quarter of the peak somewhere in [lo, hi] -> two events */
+#define VALLEY(lo, hi) ses_valley(sv, (lo), (hi), 0.25 * bv)
+        while (a > 0 && bi - (a - 1) <= cap) {
+          long j = a - 1, kk, hit = -1;
+          if (bi - j <= hw || ABOVE(j)) { a = j; continue; }
+          for (kk = j; kk >= 0 && j - kk < w && bi - kk <= cap; kk--) if (ABOVE(kk)) { hit = kk; break; }
+          if (hit < 0 || VALLEY(hit, j)) break;   /* a deep valley between: a separate event */
+          a = hit;
+        }
+        while (b < 3 * n - 1 && (b + 1) - bi <= cap) {
+          long j = b + 1, kk, hit = -1;
+          if (j - bi <= hw || ABOVE(j)) { b = j; continue; }
+          for (kk = j; kk < 3 * n && kk - j < w && kk - bi <= cap; kk++) if (ABOVE(kk)) { hit = kk; break; }
+          if (hit < 0 || VALLEY(j, hit)) break;
+          b = hit;
+        }
+#undef ABOVE
+#undef VALLEY
+        for (long i = a; i <= b; i++) used[i] = 1;
+      }
+    }
+    free(sv); free(used);
+  }
   /* Search passes (DV's multiple-planet search, approximated): fold every duration and take the
      strongest detection; when its MES reaches the threshold, every fold-input sample whose pulse
      overlaps a window of 1.5 x the detected duration around one of its transits gets zero weight,
@@ -320,11 +426,11 @@ int main(int argc, char **argv) {
   double peak_min = getenv("KR_PEAK_MIN") ? atof(getenv("KR_PEAK_MIN")) : thr;
   if (no_fold) maxpass = 0;
   long nsr = 3 * n;
-  float **cfs0 = (float **)calloc((size_t)ndur, sizeof(float *)), **nfs0 = (float **)calloc((size_t)ndur, sizeof(float *));
-  long *npos0 = (long *)calloc((size_t)ndur, sizeof(long));
+  float **cfs0 = (float **)xcalloc((size_t)ndur, sizeof(float *)), **nfs0 = (float **)xcalloc((size_t)ndur, sizeof(float *));
+  long *npos0 = (long *)xcalloc((size_t)ndur, sizeof(long));
   for (long k = 0; k < ndur; k++) {
     if (!cfs[k]) continue;
-    cfs0[k] = (float *)malloc((size_t)nsr * sizeof(float)); nfs0[k] = (float *)malloc((size_t)nsr * sizeof(float));
+    cfs0[k] = (float *)xmalloc((size_t)nsr * sizeof(float)); nfs0[k] = (float *)xmalloc((size_t)nsr * sizeof(float));
     memcpy(cfs0[k], cfs[k], (size_t)nsr * sizeof(float)); memcpy(nfs0[k], nfs[k], (size_t)nsr * sizeof(float));
     for (long i = 0; i < nsr; i++) npos0[k] += nfs[k][i] > 0;
   }
@@ -341,10 +447,10 @@ int main(int argc, char **argv) {
         if (pass == 1) printf("fold %ld %.2f no-periods\n", kic, dur);
         free(per); continue;
       }
-      kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
+      kf_q *pq = (kf_q *)xmalloc((size_t)np * sizeof(kf_q));
       for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
-      float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
-      kf_q *lx = (kf_q *)malloc((size_t)np * 8);
+      float *mx = (float *)xmalloc((size_t)np * 4), *mn = (float *)xmalloc((size_t)np * 4);
+      kf_q *lx = (kf_q *)xmalloc((size_t)np * 8);
       double ms = 0, tf = now_s();
 #ifdef FOLD_CPU
       int rc = kf_fold_periods(cfs[k], nfs[k], (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL);
@@ -393,8 +499,8 @@ int main(int argc, char **argv) {
        largest SES, MES without the largest event, MES and events without earlier masks, and the
        fraction of its duration's usable samples removed by earlier masks */
     int64_t cap = (int64_t)(3.0 * n / pb_pc) + 3, nev = 0, nev0 = 0;
-    int32_t *eidx = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
-    float *eses = (float *)malloc((size_t)cap * sizeof(float));
+    int32_t *eidx = (int32_t *)xmalloc((size_t)cap * sizeof(int32_t));
+    float *eses = (float *)xmalloc((size_t)cap * sizeof(float));
     double mes_chk = 0, sesmax = 0, num = 0, den = 0, cmax = 0, nmax = 0, mes0 = 0;
     int64_t ne = kf_find_ses(cfs[pb_k], nfs[pb_k], (int32_t)nsr, pb_pq, pb_lq, eidx, eses, cap, &mes_chk);
     for (int64_t j = 0; j < ne; j++) {
