@@ -79,3 +79,6 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   SNR 7.07, 47 transits, centroid offset 0.15 px). By eye it is weak; watch list only. Near-misses looked at by
   eye: 3649159 (depths 850/500/220 ppm, inconsistent), 11467509 and 4578644 (stellar variability), 2853889 and
   6953912 (1.4 and 1.8 px offsets: background sources), 365-375 d periods (annual systematics).
+- Periodic vetting of the p10kr2 robust list (run 49486050665, 247 detections): 0 passes. Best near-miss
+  KIC 9897089 (P 0.781 d, 602 ppm, SNR 21) has a secondary of 717 ppm at phase 0.5, deeper than the primary:
+  an eclipsing binary at twice the period. The rest fail on SNR or several tests.
