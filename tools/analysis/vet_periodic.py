@@ -48,6 +48,13 @@ phase 0.5; its depth / the transit depth), and fails antiphase / half-period (|p
 |ph05_snr| > 4), half-mission (half_z > 4), seasonal (season_p < 1e-3 and season_minfrac < 0.3).
 On v2.1 passes: held-out main01+02 confirmed 192 of 193 kept, false positives 42 of 53 kept; s20k
 confirmed 189 of 190 kept, false positives 40 of 50 kept; the 94 passes of the 9,106-row re-vet: 46 kept.
+v2.3 (review fixes, same cutoffs): the half / season / phase-0.5 checks use the transits kept by the clip
+(half_z_all, season_p_all: unclipped); each transit's season is the quarter of its own cadences (two-quarter
+transits left out); the phase-0.5 box is clipped like the transit and fails only with >= max(3, min_events)
+windows there and no single window holding half its signal (ph05_n, ph05_nclip, ph05_share; else warn
+ph05-sparse); checks that could not be computed are named in warn (no-ph05, no-season, no-half); zero or
+non-finite noise gives no-data. Cutoffs: --phase05-min-frac, --phase05-min-sigma, --half-min-z,
+--season-max-p, --season-min-frac (defaults as v2.2); version and settings in metrics.csv column vet_cfg.
 """
 import argparse, csv, math, os, sys
 import numpy as np
@@ -121,7 +128,9 @@ def other_mask(t, P, others):
     return m, used
 
 
-def event_depths(res, ph, epn, dur, nin, sig1):
+def event_depths(res, ph, epn, dur, nin, sig1, qt=None):
+    """(transit number, depth, error, quarter) per transit with >= 50 % of its cadences; quarter = the quarter
+    of the cadences that made the depth, -1 if they come from two quarters (or qt is not given)"""
     intr = np.abs(ph) < 0.5 * dur
     tr = []
     for n in np.unique(epn[intr]):
@@ -130,7 +139,8 @@ def event_depths(res, ph, epn, dur, nin, sig1):
             d, k = box(res, m)
             if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
                 continue
-            tr.append((n, d, sig1 * math.sqrt(nin / k)))
+            qs = np.unique(qt[m & np.isfinite(res)]) if qt is not None else ()
+            tr.append((n, d, sig1 * math.sqrt(nin / k), int(qs[0]) if len(qs) == 1 else -1))
     return tr
 
 
@@ -166,18 +176,22 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     cr = lc.get('crowd')
     out['crowdsap'] = round(float(np.nanmedian(cr)), 3) if cr is not None and np.isfinite(cr).any() else np.nan
     # per-transit depths
-    tr = event_depths(res, ph, epn, dur, nin, sig1) if np.isfinite(sig1) else []
+    ok_noise = bool(np.isfinite(sig1) and sig1 > 1e-12)  # 0 / subnormal / NaN / inf noise: weights undefined
+    tr = event_depths(res, ph, epn, dur, nin, sig1, qt) if ok_noise else []
     out['n_tr'] = len(tr)
-    if not tr or not np.isfinite(sig1):
+    if not tr:
         out.update(fails='no-data', **{'pass': 0}); return out, None
     d = np.array([x[1] for x in tr]); e = np.array([x[2] for x in tr]); w = 1 / e ** 2
+    if not (np.all(np.isfinite(d)) and np.all(np.isfinite(w)) and np.all(w > 0)):
+        out.update(fails='no-data', **{'pass': 0}); return out, None
+    e_raw = e
     depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
     out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
     # consistency tests use an error floor of 15 % of the depth per transit: at high SNR the
     # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
     floor = 0.15 * abs(depth)
     e = np.hypot(e, floor); w = 1 / e ** 2
-    tr = [(n, dd, ee) for (n, dd, _), ee in zip(tr, e)]
+    tr = [(n, dd, ee, qn) for (n, dd, _, qn), ee in zip(tr, e)]
     chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
     out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
     # one bad transit (partial coverage, a flare, a detrending edge) is tolerated: p after dropping the worst
@@ -218,6 +232,13 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     c2, dk = chi2_wm(d[keep], w[keep])
     out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
     s2 = (w * d * np.abs(d))[keep]; out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
+    if _sub:
+        # phase-0.5 box for the parent: the same clip as the transit, the snr on the unfloored errors (as
+        # 'snr'), and the largest single event's share of the box's own sign (a brightening counts too)
+        wk = 1 / e_raw[keep] ** 2; dk = float(np.sum(wk * d[keep]) / np.sum(wk)); ek = 1 / math.sqrt(np.sum(wk))
+        sh = wk * d[keep] * np.abs(d[keep]) * (1 if dk >= 0 else -1)
+        out.update(clip_depth=dk, clip_snr=dk / ek, clip_share=float(np.max(sh) / np.sum(sh)) if np.sum(sh) > 0 else 1.0)
+        return out, None
     # odd / even
     odd = np.array([x[0] % 2 == 1 for x in tr])
     def wm(sel):
@@ -280,35 +301,66 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     # the mission, in the four seasons (each season puts the star on another CCD, with another aperture),
     # and a box of the same duration at phase 0.5 (a sinusoid shows as a brightening there, a signal at
     # half the period as an equal dip). Per-transit errors scaled by sqrt(null_chi2red) as in the verdict.
+    # v2.3: on the transits kept by the clip above (one bad transit is tolerated here too; half_z_all and
+    # season_p_all keep the unclipped values), seasons from the quarter of each transit's own cadences
+    # (a transit made of two quarters' cadences is left out of the season test).
     if not _sub and len(tr) >= 2:
         n_ = np.array([x[0] for x in tr]); d_ = np.array([x[1] for x in tr]); e_ = np.array([x[2] for x in tr])
+        q_ = np.array([x[3] for x in tr])
         s2 = out.get('null_chi2red', np.nan); e_ = e_ * math.sqrt(max(1.0, s2) if np.isfinite(s2) else 1.0)
         tc = ep + n_ * P
-        qtr = qt[np.searchsorted(t, tc).clip(0, len(t) - 1)]
+        usable = np.isfinite(d_) & np.isfinite(e_) & (e_ > 0)
 
         def wm(sel):
+            sel = sel & usable
             if not sel.any():
                 return np.nan, np.nan
             w = 1 / e_[sel] ** 2
             return np.sum(w * d_[sel]) / np.sum(w), 1 / math.sqrt(np.sum(w))
-        h = np.median(tc); d1, e1 = wm(tc < h); d2, e2 = wm(tc >= h); dall, _ = wm(np.ones(len(d_), bool))
-        out['half_z'] = round(abs(d1 - d2) / math.hypot(e1, e2), 2) if np.isfinite(d1 + d2) else np.nan
-        chi, k, sd = 0.0, 0, []
-        for sn in range(4):
-            ds, es = wm(qtr % 4 == sn)
-            if np.isfinite(ds):
-                chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
-        out['season_p'] = float('%.3g' % stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
-        out['season_minfrac'] = round(min(sd) / dall, 3) if k >= 2 and dall > 0 else np.nan
+
+        def groups(sub):
+            # halves: split at the median time of the transits used (equal counts: the split with the most
+            # power against a depth that changes with time; a fixed calendar midpoint would leave one side
+            # nearly empty for stars observed in part of the mission)
+            sub = sub & usable
+            if sub.sum() < 2:
+                return np.nan, np.nan, np.nan
+            h = np.median(tc[sub]); d1, e1 = wm(sub & (tc < h)); d2, e2 = wm(sub & (tc >= h)); dall, _ = wm(sub)
+            hz = abs(d1 - d2) / math.hypot(e1, e2) if np.isfinite(d1 + d2) else np.nan
+            chi, k, sd = 0.0, 0, []
+            for sn in range(4):
+                ds, es = wm(sub & (q_ >= 0) & (q_ % 4 == sn))
+                if np.isfinite(ds):
+                    chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
+            sp = float(stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+            smf = min(sd) / dall if k >= 2 and dall > 0 else np.nan
+            return hz, sp, smf
+        hz, sp, smf = groups(keep.copy())
+        hza, spa, _ = groups(np.ones(len(d_), bool))
+        r = lambda x, n: round(x, n) if np.isfinite(x) else np.nan
+        out['half_z'] = r(hz, 2); out['half_z_all'] = r(hza, 2)
+        out['season_p'] = float('%.3g' % sp) if np.isfinite(sp) else np.nan
+        out['season_p_all'] = float('%.3g' % spa) if np.isfinite(spa) else np.nan
+        out['season_minfrac'] = r(smf, 3)
         c2 = dict(c); c2['epoch_mjd'] = ep + P / 2
         o2, _ = vet(c2, files, others, _lc=raw, _sub=True)
-        out['ph05_snr'] = o2.get('snr', np.nan)
-        dd = out.get('depth_ppm', np.nan)
-        out['ph05_frac'] = round(o2.get('depth_ppm', np.nan) / dd, 3) if dd and dd > 0 else np.nan
+        # phase 0.5: the same transit selection and clip as the transit itself; ph05_n windows found there
+        out['ph05_n'] = int(o2.get('n_tr', 0)); out['ph05_nclip'] = int(o2.get('n_clip', 0))
+        if 'clip_snr' in o2 and depth > 0:
+            out['ph05_snr'] = round(o2['clip_snr'], 2); out['ph05_frac'] = round(o2['clip_depth'] / depth, 3)
+            out['ph05_share'] = round(o2['clip_share'], 3)
+        else:
+            out['ph05_snr'] = out['ph05_frac'] = out['ph05_share'] = np.nan
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-def verdict(o, min_events, min_snr=7.0):
+VERSION = '2.3'
+# v2.2 consistency cutoffs (set on held-out main01+02, checked on s20k; see verdict); CLI options override
+V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
+
+
+def verdict(o, min_events, min_snr=7.0, cuts=None):
+    cu = dict(V22_CUTS, **(cuts or {}))
     if o.get('fails') == 'no-data':
         return
     f, warn = [], []
@@ -336,10 +388,19 @@ def verdict(o, min_events, min_snr=7.0):
     if 330 < g('period_d') < 400: warn.append('annual-period')
     # v2.2: set on held-out main01+02 (1 of 193 v2.1-passing confirmed planets lost, 11 of 53 false
     # positives removed) and checked on s20k (1 of 190 lost, 10 of 50 removed)
-    if abs(g('ph05_frac')) > 0.4 and abs(g('ph05_snr')) > 4:
-        f.append('antiphase' if g('ph05_frac') < 0 else 'half-period')
-    if g('half_z') > 4: f.append('half-mission')
-    if g('season_p') < 1e-3 and g('season_minfrac') < 0.3: f.append('seasonal')
+    # v2.3: phase 0.5 fails only on >= min_events windows there, not driven by one of them (largest share
+    # < 0.5, as max_frac for the transit); otherwise the same signal is only a warning (ph05-sparse).
+    # A test that could not be computed is named in warn (no-ph05, no-season, no-half): not a pass of it.
+    if abs(g('ph05_frac')) > cu['ph05_frac'] and abs(g('ph05_snr')) > cu['ph05_sigma']:
+        if g('ph05_n') >= max(3, min_events) and g('ph05_share') < 0.5:
+            f.append('antiphase' if g('ph05_frac') < 0 else 'half-period')
+        else:
+            warn.append('ph05-sparse')
+    if g('half_z') > cu['half_z']: f.append('half-mission')
+    if g('season_p') < cu['season_p'] and g('season_minfrac') < cu['season_frac']: f.append('seasonal')
+    if 'ph05_n' in o or 'half_z' in o:
+        for k, name in (('ph05_snr', 'no-ph05'), ('season_p', 'no-season'), ('half_z', 'no-half')):
+            if not np.isfinite(g(k)): warn.append(name)
     o['fails'] = ' '.join(f); o['warn'] = ' '.join(warn); o['pass'] = int(not f)
 
 
@@ -366,13 +427,35 @@ def plot(path, o, p):
     ax[2].set_xlabel('phase'); fig.tight_layout(); fig.savefig(path, dpi=85); plt.close(fig)
 
 
+def pos_float(x):
+    """argparse type: a finite number > 0 (rejects nan, inf, negatives, 0 and text)"""
+    try:
+        v = float(x)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'not a number: {x!r}')
+    if not (math.isfinite(v) and v > 0):
+        raise argparse.ArgumentTypeError(f'must be finite and > 0: {x!r}')
+    return v
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
     ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
-    ap.add_argument('--min-snr', type=float, default=7.0, help='snr floor (7; ~5.5 only for a calibrated sub-threshold stage)')
+    ap.add_argument('--min-snr', type=pos_float, default=7.0, help='snr floor (7; ~5.5 only for a calibrated sub-threshold stage)')
+    ap.add_argument('--phase05-min-frac', type=pos_float, default=V22_CUTS['ph05_frac'], help='phase-0.5 |depth| / transit depth (0.4)')
+    ap.add_argument('--phase05-min-sigma', type=pos_float, default=V22_CUTS['ph05_sigma'], help='phase-0.5 |snr| (4)')
+    ap.add_argument('--half-min-z', type=pos_float, default=V22_CUTS['half_z'], help='half-mission z (4)')
+    ap.add_argument('--season-max-p', type=pos_float, default=V22_CUTS['season_p'], help='season chi2 p below this ... (1e-3)')
+    ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
+    if a.min_events < 1:
+        ap.error('--min-events must be >= 1')
+    cuts = dict(ph05_frac=a.phase05_min_frac, ph05_sigma=a.phase05_min_sigma, half_z=a.half_min_z,
+                season_p=a.season_max_p, season_frac=a.season_min_frac)
+    cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
+    print('vet_periodic', cfg, file=sys.stderr)
     known = {}
     if a.known:
         for r in csv.DictReader(open(a.known)):
@@ -386,11 +469,12 @@ def main():
     for c in rows:
         try:
             o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
-            verdict(o, a.min_events, a.min_snr)
+            verdict(o, a.min_events, a.min_snr, cuts)
             if p is not None:
                 plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
         except Exception as ex:
             o = dict(kic=c['kic'], period_d=c['period_d'], fails=f'error: {str(ex)[:80]}', **{'pass': 0})
+        o['vet_cfg'] = cfg
         outs.append(o)
         print(o['kic'], o.get('period_d'), o.get('fails') or 'PASS', file=sys.stderr, flush=True)
     keys = []
