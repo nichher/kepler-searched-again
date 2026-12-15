@@ -1,11 +1,16 @@
 # Candidate log
 
-## Current status (2026-12-15 15:00 UTC, after two outside reviews; details in the dated entries below)
+## Current status (2026-12-15 15:15 UTC, after two outside reviews; details in the dated entries below)
 None of these is a planet candidate yet. Each line says what would change that.
 - KIC 11259686 (Kepler-512), 18.524 d, 88 ppm, 1.5 h: signal of interest, likely a blended eclipsing binary
-  on the G=18.6 star 1.68 arcsec away; needs resolved photometry of that star. Free tests in progress: depth by
-  season (quarter mod 4) against the neighbour's share of the aperture light, a two-source fit of the stacked
-  difference image, Kepler-512 b's transit timing, and the ephemeris error propagated to 2027.
+  on the G=18.6 star 1.68 arcsec away; needs resolved photometry of that star. The free Kepler tests cannot
+  decide (15:10 UTC, candidates/k512/): the neighbour's share of the aperture light changes only 0.86-0.98
+  between seasons, so season depths (76/105/82/127 ppm) fit a constant and a blend equally; the two-source
+  fit of the difference image favours the target at the fitted PSF width (likelihood ratio ~1,500) but flips
+  to the neighbour with a 1.6x wider PSF, so it measures the PSF model, not the source. Kepler-512 b's
+  transit times wander by about 30 min, far inside the 5.8 h mask. Ephemeris P 18.52379 +- 0.00012 d,
+  mid-time MJD 55684.502 +- 0.08 h; a 2027 transit is predicted to +-0.9 h (1 sigma). If the neighbour is
+  the source it dims by about 2.2%, which a seeing-limited 2-4 m telescope can see in a timed observation.
 - KIC 12166755, 22.912 d, ~380 ppm: weak; more likely the star than a planet. The GP rotation period (22.93 d)
   matches the signal period to 0.1%, the host is a 0.26 arcsec Gaia pair (RUWE 3.79), and the 40,000 random
   trials do not count the search that found it. Test: a fit with the rotation period held away from 22.9 d,

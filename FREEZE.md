@@ -385,3 +385,14 @@ with their date and reason; results are reported against the plan below, not a p
   a single transit. Further planned from the reviews: a sub-threshold search (MES 6.0-7.1) on multi-planet
   systems with injections and flipped-light-curve false alarms, and 15-48 h durations only after injections
   show a gain.
+
+2026-12-15 15:15 UTC: Kepler-512 free tests, Copilot tests
+- Kepler-512 18.52 d (candidates/k512/): season depth vs the neighbour's aperture share (Gaussian PSF with the
+  width fitted to each quarter group's image; Kepler PRF files are not reachable from here) and a target vs
+  neighbour fit of the stacked difference image are both inconclusive at 0.42 px separation (details in
+  candidates/README.md). Decision: no more Kepler-pixel work on it; the next step is resolved photometry of
+  the G=18.6 neighbour during a predicted transit (+-0.9 h in 2027). Kepler-512 b TTVs about 30 min, no leak.
+- PR #10 (Copilot, tests only) merged: 7 tests for tools/analysis/single_events.py. They document that a
+  second transit at half the strength of the first is never reported as a double and that an event inside a
+  known planet's removal window is dropped; both matter for the planned sub-threshold search and are noted for
+  a single_events v2, not changed now.
