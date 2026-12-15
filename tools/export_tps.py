@@ -3,7 +3,9 @@ Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, 
 Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
 Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
 KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search)."""
-import glob, sys, numpy as np
+import glob, os, sys, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from inj_depth import target_depth_ppm  # noqa: E402  (tools/inj_depth.py)
 from astropy.io import fits
 d, out = sys.argv[1], sys.argv[2]
 c_start, c_end = int(sys.argv[3]), int(sys.argv[4])
@@ -51,12 +53,19 @@ if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
     _dh = float(13.0 * (_P / 365.25) ** (1 / 3) * _r.uniform(0.3, 1.0))
     _dep = float(np.exp(_r.uniform(np.log(100), np.log(3000))))
     _t0 = float(np.nanmin(mid) + bkjd2mjd + _r.uniform(0, _P))
-    _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f}')
+    _mesr = _os.environ.get('KR_INJ_MES')
+    if _mesr:   # KR_INJ_MES="lo,hi": depth set for a target MES drawn uniform in [lo, hi] (host-stage tests)
+        _lo, _hi = (float(x) for x in _mesr.split(','))
+        _mes = float(_r.uniform(_lo, _hi))
+        _dep = target_depth_ppm(flux, qtr, mid + bkjd2mjd, _P, _t0, _dh, _mes)
+        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f},{_mes:.3f}')
+    else:
+        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f}')
 if _specs:
     with open(out + '.inject', 'w') as _f:
         _f.write(''.join(f'inj {kic} ' + s_.replace(',', ' ') + '\n' for s_ in _specs))
 for _spec in _specs:
-    _P, _t0, _dep, _dh = (float(x) for x in _spec.split(','))
+    _P, _t0, _dep, _dh = (float(x) for x in _spec.split(',')[:4])
     _tm = mid + bkjd2mjd                                   # cadence mid times, MJD
     _ph = ((_tm - _t0) / _P + 0.5) % 1.0 - 0.5             # phase in (-0.5, 0.5]
     _x = np.abs(_ph * _P) / (_dh / 24.0)                  # |dt| in units of the duration

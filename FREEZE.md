@@ -505,3 +505,131 @@ with their date and reason; results are reported against the plan below, not a p
   rates come from scaling and from our pilot inverted runs on stars without KOIs; they set expectations only.
   Our own inverted-host run decides. 15-48 h durations, all-star USPs, giants and crowded apertures stay
   out of the main budget, as before.
+
+## 2026-12-15 16:58 UTC: plot triage of the 20 new v2.2 passes (Oracle run 49594887435)
+- Already known candidates, recovered again by v2.2: KIC 11259686 (Kepler-512, 18.52 d) and KIC 12166755 (22.9 d).
+- Second signals around planet hosts, box-shaped, depths consistent transit to transit, centroid about
+  4 sigma (under 1 px): KIC 7287677 24.25 d 130 ppm (host K04815.01 at 18.37 d, ratio 1.32, no alias) and
+  KIC 7047824 8.47 d 164 ppm (host K02806.01 at 24.75 d, ratio 2.92, no alias). Plus KIC 5631257 5.03 d
+  62 ppm (no host; chi2 p 0.08, weak). These three go to stacked difference images and null epochs
+  (analysis-run, scripts/analysis/pdiff_v22_top.sh).
+- Not taken further (plot look): 9970558 (367.5 d, Kepler's orbit, centroid 11 sigma), 10161309 (step and
+  slow recovery, centroid 36 sigma: pixel sensitivity drop), 4355503 (jumps in the light curve), 5024146
+  (EB, depths 0 or 110,000 ppm), 3661206 (rotation-like phase curve), 5868059 (3 events, one half-depth),
+  7257373 (depth scatter, secondary 42 sigma), and the weak, outlier-heavy ones 4838376, 12307455,
+  11182570, 12109451, 3330643, 7021194, 4574195, 9150898 (depths 17-110 ppm, chi2 p 1e-7 to 1e-88 or
+  centroid 7-12 sigma).
+- Lesson for the vetter: half of these would go with "centroid sig > 6 and depth < 150 ppm" or a long-period
+  check against Kepler's 372 d orbit; held until tested on the confirmed set.
+
+## 2026-12-15 17:06 UTC: pixel and Gaia checks of the three new second signals
+- KIC 7287677 24.25 d (host K04815.01 at 18.37 d): on target. Stacked pixel depth 136 +- 21 ppm (6.6 sigma),
+  centroid 0.46" (1.85 sigma), PSF 1.10" (2.3 sigma); random epochs max SNR 2.2; no Gaia DR3 source within
+  12", target RUWE 1.05; expected duration from the DR25 density 4.5 h = fitted 4.5 h; about 1.1 Earth radii.
+  Now the lead new candidate (candidates/README.md). Runs: analysis 49596222455, 49596756336, 49597556029.
+- KIC 7047824 8.47 d (host K02806.01): source looks offset (centroid 1.6" at 21 sigma, PSF 3.1" at 4.9 sigma);
+  G=20.5 star at 5.2". Kept as "probably a background source", not followed.
+- KIC 5631257 5.03 d, 62 ppm: the target is a Gaia multiple (RUWE 15.8, multi-peak 59%) with a G=19.5
+  star at 2.0"; source cannot be told apart. Kept as weak, not followed.
+
+## 2026-12-15 17:12 UTC: KIC 7287677 transit fit; published DR25 limits reviewed (docs/dr25_known_issues.md)
+- KIC 7287677 24.25 d fit (analysis run 49598077929): 122 ppm, delta chi2 68.7 over no transit, T14 5.5 h,
+  flat in b up to 0.9. The implied stellar density at b=0 is 1.25 g/cc against DR25's 2.24; the star's own KOI
+  (K04815.01, same fit) gives 2.9 at b=0 and matches DR25 near b=0.35. So the new signal lasts about 20%
+  longer than a circular orbit around this star allows. Possible causes: eccentric orbit, or a source other
+  than the target (but the pixels and Gaia say on target). Not a failure; a point to report with it.
+- Nick asked for a search of published DR25 issues. Result in docs/dr25_known_issues.md (11 items with
+  sources). No unfixed DR25 bug is documented; the misses come from design choices: vetoes, a 35 h per-star
+  time limit (2,497 stars did not finish), multi-planet masking (later planets lose 5.5-15.9%), 0.5 d / 15 h
+  limits, harmonic removal under 3 d, strict periodicity, and Robovetter rejections (Kepler-1649 c).
+- Decisions: (1) planet-host stage stays first (gated on rwk1); (2) new small check: DR25 false positives
+  flagged only "not transit-like" that pass v2.2 (K01628.03, K07093.01, K02215.01 first); (3) vetter v3
+  candidate rules: V-shape test (15 DR25 EB false positives pass v2.2), periods near 372 d, sensitivity-drop
+  steps, each tested on the confirmed and FP sets before use; (4) find the DR25 timed-out star list.
+- 17:14 UTC: rescue check done. K01628.03 and K07093.01 are already CANDIDATE in the current cumulative KOI
+  table (DR25 table said false positive); K02215.01 is a 61 h, 29 Earth-radius signal: not a planet. Nothing
+  new. Our "new" list already uses the cumulative table (all_known_signals.csv, 9,564 KOI rows).
+
+## 2026-12-15 17:24 UTC: MES-targeted injections for the host stage (KR_INJ_MES), hosted vetting retired
+- export_tps.py: KR_INJECT_RANDOM=1 with KR_INJ_MES=lo,hi draws a target MES per star and sets the injected depth
+  to MES x (scatter of duration-long bin means, 1-day running median, per quarter) / sqrt(transits). The target
+  MES is written as a sixth field of the inj line; injection_recovery.py tables recovery by target MES. Tests:
+  tests/py/test_inj_depth.py (white noise within 15% of the box formula). CI 49600529544. Frozen runs unchanged.
+  Host-stage plan: KR_INJ_MES=5.5,9 with KR_INJ_PMIN=1 KR_INJ_PMAX=30 on the planet hosts, KR_THRESH=6.5.
+- Hosted vet run 49575936885 (v2.1) cancelled; Oracle runs vetter v2.2 from now on.
+
+## 2026-12-15 17:47 UTC: rwk1 result: re-whitening (KR_REWHITEN=1) is not adopted
+- rwk1 (vast run 49564746073) returned 247 of 1,012 stars: one machine failed its upload, the other ran out of
+  time at 247 of its 506. Compared on the 174 stars that are ok in both rwk1 and the masked pilot/s20k runs
+  (303 DR25 TCEs, tools/analysis/pilot_recovery.py on both):
+  - later TCEs recovered: masked 6 passes 64 of 129 (49.6%); re-whitened 10 passes 54 (41.9%), 6 of them only
+    after pass 6. First TCEs 170 of 174 in both.
+  - MES of later TCEs found by both: 0.950 of NASA's (masked) against 0.976 (re-whitened). The MES gain is real
+    but small.
+  - few-event detections (<=4 events, MES >= 7.1) in passes 2-6: 397 re-whitened against 232 masked. The line
+    that replaces each transit leaves artefacts that the next passes pick up as 3-4 event signals (example KIC
+    10212441: passes 2-10 all spurious, MES up to 116 on 3 events with unmasked MES under 4), so the passes run
+    out before the real second planet ("pass limit reached" 14 -> 44 TCEs).
+- Decision: the rule in the 15:00 entry (clear rise in later-TCE recovery, no rise in non-robust detections) is
+  not met. KR_REWHITEN stays off for main06-09 and no rerun of earlier KOI hosts. A better fill (transit
+  cadences set as gaps for the whitener, or a fitted model subtracted) is a later research item, tested on the
+  same 174 stars before any wider run.
+- The planet-host sub-threshold stage goes ahead without re-whitening (masked search as in the main run,
+  KR_THRESH=6.5, P <= 30 d, normal + inverted, KR_INJ_MES=5.5,9 injections), because its false-alarm control
+  and injections do not depend on re-whitening. Same go/stop rule as the 16:47 entry.
+
+## 2026-12-15 18:23 UTC: ExoMiner cross-check (docs/exominer_check.md)
+
+- NASA's released ExoMiner has no Kepler weights, so it cannot score our new signals; we use the
+  published DR25 per-TCE scores (ApJ 926, 120, Table 3) instead.
+- None of our leads' new signals is a DR25 TCE, so ExoMiner says nothing about them. Leads list unchanged.
+- 74 DR25 KOI false positives score >= 0.5; 32 are now confirmed, 42 still false positives, none in our 20 new passes.
+- Pixel checks on the three "not transit-like" rescues: K08151.01 is off-target (false positive stands);
+  K04073.01 is not significant in our light curve; K07968.01 is on target and goes on the research list
+  for a per-event check against detector artifacts. No pipeline change.
+
+## 2026-12-15 18:37 UTC: period-tiled fold kernel rejected; compiler report; Vultr NASA-path comparison started
+
+- Compiler report (scripts/analysis/cuda_inspect.sh, sm_86 and sm_89): every production fold kernel uses
+  36-50 registers with no spills, so register pressure is not what limits the fold.
+- Branch cuda-tile (KR_SCREEN_TILE, shared-memory windows with cp.async) was benchmarked on Vast
+  (run 49613751359: two RTX 3090s and an RTX 4080, about $1.09). Results were identical to the current kernel
+  (fold, best and TCE lines, every fixture and edge grid), but it was 2-3x slower: Kepler-7 fold
+  2.69 s -> 5.09-6.28 s (3090), 3.28 -> 5.89-7.65 s (second 3090), 1.58 -> 3.49-4.54 s (4080).
+  DECISION: not merged; KR_SCREEN_TILE stays off. cuda-tile is kept for reference only.
+- Two GPU slots vs one (same run): 11.94 -> 11.29 s, 11.19 -> 11.10 s, 6.81 -> 6.64 s (1-5%). Too small to
+  change production; KR_GPU_SLOTS stays 1.
+- Vultr: vultr.yml ACTION=nasa (scripts/vultr_nasa.sh, docs/vultr_nasa.md) rents one 32-vCPU CPU VM and runs
+  NASA's own TPS on a list, always destroying the VM. First run nasacmp1 (run 49616557607):
+  data/lists/nasa_cmp150.txt, 150 random main01 stars, price cap $8 of the $260 Vultr credit. Its results go
+  into a star-by-star comparison with our main01 results (report COMPARE_STAGE).
+- main06 settings are ready on vast-run (12 machines, no A4000, main settings). Launch waits until main0102r1
+  and main04 finish, because the Vast balance is about $52 and the host stage is also running on it.
+
+## 2026-12-15 20:35 UTC: vetter v2.2 completeness on injections; K07968.01 is an EB secondary (Oracle)
+
+- Vetter completeness (vet-oracle runs 49636342060, 49636967029; docs/vetter_completeness_inj.md on
+  vet-oracle-run): v2.2 with vo3's VET_ARGS on the recovered injections, injection re-applied to the light
+  curve (tools/analysis/vet_inject.py), detected ephemeris: injB3 168/254 pass (66 %), injC3 157/253 (62 %).
+  By period 0.2-0.3 d 33 %, 0.7-1 d 91 %. Failures: inconsistent-depths (durations < 0.75 h, 1-2 cadences)
+  and secondary (duty cycle > 0.12: the phase 0.1-0.9 window overlaps the transit). Transits >= 1 h with duty
+  < 0.12 pass 64/70 (91 %). True ephemeris does not help (116/254). Fix both tests before any USP stage;
+  the main run's P >= 0.5 d grid is mostly outside these limits.
+- K07968.01 (run 49637329394, docs/k07968_events.md): 3 events of 3.6-4.1 ppt, SNR 31-43, in PDC and SAP, on
+  two CCD modules, no rolling-band bits, 30 same-channel neighbours flat at each. Not a systematic. But the star
+  has 9 % deep, 21 h eclipses at BKJD 764.95 and 1189.58 (Kirk 2016 EB, P 424.615 d); K07968.01 is at phase
+  0.71: the secondary eclipse of an eccentric EB. Off the research list.
+
+## 2026-12-15 20:20 UTC: machine replacement; RunPod main06; no GPU on Vultr or Oracle
+- Vast (vast-run d6225e9): scripts/vast_machine.sh replaces a machine that never starts (no offer, create failed,
+  no SSH, upload failed, runner not started): same GPU, then the next offers, then RTX 4080 / 4070 Ti / 3090,
+  up to 3 tries. main05 lost 4 of 12 shares to machines that never answered. Retries running: main05r1
+  (10,020 stars, 8 GPUs) and main03r2 (2,175 stars, 2 GPUs).
+- RunPod main06 (pilot-launch 4336ac6): the first launch failed because the pod upload had grown to 5.6 MB
+  (data, plots, candidates); launch.sh now ships only src, scripts and tests/{c,octave} (0.41 MB gz).
+  MAX_RATE 0.50 so secure 3090s qualify (~$0.72 per 1,000 stars); community stock was nearly empty.
+- Vultr GPU: plans in stock (A16 $0.47/h, A40 $1.71/h, A100 $2.40/h; no L40S), but every create is refused with
+  "maximum monthly fee limit"; the running CPU VM counts $960/month against it. Oracle: no API key in the repo;
+  an A10 lists at $2/GPU-h, ~12x Vast per star, and trial GPU limits are usually 0.
+- Decision (Nick, 20:01 UTC): keep the current spend setup (Vast and RunPod for the GPU search), stop
+  optimising it; Oracle and Vultr do CPU work only (vetting, NASA-path comparison, analysis).

@@ -294,7 +294,16 @@ static int gpu_slot_acquire(double *wait_s) {
 int main(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
   const char *dir = argv[1];
-  double thr = argc > 2 ? atof(argv[2]) : 7.1;
+  /* threshold: a finite number > 0 with nothing after it ("garbage" read as 0 by atof would accept every
+     peak; "nan" would reject all of them) */
+  double thr = 7.1;
+  if (argc > 2) {
+    char *end = NULL; errno = 0;
+    thr = strtod(argv[2], &end);
+    if (end == argv[2] || *end != '\0' || errno == ERANGE || !isfinite(thr) || thr <= 0) {
+      fprintf(stderr, "kr_search: threshold must be a finite number > 0, got '%s'\n", argv[2]); return 2;
+    }
+  }
   char path[1024], key[64], line[512];
   snprintf(path, sizeof path, "%s/meta.txt", dir);
   FILE *m = fopen(path, "r");

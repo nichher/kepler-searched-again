@@ -1,26 +1,100 @@
-name: Vultr (read-only listing unless ACTION says otherwise)
+name: Vultr (read-only listing, or ACTION=nasa - NASA path on one rented CPU VM)
+# Push to branch vultr-run. vultr.conf at the repo root says what to do:
+#   ACTION=list  read-only listing of account, instances and plans (costs nothing)
+#   ACTION=nasa  rent ONE CPU VM (PLAN), run NASA's own TPS on LIST there, bring out/<STAGE>/stars back as
+#                artifact vultr-nasa-results, ALWAYS destroy the VM. Spends money: docs/vultr_nasa.md.
 on:
   push:
     branches: [vultr-run]
-concurrency:
-  group: vultr-${{ github.run_id }}
-  cancel-in-progress: false
+permissions:
+  contents: read
 jobs:
-  vultr:
+  conf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      action: ${{ steps.c.outputs.action }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: c
+        name: Read vultr.conf
+        run: |
+          ACTION=list; [ -f vultr.conf ] && source vultr.conf
+          case "${ACTION:-list}" in list|nasa) ;; *) echo "unknown ACTION=$ACTION (list or nasa)"; exit 1;; esac
+          echo "ACTION=${ACTION:-list}"; echo "action=${ACTION:-list}" >> "$GITHUB_OUTPUT"
+
+  list:
+    needs: conf
+    if: needs.conf.outputs.action == 'list'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Account, GPU and CPU plans (read-only)
         run: |
-          api() { curl -sS --max-time 60 -H "Authorization: Bearer $VULTR_API_KEY" "https://api.vultr.com/v2/$1"; }
+          # header on curl's stdin, so the key never appears on a command line
+          api() { printf 'Authorization: Bearer %s\n' "$VULTR_API_KEY" | curl -sS --max-time 60 -H @- "https://api.vultr.com/v2/$1"; }
           echo "== account"; api account | jq '{balance: .account.balance, pending_charges: .account.pending_charges, acls: .account.acls}'
-          echo "== instances"; api instances | jq -r '.instances[]? | "\(.id) \(.label) \(.plan) \(.status)"'
+          echo "== instances"; api instances | jq -r '.instances[]? | "\(.id) \(.label) \(.plan) \(.status) tags \((.tags // []) | join(","))"'
           echo "== GPU plans (cheapest 25)"
           api "plans?type=vcg&per_page=500" | jq -r '[.plans[] | {id, vcpu_count, ram, gpu_type, gpu_vram_gb, monthly_cost, hourly: (.monthly_cost / 730), locs: (.locations | length)}] | sort_by(.hourly) | .[:25][] | "\(.id)  vcpu \(.vcpu_count)  ram \(.ram)  \(.gpu_type) \(.gpu_vram_gb)GB  $\(.hourly | . * 1000 | round / 1000)/h  regions \(.locs)"'
           echo "== CPU plans with >= 16 vCPU (cheapest per vCPU, 20)"
           for t in vc2 vhf vhp voc; do api "plans?type=$t&per_page=500"; done | jq -s -r '[.[].plans[]? | select(.vcpu_count >= 16) | {id, vcpu_count, ram, hourly: (.monthly_cost / 730), pcpu: (.monthly_cost / 730 / .vcpu_count), locs: (.locations | length)}] | sort_by(.pcpu) | .[:20][] | "\(.id)  vcpu \(.vcpu_count)  ram \(.ram)  $\(.hourly | . * 1000 | round / 1000)/h  ($\(.pcpu | . * 10000 | round / 10000)/vCPU-h)  regions \(.locs)"'
           echo "== bare metal (cheapest 10)"
           api "plans-metal?per_page=500" | jq -r '[.plans_metal[]? | {id, cpu_threads, ram, hourly: (.monthly_cost / 730), locs: (.locations | length)}] | sort_by(.hourly) | .[:10][] | "\(.id)  threads \(.cpu_threads)  ram \(.ram)  $\(.hourly | . * 1000 | round / 1000)/h  regions \(.locs)"'
+
+  nasa:
+    needs: conf
+    if: needs.conf.outputs.action == 'nasa'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    # one paid run at a time: a second push waits (so its leftover cleanup never hits a VM still in use)
+    concurrency: {group: vultr-nasa, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Settings, price check, region and OS
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_nasa.sh settings
+      - name: Destroy leftovers of earlier runs (tag kr-auto)
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_nasa.sh cleanup
+      - name: Create the VM (fresh ssh key)
+        timeout-minutes: 40
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_nasa.sh create
+      - name: Start the NASA-path run on the VM (detached)
+        timeout-minutes: 5
+        run: scripts/vultr_nasa.sh start
+      - name: Wait for the search (progress every 60 s)
+        run: scripts/vultr_nasa.sh poll
+      - name: Fetch results and summary
+        if: always()
+        timeout-minutes: 10
+        run: scripts/vultr_nasa.sh fetch
+      # destroy right after fetch: the results are on the runner, the upload does not need the VM
+      - name: Destroy the VM and the ssh key, prove none is left
+        if: always()
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_nasa.sh destroy
+      - name: Keep results
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: vultr-nasa-results
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
