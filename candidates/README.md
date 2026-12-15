@@ -89,6 +89,10 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     (tools/analysis/diff_image_periodic.py) gives 369 +- 65 ppm (5.7 sigma, errors from resampling whole transits);
     a point-source fit puts the source 0.73 arcsec from the catalogue position (1.1 sigma, errors 0.5-1.1 arcsec;
     the systematic floor on Kepler-7 b is ~0.25-0.3 arcsec). Plot: plots/KIC12166755_pdiff.png.
+    The vet plot's "centroid 5.55 sig" is not a warning: the flux-weighted centroid moves 0.15 px (0.6 arcsec)
+    per unit depth, matching the pixel fit, and across all 1,713 vetted p10kr2/pilot rows that statistic has a
+    median of 18 (its error ignores correlated pointing noise), so only the offset in pixels is used.
+    Looked at by eye (vet plot): a shallow box-like dip of ~350 ppm, steady across all 47 transits.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
