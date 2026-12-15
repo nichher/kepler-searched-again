@@ -587,3 +587,21 @@ with their date and reason; results are reported against the plan below, not a p
 - Pixel checks on the three "not transit-like" rescues: K08151.01 is off-target (false positive stands);
   K04073.01 is not significant in our light curve; K07968.01 is on target and goes on the research list
   for a per-event check against detector artifacts. No pipeline change.
+
+## 2026-12-15 18:37 UTC: period-tiled fold kernel rejected; compiler report; Vultr NASA-path comparison started
+
+- Compiler report (scripts/analysis/cuda_inspect.sh, sm_86 and sm_89): every production fold kernel uses
+  36-50 registers with no spills, so register pressure is not what limits the fold.
+- Branch cuda-tile (KR_SCREEN_TILE, shared-memory windows with cp.async) was benchmarked on Vast
+  (run 49613751359: two RTX 3090s and an RTX 4080, about $1.09). Results were identical to the current kernel
+  (fold, best and TCE lines, every fixture and edge grid), but it was 2-3x slower: Kepler-7 fold
+  2.69 s -> 5.09-6.28 s (3090), 3.28 -> 5.89-7.65 s (second 3090), 1.58 -> 3.49-4.54 s (4080).
+  DECISION: not merged; KR_SCREEN_TILE stays off. cuda-tile is kept for reference only.
+- Two GPU slots vs one (same run): 11.94 -> 11.29 s, 11.19 -> 11.10 s, 6.81 -> 6.64 s (1-5%). Too small to
+  change production; KR_GPU_SLOTS stays 1.
+- Vultr: vultr.yml ACTION=nasa (scripts/vultr_nasa.sh, docs/vultr_nasa.md) rents one 32-vCPU CPU VM and runs
+  NASA's own TPS on a list, always destroying the VM. First run nasacmp1 (run 49616557607):
+  data/lists/nasa_cmp150.txt, 150 random main01 stars, price cap $8 of the $260 Vultr credit. Its results go
+  into a star-by-star comparison with our main01 results (report COMPARE_STAGE).
+- main06 settings are ready on vast-run (12 machines, no A4000, main settings). Launch waits until main0102r1
+  and main04 finish, because the Vast balance is about $52 and the host stage is also running on it.
