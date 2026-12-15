@@ -50,7 +50,7 @@ memjobs=$(awk '/MemAvailable/ { print int(($2 / 1024 - 4000) / 3000) }' /proc/me
 n=${NJOBS:-$(( $(nproc) - 2 ))}; [ "$n" -gt "$memjobs" ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
 # the search stops at RUN_MIN minutes, or earlier if setup was slow (DEADLINE: set by the job so the
 # results are back and the VM destroyed inside the job's time limit)
-lim=$(( ${RUN_MIN:-290} * 60 )); left=$(( DEADLINE - $(date +%s) )); [ "$left" -lt "$lim" ] && lim=$left
+lim=$(( ${RUN_MIN:-270} * 60 )); left=$(( DEADLINE - $(date +%s) )); [ "$left" -lt "$lim" ] && lim=$left
 [ "$lim" -ge 300 ] || end no-time-left
 nlist=$(grep -c '^[0-9]' "$LIST")
 echo "running $nlist stars, $n at a time, at most $lim s ($(nproc) vCPU, $(free -g | awk '/Mem:/ { print $2 }') GB)"

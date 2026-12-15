@@ -605,3 +605,52 @@ with their date and reason; results are reported against the plan below, not a p
   into a star-by-star comparison with our main01 results (report COMPARE_STAGE).
 - main06 settings are ready on vast-run (12 machines, no A4000, main settings). Launch waits until main0102r1
   and main04 finish, because the Vast balance is about $52 and the host stage is also running on it.
+
+## 2026-12-15 20:35 UTC: vetter v2.2 completeness on injections; K07968.01 is an EB secondary (Oracle)
+
+- Vetter completeness (vet-oracle runs 49636342060, 49636967029; docs/vetter_completeness_inj.md on
+  vet-oracle-run): v2.2 with vo3's VET_ARGS on the recovered injections, injection re-applied to the light
+  curve (tools/analysis/vet_inject.py), detected ephemeris: injB3 168/254 pass (66 %), injC3 157/253 (62 %).
+  By period 0.2-0.3 d 33 %, 0.7-1 d 91 %. Failures: inconsistent-depths (durations < 0.75 h, 1-2 cadences)
+  and secondary (duty cycle > 0.12: the phase 0.1-0.9 window overlaps the transit). Transits >= 1 h with duty
+  < 0.12 pass 64/70 (91 %). True ephemeris does not help (116/254). Fix both tests before any USP stage;
+  the main run's P >= 0.5 d grid is mostly outside these limits.
+- K07968.01 (run 49637329394, docs/k07968_events.md): 3 events of 3.6-4.1 ppt, SNR 31-43, in PDC and SAP, on
+  two CCD modules, no rolling-band bits, 30 same-channel neighbours flat at each. Not a systematic. But the star
+  has 9 % deep, 21 h eclipses at BKJD 764.95 and 1189.58 (Kirk 2016 EB, P 424.615 d); K07968.01 is at phase
+  0.71: the secondary eclipse of an eccentric EB. Off the research list.
+
+## 2026-12-15 20:20 UTC: machine replacement; RunPod main06; no GPU on Vultr or Oracle
+- Vast (vast-run d6225e9): scripts/vast_machine.sh replaces a machine that never starts (no offer, create failed,
+  no SSH, upload failed, runner not started): same GPU, then the next offers, then RTX 4080 / 4070 Ti / 3090,
+  up to 3 tries. main05 lost 4 of 12 shares to machines that never answered. Retries running: main05r1
+  (10,020 stars, 8 GPUs) and main03r2 (2,175 stars, 2 GPUs).
+- RunPod main06 (pilot-launch 4336ac6): the first launch failed because the pod upload had grown to 5.6 MB
+  (data, plots, candidates); launch.sh now ships only src, scripts and tests/{c,octave} (0.41 MB gz).
+  MAX_RATE 0.50 so secure 3090s qualify (~$0.72 per 1,000 stars); community stock was nearly empty.
+- Vultr GPU: plans in stock (A16 $0.47/h, A40 $1.71/h, A100 $2.40/h; no L40S), but every create is refused with
+  "maximum monthly fee limit"; the running CPU VM counts $960/month against it. Oracle: no API key in the repo;
+  an A10 lists at $2/GPU-h, ~12x Vast per star, and trial GPU limits are usually 0.
+- Decision (Nick, 20:01 UTC): keep the current spend setup (Vast and RunPod for the GPU search), stop
+  optimising it; Oracle and Vultr do CPU work only (vetting, NASA-path comparison, analysis).
+
+## 2026-12-15 20:45 UTC: vetter v2.3 (review of v2.2); re-vet of the 20 new passes unchanged
+- MAI-2 review of v2.2 (7 findings, relayed by Nick), each checked against the code. Fixed in v2.3 (merge f77d2b4,
+  CI tests 49641861700, cuda-build 49641861697): half/season checks on the clipped transits; season from each
+  transit's own quarter; phase-0.5 box clipped and failing only with >= 3 windows, none holding half the signal
+  (else warn ph05-sparse); unavailable checks named in warn; zero/non-finite noise = no-data; cutoffs as CLI
+  options (defaults unchanged, vet_cfg column); kr_search / search_star.sh / --min-snr reject bad thresholds.
+  Not taken: fixed calendar mission-midpoint split (median split kept). Seen in tests: odd-even (v2.1) is also
+  unclipped and fails on one flared transit; not changed (calibrated rule, not in the review).
+- Re-vet (vet-oracle run 49642733869, vo5): v2.3 and frozen v2.2 side by side on the 20 new v2.2 passes
+  (KIC 7287677 and 11259686 included, search ephemerides): 20/20 pass in both, no verdict changes; 9970558 gets
+  warn no-season; half_z / season_p / ph05 values move on the 6 rows with a clipped event, none near a cutoff.
+
+## 2026-12-15 — new research direction: glow (BEER phase-curve) search
+- tools/analysis/glow_search.py: non-transiting companions from reflection, beaming and ellipsoidal modulation
+  (P 0.5-10 d) in PDCSAP, with coherence, harmonic, mass, reflection and rotation tests against starspots.
+  Plan: docs/glow_search_plan.md; pilot: docs/glow_pilot.md (Kepler-76, HAT-P-7, KOI-13 recovered; 4 of 340 quiet
+  stars pass at z >= 30, 1 at z >= 100: a coherent non-planetary binary signal). Synthetic test in CI.
+- Vetter check: vet_periodic v2.3 keeps the HAT-P-7, KOI-13 and Kepler-76 occultations (secondary/transit
+  0.9-2.0 % against the 3 % cut); it would fail hot Jupiters with a/R* below ~4-5 and high albedo or strong
+  thermal emission. No vetter change made.

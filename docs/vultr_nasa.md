@@ -15,7 +15,7 @@ rewrite star by star with NASA's code on more stars than the 20 of `nasa_test20`
    PLAN=voc-g-32c-128gb-640s-amd
    LIST=data/lists/nasa_cmp150.txt
    STAGE=nasacmp1
-   RUN_MIN=290
+   RUN_MIN=270
    MAX_USD=8
    OCT_TIMEOUT=9000
    KR_INVERT=0
@@ -54,7 +54,7 @@ VM. The job limit is 350 min; the search on the VM always ends by job start + RU
 ## Cost and time
 
 Default plan `voc-g-32c-128gb-640s-amd`: 32 vCPU, 128 GB, about $1.315/h. A run costs about
-(setup ~15 min + search + ~5 min) x $1.315/h, at most ~$7 with `RUN_MIN=290`. The account credit is $260.
+(setup ~15 min + search + ~5 min) x $1.315/h, at most ~$7 with `RUN_MIN=270`. The account credit is $260.
 
 NASA-path time per star was 167-5,489 s on Vast CPUs and ~4,000 s on the Oracle ARM VM (20 at a time).
 With 30 at a time, 150 stars take about 5 x the mean star time: ~3.5 h at a 2,500 s mean, ~5.5 h at
@@ -69,3 +69,16 @@ with a new STAGE.
   it in the Vultr console.
 - New Vultr accounts can have limits on instance size or monthly spend; the create step then fails with
   Vultr's error message and the destroy step still runs.
+
+## Review fixes (2026-12-15, MAI-2 review of the vultr-nasa branch)
+- Backstop: `.github/workflows/vultr-reaper.yml` (runs from the default branch every 30 min) destroys instances
+  labelled kr-nasa-* / kr-gpuprobe-* older than 6 h (no job lives past 350 min) and kr-nasa-* ssh keys as old.
+- POSTs are not retried on a lost answer or 5xx (only on 429); a lost create answer is resolved by looking the
+  instance or key up by its unique label, never by posting again.
+- Only an HTTP 404 proves an instance gone; leftover cleanup that cannot list or destroy stops the run before
+  a new VM is created.
+- Time budget: RUN_MIN at most 270; destroy runs right after fetch, before the artifact upload, with short API
+  calls. Worst case: 30 + 270 + 4 + 10 + 15 = 329 of 350 min.
+- A VM that stops for any reason other than a finished or time-limited search fails the job; so does a fetch
+  with no results. The price must be a positive number, and the estimate covers RUN_MIN + 60 min.
+- The API key is not exported to child processes; the read-only listing sends it on curl's stdin.

@@ -23,3 +23,12 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
   `random.Random(20261215).sample(ids, 150)` (ids in main01's file order), sorted by number. Stage nasacmp1
   runs NASA's own TPS on them (.github/workflows/vultr.yml, ACTION=nasa, docs/vultr_nasa.md) to compare
   the GPU rewrite star by star on a larger sample than nasa_test20.
+- `glow_quiet340.txt` (2026-12-15): 340 "quiet" stars for the glow (BEER phase-curve) search pilot
+  (docs/glow_pilot.md): from the first 3,500 IDs of pilot10k.txt, those whose Q9 long-cadence header gives KIC
+  logg >= 4.1, 4,800 <= Teff <= 6,500 K, Kp <= 14.5, CROWDSAP >= 0.95 and CDPP6_0 <= 62.36 ppm (the median of the
+  dwarfs so selected among the first 2,000 IDs). First 2,000 IDs: a random 187 of 187 (seed 20261215, all kept);
+  IDs 2,001-3,500: all 153. Sorted within each block.
+- `glow_all.txt` (2026-12-15): all 200,038 DR25 target IDs in the frozen shuffled order, i.e. stage2.txt,
+  pilot10k.txt, s20k.txt, main01..main09.txt concatenated and de-duplicated (the 10 stage-1 hosts of stage2 are
+  also in the shuffled list, so nothing repeats). The glow (BEER) full run on one Vultr VM takes it in shards
+  of lines (vultr.conf GLOW_START / GLOW_COUNT, docs/glow_full_run.md).

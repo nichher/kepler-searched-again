@@ -1,9 +1,11 @@
-name: Vultr (read-only listing, or ACTION=nasa - NASA path on one rented CPU VM)
+name: Vultr (read-only listing, or ACTION=nasa / glow on one rented CPU VM)
 # Push to branch vultr-run. vultr.conf at the repo root says what to do:
-#   ACTION=gpuprobe  GPU plans, stock per region; PROBE_CREATE=1 also rents the cheapest in-stock one for ~20 s
 #   ACTION=list  read-only listing of account, instances and plans (costs nothing)
 #   ACTION=nasa  rent ONE CPU VM (PLAN), run NASA's own TPS on LIST there, bring out/<STAGE>/stars back as
 #                artifact vultr-nasa-results, ALWAYS destroy the VM. Spends money: docs/vultr_nasa.md.
+#   ACTION=glow  rent ONE CPU VM (GLOW_PLAN), run the glow (BEER phase-curve) search on lines GLOW_START ..
+#                GLOW_START+GLOW_COUNT-1 of GLOW_LIST, bring out/<GLOW_STAGE> back as artifact
+#                vultr-glow-<GLOW_STAGE>, ALWAYS destroy the VM. Spends money: docs/glow_full_run.md.
 on:
   push:
     branches: [vultr-run]
@@ -15,6 +17,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       action: ${{ steps.c.outputs.action }}
+      stage: ${{ steps.c.outputs.stage }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,24 +26,9 @@ jobs:
         name: Read vultr.conf
         run: |
           ACTION=list; [ -f vultr.conf ] && source vultr.conf
-          case "${ACTION:-list}" in list|nasa|gpuprobe) ;; *) echo "unknown ACTION=$ACTION (list, nasa or gpuprobe)"; exit 1;; esac
+          case "${ACTION:-list}" in list|nasa|glow) ;; *) echo "unknown ACTION=$ACTION (list, nasa or glow)"; exit 1;; esac
           echo "ACTION=${ACTION:-list}"; echo "action=${ACTION:-list}" >> "$GITHUB_OUTPUT"
-
-  gpuprobe:
-    needs: conf
-    if: needs.conf.outputs.action == 'gpuprobe'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: GPU plans, stock, one test create (destroyed at once)
-        run: |
-          source vultr.conf
-          PROBE_CREATE=${PROBE_CREATE:-0} PROBE_PLAN=${PROBE_PLAN:-} PROBE_TINY=${PROBE_TINY:-0} bash scripts/vultr_gpu_probe.sh
+          st=none; [[ "${GLOW_STAGE:-}" =~ ^[A-Za-z0-9._-]+$ ]] && st=$GLOW_STAGE; echo "stage=$st" >> "$GITHUB_OUTPUT"
 
   list:
     needs: conf
@@ -55,7 +43,8 @@ jobs:
           persist-credentials: false
       - name: Account, GPU and CPU plans (read-only)
         run: |
-          api() { curl -sS --max-time 60 -H "Authorization: Bearer $VULTR_API_KEY" "https://api.vultr.com/v2/$1"; }
+          # header on curl's stdin, so the key never appears on a command line
+          api() { printf 'Authorization: Bearer %s\n' "$VULTR_API_KEY" | curl -sS --max-time 60 -H @- "https://api.vultr.com/v2/$1"; }
           echo "== account"; api account | jq '{balance: .account.balance, pending_charges: .account.pending_charges, acls: .account.acls}'
           echo "== instances"; api instances | jq -r '.instances[]? | "\(.id) \(.label) \(.plan) \(.status) tags \((.tags // []) | join(","))"'
           echo "== GPU plans (cheapest 25)"
@@ -99,6 +88,13 @@ jobs:
         if: always()
         timeout-minutes: 10
         run: scripts/vultr_nasa.sh fetch
+      # destroy right after fetch: the results are on the runner, the upload does not need the VM
+      - name: Destroy the VM and the ssh key, prove none is left
+        if: always()
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_nasa.sh destroy
       - name: Keep results
         if: always()
         timeout-minutes: 10
@@ -107,9 +103,52 @@ jobs:
           name: vultr-nasa-results
           path: ${{ runner.temp }}/out
           if-no-files-found: warn
+
+  glow:
+    needs: conf
+    if: needs.conf.outputs.action == 'glow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    # one paid glow shard at a time; settings also refuses while any other instance is on the account
+    concurrency: {group: vultr-glow, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Settings, price and credit check, no other VM on the account, region and OS
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_glow.sh settings
+      - name: Destroy leftovers of earlier glow runs (label kr-glow-*)
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_glow.sh cleanup
+      - name: Create the VM (fresh ssh key)
+        timeout-minutes: 40
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_glow.sh create
+      - name: Start the glow shard on the VM (detached)
+        timeout-minutes: 5
+        run: scripts/vultr_glow.sh start
+      - name: Wait for the search (progress every 60 s)
+        run: scripts/vultr_glow.sh poll
+      - name: Fetch results and summary
+        if: always()
+        timeout-minutes: 10
+        run: scripts/vultr_glow.sh fetch
       - name: Destroy the VM and the ssh key, prove none is left
         if: always()
         timeout-minutes: 15
         env:
           VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
-        run: scripts/vultr_nasa.sh destroy
+        run: scripts/vultr_glow.sh destroy
+      - name: Keep results
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: vultr-glow-${{ needs.conf.outputs.stage }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
