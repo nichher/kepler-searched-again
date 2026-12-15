@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Vet periodic detections (pilot_report.py candidates.csv) on the Kepler light curves: a small
+Robovetter-like set of tests, one plot and one metrics row per candidate.
+
+Usage: vet_periodic.py CANDIDATES.csv --outdir DIR [--cache lc_cache] [--top N] [--min-events 3]
+Input columns: kic, period_d, epoch_mjd, duration_h (others are carried through).
+
+Per candidate (PDCSAP, quality == 0, each quarter detrended by a running median that skips the
+transits; window max(1 d, 4 x duration)):
+  depth_ppm, snr        box depth in the transit window; error from the scatter of out-of-transit
+                        means over windows of the transit's length (white + red noise)
+  odd_even_sig          |depth(odd) - depth(even)| / error: an EB at twice the period
+  sec_depth_ppm, sec_sig, sec_phase   deepest box dip at phases 0.1-0.9 (secondary eclipse)
+  n_tr, chi2_p          transits with >= 50 % coverage; consistency of their depths (chi2 p-value)
+  max_frac              largest single transit's share of the total depth SNR^2 (1 event driving it)
+  sap_ratio             SAP depth / PDC depth (PDC artefacts give ~0 or >> 1)
+  shape                 depth in the outer half of the window / depth in the central half
+                        (box ~1, U-shaped transit ~0.6-0.9, V-shaped grazing EB lower)
+  cen_sig, cen_dx_mpix, cen_dy_mpix   flux-weighted centroid shift in transit vs out (MOM_CENTR1/2,
+                        each quarter detrended like the flux); a significant shift means the dip
+                        is probably on another star
+Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig >= 5 and
+sec_depth > 0.1 depth), chi2_p > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, cen_sig < 3, 0 < depth
+< 50,000 ppm. Each failed test is named in `fails`. A pass is a candidate for a human look, not a planet.
+"""
+import argparse, csv, math, os, sys
+import numpy as np
+from astropy.io import fits
+from scipy import stats
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vet_events import fetch, BKJD_TO_MJD, CAD  # noqa: E402
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt  # noqa: E402
+
+
+def load_lc(files):
+    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy')}
+    for f in files:
+        with fits.open(f) as h:
+            d = h[1].data; qn = h[0].header.get('QUARTER', -1)
+            t = np.asarray(d['TIME'], float) + BKJD_TO_MJD
+            for k, c in (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX')):
+                x = np.asarray(d[c], float); m = np.nanmedian(x); cols[k].append(x / m if m else x)
+            for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
+                cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
+            cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
+    return {k: np.concatenate(v) for k, v in cols.items()}
+
+
+def detrend(t, x, qt, intr, win_d):
+    """x / running median (or x - running median for centroids: caller decides), per quarter,
+    with in-transit cadences excluded from the median."""
+    import pandas as pd
+    trend = np.full(x.size, np.nan)
+    w = max(5, int(round(win_d / CAD)) | 1)
+    for qn in np.unique(qt):
+        s = qt == qn
+        y = x[s].copy(); y[intr[s]] = np.nan
+        trend[s] = pd.Series(y).rolling(w, center=True, min_periods=max(3, w // 4)).median().to_numpy()
+    return trend
+
+
+def box(res, m):
+    v = res[m]; v = v[np.isfinite(v)]
+    return (-np.mean(v), v.size) if v.size else (np.nan, 0)
+
+
+def noise_per_window(res, oot, n):
+    """error of the mean of n consecutive cadences: max(white/sqrt(n), scatter of n-cadence means)"""
+    v = res[oot & np.isfinite(res)]
+    if v.size < 10 * max(n, 1):
+        return np.nan
+    white = 1.4826 * np.median(np.abs(v - np.median(v))) / math.sqrt(max(n, 1))
+    k = v.size // max(n, 1)
+    means = v[:k * n].reshape(k, n).mean(1) if n > 1 else v
+    red = 1.4826 * np.median(np.abs(means - np.median(means)))
+    return max(white, red)
+
+
+def vet(c, files):
+    P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
+    lc = load_lc(files)
+    t, q, qt = lc['t'], lc['q'], lc['qt']
+    good = (q == 0) & np.isfinite(t) & np.isfinite(lc['pdc'])
+    for k in lc:
+        lc[k] = lc[k][good]
+    t, qt = lc['t'], lc['qt']
+    ph = (t - ep + 0.5 * P) % P - 0.5 * P              # days from the nearest transit centre
+    epn = np.round((t - ep) / P).astype(int)           # transit number
+    intr = np.abs(ph) < 0.5 * dur
+    mask = np.abs(ph) < 1.0 * dur                       # excluded from the trend
+    win = max(1.0, 4 * dur)
+    res = lc['pdc'] / detrend(t, lc['pdc'], qt, mask, win) - 1
+    sres = lc['sap'] / detrend(t, lc['sap'], qt, mask, win) - 1
+    oot = ~mask & np.isfinite(res)
+    nin = max(1, int(round(dur / CAD)))
+    sig1 = noise_per_window(res, oot, nin)              # error of one transit's mean depth
+    out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2))
+    # per-transit depths
+    tr = []
+    for n in np.unique(epn[intr]):
+        m = intr & (epn == n)
+        if m.sum() >= 0.5 * nin:
+            d, k = box(res, m)
+            e = sig1 * math.sqrt(nin / k)
+            tr.append((n, d, e))
+    out['n_tr'] = len(tr)
+    if not tr or not np.isfinite(sig1):
+        out.update(fails='no-data', **{'pass': 0}); return out, None
+    d = np.array([x[1] for x in tr]); e = np.array([x[2] for x in tr]); w = 1 / e ** 2
+    depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
+    out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
+    chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
+    out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
+    s2 = w * d * np.abs(d); out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
+    # odd / even
+    odd = np.array([x[0] % 2 == 1 for x in tr])
+    def wm(sel):
+        if not sel.any(): return np.nan, np.nan
+        ww = w[sel]; return np.sum(ww * d[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))
+    (do, eo), (de, ee) = wm(odd), wm(~odd)
+    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee), 2) if np.isfinite(do + de) else np.nan
+    # secondary eclipse: deepest box dip at phases 0.1-0.9
+    phase = ((t - ep) / P) % 1.0
+    best = (0.0, np.nan, np.nan)
+    for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
+        m = np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P
+        dd, k = box(res, m)
+        if k >= nin:
+            es = sig1 * math.sqrt(nin * len(tr) / k) if k else np.nan
+            if np.isfinite(dd) and dd / es > best[0]:
+                best = (dd / es, dd, p0)
+    out['sec_sig'] = round(best[0], 2); out['sec_depth_ppm'] = round(best[1] * 1e6, 1) if np.isfinite(best[1]) else np.nan
+    out['sec_phase'] = round(best[2], 3) if np.isfinite(best[2]) else np.nan
+    # SAP / PDC
+    sd, _ = box(sres, intr); out['sap_ratio'] = round(sd / depth, 2) if depth > 0 else np.nan
+    # shape: outer half vs central half of the window
+    dc, _ = box(res, np.abs(ph) < 0.25 * dur); do2, _ = box(res, intr & (np.abs(ph) >= 0.25 * dur))
+    out['shape'] = round(do2 / dc, 2) if dc and np.isfinite(dc) and dc > 0 else np.nan
+    # centroid shift (milli-pixels), in transit vs out, per-quarter detrended
+    sigs = []
+    for key, name in (('cx', 'cen_dx_mpix'), ('cy', 'cen_dy_mpix')):
+        x = lc[key]
+        if np.isfinite(x).sum() < 100:
+            out[name] = np.nan; continue
+        r = x - detrend(t, x, qt, mask, win)
+        dshift, k = box(-r, intr)          # box() returns minus the mean
+        en = noise_per_window(r, oot & np.isfinite(r), nin)
+        ecen = en * math.sqrt(nin / max(k, 1)) / math.sqrt(max(len(tr), 1)) if np.isfinite(en) else np.nan
+        out[name] = round(dshift * 1e3, 3)
+        if np.isfinite(ecen) and ecen > 0:
+            sigs.append(dshift / ecen)
+    out['cen_sig'] = round(float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan), 2)
+    return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
+
+
+def verdict(o, min_events):
+    if o.get('fails') == 'no-data':
+        return
+    f = []
+    g = lambda k: o.get(k, np.nan)
+    if not g('snr') >= 7: f.append('snr')
+    if o['n_tr'] < min_events: f.append('few-transits')
+    if g('odd_even_sig') >= 3: f.append('odd-even')
+    if g('sec_sig') >= 5 and g('sec_depth_ppm') > 0.1 * g('depth_ppm'): f.append('secondary')
+    if not g('chi2_p') > 1e-3: f.append('inconsistent-depths')
+    if not g('max_frac') < 0.5: f.append('one-event')
+    if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+    if g('cen_sig') >= 3: f.append('centroid-shift')
+    if not 0 < g('depth_ppm') < 50000: f.append('depth')
+    o['fails'] = ' '.join(f); o['pass'] = int(not f)
+
+
+def plot(path, o, p):
+    fig, ax = plt.subplots(1, 3, figsize=(15, 3.6))
+    ph = p['ph'] * 24; s = np.abs(ph) < 3 * p['dur'] * 24
+    ax[0].plot(ph[s], p['res'][s] * 1e6, '.', ms=1.5, color='0.6')
+    edges = np.linspace(-3 * p['dur'] * 24, 3 * p['dur'] * 24, 61)
+    idx = np.digitize(ph[s], edges); rr = p['res'][s]
+    bm = [np.nanmedian(rr[idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(edges))]
+    ax[0].plot(0.5 * (edges[1:] + edges[:-1]), bm, 'o-', ms=3, color='C0')
+    ax[0].axvspan(-12 * p['dur'], 12 * p['dur'], color='C1', alpha=0.15)
+    ax[0].set_title(f"KIC {o['kic']} P={o['period_d']:.5f} d, depth {o.get('depth_ppm')} ppm, SNR {o.get('snr')}", fontsize=9)
+    ax[0].set_xlabel('hours from transit'); ax[0].set_ylabel('ppm')
+    n = [x[0] for x in p['tr']]; d = [x[1] * 1e6 for x in p['tr']]; e = [x[2] * 1e6 for x in p['tr']]
+    ax[1].errorbar(n, d, e, fmt='o', ms=3); ax[1].axhline(p['depth'] * 1e6, color='C1')
+    ax[1].set_title(f"per transit: chi2 p {o.get('chi2_p', float('nan')):.2g}, odd/even {o.get('odd_even_sig')} sig, max share {o.get('max_frac')}", fontsize=9)
+    ax[1].set_xlabel('transit number')
+    ph1 = p['phase']; bins = np.linspace(0, 1, 201); idx = np.digitize(ph1, bins)
+    bm = [np.nanmedian(p['res'][idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(bins))]
+    ax[2].plot(0.5 * (bins[1:] + bins[:-1]), bm, '.-', ms=2)
+    if np.isfinite(p['sec'][2]): ax[2].axvline(p['sec'][2], color='C3', alpha=0.4)
+    ax[2].set_title(f"full phase: sec {o.get('sec_depth_ppm')} ppm ({o.get('sec_sig')} sig); centroid {o.get('cen_sig')} sig; {o.get('fails') or 'PASS'}", fontsize=9)
+    ax[2].set_xlabel('phase'); fig.tight_layout(); fig.savefig(path, dpi=85); plt.close(fig)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
+    ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
+    a = ap.parse_args()
+    os.makedirs(a.outdir, exist_ok=True)
+    rows = list(csv.DictReader(open(a.csv)))[:a.top]
+    outs = []
+    for c in rows:
+        try:
+            o, p = vet(c, fetch(int(c['kic']), a.cache))
+            verdict(o, a.min_events)
+            if p is not None:
+                plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
+        except Exception as ex:
+            o = dict(kic=c['kic'], period_d=c['period_d'], fails=f'error: {str(ex)[:80]}', **{'pass': 0})
+        outs.append(o)
+        print(o['kic'], o.get('period_d'), o.get('fails') or 'PASS', file=sys.stderr, flush=True)
+    keys = []
+    for o in outs:
+        keys += [k for k in o if k not in keys]
+    with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(outs)
+    print(f"{sum(o.get('pass', 0) for o in outs)} of {len(outs)} pass", file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
