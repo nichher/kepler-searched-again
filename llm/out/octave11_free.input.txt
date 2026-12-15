@@ -1,0 +1,905 @@
+NASA's Kepler TPS MATLAB code runs fine under GNU Octave 8.4, but under Octave 11.1 every star fails with:
+
+error: fill_outliers: function called with too many inputs
+error: called from
+    fill_outliers
+    augment_outlier_vectors at line 123 column 6
+    adjust_wavelet_object_for_transits at line 77 column 5
+    fold_statistics_and_apply_vetoes>compute_and_apply_vetoes at line 910 column 10
+
+fill_outliers is a private function of the old-style class @waveletClass (in @waveletClass/private/),
+declared with 6 inputs; augment_outlier_vectors (a method of @waveletClass) calls it with 6 inputs.
+There is exactly one fill_outliers.m on the path. Same error with or without our extra path entries.
+
+Using the files below, find the most likely cause. Consider: Octave 11 changes to old-style @class
+dispatch and private-function resolution; a function inside fill_outliers.m (subfunction, nested
+call) that itself is called with too many inputs (the error names the callee, and Octave may report
+the enclosing frame); argument-count checks (nargin/narginchk/inputParser/validateattributes) that
+changed; varargout/varargin; functions with the same name as new Octave 11 builtins. Quote the exact
+lines. Then give the smallest source-level workaround that keeps behaviour identical on Octave 8,
+as a unified diff against these files.
+
+
+===== FILE: common/mfiles/wavelet/@waveletClass/private/fill_outliers.m (83 lines) =====
+     1	function [outlierFillValues, outlierIndicators, fittedTrend] = fill_outliers( ...
+     2	    flux, outlierIndicators, gapFillParametersStruct, quarterIdVector, ...
+     3	    noiseEstimationByQuarterEnabled)
+     4	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     5	% fill_outliers -- private method of waveletClass that fills outliers
+     6	% specified by outlierIndicators in the flux
+     7	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     8	% 
+     9	% Copyright 2017 United States Government as represented by the
+    10	% Administrator of the National Aeronautics and Space Administration.
+    11	% All Rights Reserved.
+    12	% 
+    13	% NASA acknowledges the SETI Institute's primary role in authoring and
+    14	% producing the Kepler Data Processing Pipeline under Cooperative
+    15	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    16	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    17	% 
+    18	% This file is available under the terms of the NASA Open Source Agreement
+    19	% (NOSA). You should have received a copy of this agreement with the
+    20	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    21	% 
+    22	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    23	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    24	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    25	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    26	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    27	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    28	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    29	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    30	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    31	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    32	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    33	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    34	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    35	% AND DISTRIBUTES IT "AS IS."
+    36	% 
+    37	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    38	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    39	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    40	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    41	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    42	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    43	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    44	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    45	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    46	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    47	% TERMINATION OF THIS AGREEMENT.
+    48	%
+    49	
+    50	% Initialize
+    51	filledFlux = zeros(length(quarterIdVector),1);
+    52	
+    53	if noiseEstimationByQuarterEnabled
+    54	    
+    55	    % Initialize
+    56	    fittedTrend = zeros(length(quarterIdVector),1);
+    57	    
+    58	    % get the quarter information
+    59	    [~, observedQuarters, nQuarters] = get_quarter_lengths( quarterIdVector );
+    60	    
+    61	    % explicitly remove outlierIndicators for invalid cadences
+    62	    outlierIndicators(quarterIdVector == -1) = false;
+    63	    
+    64	    % loop over quarters
+    65	    for iQuarter = 1:nQuarters
+    66	        quarterIndicator = quarterIdVector == observedQuarters(iQuarter);
+    67	        filledFlux(quarterIndicator) = fill_short_gaps(flux(quarterIndicator), ...
+    68	            outlierIndicators(quarterIndicator), [], 0, gapFillParametersStruct, ...
+    69	            [], fittedTrend(quarterIndicator) ) ;
+    70	    end
+    71	else
+    72	    % fill the outliers
+    73	    if exist( 'fittedTrend', 'var' ) && ~isempty( fittedTrend )
+    74	        filledFlux = fill_short_gaps(flux, outlierIndicators, [], 0, ...
+    75	            gapFillParametersStruct,[], fittedTrend ) ;
+    76	    else
+    77	        [filledFlux,~,~,~,fittedTrend] = fill_short_gaps(flux, ...
+    78	            outlierIndicators, [], 0, gapFillParametersStruct,[] ) ;
+    79	    end
+    80	end
+    81	
+    82	outlierFillValues = filledFlux( outlierIndicators );
+    83	
+    84	return
+
+===== FILE: common/mfiles/wavelet/@waveletClass/augment_outlier_vectors.m (149 lines) =====
+     1	function waveletObject = augment_outlier_vectors( waveletObject, ...
+     2	    outlierIndicators, outlierFillValues, fittedTrend )
+     3	%
+     4	% augment_outlier_vectors -- add the vector of outlierIndicators and the vector
+     5	% of associated fill values
+     6	%
+     7	% waveletObject = set_outlier_vectors( waveletObject, outlierIndicators )
+     8	% sets the outlierIndicators after checking that the length is less than or
+     9	% equal to that of the extended flux.  Also determins fill values for
+    10	% cadences marked with outlierIndicators by AR gap filling.
+    11	%
+    12	% waveletObject = set_outlier_vectors( waveletObject, outlierIndicators,
+    13	% outlierFillValues ) sets both outlier vectors in the waveletObject. Note
+    14	% that outlierFillValues can be empty to force internal determination.
+    15	%
+    16	% waveletObject = set_outlier_vectors( waveletObject, outlierIndicators,
+    17	% outlierFillValues, gapFillParametersStruct )  if outlierFillValues is
+    18	% empty then use the gapFillParametersStruct to do the AR fill to estimate
+    19	% the fill values internally
+    20	%
+    21	% waveletObject = set_outlier_vectors( waveletObject, outlierIndicators,
+    22	% outlierFillValues, fittedTrend )  use the specified fittedTrend when
+    23	% doing the AR fill to estimate the fill values.  This is otherwise
+    24	% computationally expensive.
+    25	%
+    26	%==========================================================================
+    27	% 
+    28	% Copyright 2017 United States Government as represented by the
+    29	% Administrator of the National Aeronautics and Space Administration.
+    30	% All Rights Reserved.
+    31	% 
+    32	% NASA acknowledges the SETI Institute's primary role in authoring and
+    33	% producing the Kepler Data Processing Pipeline under Cooperative
+    34	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    35	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    36	% 
+    37	% This file is available under the terms of the NASA Open Source Agreement
+    38	% (NOSA). You should have received a copy of this agreement with the
+    39	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    40	% 
+    41	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    42	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    43	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    44	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    45	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    46	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    47	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    48	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    49	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    50	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    51	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    52	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    53	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    54	% AND DISTRIBUTES IT "AS IS."
+    55	% 
+    56	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    57	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    58	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    59	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    60	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    61	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    62	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    63	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    64	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    65	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    66	% TERMINATION OF THIS AGREEMENT.
+    67	%
+    68	
+    69	% if there are no new outliers then just exit
+    70	if isempty(outlierIndicators) || ~any(outlierIndicators)
+    71	    return;
+    72	end
+    73	
+    74	% we can only do this if the extended flux is set
+    75	if isempty( waveletObject.extendedFluxTimeSeries )
+    76	    error('waveletClass:augment_outlier_vectors:extendedFluxNotSet', ...
+    77	        'augment_outlier_vectors:  extendedFlux member not set.') ;
+    78	end
+    79	
+    80	% check that outlierIndicators is a logical vector whose length is less 
+    81	% than or equal to the length of the quarterIdVector
+    82	nSamples = length(waveletObject.quarterIdVector) ;
+    83	if ~isequal(length(outlierIndicators),nSamples)
+    84	    error('waveletClass:augment_outlier_vectors:vectSizeMismatch', ...
+    85	        'augment_outlier_vectors:  outlierIndicators should be the same size as quarterIdVector!') ;
+    86	end
+    87	
+    88	% if the fittedTrend is specified then check to make sure it matches the
+    89	% length of the outlierIndicators
+    90	if ( (exist('fittedTrend', 'var') && ~isempty(fittedTrend)) && ...
+    91	        length(fittedTrend) ~= nSamples )
+    92	    error('waveletClass:augment_outlier_vectors:fittedTrendLength', ...
+    93	        'augment_outlier_vectors:  Length of fittedTrend doesnt match outlierIndicators!') ;
+    94	end
+    95	
+    96	% if there are fill values then check their length
+    97	if (exist('outlierFillValues','var') && ~isempty(outlierFillValues)) ...
+    98	        && (length(outlierFillValues) ~= sum(outlierIndicators))
+    99	    error('waveletClass:augment_outlier_vectors:fillValueMismatch', ...
+   100	        'augment_outlier_vectors:  Insufficient fill values!') ;
+   101	end
+   102	
+   103	if ~exist('fittedTrend', 'var')
+   104	    fittedTrend = [];
+   105	end
+   106	
+   107	% get the full set of outlierIndicators
+   108	outlierIndicatorsFull = waveletObject.outlierIndicators | outlierIndicators ;
+   109	
+   110	% get the fill values
+   111	if ~exist('outlierFillValues','var') || isempty( outlierFillValues )
+   112	    % extract necessary info
+   113	    gapFillParametersStruct = waveletObject.gapFillParametersStruct;
+   114	    noiseEstimationByQuarterEnabled = waveletObject.noiseEstimationByQuarterEnabled;
+   115	    quarterIdVector = waveletObject.quarterIdVector;
+   116	    extendedFlux = waveletObject.extendedFluxTimeSeries ;
+   117	    flux = extract_flux(extendedFlux, quarterIdVector, noiseEstimationByQuarterEnabled) ;
+   118	    
+   119	    % if there are no fill values, then generate them internally. If there are outlier
+   120	    % chunks longer than a short gap then leave them unfilled.  Re-fill the old
+   121	    % outliers as well since their values may have been perturbed by the
+   122	    % presence of the transits
+   123	    [outlierFillValuesFull, outlierIndicatorsFull, fittedTrend] = fill_outliers( ...
+   124	        flux, outlierIndicatorsFull, gapFillParametersStruct, quarterIdVector, ...
+   125	        noiseEstimationByQuarterEnabled, fittedTrend );
+   126	
+   127	else
+   128	    % if there are fill values specified, then aggregate them with the
+   129	    % other existing fill values
+   130	    timeSeriesWithGapsFilled = zeros(nSamples,1);
+   131	    timeSeriesWithGapsFilled(waveletObject.outlierIndicators) = waveletObject.outlierFillValues;
+   132	    timeSeriesWithGapsFilled(outlierIndicators) = outlierFillValues;
+   133	    
+   134	    % get all the fill values
+   135	    outlierFillValuesFull = timeSeriesWithGapsFilled( outlierIndicatorsFull ) ;
+   136	end  
+   137	  
+   138	% add the new vectors to the object
+   139	waveletObject.outlierIndicators = outlierIndicatorsFull ;
+   140	waveletObject.outlierFillValues = outlierFillValuesFull ;
+   141	waveletObject.fittedTrend = fittedTrend ;
+   142	
+   143	% if we had whitening coefficients computed using some other set of outlier
+   144	% vectors then clear them out since they are no longer valid
+   145	if waveletObject.useOutlierFreeFlux
+   146	    waveletObject.whiteningCoefficients = [] ;
+   147	    waveletObject.useOutlierFreeFlux = [] ;
+   148	end
+   149	
+   150	return
+
+===== FILE: tps/search/mfiles/fill_short_gaps.m (644 lines) =====
+     1	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     2	% function  [timeSeriesWithGapsFilled, masterIndexOfAstroEvents, ...
+     3	%               longDataGapIndicators, uncertaintiesWithGapsFilled] = ...
+     4	%               fill_short_gaps(timeSeriesWithGaps, dataGapIndicators, ...
+     5	%               indexOfAstroEvents, debugFlag, gapFillParametersStruct, ...
+     6	%               uncertaintiesWithGaps )
+     7	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     8	% Description:
+     9	%         This function fills the short data gaps in a non stationary time
+    10	%         series using an AR Model.  Trends are removed to render the time
+    11	%         series stationary and the autocorrelation function is built using
+    12	%         all available cadences in the stationary time series.
+    13	%
+    14	% Inputs:
+    15	%         1. timeSeriesWithGaps - time series into which data gaps have been introduced-
+    16	%         2. dataGapIndicators - a logical array with 1's indicating data gaps and 0's
+    17	%            indicating available samples
+    18	%         3. indexOfAstroEvents - cadence indices that were previously
+    19	%            identified as being part of astrophysical events.  If set to
+    20	%            zero then the identification will be done internally to this
+    21	%            function.
+    22	%         4. debugFlag - flag to turn on plotting the data gaps as they are filled
+    23	%         5. gapFillParametersStruct - a structure containing the following
+    24	%            fields
+    25	%            madXFactor = 10 % this factor will be used to multiply the
+    26	%                median absolute deviation to set the threshold for outliers
+    27	%            maxGiantTransitDurationInHours = 72 % if large number of consecutive
+    28	%                cadences are identified as part of giant transits (because
+    29	%                of inappropriate outlier threshold setting), only the first
+    30	%                ncadences in 'maxGiantTransitDurationInHours' will be
+    31	%                marked as being part of giant transits
+    32	%            maxDetrendPolyOrder = 25 % max order of polynomial used
+    33	%                for detrending
+    34	%            maxArOrderLimit =  25; % max AR model order limit set for choose_fpe_model_order function.
+    35	%            maxCorrelationWindowXFactor =  5; % correlation window
+    36	%                size is 'maxCorrelationWindowXFactor' times
+    37	%                'maxArOrderLimit'
+    38	%            cadenceDurationInMinutes = 30 % long/short cadence duration
+    39	%                in minutes
+    40	%            gapFillModeIsAddBackPredictionError = true % this flag
+    41	%            allows this short gap fill agorithm act in two modes
+    42	%               (1) estimation of missing values using AR model prediction
+    43	%               (2) estimation of missing values + prediction errors - this
+    44	%               allows each eavelet scale to maintain noise variance across
+    45	%               the gaps when missing values are filled in
+    46	%                 Second mode is useful for transit detection algorithm
+    47	%                 which forms detection statistics in the wavelet domain
+    48	%                 and the algorithm is sensitive to discontinuities in the
+    49	%                 wavelet scales (if missing values are estimated over a
+    50	%                 gap, and the filled in time series is wavelet transormed,
+    51	%                 the same gap appears to have zero variance in each scale)
+    52	%            giantTransitPolyFitChunkLengthInHours = 72 % controls the
+    53	%               chunk length of the data when doing robust AI criteria and
+    54	%               polynomial fitting in identify_giant_transits.m
+    55	%         6. uncertaintiesWithGaps - a time series of uncertainties
+    56	%                  associated with each sample, with zeros where no samples exis
+    57	%         7. fittedTrend - specify the trend if available to avoid the
+    58	%               costly call to piecewise_robustfit_timeseries.
+    59	%
+    60	% Output:
+    61	%         1. timeSeriesWithGapsFilled - time series where data gaps have been
+    62	%            filled with estimated samples
+    63	%         2. masterIndexOfAstroEvents - index of samples identified as
+    64	%            part of astrophysical events
+    65	%         3. longDataGapIndicators - a logical array with 1's indicating
+    66	%            long data gaps that were left unfilled and 0's indicating available samples
+    67	%         4. uncertaintiesWithGapsFilled - time series of uncertainties
+    68	%            where filled-in samples also have uncertainties associated
+    69	%            with them
+    70	%         5. fittedTrend - output the trend for use in subsequent calls
+    71	%
+    72	%
+    73	% References:
+    74	%         [1] KADN-26067 Short Data Gap Filling Algorithm
+    75	%         [2] Peter J. Brockwell and Richard A. Davis, "Introduction to Time
+    76	%             Series and Forecasting", Springer, 2002 pages 170 -171
+    77	%         [3] M. Hayes, "Statistical Signal Processing and Modeling", John
+    78	%             wiley & Sons inc.,1996
+    79	%         [4] C. W. Therrien, "Discrete Random Signals and Statistical
+    80	%             Signal Processing", Prentice-Hall Inc., Englewood Cliffs, New
+    81	%             Jersey, 1992.
+    82	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    83	% 
+    84	% Copyright 2017 United States Government as represented by the
+    85	% Administrator of the National Aeronautics and Space Administration.
+    86	% All Rights Reserved.
+    87	% 
+    88	% NASA acknowledges the SETI Institute's primary role in authoring and
+    89	% producing the Kepler Data Processing Pipeline under Cooperative
+    90	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    91	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    92	% 
+    93	% This file is available under the terms of the NASA Open Source Agreement
+    94	% (NOSA). You should have received a copy of this agreement with the
+    95	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    96	% 
+    97	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    98	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    99	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+   100	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+   101	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+   102	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+   103	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+   104	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+   105	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+   106	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+   107	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+   108	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+   109	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+   110	% AND DISTRIBUTES IT "AS IS."
+   111	% 
+   112	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+   113	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+   114	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+   115	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+   116	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+   117	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+   118	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+   119	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+   120	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+   121	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+   122	% TERMINATION OF THIS AGREEMENT.
+   123	%
+   124	function  [timeSeriesWithGapsFilled, indexOfAstroEvents, longDataGapIndicators, ...
+   125	    uncertaintiesWithGapsFilled, fittedTrend] = fill_short_gaps(timeSeriesWithGaps, ...
+   126	    dataGapIndicators, indexOfAstroEvents, debugFlag, gapFillParametersStruct, ...
+   127	    uncertaintiesWithGaps, fittedTrend )
+   128	
+   129	if ~isfield(gapFillParametersStruct,'cadenceDurationInMinutes')
+   130	    gapFillParametersStruct.cadenceDurationInMinutes = 29.4244;
+   131	end 
+   132	
+   133	MAX_ADAPTIVE_WINDOW_X_FACTOR = 25; % set a hard limit to the window size for the adaptive AR model
+   134	
+   135	% constants
+   136	maxArOrderLimit                     = gapFillParametersStruct.maxArOrderLimit;
+   137	maxCorrelationWindowXFactor         = gapFillParametersStruct.maxCorrelationWindowXFactor;
+   138	maxDetrendPolyOrder                 = gapFillParametersStruct.maxDetrendPolyOrder;
+   139	gapFillModeIsAddBackPredictionError = gapFillParametersStruct.gapFillModeIsAddBackPredictionError;
+   140	madXFactor                          = gapFillParametersStruct.madXFactor;
+   141	cadenceDurationInMinutes            = gapFillParametersStruct.cadenceDurationInMinutes;
+   142	giantTransitPolyFitChunkLength      = gapFillParametersStruct.giantTransitPolyFitChunkLengthInHours;
+   143	autoCorrThreshold                   = gapFillParametersStruct.arAutoCorrelationThreshold;
+   144	maxCorrelationWindowLimit           = maxCorrelationWindowXFactor * maxArOrderLimit;
+   145	polyFitChunkLengthInCadences        = fix(giantTransitPolyFitChunkLength * 60/cadenceDurationInMinutes);
+   146	maxAdaptiveWindowSize               = maxCorrelationWindowLimit * MAX_ADAPTIVE_WINDOW_X_FACTOR;
+   147	
+   148	upwardAstroEvents = [];
+   149	
+   150	if ( exist('uncertaintiesWithGaps', 'var') && ~isempty(uncertaintiesWithGaps) )
+   151	    uncertaintiesWithGapsFilled =  uncertaintiesWithGaps;
+   152	else
+   153	    uncertaintiesWithGapsFilled = [] ;
+   154	end
+   155	
+   156	indexAvailable = find(~dataGapIndicators); % index of available points
+   157	indexUnavailable = find(dataGapIndicators); % index of not available points
+   158	
+   159	if (indexOfAstroEvents == 0)
+   160	    [indexOfAstroEvents, fittedTrend] = identify_astrophysical_events(timeSeriesWithGaps, ...
+   161	        dataGapIndicators, gapFillParametersStruct); 
+   162	end
+   163	
+   164	if isempty(indexUnavailable)
+   165	    % there are no gaps so just exit
+   166	    timeSeriesWithGapsFilled = timeSeriesWithGaps;
+   167	    longDataGapIndicators = dataGapIndicators;
+   168	    if isequal(indexOfAstroEvents,0)
+   169	        indexOfAstroEvents = [];
+   170	    end
+   171	    
+   172	    % if we need to output a fittedTrend but dont have one, then generate
+   173	    if( isequal(nargout,5) && ( ~exist('fittedTrend', 'var') || isempty(fittedTrend) ) )
+   174	        fittedTrend = piecewise_robustfit_timeseries(timeSeriesWithGaps, polyFitChunkLengthInCadences, ...
+   175	            madXFactor, maxDetrendPolyOrder, dataGapIndicators); 
+   176	    end
+   177	
+   178	    return;
+   179	end
+   180	
+   181	if debugFlag    
+   182	    indexOfAvailable = find(~dataGapIndicators);
+   183	    plot(indexOfAvailable, timeSeriesWithGaps(indexOfAvailable),'b.-');
+   184	    if ~isempty(indexOfAstroEvents)
+   185	        hold on;
+   186	        plot(indexOfAstroEvents,timeSeriesWithGaps(indexOfAstroEvents),'mo');
+   187	    end   
+   188	end
+   189	
+   190	% this code is sometimes called with fillIndices so we need to
+   191	% explicitly throw out astro events that are in data gaps
+   192	indexOfAstroEvents = setdiff(indexOfAstroEvents, find(dataGapIndicators)) ;
+   193	
+   194	% There is a tradeoff between loosening the detrending and autocorrelation
+   195	% window size for AR.  If we do a loose global detrend then we would need a
+   196	% larger window when we construct the autocorrelation function since the
+   197	% residual would have a lot of correlation structure left.  This can lead
+   198	% to noisy prediction values.  Here I elect to do a more sophisticated
+   199	% piecewise detrend which should give me a more well behaved residual and
+   200	% allow me to use a smaller autocorrelation window for AR.  Of course the
+   201	% draw back to this approach is that the fitted trend has to be spot on.
+   202	
+   203	if( ~exist('fittedTrend', 'var') || isempty(fittedTrend) )
+   204	    fittedTrend = piecewise_robustfit_timeseries(timeSeriesWithGaps, polyFitChunkLengthInCadences, ...
+   205	        madXFactor, maxDetrendPolyOrder, dataGapIndicators); 
+   206	end
+   207	 
+   208	timeSeriesForAutoCorr = timeSeriesWithGaps - fittedTrend;
+   209	
+   210	% determine the auto corr window size for AR by thresholding on the full
+   211	% autocorrelation both with and without giant transits
+   212	
+   213	adaptiveWindowLengthWithTransits = compute_autocorrelation_window_size( timeSeriesForAutoCorr, ...
+   214	    autoCorrThreshold, indexUnavailable);
+   215	
+   216	adaptiveWindowLengthNoTransits = compute_autocorrelation_window_size( timeSeriesForAutoCorr, ...
+   217	    autoCorrThreshold, union(indexUnavailable,indexOfAstroEvents));
+   218	
+   219	% ensure the window is not too large
+   220	
+   221	adaptiveWindowLengthWithTransits = min( maxAdaptiveWindowSize, adaptiveWindowLengthWithTransits );
+   222	adaptiveWindowLengthNoTransits = min( maxAdaptiveWindowSize, adaptiveWindowLengthNoTransits );
+   223	
+   224	[gapArray, ~] =  identify_contiguous_integer_values(indexUnavailable);
+   225	numGaps = length(gapArray);
+   226	
+   227	% if there is a data gap in the very beginning, it makes sense to fill the
+   228	% missing samples that are far from the beginning (closer to existing
+   229	% samples) first; so reverse the missing samples fill order for the first
+   230	% gap
+   231	endSamples = zeros(length(indexUnavailable),1);
+   232	if (gapArray{1}(1) == 1) % there is a gap in the beginning
+   233	    % reverse the indexUnavailable order in the first gap            
+   234	    sizeOfFirstGap = length(gapArray{1});
+   235	    indexUnavailable(1:sizeOfFirstGap) = flipud(indexUnavailable(1:sizeOfFirstGap));
+   236	    gapArray{1} = flipud(gapArray{1});
+   237	    endSamples(1:sizeOfFirstGap) = indexUnavailable(1:sizeOfFirstGap);
+   238	    % collect first gap and last gap missing samples (extrapolation)
+   239	end
+   240	if (gapArray{end}(end) == length(timeSeriesWithGaps)) % there is a gap in the end
+   241	    sizeOfLastGap = length(gapArray{end});
+   242	    startIndex = find(endSamples==0, 1, 'first');
+   243	    endSamples(startIndex:startIndex+sizeOfLastGap-1) = indexUnavailable(end - sizeOfLastGap +1 :end);
+   244	    % collect first gap and last gap missing samples (extrapolation)
+   245	end
+   246	% trim endSamples so we store only cadences associated with gaps that 
+   247	%include the first and/or last cadence in the order in which they will be
+   248	%filled - this only affects the way the fitted trend is done later
+   249	startIndex = find(endSamples==0, 1, 'first');
+   250	endSamples(startIndex:end) = [];
+   251	
+   252	for j = 1:numGaps
+   253	    
+   254	    gapIndices = gapArray{j};
+   255	    gapSize = length(gapArray{j});
+   256	    wasPartOfGiantTransit = false;
+   257	    needNewAutoCorrFlag = false;
+   258	    
+   259	    % do not fill the data gap if gap size is long (i.e., >= maxCorrelationWindowLimit)
+   260	    if (gapSize > maxCorrelationWindowLimit)
+   261	        continue;
+   262	    end;
+   263	    
+   264	    for i = gapIndices(:)'
+   265	        
+   266	        [isMiddleOfGiantTransit, isPartOfGiantTransit] = ...
+   267	            assess_giant_transit_association( indexAvailable, ...
+   268	            indexOfAstroEvents, i,timeSeriesWithGaps );
+   269	        
+   270	        % check to see if the value of isPartOfGiantTransit has changed
+   271	        % since the last i.  If it has changed then we need to redo the
+   272	        % autocorrelation
+   273	        
+   274	        if ~isequal(isPartOfGiantTransit, wasPartOfGiantTransit)
+   275	            needNewAutoCorrFlag = true;
+   276	        end
+   277	        
+   278	        % double check that there will be available lags for this cadence -
+   279	        % if not then we need to recompute the autocorrelation.  This can
+   280	        % happen when the available cadences are all on one side of the gap
+   281	        % and the gap is larger than the number of available cadences in
+   282	        % the window
+   283	        if( i~=gapIndices(1) )
+   284	            iLags = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) ;
+   285	            if( isempty(iLags) )
+   286	                needNewAutoCorrFlag = true;
+   287	            end
+   288	        end
+   289	        
+   290	        % if this is the first sample for this gap then set up the
+   291	        % correlation window and compute the autocorrelation
+   292	        if ( i==gapIndices(1) || ismember(i,endSamples) || needNewAutoCorrFlag )
+   293	            
+   294	            needNewAutoCorrFlag = false;
+   295	            wasPartOfGiantTransit = isPartOfGiantTransit;
+   296	            
+   297	            correlationWindowLength = max(2*gapSize,maxCorrelationWindowLimit);
+   298	            if isPartOfGiantTransit
+   299	                correlationWindowLength = max(correlationWindowLength,adaptiveWindowLengthWithTransits);
+   300	            else
+   301	                correlationWindowLength = max(correlationWindowLength,adaptiveWindowLengthNoTransits); 
+   302	            end
+   303	            
+   304	            iAttempt=0;
+   305	            indexOfAvailableInCorrWindow = [];
+   306	            while (length(indexOfAvailableInCorrWindow) <= 2 && iAttempt < 5)
+   307	                iAttempt = iAttempt+1;
+   308	                
+   309	                if (i <= gapIndices(end))
+   310	                    indexOfAvailableInCorrWindow = (i-iAttempt*correlationWindowLength):(gapIndices(end)+iAttempt*correlationWindowLength);
+   311	                    indexOfAvailableInCorrWindow = indexOfAvailableInCorrWindow(:);
+   312	                else
+   313	                    % the gap is on an end, so the correlation window
+   314	                    % extends in one direction
+   315	                    indexOfAvailableInCorrWindow = i:(i+iAttempt*correlationWindowLength);
+   316	                    indexOfAvailableInCorrWindow = indexOfAvailableInCorrWindow(:);
+   317	                end
+   318	                % collect indices of available points that are within the correlation window
+   319	                indexOfAvailableInCorrWindow = intersect(indexAvailable,indexOfAvailableInCorrWindow);
+   320	                if ~isPartOfGiantTransit
+   321	                    indexOfAvailableInCorrWindow = setdiff(indexOfAvailableInCorrWindow, indexOfAstroEvents);
+   322	                end
+   323	            end
+   324	              
+   325	            % do not fill the data gap if there is only one sample in the
+   326	            % correlation window or none at all
+   327	            if(isempty(indexOfAvailableInCorrWindow) || length(indexOfAvailableInCorrWindow) <= 2)
+   328	                break;
+   329	            end;
+   330	            
+   331	            nTimeSteps = (min(indexOfAvailableInCorrWindow):max(indexOfAvailableInCorrWindow))';
+   332	            timeSeriesWithGapInCorrWindow = timeSeriesWithGaps(nTimeSteps);
+   333	
+   334	            % check to see whether this 'i' is part of the first gap or last gap -
+   335	            % involves extrapolationfind(indexOfAvailableInCorrWindow > i, 1, 'first');
+   336	            if ismember(i,endSamples)
+   337	                [fittedTrendInCorrWindow]  = fit_trend(nTimeSteps, indexOfAvailableInCorrWindow, ...
+   338	                    timeSeriesWithGaps,  maxDetrendPolyOrder);
+   339	            else
+   340	                 fittedTrendInCorrWindow = fittedTrend(nTimeSteps);
+   341	            end
+   342	
+   343	            % remove trend and obtain residuals which are  ~ stationary
+   344	            timeSeriesWithGapInCorrWindow = timeSeriesWithGapInCorrWindow - fittedTrendInCorrWindow;
+   345	            
+   346	            % set gaps to zeros
+   347	            [indexToIgnore, ia ] = setdiff(nTimeSteps,indexOfAvailableInCorrWindow);
+   348	            timeSeriesWithGapInCorrWindow(ia) = 0;
+   349	            
+   350	            % for samples that are in the middle of giant transits, linearly
+   351	            % interpolate
+   352	            if(isMiddleOfGiantTransit )
+   353	                timeSeriesWithGapInCorrWindow = interp1(indexOfAvailableInCorrWindow,timeSeriesWithGaps(indexOfAvailableInCorrWindow), nTimeSteps, 'linear');
+   354	            end;
+   355	
+   356	            % get the autocovariance of timeSeriesWithGapInCorrWindow vector
+   357	            r = xcorr(timeSeriesWithGapInCorrWindow, 'biased');
+   358	            r = r(length(timeSeriesWithGapInCorrWindow):end);
+   359	            
+   360	            % choose model order here for this segment of the time series
+   361	            % adaptively
+   362	            maxAROrder =  min(fix(length(timeSeriesWithGapInCorrWindow)/2),maxArOrderLimit);
+   363	
+   364	            % finalPredictionError(p) is the variance estimate of the white noise
+   365	            % input to the AR model of order p
+   366	            [modelOrderAR, finalPredictionError] = choose_fpe_model_order( timeSeriesWithGapInCorrWindow,maxAROrder); % finalPredictionError is an array
+   367	            
+   368	            % collect indices of availble samples in the AR model order size window
+   369	            % determine the first available cadence in both directions and collect
+   370	            % all cadences within the AR window starting from there
+   371	            rightStart = indexOfAvailableInCorrWindow( find(indexOfAvailableInCorrWindow > i, 1, 'first') );
+   372	            leftStart = indexOfAvailableInCorrWindow( find(indexOfAvailableInCorrWindow < i, 1, 'last') );
+   373	            cadencesInARWindow = [leftStart-modelOrderAR+1:leftStart,rightStart:rightStart+modelOrderAR-1]';
+   374	            indexOfAvailableInARWindow = intersect(cadencesInARWindow,indexOfAvailableInCorrWindow)';
+   375	
+   376	            jAttempt = 1;
+   377	            % enlarge the modelOrderAR window if indexOfAvailableInARWindow
+   378	            % is empty for the current modelOrderAR size
+   379	            while (isempty(indexOfAvailableInARWindow))
+   380	                jAttempt = jAttempt+1;
+   381	                cadencesInARWindow = [(leftStart-modelOrderAR*jAttempt+1):leftStart,rightStart:(rightStart+modelOrderAR*jAttempt-1)]';
+   382	                indexOfAvailableInARWindow = intersect(cadencesInARWindow,indexOfAvailableInCorrWindow)';
+   383	            end;
+   384	            
+   385	            [~, indexInTimeSteps] = intersect(nTimeSteps, indexOfAvailableInARWindow); % 'indexInTimeSteps' locates 'indexOfAvailableInARWindow' in  'nTimeSteps'
+   386	        end
+   387	
+   388	        [~, iInTimeSteps] = intersect(nTimeSteps, i); % 'iInTimeSteps' locates 'i' in 'nTimeSteps'
+   389	
+   390	        % compute the lags of samples in the window from 'i'.  Note that the +1
+   391	        % is necessary because zero lag is at the first index of r
+   392	        [iLags, lagsToKeep] = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) ;
+   393	
+   394	        % form a subset of correlation vector; note that samples that are at
+   395	        % the same distance on either side of 'i' have the same lags and the
+   396	        % correlation function is symmetric.  Note that the +1 is necessary 
+   397	        % because zero lag is at the first index of r
+   398	        ri = r(abs(iLags)+1);
+   399	
+   400	        % T = toeplitz(r) returns the symmetric or Hermitian Toeplitz matrix
+   401	        % formed from vector r, where r defines the first row of the matrix.
+   402	        % remember that the correlation matrix for any stationary random
+   403	        % process is always a symmetric toeplitz matrix and is completely
+   404	        % defined by the correlation function (here by r) for the process
+   405	        %R = toeplitz(r);
+   406	        
+   407	        % The toeplitz() is slow and takes up too much memory when r is
+   408	        % large.  We dont need the whole matrix anyway, so just generate
+   409	        % the parts that we do need instead
+   410	        iLagMatrix=repmat(iLags,1,length(iLags));
+   411	        Ri = r( abs(iLagMatrix - iLagMatrix') + 1 );
+   412	
+   413	        a = Ri\ri; % solve for AR parameters from the equation Ri*a = ri
+   414	
+   415	        if(any(isnan(a(:))) || isempty(a)) % check for NaNs
+   416	
+   417	            [fittedTrendInCorrWindow, fittedPolyOrder,polynomialCoefficients, structureS, scalingCenteringMu]  = ...
+   418	                fit_trend(nTimeSteps, indexOfAvailableInCorrWindow,  timeSeriesWithGaps,  maxDetrendPolyOrder);
+   419	            if ~isempty( uncertaintiesWithGapsFilled )
+   420	                finalPredictionError = uncertaintiesWithGapsFilled(indexOfAvailableInARWindow(lagsToKeep)) .^ 2;
+   421	            else
+   422	                finalPredictionError = zeros( size( indexOfAvailableInARWindow(lagsToKeep) ) ) ;
+   423	            end
+   424	
+   425	            trendValueAtUnavailableSample = polyval(polynomialCoefficients, i, structureS, scalingCenteringMu);
+   426	            fitValue = timeSeriesForAutoCorr(i);
+   427	            needNewAutoCorrFlag = true;
+   428	            
+   429	            if isempty(finalPredictionError)
+   430	                finalPredictionError = 1;
+   431	            end
+   432	
+   433	        else % valid a, so proceed
+   434	
+   435	            % most of the time missing sample 'i' is flanked by available samples -
+   436	            % in which case we can get the trend value at 'i' by looking up the
+   437	            % correct index in 'fittedTrend'
+   438	            if(~isempty(iInTimeSteps))
+   439	                trendValueAtUnavailableSample = fittedTrendInCorrWindow(iInTimeSteps);
+   440	            else
+   441	                % but some times if 'i' is at the very beginning or end,
+   442	                % 'fittedTrend' has to be extrapolated just 1 step ahead/behind
+   443	                % since 'fittedTrend' will not include 'i'  - so use polyval
+   444	                % instead
+   445	
+   446	                [fittedTrendInCorrWindow, fittedPolyOrder,polynomialCoefficients, structureS, scalingCenteringMu]  = ...
+   447	                    fit_trend(nTimeSteps, indexOfAvailableInCorrWindow,  timeSeriesWithGaps,  maxDetrendPolyOrder);
+   448	                trendValueAtUnavailableSample = polyval(polynomialCoefficients, i, structureS, scalingCenteringMu);
+   449	
+   450	            end;
+   451	
+   452	            fitValue = a'*(timeSeriesWithGaps(indexOfAvailableInARWindow(lagsToKeep))- fittedTrendInCorrWindow(indexInTimeSteps(lagsToKeep)));% first step, estimate as weighted sum of residuals
+   453	        end
+   454	
+   455	        % let uncertainty in filled sample equal the rms uncertainty of samples
+   456	        % used to fill gap
+   457	        if ~isempty(uncertaintiesWithGapsFilled)
+   458	            uncertaintiesWithGapsFilled(i) = sqrt(mean(uncertaintiesWithGapsFilled(indexOfAvailableInARWindow(lagsToKeep)) .^ 2));
+   459	        end
+   460	
+   461	        if(gapFillModeIsAddBackPredictionError) % add prediction error back into the estimated sample - this maintains the noise variance across the gap
+   462	            whiteGaussianNoiseSample = max(min(randn(1,1),3), -3);
+   463	            timeSeriesWithGaps(i) = fitValue  + trendValueAtUnavailableSample + sqrt(min(finalPredictionError))*whiteGaussianNoiseSample; % add back trend
+   464	        else  % just estimate, do not add back prediction error
+   465	            timeSeriesWithGaps(i) = fitValue  + trendValueAtUnavailableSample; % add back trend
+   466	        end
+   467	        
+   468	        if isPartOfGiantTransit 
+   469	            indexForMad = ~ismember(nTimeSteps, indexOfAstroEvents) & (timeSeriesWithGapInCorrWindow~=0);
+   470	            corrWindowMad = mad(timeSeriesWithGapInCorrWindow(indexForMad),1);
+   471	            if (timeSeriesWithGaps(i) < (trendValueAtUnavailableSample-madXFactor*corrWindowMad))
+   472	                indexOfAstroEvents = union(indexOfAstroEvents,i);
+   473	                indexOfAstroEvents = indexOfAstroEvents(:);
+   474	            else
+   475	                % remove giant transits that remain bordering this gap
+   476	                % since we just moved outside the giant transit.  Just add
+   477	                % them to the upward indices so they get added back in the
+   478	                % end
+   479	                astroEventsRight = indexOfAstroEvents( indexOfAstroEvents > gapIndices(end) );
+   480	                if ( ~isempty(astroEventsRight) && isequal(astroEventsRight(1)-1,gapIndices(end)) && ~ismember(i,endSamples) )
+   481	                    [astroEventsRightChunks, ~] = identify_contiguous_integer_values( astroEventsRight );
+   482	                    upwardAstroEvents = union(upwardAstroEvents,astroEventsRightChunks{1});
+   483	                    indexOfAstroEvents = setdiff(indexOfAstroEvents,astroEventsRightChunks{1});
+   484	                    upwardAstroEvents = upwardAstroEvents(:);
+   485	                    indexOfAstroEvents = indexOfAstroEvents(:);
+   486	                end
+   487	            end
+   488	        end
+   489	        
+   490	        % make index available next time the autocorrelation is constructed
+   491	        indexAvailable = union(indexAvailable, i);
+   492	        indexUnavailable  =  setdiff(indexUnavailable, i);
+   493	        indexAvailable = indexAvailable(:);
+   494	        indexUnavailable = indexUnavailable(:);
+   495	
+   496	    end % for i=gapIndices(:)
+   497	    
+   498	end % for j=1:numGaps
+   499	
+   500	timeSeriesWithGapsFilled = timeSeriesWithGaps;
+   501	longDataGapIndicators = false(size(dataGapIndicators));
+   502	
+   503	% see if 'indexUnavailable' is empty; if it is not empty, unfilled cadences
+   504	% form one or more long gaps; mark those gaps in 'longDataGapIndicators'
+   505	if(~isempty(indexUnavailable))
+   506	    longDataGapIndicators(indexUnavailable) = true;
+   507	end;
+   508	
+   509	% add back the upward astro events
+   510	indexOfAstroEvents = union(indexOfAstroEvents, upwardAstroEvents);
+   511	indexOfAstroEvents = indexOfAstroEvents(:);
+   512	
+   513	return;
+   514	
+   515	%--------------------------------------------------------------------------
+   516	% Determine the window size by applying a threshold to the normalized
+   517	% autocorrelation function
+   518	%--------------------------------------------------------------------------
+   519	
+   520	function windowLengthInCadences = compute_autocorrelation_window_size( timeSeries, ...
+   521	    threshold, indexUnavailable)
+   522	
+   523	timeSeries(indexUnavailable) = 0;
+   524	autoCorr = xcorr(timeSeries, 'biased');
+   525	autoCorr = autoCorr(length(timeSeries):end);
+   526	autoCorr=abs(autoCorr);
+   527	windowLengthInCadences = find(autoCorr/max(autoCorr) >= threshold, 1, 'last') + 1;
+   528	
+   529	if isempty(windowLengthInCadences)
+   530	    windowLengthInCadences = 0;
+   531	end
+   532	
+   533	return
+   534	
+   535	%--------------------------------------------------------------------------
+   536	% Determine the fill cadence's association to giant transits in the
+   537	% correlation window
+   538	%--------------------------------------------------------------------------
+   539	
+   540	function [isMiddleOfGiantTransit, isPartOfGiantTransit] = ...
+   541	    assess_giant_transit_association( indexOfAvailableInCorrWindow, ...
+   542	    indexOfGiantTransitsInCorrWindow, sampleIndex, timeSeriesWithGaps )
+   543	
+   544	isMiddleOfGiantTransit = false;
+   545	isPartOfGiantTransit = false;
+   546	
+   547	% if inputs are empty then return
+   548	if isempty(indexOfAvailableInCorrWindow)
+   549	    return;
+   550	end
+   551	
+   552	if isempty(indexOfGiantTransitsInCorrWindow)
+   553	    return;
+   554	end
+   555	
+   556	leftOfi = sampleIndex -1;
+   557	rightOfIndex = find(indexOfAvailableInCorrWindow > sampleIndex, 1, 'first');
+   558	if(~isempty(rightOfIndex))
+   559	    rightOfi = indexOfAvailableInCorrWindow(rightOfIndex);
+   560	else
+   561	    rightOfi = -1;
+   562	end;
+   563	
+   564	[giantTransitChunks, ~] = identify_contiguous_integer_values( indexOfGiantTransitsInCorrWindow );
+   565	chunkNumRight =  cellfun(@(x) ismember(rightOfi,x), giantTransitChunks) ;
+   566	chunkNumLeft =  cellfun(@(x) ismember(leftOfi,x), giantTransitChunks) ;
+   567	
+   568	if((ismember(leftOfi, indexOfGiantTransitsInCorrWindow) || ismember(rightOfi, indexOfGiantTransitsInCorrWindow)))
+   569	
+   570	    % decide whether the sample sampleIndex is in the middle of the
+   571	    % transit or descends into a transit on the left/right side
+   572	    if((ismember(leftOfi, indexOfGiantTransitsInCorrWindow) && ismember(rightOfi, indexOfGiantTransitsInCorrWindow)))
+   573	
+   574	        isMiddleOfGiantTransit = true;
+   575	        isPartOfGiantTransit = true;
+   576	
+   577	    elseif( (ismember(rightOfi, indexOfGiantTransitsInCorrWindow)) && (~ismember(leftOfi, indexOfGiantTransitsInCorrWindow)))
+   578	        
+   579	        % keep only giant transits directly bordering the gap for the assessment
+   580	        indexOfGiantTransitsInCorrWindow = giantTransitChunks{chunkNumRight};
+   581	        sortedTransitFlux = sort(timeSeriesWithGaps(indexOfGiantTransitsInCorrWindow),'descend');
+   582	        distanceToTransit = (find(sortedTransitFlux <= timeSeriesWithGaps(rightOfi), 1, 'first'));
+   583	        if isempty(distanceToTransit)
+   584	            isPartOfGiantTransit = false;
+   585	        elseif ((rightOfi - sampleIndex) >= distanceToTransit)
+   586	            isPartOfGiantTransit = false;
+   587	        else
+   588	            isPartOfGiantTransit = true;
+   589	        end
+   590	
+   591	    elseif( (ismember(leftOfi, indexOfGiantTransitsInCorrWindow)) && (~ismember(rightOfi, indexOfGiantTransitsInCorrWindow)) )
+   592	        
+   593	        % keep only giant transits directly bordering the gap for the assessment
+   594	        indexOfGiantTransitsInCorrWindow = giantTransitChunks{chunkNumLeft};
+   595	        sortedTransitFlux = sort(timeSeriesWithGaps(indexOfGiantTransitsInCorrWindow),'descend');
+   596	        distanceToTransit = (find(sortedTransitFlux <= timeSeriesWithGaps(leftOfi), 1, 'first')) - 1; % leftOfi is part of transit, distance to it shows up as 1; correct it to 0
+   597	        if isempty(distanceToTransit)
+   598	            isPartOfGiantTransit = false;
+   599	        elseif (distanceToTransit <= 2) 
+   600	            isPartOfGiantTransit = false;
+   601	        else
+   602	            isPartOfGiantTransit = true;
+   603	        end
+   604	    end
+   605	
+   606	%else
+   607	%    indexOfAvailableInCorrWindow = indexOfNormal; % exclude samples part of giant transits
+   608	end;
+   609	
+   610	return
+   611	
+   612	
+   613	
+   614	%--------------------------------------------------------------------------
+   615	% sub function to compute lags
+   616	%--------------------------------------------------------------------------
+   617	
+   618	function [lagIndices, lagsToKeep] = compute_lags(sampleIndex, indexOfAvailable, nTimeSteps)
+   619	lagIndices = indexOfAvailable - sampleIndex;
+   620	spanLeft = sum(nTimeSteps < sampleIndex);
+   621	spanRight = sum(nTimeSteps > sampleIndex);
+   622	
+   623	%need special handling when the cadence being filled has no
+   624	%available samples to the left or right since it will not be
+   625	%included in the autocorrelation
+   626	if isequal(spanLeft,0)
+   627	    lagsToKeep = lagIndices < spanRight;
+   628	elseif isequal(spanRight,0)
+   629	    lagsToKeep = lagIndices > -spanLeft;
+   630	else
+   631	    lagsToKeep = lagIndices <= spanRight & lagIndices >= -spanLeft;
+   632	end
+   633	
+   634	lagIndices = lagIndices( lagsToKeep );
+   635	lagIndices = lagIndices(:);
+   636	return
+   637	
+   638	
+   639	
+   640	
+   641	
+   642	
+   643	
+   644	
