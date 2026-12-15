@@ -521,3 +521,13 @@ with their date and reason; results are reported against the plan below, not a p
   centroid 7-12 sigma).
 - Lesson for the vetter: half of these would go with "centroid sig > 6 and depth < 150 ppm" or a long-period
   check against Kepler's 372 d orbit; held until tested on the confirmed set.
+
+## 2026-12-15 17:06 UTC: pixel and Gaia checks of the three new second signals
+- KIC 7287677 24.25 d (host K04815.01 at 18.37 d): on target. Stacked pixel depth 136 +- 21 ppm (6.6 sigma),
+  centroid 0.46" (1.85 sigma), PSF 1.10" (2.3 sigma); random epochs max SNR 2.2; no Gaia DR3 source within
+  12", target RUWE 1.05; expected duration from the DR25 density 4.5 h = fitted 4.5 h; about 1.1 Earth radii.
+  Now the lead new candidate (candidates/README.md). Runs: analysis 49596222455, 49596756336, 49597556029.
+- KIC 7047824 8.47 d (host K02806.01): source looks offset (centroid 1.6" at 21 sigma, PSF 3.1" at 4.9 sigma);
+  G=20.5 star at 5.2". Kept as "probably a background source", not followed.
+- KIC 5631257 5.03 d, 62 ppm: the target is a Gaia multiple (RUWE 15.8, multi-peak 59%) with a G=19.5
+  star at 2.0"; source cannot be told apart. Kept as weak, not followed.
