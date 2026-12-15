@@ -54,3 +54,8 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   - KIC 7541738 (55481.57, ~670 ppm, 15 h) and 7694531 (56185.19, ~340 ppm, 10.5 h): marginal, on a wiggly or noisy baseline.
   - Rejected: 8694723 (flux jump and flagged cadences), 11231635 and 11968678 (level steps at a gap; one_sided=1), 9812169, 9883214 and 6294922 (stellar variability), 4570936 and 6880321 (one-cadence drops).
 - Vetting lesson: one-sided events at a gap still pass the step test (Kitty's task 3 finding). Make one_sided plus a level change a veto.
+- Kitty task 7 (Gaia DR3, DR25 stellar table, EB/TOI catalogues; details and links in the shared doc, 2026-12-14 21:42):
+  - KIC 10284655 looks planet-like: RUWE 1.023, Rp ~3.6 Earth radii, P >= 667 d for a central transit; no DR25 TCE/KOI, not in the EB catalogue, no TOI. Remaining risk: a neighbour 8 arcsec away, ~3 mag fainter. Next: a pixel-level centroid check.
+  - KIC 7541738: inconclusive (clean field, Rp ~3.6, P >= 355 d, but the event should have repeated unless b > ~0.69 or the orbit is eccentric).
+  - KIC 7694531: leans blend or artefact (RUWE 1.236; needs a grazing b > ~0.87; a viable neighbour 4.6 mag fainter).
+- vet_events now vetoes one-sided and gap-adjacent events, which leaves 11 round-2 single passes.
