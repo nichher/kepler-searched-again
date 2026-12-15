@@ -90,7 +90,7 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     a point-source fit puts the source 0.73 arcsec from the catalogue position (1.1 sigma, errors 0.5-1.1 arcsec;
     the systematic floor on Kepler-7 b is ~0.25-0.3 arcsec). Plot: plots/KIC12166755_pdiff.png.
     The vet plot's "centroid 5.55 sig" is not a warning: the flux-weighted centroid moves 0.15 px (0.6 arcsec)
-    per unit depth, matching the pixel fit, and across all 1,713 vetted p10kr2/pilot rows that statistic has a
+    per unit depth, matching the pixel fit, and across all 1,713 rows of the same vetting run that statistic has a
     median of 18 (its error ignores correlated pointing noise), so only the offset in pixels is used.
     Looked at by eye (vet plot): a shallow box-like dip of ~350 ppm, steady across all 47 transits.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
