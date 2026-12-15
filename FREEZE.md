@@ -532,7 +532,7 @@ with their date and reason; results are reported against the plan below, not a p
 - KIC 5631257 5.03 d, 62 ppm: the target is a Gaia multiple (RUWE 15.8, multi-peak 59%) with a G=19.5
   star at 2.0"; source cannot be told apart. Kept as weak, not followed.
 
-## 2026-12-15 17:20 UTC: KIC 7287677 transit fit; published DR25 limits reviewed (docs/dr25_known_issues.md)
+## 2026-12-15 17:12 UTC: KIC 7287677 transit fit; published DR25 limits reviewed (docs/dr25_known_issues.md)
 - KIC 7287677 24.25 d fit (analysis run 49598077929): 122 ppm, delta chi2 68.7 over no transit, T14 5.5 h,
   flat in b up to 0.9. The implied stellar density at b=0 is 1.25 g/cc against DR25's 2.24; the star's own KOI
   (K04815.01, same fit) gives 2.9 at b=0 and matches DR25 near b=0.35. So the new signal lasts about 20%

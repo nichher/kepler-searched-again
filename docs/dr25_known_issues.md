@@ -1,6 +1,6 @@
 # Known DR25 limitations and what they mean for this rerun
 
-Written 2026-12-15 (17:20 UTC). The sources are papers and NASA documents. Each item says where the limit is
+Written 2026-12-15 (17:12 UTC). The sources are papers and NASA documents. Each item says where the limit is
 documented, whether this pipeline already deals with it, and whether it points to planets that DR25 likely
 missed. None of these is a bug that NASA left unfixed: the DR25 TPS paper lists only bugs that were fixed
 (SOC 9.2 bias correction, decimated MAD filter). Every item below is a documented design choice or measured loss.
