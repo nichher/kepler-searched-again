@@ -79,6 +79,18 @@ def test_wings_flag_modulation_not_transit():
     assert o['wing_frac'] > 0.3 and o['wing_sig'] > 3 and 'wide-dip' in o['warn'], o
 
 
+def test_v22_consistency_checks():
+    # a real transit: same depth in both halves and all seasons, nothing at phase 0.5
+    o = run(fake_lc(6))
+    assert o['half_z'] < 4 and abs(o['ph05_frac']) < 0.4, o
+    assert not {'antiphase', 'half-period', 'half-mission', 'seasonal'} & set(o['fails'].split()), o
+    # a sinusoid at the period brightens at phase 0.5 by as much as it dims at the transit
+    lc = fake_lc(6, depth=0.0)
+    lc['pdc'] = lc['pdc'] - 400e-6 * np.cos(2 * np.pi * (lc['t'] - 55000.3) / 5.0)
+    o = run(lc)
+    assert o['ph05_frac'] < -0.4 and 'antiphase' in o['fails'], o
+
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):
