@@ -63,6 +63,28 @@ else:
     done = [l for l in misses if 'missing' not in l and 'fail' not in l]
     n_ok = sum(len(tces.get(k, [])) for k in stars if status.get(k, ['missing'])[0] == 'ok')
     if n_ok: P(f'Among stars searched so far: {n_ok - len(done)} of {n_ok} TCEs recovered ({100 * (n_ok - len(done)) / n_ok:.1f} %).')
+    # the same recovery split by what the TCE turned out to be (DR25 KOI disposition, KOI within 1 % in period):
+    # most TCEs that never became a KOI are systematics, so this is the number that says whether planets are found
+    missed = {}
+    for l in misses:
+        mm = re.match(r'\s*(\d+)\s+(\d+)\s+P=.*\|\s*(.*)', l)
+        if mm: missed[(int(mm.group(1)), int(mm.group(2)))] = mm.group(3).strip()
+    grp = collections.Counter(); lost = []
+    for k in stars:
+        if status.get(k, ['missing'])[0] != 'ok': continue
+        for t in tces.get(k, []):
+            disp = next((q['disp'] for q in kois.get(k, []) if abs(q['P'] - t['P']) < 0.01 * t['P']), None)
+            g = disp if disp in ('CONFIRMED', 'CANDIDATE', 'FALSE POSITIVE') else 'not a KOI'
+            rec = (k, t['n']) not in missed
+            grp[(g, rec)] += 1
+            if not rec and g in ('CONFIRMED', 'CANDIDATE'):
+                lost.append(f"{k} TCE {t['n']} P={t['P']:.4f} d MES {t['mes']:.1f} ({g}): {missed[(k, t['n'])]}")
+    P(); P('| DR25 disposition of the TCE (searched stars) | recovered | of | % |'); P('|---|---|---|---|')
+    for g in ('CONFIRMED', 'CANDIDATE', 'FALSE POSITIVE', 'not a KOI'):
+        n1, n0 = grp[(g, True)], grp[(g, False)]
+        if n1 + n0: P(f'| {g.lower()} | {n1} | {n1 + n0} | {100 * n1 / (n1 + n0):.1f} |')
+    if lost:
+        P(); P('Missed confirmed planets and candidates:'); P(); P('\n'.join(f'- {x}' for x in lost))
 P()
 
 # 3. exactness --------------------------------------------------------------------------------

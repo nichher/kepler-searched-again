@@ -89,6 +89,23 @@ int main(void) {
     printf("fold gpu check: screening fold vs CPU, bitwise (3 fixtures): %d periods differ, %.1f ms\n", bad4, ms4);
     if (bad4 && !(getenv("KR_FOLD_SCREEN") && !atoi(getenv("KR_FOLD_SCREEN")))) return 1;   /* a gate whenever the search uses it (default) */
   }
+  /* ultra-short periods (more than 4096 transits per phase): the screen hands them to the exact GPU fold;
+     its best MES must agree with the CPU's to the same tolerance as above */
+  {
+    int32_t ns = 0; kf_q *ps = (kf_q *)malloc(400 * sizeof(kf_q));
+    for (double P = 8.0; P < 20.0 && ns < 400; P *= 1.003) ps[ns++] = kf_to_q(P);
+    float *a1 = (float *)malloc(ns * 4), *a2 = (float *)malloc(ns * 4), *b1 = (float *)malloc(ns * 4), *b2 = (float *)malloc(ns * 4);
+    kf_q *l1 = (kf_q *)malloc(ns * 8), *l2 = (kf_q *)malloc(ns * 8), *k2 = (kf_q *)malloc(ns * 8);
+    double ms5 = 0; int bad5 = 0;
+    if (kf_fold_periods(c, w, n, ps, ns, step, 3, a1, l1, b1, NULL, NULL, NULL, NULL, NULL)) { puts("cpu fold failed (short periods)"); return 2; }
+    if (kfg_fold_periods_screen(c, w, n, ps, ns, step, 3, a2, l2, b2, k2, NULL, NULL, NULL, NULL, &ms5)) { puts("screen fold failed (short periods)"); return 2; }
+    for (int32_t p = 0; p < ns; p++) {
+      double tol = 2e-5 * fmax(1.0, fabs(a1[p]));
+      if (fabs((double)a2[p] - a1[p]) > tol || fabs((double)b2[p] - b1[p]) > 2e-5 * fmax(1.0, fabs(b1[p]))) bad5++;
+    }
+    printf("fold gpu check: short periods (8-20 samples, up to %d transits): %d of %d beyond tolerance, %.1f ms\n", (int)(n / 8), bad5, ns, ms5);
+    if (bad5) return 1;
+  }
   printf("fold gpu check: %d periods; lean vs diagnostic GPU paths differ at %d; GPU vs CPU beyond tolerance at %d"
          " (near-ties resolved differently: %d; max relative MES difference %.2g); best P %.3f samples MES %.3f;"
          " kernels %.1f / %.1f ms\n", np, bad_paths, bad, ties, maxrel, pd[best], mx[best], ms2, ms3);

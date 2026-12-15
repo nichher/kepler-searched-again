@@ -234,3 +234,57 @@ with their date and reason; results are reported against the plan below, not a p
   - Stage s20k: shuffled IDs 10101-30100 (data/lists/s20k.txt, random.Random(20261213), reproduces
     pilot10k exactly), 10 x RTX 3090.
   - The remaining ~170,000 stars follow once s20k's accounting and cost match the pilot.
+- Pilot complete (p10kr2 added, 2026-12-14 23:00): 9,982 of 10,000 stars ok, 18 failed. By the frozen rule
+  749 of 1,696 TCEs (44%); by disposition on searched stars: confirmed 161/162 (99.4%), candidates 69/78,
+  false-positive KOIs 209/235, never-a-KOI 310/1,221. $0.32 per 1,000 stars. pilot_report.py now prints
+  the disposition split and lists every missed confirmed planet or candidate.
+- vet_periodic.py (new) vets periodic detections: odd/even, secondary, per-transit consistency, SAP/PDC,
+  shape, and the source offset from the centroid shift. Checked on Kepler-7 b and Kepler-10 c (pass) and
+  EB KIC 6153219 (fails). Kepler-90's long-period planet fails 'secondary' because the other planets'
+  transits fall at other phases: a known limitation on multi-planet stars.
+
+## 2026-12-15 early: tools, vetting and decisions (Claude, taking over from the other chat)
+- Artifact zip downloads are blocked from the cloud sessions. collect.yml (push branch collect-run, collect.conf)
+  copies a run's CSVs and the plots of its passes to branch `collected`. analysis.yml (push branch analysis-run,
+  analysis.conf) runs network-only checks on a free runner and commits the output there too.
+- vet_periodic.py: transits with fewer than half their cadences are skipped (fixed 4 crashes out of 1,728).
+- KIC 10284655: the pixel difference image puts the dimming on the target (0.11 arcsec, 0.34 sigma), and TESS is
+  too noisy to see this transit (details in candidates/README.md). It stays the lead candidate.
+- Decisions on ideas from Nick (2026-12-15):
+  - Videos of pixel data for a video-capable model: not now. A static difference image answers the same question
+    (where the dimming is) with a number, and it is checked on Kepler-7 b. Revisit only if vision triage on
+    static plots works and a neighbour question remains open.
+  - Other light-curve surveys: TESS checked for KIC 10284655 and too noisy. Ground surveys (ZTF, ASAS-SN,
+    ATLAS) have per-point errors of 1% or worse on these stars, so a 0.1% transit is out of reach. Kepler
+    remains the data set; other surveys only for deep (>1%) events or for star properties.
+  - Cheap OpenRouter models: calibrate vision triage on llm/vt_pilot (30 plots, all labelled now) with free and
+    the cheapest paid image models (llm/vision_triage.py, cap $0.50 a run) before using it on vetting plots.
+- diff_image_periodic.py (new): difference image stacked over all transits of a periodic candidate, grouped by
+  CCD layout, source position by centroid and by a point-source fit, combined on the sky. Checked on a synthetic
+  4-quarter case (on target vs neighbour 8 arcsec away) and on Kepler-7 b (0.29 arcsec, a systematic floor).
+  The positive-difference centroid is biased toward the box centre at low SNR; the point-source fit is the
+  number to use. Positions are only meaningful when the stacked pixel depth is at least 3 sigma.
+- KIC 12166755 stays a candidate after pixel, null and catalogue checks, with a caveat: Gaia shows it is two
+  stars 0.26 arcsec apart (details in candidates/README.md).
+- Free and cheap OpenRouter models: the review jobs in llm/ already exist (paid gpt-6.3-astra); a free-model
+  review of the follow-up tools was added as a cheap first pass. It supplements Nick's MAI-2 reviews and
+  does not replace them. No NVIDIA skill is available in these sessions, so no GPU-code review from it.
+- vet_periodic.py centroid error fixed (it divided by sqrt(n_tr) twice, so cen_sig was ~sqrt(n_tr) too large;
+  pilot median 18). The centroid-offset fail still also needs cen_offset_pix > 1. No pilot pass changes.
+- diff_image_periodic.py errors now come from a bootstrap over whole transits (one trend fit per transit makes its
+  cadences correlated); found by the free-model code review. KIC 12166755: 369 +- 65 ppm, PSF offset 0.73" (1.1 sigma).
+- KIC 12166755 downgraded to "weak, probably noise": the star rotates in ~23.2-23.5 d and its light curve gives
+  box peaks as strong as the 22.91 d candidate at unrelated periods (23.397 d, 22.824 d). New check for every
+  periodic candidate before calling it real: scripts/analysis/peak_windows.py at a few nearby windows (and the
+  rotation period if known); the candidate must stand clearly above them. A fixed-period random-epoch null test
+  (vet_null.py) is not enough because it ignores the search over period.
+- 2026-12-15 09:20 UTC: ultra-short-period searches (KR_MIN_PERIOD < ~0.35 d) now fold on the GPU. injB2 and
+  injC2 searched 0 of their stars: periods with more than 4,096 transits per phase made the screening fold fall
+  back to the CPU reference, and every star hit the 30-minute search timeout. Such calls now use the exact GPU
+  fold (kfg_fold_periods, within 2e-5 of the CPU); fold_gpu_check tests 8-20-sample periods on every pod. The
+  DR25 grid (P >= 0.5 d) never reaches this path, so the main run is unchanged. Reruns: injB3, injC3.
+- 2026-12-15 09:20 UTC: vision triage calibration (llm/vt_pilot, 30 labelled plots, $0.018 for all models):
+  deepseek-v4.1-flash 77% 6-class, keeps 4 of 5 transit-like plots (misses single-transit 7541738), rejects
+  96% of the rest; best free model (meta muse-ember-1.1) 63%, 4/5, 88%; other free vision models answer too
+  rarely to use. Decision: the vision model only orders plots for a person to look at (transit-like first);
+  it never removes a candidate.
