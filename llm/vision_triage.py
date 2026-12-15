@@ -93,7 +93,7 @@ def resolve(spec):
             n = int(s.split(':')[1]) if ':' in s else 2
             models = models or image_models()
             g = sorted([m for m in models if m['id'].startswith('google/gemini') and 'flash' in m['id']
-                        and not m['id'].endswith(':free')], key=lambda m: float(m['pricing'].get('prompt') or 1))
+                        and not m['id'].endswith((':free', ':batch')) and '-image' not in m['id']], key=lambda m: float(m['pricing'].get('prompt') or 1))
             print('openrouter gemini flash models:', ' '.join(m['id'] for m in g), flush=True)
             out += [m['id'] for m in g[:n]]
         elif s.startswith('auto'):
