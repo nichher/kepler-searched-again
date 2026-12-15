@@ -346,3 +346,42 @@ with their date and reason; results are reported against the plan below, not a p
   (Octave). The board needs Octave's signal package; installing it there is Nick's call.
 - Gemini: Nick added a free-tier key; the workflow cannot see it under any usual Actions secret name, so
   Gemini Flash is calibrated through OpenRouter (or-gemini) meanwhile.
+
+## 2026-12-15 15:00 UTC: second planets, MES check, quality flags, RockPro64, outside reviews
+- KIC 7132798 (K00220.02, the one confirmed planet the pilot missed): kr_search found it in pass 2 at the
+  right period, but at MES 6.98 (below 7.1), while the same ephemeris on the unmasked inputs gives 21.7 and
+  DR25 16.8. Cause: masking zeroes the fold inputs but the whitening still sees planet 1 (MES 400) in the
+  flux, so the noise estimate is inflated for every later pass. Across pilot + s20k, later DR25 TCEs come back
+  at a median 0.96 of NASA's MES, against 1.005 for first TCEs found in pass 1.
+- Decision: kr_search gets KR_REWHITEN=1 (off by default, frozen runs unchanged): after each detection its
+  transits are replaced in the flux by a straight line between the medians on either side (+-0.75 D + 1
+  cadence), the star is whitened again and all detections so far are masked. KIC 7132798, same dump, CPU
+  build: K00220.02 at MES 18.31 (3.0 h, P 4.12518 d). Pass 3 then found a 3-event 214 d signal dominated by
+  one event (MES without it 3.4): not robust, filtered as usual.
+- Research stage rwk1 (vast run 49564746073, research budget): the 1,012 KOI hosts of pilot10k + s20k
+  (data/lists/rw_koi1012.txt) with KR_REWHITEN=1 and 10 passes. Passes 1-6 measure re-whitening alone against
+  the masked runs (later-TCE recovery is 19.9% there); passes 7-10 measure more rounds. If later-TCE recovery
+  rises clearly with no rise in non-robust detections, KR_REWHITEN=1 becomes the setting for main04 onward and
+  the earlier stages' KOI hosts get a rerun.
+- Our MES vs DR25 MES, 2,115 recovered TCEs of pilot + s20k (tools/analysis/pilot_recovery.py --list now
+  prints our MES): first TCEs found in pass 1, median ratio 1.005 (n 1,347; NASA MES 7.1-8.7: 1.04, 8.7-10:
+  1.02, 10-20: 1.00, >100: 0.98); confirmed planets 0.995 (n 408). Our noise estimate is not pessimistic, so
+  near-threshold losses do not come from a MES scale offset.
+- Quality flags in the vetter: on 197 confirmed planets in the light-curve cache, 8.5% of finite in-transit
+  cadences carry a non-zero SAP_QUALITY, the same as out of transit (8.3%); no planet loses its transit
+  cadences selectively. Most are rolling-band flags (bits 17-18) and bit 13. Dropping them costs every signal
+  about 4% in SNR; keeping rolling-band cadences is a possible vetter v3 change, not urgent.
+- Vetter v2 on the pilot's 1,728 robust detections (vet run 49555545648): 17 pass, none matching a DR25 TCE or
+  KOI period. Several are known patterns (365-375 d annual systematics: 8081145, 11753994; 6953912 and
+  2853889 already rejected by eye), so v2 needs an annual-period flag. The reviews also point out that v2's
+  cut-offs were tuned on the same 195 confirmed / 245 false-positive sets it was scored on; the 95% has to be
+  re-measured on main01 onward before anyone quotes it.
+- RockPro64: Octave runs in the Ubuntu 24.04 chroot at /userdata/ubuntu (scripts/rockpro64_runner.sh), not
+  in Batocera, which has no apt or sudo. The chroot's install list now includes octave-signal; on the existing
+  board it is one root command (in the workflow's error message). Board results stay a side comparison.
+- Two outside reviews (Opus, pasted by Nick): candidate wording changed in candidates/README.md ("Current
+  status"). Kepler-512's 18.5 d signal is a signal of interest, likely a blended EB; 12166755 is weak, more
+  likely rotation; 10284655 needs a same-channel check at MJD 55990.7 and Gaia stellar parameters; 5868059 is
+  a single transit. Further planned from the reviews: a sub-threshold search (MES 6.0-7.1) on multi-planet
+  systems with injections and flipped-light-curve false alarms, and 15-48 h durations only after injections
+  show a gain.
