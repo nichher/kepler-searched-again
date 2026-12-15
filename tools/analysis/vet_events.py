@@ -18,7 +18,7 @@ cadences covering >= 60% of the event and < 50% flagged, no step > 4 sigma, out-
 Pass is a pre-filter for looking, not a verdict.
 Usage: vet_events.py candidates.csv --top 40 --outdir vet --cache lc_cache
 """
-import argparse, csv, glob, math, os, re, sys, urllib.request
+import argparse, csv, glob, json, math, os, re, sys, urllib.request
 import numpy as np
 from astropy.io import fits
 import matplotlib
@@ -166,8 +166,21 @@ def main():
     os.makedirs(a.outdir, exist_ok=True)
     rows = list(csv.DictReader(open(a.csv)))[:a.top]
     out, failed = [], []
+    part = os.path.join(a.outdir, 'metrics.partial.jsonl')
+    done = {}  # (kic, first event time) -> rows, from an earlier killed run
+    if os.path.exists(part):
+        for ln in open(part):
+            try:
+                x = json.loads(ln)
+            except ValueError:
+                continue  # half-written last line
+            done.setdefault(x['_key'], []).append(x)
     for r in rows:
         kic = int(r['kic'])
+        key = f"{kic}:{r.get('t1_mjd') or r.get('time_mjd')}"
+        if key in done:
+            out.extend({k: v for k, v in x.items() if k != '_key'} for x in done[key]); continue
+        n0 = len(out)
         events = ([(float(r['t1_mjd']), float(r['dur1_h'])), (float(r['t2_mjd']), float(r['dur2_h']))]
                   if a.double else [(float(r['time_mjd']), float(r['dur_h']))])
         try:
@@ -193,6 +206,8 @@ def main():
                     ax.set_title(f'KIC {kic} event {j+1}: dur {dur} h, depth {m["depth_ppm"]} ppm, SNR {m["snr"]}, step {m["step_sig"]}σ, wiggle {m["wiggle"]}', fontsize=9)
                     ax.legend(fontsize=7, loc='lower left')
         fig.tight_layout(); fig.savefig(os.path.join(a.outdir, f'{kic}.png'), dpi=90); plt.close(fig)
+        with open(part, 'a') as pf:  # checkpoint: a killed run resumes from here
+            pf.write(''.join(json.dumps(dict(x, _key=key), default=float) + '\n' for x in out[n0:]))
         print(f'{kic}: done', file=sys.stderr)
     for r in out:
         f = lambda k: float(r[k]) if r[k] is not None else float('nan')
