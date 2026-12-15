@@ -278,13 +278,31 @@ with their date and reason; results are reported against the plan below, not a p
   periodic candidate before calling it real: scripts/analysis/peak_windows.py at a few nearby windows (and the
   rotation period if known); the candidate must stand clearly above them. A fixed-period random-epoch null test
   (vet_null.py) is not enough because it ignores the search over period.
-- 2026-12-15 09:20 UTC: ultra-short-period searches (KR_MIN_PERIOD < ~0.35 d) now fold on the GPU. injB2 and
+- 2026-12-15 09:05 UTC: ultra-short-period searches (KR_MIN_PERIOD < ~0.35 d) now fold on the GPU. injB2 and
   injC2 searched 0 of their stars: periods with more than 4,096 transits per phase made the screening fold fall
   back to the CPU reference, and every star hit the 30-minute search timeout. Such calls now use the exact GPU
   fold (kfg_fold_periods, within 2e-5 of the CPU); fold_gpu_check tests 8-20-sample periods on every pod. The
   DR25 grid (P >= 0.5 d) never reaches this path, so the main run is unchanged. Reruns: injB3, injC3.
-- 2026-12-15 09:20 UTC: vision triage calibration (llm/vt_pilot, 30 labelled plots, $0.018 for all models):
+- 2026-12-15 09:05 UTC: vision triage calibration (llm/vt_pilot, 30 labelled plots, $0.018 for all models):
   deepseek-v4.1-flash 77% 6-class, keeps 4 of 5 transit-like plots (misses single-transit 7541738), rejects
   96% of the rest; best free model (meta muse-ember-1.1) 63%, 4/5, 88%; other free vision models answer too
   rarely to use. Decision: the vision model only orders plots for a person to look at (transit-like first);
   it never removes a candidate.
+- 2026-12-15 09:13 UTC: code review with OpenRouter models. A free model (nemotron-3-ultra, $0) reviewed the USP
+  fold fix usefully: no state left behind on the fallback path, kernel time correct, and the new test did not
+  check lags (fixed). DeepSeek flash spent its whole 12k-token budget reasoning and returned nothing; for
+  review jobs give it REASONING=low or more tokens. Free-model reviews are a cheap first pass before MAI-2.
+- 2026-12-15 10:45 UTC: s20k matches the pilot, so the full run starts (rule above). s20k on 7 of 10 RTX 3090s
+  (3 found no offer under $0.30/h; fixed in scripts/vast_bench.sh): 13,890 ok, 38 failed, 6,072 not run.
+  Same as the pilot: 43.4% of DR25 TCEs on searched stars recovered (pilot 41.6%), best MES >= 7.1 on 45.3%
+  of non-TCE stars (pilot 44.2%) and 98.4% of TCE hosts (98.4%), $0.39 per 1,000 stars (pilot $0.39 in the
+  same report). The 6,000 stars of shards 7-9 run now (run 49518817206, same settings, stage s20k).
+  - Rest of the run: shuffled IDs 30101-200038 as data/lists/main01..main09 (20,000 each, main09 9,938),
+    stages main01..main09, with the pilot configuration unchanged (KR_PASSES=6, KR_SES_PEAKS=30, no
+    clipping; injC3 decides clipping only for a later, separate pass). RTX 3090 first, A4000/A5000 when 3090
+    offers run out, MAX_RATE $0.30/h. Projection about $70 for 170,000 stars, inside the $200 rule.
+- 2026-12-15 10:45 UTC: KIC 12166755 upgraded back to "weak candidate, alive". Kitty's spot-aware fit
+  (tools/analysis/gp_depth.py, task 13) gives 384 +- 51 ppm (7.5 sigma) at the candidate ephemeris and only
+  92-195 ppm (1.9-4.4 sigma) at the four noise peaks that matched it in white-noise SNR (19.108, 22.824,
+  23.319, 30.206 d); the per-year depths now agree (255, 304, 488, 430 ppm; chi2 ~3 for 3 dof, was 19).
+  Remaining worry: P 22.91 d sits on the 22.9-23.5 d rotation period.
