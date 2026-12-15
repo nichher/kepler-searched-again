@@ -1,0 +1,74 @@
+name: vet periodic candidates on the Oracle VM (self-hosted, no hosted job slots)
+# push to branch vet-oracle-run: same as vet.yml (CANDIDATES, VET_ARGS from vet.conf), but all shards run as
+# parallel processes inside one job on the 24-vCPU Oracle runner, so the vetting never takes the hosted job slots
+# the Vast controllers need. ORACLE_SHARDS (vet.conf, default 20) processes; LIMIT (optional) = first N rows only.
+# Python packages go into a venv under the runner's tool cache; nothing is installed system-wide.
+on:
+  push:
+    branches: [vet-oracle-run]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  vet:
+    runs-on: [self-hosted, oracle]
+    timeout-minutes: 1440
+    concurrency: {group: oracle, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps (venv, runner tool cache)
+        run: |
+          V=$RUNNER_TOOL_CACHE/kr-vet-venv
+          python3 --version
+          if [ -x "$V/bin/python" ] || python3 -m venv "$V"; then P=$V/bin/python
+          else echo "no venv module: user-site install"; P=python3; U="--user --break-system-packages"
+               python3 -m pip --version || { curl -sSfo /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py && python3 /tmp/get-pip.py --user --break-system-packages -q; }; fi
+          $P -m pip install --quiet ${U:-} numpy scipy pandas astropy matplotlib
+          $P -c "import numpy, scipy, astropy, matplotlib; print('deps ok', numpy.__version__)"
+          echo "PY=$P" >> "$GITHUB_ENV"
+      - name: Vet all shards in parallel
+        run: |
+          source vet.conf
+          n=${ORACLE_SHARDS:-20}; nproc; free -g | head -2
+          rm -rf out /tmp/vo && mkdir -p out /tmp/vo
+          if [ -n "${LIMIT:-}" ]; then head -n $((LIMIT + 1)) "$CANDIDATES" > /tmp/vo/cands.csv; else cp "$CANDIDATES" /tmp/vo/cands.csv; fi
+          for i in $(seq 0 $((n - 1))); do
+            head -1 /tmp/vo/cands.csv > /tmp/vo/in$i.csv
+            tail -n +2 /tmp/vo/cands.csv | awk -v n=$n -v i=$i '(NR - 1) % n == i' >> /tmp/vo/in$i.csv
+          done
+          echo "$(($(wc -l < /tmp/vo/cands.csv) - 1)) candidates in $n shards"
+          start=$(date +%s)
+          seq 0 $((n - 1)) | nice -n 19 xargs -P "$n" -I{} bash -c \
+            "\$PY tools/analysis/vet_periodic.py /tmp/vo/in{}.csv --outdir out/shard{} --cache \$RUNNER_TEMP/lc_cache ${VET_ARGS:-} > /tmp/vo/log{}.txt 2>&1; tail -2 /tmp/vo/log{}.txt"
+          el=$(( $(date +%s) - start ))
+          echo "== wall $el s for $(($(wc -l < /tmp/vo/cands.csv) - 1)) candidates with $n processes"
+      - name: Merge metrics
+        if: always()
+        run: |
+          $PY - <<'EOF'
+          import csv, glob
+          rows, keys = [], []
+          for f in sorted(glob.glob('out/shard*/metrics.csv')):
+              for r in csv.DictReader(open(f)):
+                  rows.append(r); keys += [k for k in r if k not in keys]
+          with open('metrics_all.csv', 'w', newline='') as f:
+              w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(rows)
+          p = [r for r in rows if r.get('pass') == '1']
+          print(f'{len(rows)} vetted, {len(p)} pass')
+          for r in sorted(p, key=lambda r: -float(r.get('snr') or 0))[:60]:
+              print(r['kic'], r['period_d'], r.get('depth_ppm'), r.get('snr'), r.get('n_tr'))
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vet-merged
+          path: metrics_all.csv
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vet-shards
+          path: out
+          retention-days: 30
