@@ -485,7 +485,7 @@ with their date and reason; results are reported against the plan below, not a p
 - RockPro64: Nick ran scripts/rockpro64_apt_helper.sh (sudoers parsed OK). rockpro64-run updated to nasa-gpu;
   run 49583807131 installed octave-signal and is searching the 2 rk1 stars.
 
-## 2026-12-15 16:55 UTC: vetter v2.2; outside review of a sub-threshold search on planet hosts
+## 2026-12-15 16:47 UTC: vetter v2.2; outside review of a sub-threshold search on planet hosts
 - vet_periodic v2.2 (branch vet-v22, merge after CI): fails antiphase / half-period (box at phase 0.5:
   |depth| > 0.4 of the transit at > 4 sigma), half-mission (first vs second half differ by > 4 sigma),
   seasonal (season depths chi2 p < 1e-3 and the shallowest season < 0.3 of the mean). On v2.1 passes:
