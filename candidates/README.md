@@ -94,6 +94,12 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     median of 18: its error counted the transits twice (fixed on 2026-12-15, branch vet-cen; the corrected
     value for this candidate is ~0.8 sigma). None of the 18 pilot rows that lose the centroid flag would pass.
     Looked at by eye (vet plot): a shallow box-like dip of ~350 ppm, steady across all 47 transits.
+    Transit fit (scripts/analysis/fit_transit.py, batman, quadratic LD 0.55/0.15, b profiled; 50 transits,
+    delta chi2 70 vs no transit): depth ~410 ppm at mid-transit, T14 ~2.4 h, Rp/R* ~0.018-0.022. Any b up to
+    0.9 fits equally well; the DR25 density (2.04 g/cc) matches b ~0.85. Grazing geometries (b >= 1) are only
+    mildly worse (delta chi2 2.6) but need a host density of 0.09-0.17 g/cc, i.e. an evolved star, not a
+    K dwarf. Kepler-7 b with the same script: b 0, a/R* 7.9, k 0.079 (literature ~0.5, 6.6, 0.083: the
+    straight-line detrending biases the shape a little). Plot: plots/KIC12166755_fit.png.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
