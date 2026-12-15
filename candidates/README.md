@@ -86,8 +86,9 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   - The signal is real in the data: vet_periodic at 40 random epochs gives SNR at most 2.7 (none reach 7.1);
     a local straight-line depth gives 331 +- 42 ppm (PDC) and 307 +- 42 ppm (SAP).
   - It is in the pixels and on the target: the stacked difference image over 43 transits in 6 CCD layouts
-    (tools/analysis/diff_image_periodic.py) gives 364 +- 59 ppm (6.1 sigma); a point-source fit puts the source
-    0.35 arcsec from the catalogue position (0.4 sigma, errors ~0.9 arcsec). Plot: plots/KIC12166755_pdiff.png.
+    (tools/analysis/diff_image_periodic.py) gives 369 +- 65 ppm (5.7 sigma, errors from resampling whole transits);
+    a point-source fit puts the source 0.73 arcsec from the catalogue position (1.1 sigma, errors 0.5-1.1 arcsec;
+    the systematic floor on Kepler-7 b is ~0.25-0.3 arcsec). Plot: plots/KIC12166755_pdiff.png.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
