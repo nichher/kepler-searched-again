@@ -12,7 +12,7 @@ Rows are pooled within a group of quarters that share the same pixels (same CCD 
 TPF shape and the target on the same pixel to 0.05 px), because Kepler rotates by 90 degrees each quarter.
 For each group:
   - depth in the optimal aperture, peak pixel SNR, correlation of the difference image with the star image;
-  - the source position by two methods, each with a bootstrap error over the in-transit rows:
+  - the source position by two methods, each with a bootstrap error over whole transits (a transit's cadences share its trend fit):
       centroid: flux-weighted centroid of the positive difference image (aperture box, 1 px margin);
       psf:      weighted least-squares fit of one Gaussian point source (width fitted to the star's image)
                 to the whole difference image over the box, positive and negative pixels alike.
@@ -82,7 +82,7 @@ def quarter_rows(path, P, epoch_bk, T):
     if len(tg) == 0:
         return None
     n0, n1 = int(np.ceil((tg.min() - epoch_bk) / P - 0.1)), int(np.floor((tg.max() - epoch_bk) / P + 0.1))
-    rows, imgs, used = [], [], []
+    rows, imgs, used, tid = [], [], [], []
     for n in range(n0, n1 + 1):
         tn = epoch_bk + n * P
         dt = np.abs(t - tn)
@@ -95,6 +95,7 @@ def quarter_rows(path, P, epoch_bk, T):
         coef, *_ = np.linalg.lstsq(X, F[out], rcond=None)
         model_in = np.vstack([np.ones(inn.sum()), t[inn] - tn]).T @ coef
         rows.append(model_in - F[inn])
+        tid.append(np.full(inn.sum(), len(used)))
         imgs.append(coef[0])
         used.append(n)
     if not rows:
@@ -104,7 +105,7 @@ def quarter_rows(path, P, epoch_bk, T):
     xt, yt = np.array(wcs.all_world2pix([[ra_t, dec_t]], 0))[0]
     return dict(path=path, quarter=h0.get('QUARTER'), module=h0.get('MODULE'), output=h0.get('OUTPUT'),
                 shape=shape, ap=ap, wcs=wcs, radec=(ra_t, dec_t), target_px=(float(xt), float(yt)),
-                rows=np.vstack(rows), img=np.mean(imgs, 0), n_transits=len(used))
+                rows=np.vstack(rows), tid=np.concatenate(tid), img=np.mean(imgs, 0), n_transits=len(used))
 
 
 def group_key(r):
@@ -164,6 +165,13 @@ def psf_width(img, box):
 
 def analyse_group(qs, rng):
     rows = np.vstack([q['rows'] for q in qs])
+    # transit label per row, unique across the group: cadences of one transit share its trend fit, so
+    # errors come from resampling whole transits (a block bootstrap), not single cadences
+    tid, off = [], 0
+    for q in qs:
+        tid.append(q['tid'] + off); off += q['n_transits']
+    tid = np.concatenate(tid)
+    members = [np.where(tid == k)[0] for k in range(off)]
     w = np.array([len(q['rows']) for q in qs], float)
     img = np.average([q['img'] for q in qs], axis=0, weights=w)
     q0 = qs[0]
@@ -190,15 +198,22 @@ def analyse_group(qs, rng):
 
     (cxd, cyd), (sx, sy) = est(diff)
     boots_c, boots_s = [], []
+    boots_d = []
     for _ in range(NBOOT):
-        i = rng.integers(0, len(rows), len(rows))
-        c, s = est(rows[i].mean(0).reshape(shape))
+        i = np.concatenate([members[k] for k in rng.integers(0, len(members), len(members))])
+        dd = rows[i].mean(0).reshape(shape)
+        c, s = est(dd)
         boots_c.append(sky_offset(wcs, radec, *c))
         boots_s.append(sky_offset(wcs, radec, *s))
+        boots_d.append(1e6 * dd[inap].sum() / img2[inap].sum())
+    # the block bootstrap needs a few transits; below 4 it understates the error, so keep the larger of it
+    # and the cadence-level error
+    depth_err_cad = 1e6 * np.sqrt((sig[inap] ** 2).sum()) / img2[inap].sum()
+    depth_err = max(float(np.std(boots_d, ddof=1)), depth_err_cad)
     out = dict(quarters=[q['quarter'] for q in qs], module=q0['module'], output=q0['output'],
                n_transits=int(sum(q['n_transits'] for q in qs)), n_in=int(len(rows)),
-               depth_ppm=round(float(depth), 1), depth_err_ppm=round(float(
-                   1e6 * np.sqrt((sig[inap] ** 2).sum()) / img2[inap].sum()), 1),
+               depth_ppm=round(float(depth), 1), depth_err_ppm=round(depth_err, 1),
+               depth_err_cadence_ppm=round(float(depth_err_cad), 1),
                peak_snr=round(float(np.nanmax((diff / sig)[box])), 2), corr=round(corr, 3),
                psf_width_px=round(width, 2))
     for name, (x, y), bs in (('centroid', (cxd, cyd), boots_c), ('psf', (sx, sy), boots_s)):

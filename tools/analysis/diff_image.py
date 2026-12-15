@@ -5,7 +5,7 @@ Usage: python3 tools/analysis/diff_image.py KIC EVENT_MJD DURATION_H [--out DIR]
                                             [--neighbour RA,DEC ...]
 Downloads the long-cadence target pixel file (TPF) that covers the event from MAST's public S3 bucket,
 then compares the mean image in transit (|t - t0| < 0.4 T14) with the mean image just before and after
-(0.75 T14 to 1.75 T14 from t0 on each side, same total length), using cadences with quality 0.
+(0.75 T14 to 1.75 T14 from t0 on each side), using cadences with quality 0.
   diff = out-of-transit - in-transit (positive where flux was lost).
 Reports, in pixels and arcsec (from the TPF's WCS):
   - the flux-weighted centroid of the positive part of diff vs the target's catalogue position and the
