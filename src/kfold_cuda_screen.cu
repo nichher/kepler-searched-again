@@ -584,6 +584,32 @@ template<bool UNIT> struct TileMeta;
 template<> struct TileMeta<true> { int r; int imax; };
 template<> struct alignas(16) TileMeta<false> { long long F; int imax; int pad; };
 
+// One event of a group for the K periods of phase i (window row, its K metadata entries).
+template<int K, bool UNIT>
+__device__ __forceinline__
+void tile_event(const __half2 *row, const TileMeta<UNIT> *mg, int i, int t, Q ts, Acc3 *acc, int *cnt)
+{
+    if constexpr (UNIT) {
+        // Two periods' {offset, imax} per 16-byte shared load (K even, entries 16-byte aligned).
+        const int4 *m4 = reinterpret_cast<const int4 *>(mg);
+        #pragma unroll
+        for (int k = 0; k < K; k += 2) {
+            const int4 mm = m4[k / 2];
+            if (i <= mm.y)
+                acc[k].add(__half22float2(row[kst_local_unit(t, mm.x)]), cnt[k]);
+            if (i <= mm.w)
+                acc[k + 1].add(__half22float2(row[kst_local_unit(t, mm.z)]), cnt[k + 1]);
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const TileMeta<false> mt = mg[k];
+            if (i <= mt.imax)
+                acc[k].add(__half22float2(row[kst_local(ts, mt.F)]), cnt[k]);
+        }
+    }
+}
+
 template<int T, int K, bool UNIT>
 __global__ void __launch_bounds__(T)
 screen_tile_kernel(
@@ -752,34 +778,9 @@ screen_tile_kernel(
             // screen_kernel's pairs, in increasing event order.
             #pragma unroll 1
             for (int g = 0; g < ng; g += 2) {
-                {
-                    const __half2 *row = wb + (size_t)g * W;
-                    const Meta *mg = mb + g * K;
-                    #pragma unroll
-                    for (int k = 0; k < K; ++k) {
-                        const Meta mt = mg[k];
-                        if (i <= mt.imax) {
-                            int l;
-                            if constexpr (UNIT) l = kst_local_unit(t, mt.r);
-                            else l = kst_local(ts, mt.F);
-                            a0[k].add(__half22float2(row[l]), cnt[k]);
-                        }
-                    }
-                }
-                if (g + 1 < ng) {
-                    const __half2 *row = wb + (size_t)(g + 1) * W;
-                    const Meta *mg = mb + (g + 1) * K;
-                    #pragma unroll
-                    for (int k = 0; k < K; ++k) {
-                        const Meta mt = mg[k];
-                        if (i <= mt.imax) {
-                            int l;
-                            if constexpr (UNIT) l = kst_local_unit(t, mt.r);
-                            else l = kst_local(ts, mt.F);
-                            a1[k].add(__half22float2(row[l]), cnt[k]);
-                        }
-                    }
-                }
+                tile_event<K, UNIT>(wb + (size_t)g * W, mb + g * K, i, t, ts, a0, cnt);
+                if (g + 1 < ng)
+                    tile_event<K, UNIT>(wb + (size_t)(g + 1) * W, mb + (g + 1) * K, i, t, ts, a1, cnt);
             }
 
             if (nj0 == 0) {
