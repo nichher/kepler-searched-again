@@ -307,3 +307,11 @@ with their date and reason; results are reported against the plan below, not a p
   23.319, 30.206 d); the per-year depths now agree (255, 304, 488, 430 ppm; chi2 ~3 for 3 dof, was 19).
   40,000 random period/epoch trials (5-60 d) in the same fit: SNR std 1.07, max 4.2, none at 5
   (tools/analysis/gp_random_trials.py). Remaining worry: P 22.91 d sits on the 22.9-23.5 d rotation period.
+
+## 2026-12-15 11:30 UTC — injB3/injC3 (ultra-short-period injections) and the clipping decision
+- injB3 (P >= 0.2 d grid, durations from 0.5 h): 254/300 recovered, 253 at the true period. injA (DR25
+  grid) recovered 222/300 but every one below 0.5 d at 2x or 3x the period.
+- injC3 (injB + KR_CLIP_SINGLE=6): 253/299 (one star timed out); two stars flip, one each way.
+- Decision: single-cadence clipping stays off. The main run's frozen configuration is unchanged. A
+  separate ultra-short-period pass (KR_MAX_PERIOD=2, KR_DUTY_MAX=0.35, durations 0.5-2 h) goes ahead
+  as research work after a timing pilot; table in docs/extensions.md.
