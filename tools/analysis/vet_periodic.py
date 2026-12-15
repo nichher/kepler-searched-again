@@ -42,6 +42,12 @@ Tuned on s20k (Dec 15 2026): 185 of 195 confirmed DR25 planets pass (v1: 98), 19
 positives fail, with --known = all DR25 KOIs. v2.1 (15 % floor, max_frac after the clip) on held-out
 main01+main02 (207 confirmed, 312 false positives, no star shared with s20k): 193 confirmed pass (93.2 %;
 v2 189), 53 false positives pass (17.0 %; v2 50). A pass is a candidate for a human look, not a planet.
+v2.2 adds half_z (|depth first half - second half| / error), season_p and season_minfrac (chi2 p of the
+four season depths; smallest season depth / overall), ph05_snr and ph05_frac (box of the same duration at
+phase 0.5; its depth / the transit depth), and fails antiphase / half-period (|ph05_frac| > 0.4 and
+|ph05_snr| > 4), half-mission (half_z > 4), seasonal (season_p < 1e-3 and season_minfrac < 0.3).
+On v2.1 passes: held-out main01+02 confirmed 192 of 193 kept, false positives 42 of 53 kept; s20k
+confirmed 189 of 190 kept, false positives 40 of 50 kept; the 94 passes of the 9,106-row re-vet: 46 kept.
 """
 import argparse, csv, math, os, sys
 import numpy as np
@@ -133,9 +139,10 @@ def chi2_wm(d, w):
     return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
 
 
-def vet(c, files, others=()):
+def vet(c, files, others=(), _lc=None, _sub=False):
     P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
-    lc = load_lc(files)
+    raw = _lc if _lc is not None else load_lc(files)
+    lc = dict(raw)
     t, q, qt = lc['t'], lc['q'], lc['qt']
     good = (q == 0) & np.isfinite(t) & np.isfinite(lc['pdc'])
     om, n_other = other_mask(t, P, others)
@@ -269,6 +276,35 @@ def vet(c, files, others=()):
         out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
     else:
         out['cen_offset_pix'] = np.nan
+    # v2.2 consistency (stellar or neighbour variability passes the box tests): depth in the two halves of
+    # the mission, in the four seasons (each season puts the star on another CCD, with another aperture),
+    # and a box of the same duration at phase 0.5 (a sinusoid shows as a brightening there, a signal at
+    # half the period as an equal dip). Per-transit errors scaled by sqrt(null_chi2red) as in the verdict.
+    if not _sub and len(tr) >= 2:
+        n_ = np.array([x[0] for x in tr]); d_ = np.array([x[1] for x in tr]); e_ = np.array([x[2] for x in tr])
+        s2 = out.get('null_chi2red', np.nan); e_ = e_ * math.sqrt(max(1.0, s2) if np.isfinite(s2) else 1.0)
+        tc = ep + n_ * P
+        qtr = qt[np.searchsorted(t, tc).clip(0, len(t) - 1)]
+
+        def wm(sel):
+            if not sel.any():
+                return np.nan, np.nan
+            w = 1 / e_[sel] ** 2
+            return np.sum(w * d_[sel]) / np.sum(w), 1 / math.sqrt(np.sum(w))
+        h = np.median(tc); d1, e1 = wm(tc < h); d2, e2 = wm(tc >= h); dall, _ = wm(np.ones(len(d_), bool))
+        out['half_z'] = round(abs(d1 - d2) / math.hypot(e1, e2), 2) if np.isfinite(d1 + d2) else np.nan
+        chi, k, sd = 0.0, 0, []
+        for sn in range(4):
+            ds, es = wm(qtr % 4 == sn)
+            if np.isfinite(ds):
+                chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
+        out['season_p'] = float('%.3g' % stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+        out['season_minfrac'] = round(min(sd) / dall, 3) if k >= 2 and dall > 0 else np.nan
+        c2 = dict(c); c2['epoch_mjd'] = ep + P / 2
+        o2, _ = vet(c2, files, others, _lc=raw, _sub=True)
+        out['ph05_snr'] = o2.get('snr', np.nan)
+        dd = out.get('depth_ppm', np.nan)
+        out['ph05_frac'] = round(o2.get('depth_ppm', np.nan) / dd, 3) if dd and dd > 0 else np.nan
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
@@ -298,6 +334,12 @@ def verdict(o, min_events):
     if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3: warn.append('wide-dip')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
+    # v2.2: set on held-out main01+02 (1 of 193 v2.1-passing confirmed planets lost, 11 of 53 false
+    # positives removed) and checked on s20k (1 of 190 lost, 10 of 50 removed)
+    if abs(g('ph05_frac')) > 0.4 and abs(g('ph05_snr')) > 4:
+        f.append('antiphase' if g('ph05_frac') < 0 else 'half-period')
+    if g('half_z') > 4: f.append('half-mission')
+    if g('season_p') < 1e-3 and g('season_minfrac') < 0.3: f.append('seasonal')
     o['fails'] = ' '.join(f); o['warn'] = ' '.join(warn); o['pass'] = int(not f)
 
 
