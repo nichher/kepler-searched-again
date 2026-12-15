@@ -18,3 +18,5 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
 - main03_retry1.txt: the 8,549 main03 stars without a result (reports/main03, retry.txt), in frozen order.
   Stage main03r1 searches them with the main settings.
 - `hosts3069.txt` (2026-12-15): the 3,069 stars hosting a DR25 KOI with koi_pdisposition CANDIDATE, sorted by KIC (planet-host sub-threshold stage, FREEZE 16:47 and 17:47 entries).
+- main05_retry1.txt: the 10,020 main05 stars without a result after run 49572943218 (reports/main05/retry.txt).
+- main03_retry2.txt: the 2,175 main03 stars still without a result after main03 + main03r1 (reports/main03+main03r1/retry.txt).
