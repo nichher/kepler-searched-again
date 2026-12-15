@@ -361,26 +361,30 @@ int main(int argc, char **argv) {
         for (long i = bi - hw < 0 ? 0 : bi - hw; !edge && i <= bi + hw && i < 3 * n; i++) if (isnan(sv[i])) edge = 1;
         printf("ses %ld %.2f %d %.4f %.6f %d\n", kic, durs[k], r + 1, bv, orig[k] + ((double)bi / 3) / cpd, edge);
         /* Suppress this event: at least +-hw; beyond that, while SES stays above half the peak, bridging
-           dips below it shorter than one pulse width (ringing of one event); never more than hw + 4 pulse
-           widths each side (a high SES floor must not swallow other events). */
+           dips below it shorter than one pulse width that stay above a quarter of the peak (ringing of
+           one event; a deeper valley means a separate event); never more than hw + 4 pulse widths each
+           side (a high SES floor must not swallow other events). */
         double lv = 0.5 * bv;
         long cap = hw + 4 * w, a = bi, b = bi;
 #define ABOVE(j) (!isnan(sv[j]) && sv[j] > lv)
+        /* VALLEY(lo, hi): SES drops below a quarter of the peak somewhere in [lo, hi] -> two events */
+#define VALLEY(lo, hi) ({ int v_ = 0; for (long q_ = (lo); q_ <= (hi); q_++) if (!isnan(sv[q_]) && sv[q_] < 0.25 * bv) { v_ = 1; break; } v_; })
         while (a > 0 && bi - (a - 1) <= cap) {
           long j = a - 1, kk, hit = -1;
           if (bi - j <= hw || ABOVE(j)) { a = j; continue; }
           for (kk = j; kk >= 0 && j - kk < w && bi - kk <= cap; kk--) if (ABOVE(kk)) { hit = kk; break; }
-          if (hit < 0) break;
+          if (hit < 0 || VALLEY(hit, j)) break;   /* a deep valley between: a separate event */
           a = hit;
         }
         while (b < 3 * n - 1 && (b + 1) - bi <= cap) {
           long j = b + 1, kk, hit = -1;
           if (j - bi <= hw || ABOVE(j)) { b = j; continue; }
           for (kk = j; kk < 3 * n && kk - j < w && kk - bi <= cap; kk++) if (ABOVE(kk)) { hit = kk; break; }
-          if (hit < 0) break;
+          if (hit < 0 || VALLEY(j, hit)) break;
           b = hit;
         }
 #undef ABOVE
+#undef VALLEY
         for (long i = a; i <= b; i++) used[i] = 1;
       }
     }
