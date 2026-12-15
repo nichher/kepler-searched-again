@@ -288,3 +288,7 @@ with their date and reason; results are reported against the plan below, not a p
   96% of the rest; best free model (meta muse-ember-1.1) 63%, 4/5, 88%; other free vision models answer too
   rarely to use. Decision: the vision model only orders plots for a person to look at (transit-like first);
   it never removes a candidate.
+- 2026-12-15 09:50 UTC: code review with OpenRouter models. A free model (nemotron-3-ultra, $0) reviewed the USP
+  fold fix usefully: no state left behind on the fallback path, kernel time correct, and the new test did not
+  check lags (fixed). DeepSeek flash spent its whole 12k-token budget reasoning and returned nothing; for
+  review jobs give it REASONING=low or more tokens. Free-model reviews are a cheap first pass before MAI-2.
