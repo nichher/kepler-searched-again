@@ -315,3 +315,10 @@ with their date and reason; results are reported against the plan below, not a p
 - Decision: single-cadence clipping stays off. The main run's frozen configuration is unchanged. A
   separate ultra-short-period pass (KR_MAX_PERIOD=2, KR_DUTY_MAX=0.35, durations 0.5-2 h) goes ahead
   as research work after a timing pilot; table in docs/extensions.md.
+
+## 2026-12-15 11:45 UTC — main03 launched; ultra-short-period timing pilot
+- main03 (shuffled IDs 70101-90100) launched alongside main01/main02, run 49528594372, mixed GPU types.
+- uspk1 (research budget, tag research): the 995 stars of data/usp_known.csv with KR_MIN_PERIOD=0.15
+  KR_MAX_PERIOD=2 KR_DUTY_MAX=0.35 KR_DURATIONS=0.5-2 h, KR_PASSES=3 (2.77M periods vs 3.84M for DR25).
+  Measures cost per star and recovery of known ultra-short-period planets before any all-star USP pass.
+  Run 49528731797.
