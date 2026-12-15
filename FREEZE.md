@@ -278,3 +278,13 @@ with their date and reason; results are reported against the plan below, not a p
   periodic candidate before calling it real: scripts/analysis/peak_windows.py at a few nearby windows (and the
   rotation period if known); the candidate must stand clearly above them. A fixed-period random-epoch null test
   (vet_null.py) is not enough because it ignores the search over period.
+- 2026-12-15 09:20 UTC: ultra-short-period searches (KR_MIN_PERIOD < ~0.35 d) now fold on the GPU. injB2 and
+  injC2 searched 0 of their stars: periods with more than 4,096 transits per phase made the screening fold fall
+  back to the CPU reference, and every star hit the 30-minute search timeout. Such calls now use the exact GPU
+  fold (kfg_fold_periods, within 2e-5 of the CPU); fold_gpu_check tests 8-20-sample periods on every pod. The
+  DR25 grid (P >= 0.5 d) never reaches this path, so the main run is unchanged. Reruns: injB3, injC3.
+- 2026-12-15 09:20 UTC: vision triage calibration (llm/vt_pilot, 30 labelled plots, $0.018 for all models):
+  deepseek-v4.1-flash 77% 6-class, keeps 4 of 5 transit-like plots (misses single-transit 7541738), rejects
+  96% of the rest; best free model (meta muse-ember-1.1) 63%, 4/5, 88%; other free vision models answer too
+  rarely to use. Decision: the vision model only orders plots for a person to look at (transit-like first);
+  it never removes a candidate.
