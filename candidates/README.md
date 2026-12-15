@@ -110,6 +110,16 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     (scripts/analysis/peak_windows.py, rot_scan.py; searched only ~2 d of period). So the 22.91 d signal is not
     distinguishable from this spotted star's own noise peaks. Status: weak candidate, probably noise; a
     rotation-aware (GP) depth and null test is Kitty's task 13.
+  - UPGRADED BACK 2026-12-15 10:50 UTC (spot-aware depth; weak candidate, alive): Kitty's
+    tools/analysis/gp_depth.py (task 13) fits the depth with a rotation GP (MAP rotation period 22.93 d,
+    3,123 ppm amplitude) in +-1.5 d windows: 384 +- 51 ppm (7.5 sigma), per year 255 +- 113, 304 +- 111,
+    488 +- 94, 430 +- 97 ppm (now consistent, chi2 ~3 for 3 dof). The four noise peaks above drop to
+    92-195 ppm (1.9-4.4 sigma) in the same fit (19.108, 22.824, 23.319, 30.206 d), and 40,000 random
+    period/epoch trials (5-60 d, tools/analysis/gp_random_trials.py) give SNR mean 0.0, std 1.07, maximum
+    4.2, none at 5. So in a model that knows about the spots, the 22.91 d signal stands well clear of this
+    star's noise. Still open: P sits on the 22.9-23.5 d rotation period (a feature locked to rotation for 4
+    years is unlikely, since spots live weeks to months, and a sharp 2.5 h dip is not spot-shaped), and the
+    blended-EB risk below.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
@@ -140,3 +150,19 @@ So KIC 10284655 needs P >= 602 d at the central density (>= 434 d whatever the d
   (RUWE 1.02, ipd_frac_multi_peak 0, no NSS solution). No high-resolution imaging (never a KOI). DR25 Teff/radius are
   photometric/isochrone values and disagree with Gaia GSP-Phot (5549 K, 1.22 Rsun).
 - Verdict: nothing kills it; one moderate-resolution spectrum would be the most useful follow-up.
+
+## Periodic vetting, s20k (2026-12-15; vet run 49521857749, 2,968 robust detections with >= 3 events)
+5 passed (plots in branch collected, collected/49521857749/). NASA Exoplanet Archive check (cumulative
+KOI, DR24 KOI and Q1-Q16 TCE tables, analysis run collected/analysis/20261215T111532Z):
+- 3937814, 10.729 d, 197 ppm: KOI-4084.02, a known candidate (DR24/cumulative; not a DR25 TCE). Rediscovery.
+- 9837828, 6.809 d, 753 ppm: KOI-4670.01, known candidate (Q1-Q16 TCE); only 3 quarters of data and a
+  catalog radius of 89 Earth radii, so not a planet as listed. Rediscovery.
+- 11259686, 18.524 d, 90 ppm, 1.5 h: no KOI or TCE at this period; the star hosts Kepler-512 b (34.436 d,
+  found and masked in pass 1). Weak: the strongest event (transit 8, ~550 ppm, 36% of the signal) is 1.3 h
+  from a Kepler-512 b transit, depths are inconsistent (chi2 p 1.7e-8) and 1.5 h is short for an 18.5 d
+  orbit around a 1.36 Rsun star (grazing at best). Next: refit with b's transits masked wider.
+- 5868059, 695.6 d, 337 ppm, 12.5 h, 3 events: no KOI, TCE or Kepler planet on the star. Depths 170/435/435
+  ppm and a 6.6-sigma centroid shift during transit point to a nearby star. Next: pixel-level look.
+- 9466571, 370.5 d, 912 ppm, 3 events: no KOI or TCE; the events sit at data-gap edges with sparse
+  points, depths 300/1000/1400 ppm and a 7.7-sigma centroid shift. Most likely systematics.
+No new planet candidate from s20k yet; 11259686 and 5868059 stay on the follow-up list.
