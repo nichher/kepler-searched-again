@@ -327,3 +327,22 @@ with their date and reason; results are reported against the plan below, not a p
 - Survives masking Kepler-512 b (88+-10 ppm, 9.2 sigma; random-ephemeris trials max 3.5 sigma); on the target's
   pixels; V-shaped and grazing-short (b ~0.97). Main risk: Gaia G=18.56 star 1.68 arcsec away (blended EB).
   Details in candidates/README.md. gp_depth --mask (Kitty task 18) merged.
+
+## 2026-12-15 14:20 UTC — vetter v2 (the vetter was rejecting half the real planets); Gemini; RockPro64
+- Check (brainstorm #2): vet_periodic v1 on the 195 confirmed DR25 planets the search recovered on s20k
+  stars passed only 98 (vet run 49549752634). Causes: the depth-consistency chi2 used the out-of-transit
+  scatter, which underestimates a masked transit window's error (median reduced chi2 on empty phases 1.38),
+  so with hundreds of transits real planets failed; other planets of the same system fell in the windows;
+  flux-weighted centroid shifts of 1-3 px are common on confirmed planets.
+- Decision: vet_periodic v2 (a2daac9) is the vetter from now on: errors calibrated on 4 empty phases,
+  up to 2 % of transits clipped at 4.5 sigma, other DR25 KOIs cut out (--known
+  data/known/dr25_koi_ephem.csv), secondary > 3 % of the depth at 5 calibrated sigma, centroid offset
+  fails only past 3 px (1-3 px = warn centroid-check, look at a difference image). Local test: 185/195
+  confirmed pass (5.1 % fail; the rest are TTV systems, very low SNR, one EB-like secondary), 197/245
+  DR25 false positives on s20k stars still fail. Thresholds were tuned on these two sets.
+- Every earlier vet result (pilot 1,728, p10kr2, s20k 2,968) is re-vetted with v2; the pilot set is
+  running now (vet-run), s20k after its report is rebuilt with shards 7-9.
+- RockPro64 rk1 (run 49548308067): both stars failed in 36 s with "package signal is not installed"
+  (Octave). The board needs Octave's signal package; installing it there is Nick's call.
+- Gemini: Nick added a free-tier key; the workflow cannot see it under any usual Actions secret name, so
+  Gemini Flash is calibrated through OpenRouter (or-gemini) meanwhile.
