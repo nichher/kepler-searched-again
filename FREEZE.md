@@ -455,3 +455,53 @@ with their date and reason; results are reported against the plan below, not a p
   confirmed USPs 19/19 and candidates 27/32 found at the right period; most false positives come back at twice
   the period (EBs). Cost ~$1.75 per 1,000 stars, about 5x the main search; an all-star USP pass would cost
   ~$300 and is not planned inside the main budget.
+
+## 2026-12-15 16:30 UTC: v2.1 re-vet done (on Oracle); vision models; Oracle, Vultr, RockPro64
+- Vetting moves to the Oracle VM (.github/workflows/vet-oracle.yml, branch vet-oracle-run): 20 processes in one
+  job, no hosted job slots used. The 9,106-row v2.1 re-vet took 687 s there (run 49586180895); the same list on
+  12 hosted shards (49575936885) is still running and will be compared row by row before hosted vetting is retired.
+- Re-vet result: 94 pass (pilot 17, s20k 44, main01+02 33); candidates/revet_v21_passes.csv. 28 match a known
+  signal (24 DR24 TCEs, 2 KOIs: K05283.01 candidate and K02768.02 confirmed, 1 Kirk EB, 1 Q1-Q16 TCE). Of the 66
+  new, 25 fail the DR25 star check (12 giants, 6 duration > 2x the central-transit duration, 5 radius > 22 Re,
+  2 no stellar row), 41 remain; most are 10-100 ppm signals at 0.5-5 d with hundreds to thousands of transits.
+- The five strongest short-period new ones all look like stellar or neighbour variability, not transits:
+  5632939 (0.529 d: 4+-4 ppm in the first half of the mission, 94+-4 in the second, brightening at phase 0.5,
+  centroid 2 px at 27 sigma), 5963726 (0.565 d: ~0 ppm in seasons 0 and 2, 61 in 1 and 3), 7191877 and
+  9107617 (brightening at phase 0.5, halves differ), 4833652 (same depth at phase 0.5, so the period is 0.355 d,
+  below TPS's 0.5 d floor; centroid 1.1 px at 15 sigma). Decision: test half-mission, season and phase-0.5
+  checks as vetter v2.2 rules on the held-out planets (main01+02) before applying them; no candidate is called
+  new until it survives those.
+- Vision triage (llm run 49582148663, Gemini through paid OpenRouter, no free-tier limit; $0.12): DeepSeek
+  v4.1 Flash 0.80 accuracy, 5/5 transit plots kept, 96 % others rejected; Gemini 3.1 Flash-Lite 0.83, 3.7 Flash
+  0.80, 3.6 Flash 0.77, each kept 4/5 (all miss single-transit 7541738). DeepSeek stays the vision model.
+- Oracle main-run share: none. The VM has no GPU; the NASA path there does 57-200 stars a day, roughly 150x the
+  cost per star of Vast ($0.36 per 1,000). Oracle does vetting and CPU analysis instead. Spend reported by Nick
+  at 16:06: $2.34; estimate ~$0.5 an hour while the VM runs (12 OCPU + 80 GB, list price, not confirmed on
+  Oracle's page), so the $300 credit lasts ~3 weeks of continuous running. This repo has no Oracle API key: the
+  VM is started and stopped only from Oracle's console.
+- Vultr: VULTR_API_KEY works (read-only listing 49392672667): $260 credit, but the only GPU plans (L40S) show 0
+  regions available, so no GPU profiling there. Not used; the whole main run costs ~$60 on Vast, so fold
+  profiling cannot save much.
+- RockPro64: Nick ran scripts/rockpro64_apt_helper.sh (sudoers parsed OK). rockpro64-run updated to nasa-gpu;
+  run 49583807131 installed octave-signal and is searching the 2 rk1 stars.
+
+## 2026-12-15 16:47 UTC: vetter v2.2; outside review of a sub-threshold search on planet hosts
+- vet_periodic v2.2 (branch vet-v22, merge after CI): fails antiphase / half-period (box at phase 0.5:
+  |depth| > 0.4 of the transit at > 4 sigma), half-mission (first vs second half differ by > 4 sigma),
+  seasonal (season depths chi2 p < 1e-3 and the shallowest season < 0.3 of the mean). On v2.1 passes:
+  held-out main01+02 confirmed 192 of 193 kept (lost K03237.01, seasonal), false positives 42 of 53 kept;
+  s20k confirmed 189 of 190 kept (lost K02045.03, antiphase), false positives 40 of 50 kept. The 94 re-vet
+  passes drop to 46. v2.2 is the vetter for everything from here on.
+- Outside review (Opus, relayed by Nick): best niche = extra planets around the ~3,069 DR25 KOI hosts, at MES
+  7.1-10 that DR25 vetting lost and 6.5-7.1 below the threshold. Checked against the repo: kr_search takes the
+  threshold as argv[2] and search_star.sh never passed it (now KR_THRESH, unset = 7.1); vet_periodic's snr
+  floor was fixed at 7 (now --min-snr, default 7); KR_INJECT_RANDOM injects 100-3,000 ppm, not a chosen MES.
+- Taken: (1) the host stage is gated on rwk1: re-whitening must bring later DR25 TCEs back near NASA's MES;
+  (2) if it does, a host stage at KR_THRESH=6.5 for P <= 30 d (7.1 above; no sub-threshold past 100 d) with
+  normal, KR_INVERT=1 and injected copies of the same hosts, injections set by MES from each star's noise;
+  (3) go/stop: proceed below 7.1 only if inverted-host detections that survive v2.2 with --min-snr 5.5 and
+  the stellar-density cut are <= 1 per 0.25-wide MES bin; never 6.0 without that.
+- Not taken as fact: the review's planet yields (20-60 candidates, 5-15 validatable) and its false-alarm
+  rates come from scaling and from our pilot inverted runs on stars without KOIs; they set expectations only.
+  Our own inverted-host run decides. 15-48 h durations, all-star USPs, giants and crowded apertures stay
+  out of the main budget, as before.
