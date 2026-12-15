@@ -2,6 +2,9 @@ name: vet periodic candidates on the Oracle VM (self-hosted, no hosted job slots
 # push to branch vet-oracle-run: same as vet.yml (CANDIDATES, VET_ARGS from vet.conf), but all shards run as
 # parallel processes inside one job on the 24-vCPU Oracle runner, so the vetting never takes the hosted job slots
 # the Vast controllers need. ORACLE_SHARDS (vet.conf, default 20) processes; LIMIT (optional) = first N rows only.
+# VET_SCRIPT (optional, default tools/analysis/vet_periodic.py): the vetter to run, same arguments (e.g.
+# tools/analysis/vet_inject.py for injected signals). CANDIDATES empty = no vetting. ORACLE_SCRIPT (optional): a
+# bash script in this repo run after the vetting with OUT=out/script, CACHE (the light-curve cache) and PY set.
 # Python packages: a venv in the runner tool cache if python3-venv exists, else pip --user (runner account's ~/.local); nothing system-wide.
 on:
   push:
@@ -32,6 +35,8 @@ jobs:
       - name: Vet all shards in parallel
         run: |
           source vet.conf
+          if [ -z "${CANDIDATES:-}" ]; then echo "no CANDIDATES: vetting skipped"; mkdir -p out; exit 0; fi
+          VS=${VET_SCRIPT:-tools/analysis/vet_periodic.py}; export VS; echo "vetter: $VS"
           n=${ORACLE_SHARDS:-20}; nproc; free -g | head -2
           rm -rf out /tmp/vo && mkdir -p out /tmp/vo
           if [ -n "${LIMIT:-}" ]; then head -n $((LIMIT + 1)) "$CANDIDATES" > /tmp/vo/cands.csv; else cp "$CANDIDATES" /tmp/vo/cands.csv; fi
@@ -42,9 +47,16 @@ jobs:
           echo "$(($(wc -l < /tmp/vo/cands.csv) - 1)) candidates in $n shards"
           start=$(date +%s)
           seq 0 $((n - 1)) | nice -n 19 xargs -P "$n" -I{} bash -c \
-            "\$PY tools/analysis/vet_periodic.py /tmp/vo/in{}.csv --outdir out/shard{} --cache \$RUNNER_TEMP/lc_cache ${VET_ARGS:-} > /tmp/vo/log{}.txt 2>&1; tail -2 /tmp/vo/log{}.txt"
+            "\$PY \$VS /tmp/vo/in{}.csv --outdir out/shard{} --cache \$RUNNER_TEMP/lc_cache ${VET_ARGS:-} > /tmp/vo/log{}.txt 2>&1; tail -2 /tmp/vo/log{}.txt"
           el=$(( $(date +%s) - start ))
           echo "== wall $el s for $(($(wc -l < /tmp/vo/cands.csv) - 1)) candidates with $n processes"
+      - name: Extra script (ORACLE_SCRIPT)
+        if: always()
+        run: |
+          source vet.conf
+          if [ -z "${ORACLE_SCRIPT:-}" ]; then echo "no ORACLE_SCRIPT"; exit 0; fi
+          mkdir -p out/script
+          OUT=$PWD/out/script CACHE=$RUNNER_TEMP/lc_cache PY=$PY bash "$ORACLE_SCRIPT" 2>&1 | tee out/script/run.log
       - name: Merge metrics
         if: always()
         run: |
