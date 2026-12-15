@@ -109,3 +109,14 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   - Not a KOI and no DR25 TCE. Weak flags: odd/even 2.2 sigma, a 136 ppm dip at phase 0.34 (2.9 sigma).
   - Remaining risk: one star of the pair could be an eclipsing binary seen grazing and diluted. Next: literature
     and archive checks (Kitty), the shape (V or U) from a fit, and whether the pair is bound (Gaia parallaxes).
+
+### Single transits: period limits from the real Kepler coverage (2026-12-15, Kitty task 11, tools/analysis/single_periods.py)
+A period "hides" if every other predicted transit falls outside the baseline or has no quality-0 cadence within
+T14/2. p_b0 = shortest circular period matching the duration at b = 0 (DR25 density).
+| KIC | p_gap_min (d) | p_b0 at DR25 density -1 sigma / central / +1 sigma (d) | log-uniform share of [p_gap_min, P_vacuous] that hides |
+|---|---|---|---|
+| 10284655 | 434 | 282 / 602 / 728 | 7% (P_vacuous 1,027 d) |
+| 7541738 | 530 | 187 / 329 / 420 | 8% (942 d) |
+| 7694531 | 292 | 89 / 145 / 237 | 37% (1,221 d; only 9 quarters) |
+So KIC 10284655 needs P >= 602 d at the central density (>= 434 d whatever the density), and between 602 d and
+1,027 d only narrow windows hide.
