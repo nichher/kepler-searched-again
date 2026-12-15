@@ -2,6 +2,14 @@
 
 ## Current status (2026-12-15 15:10 UTC, after two outside reviews; details in the dated entries below)
 None of these is a planet candidate yet. Each line says what would change that.
+- KIC 7287677 (host of KOI K04815.01, 18.372 d), new signal at 24.2479 d, 130 ppm, 4.5 h (17:06 UTC): the best
+  new signal of the v2.2 re-vet. Every transit-to-transit check passes (depths consistent, max share 0.08,
+  odd/even 1.0 sigma); stacked difference image depth 136 +- 21 ppm (6.6 sigma) on the target (centroid 0.46",
+  PSF 1.1", both under 2.5 sigma); 40 random epochs give at most SNR 2.2; Gaia DR3 shows no star within 12"
+  (next one G=18.7 at 12.4"), target RUWE 1.05. DR25 star 0.83 Rsun, 0.91 Msun gives a 4.5 h expected
+  duration, matching the fit, and a radius of about 1.1 Earth radii. Period ratio with K04815.01 is 1.320,
+  near 4:3. Not in DR24/DR25 TCE or KOI lists. To do: transit fit, transit timing for both signals, check
+  for any published second signal on this star.
 - KIC 11259686 (Kepler-512), 18.524 d, 88 ppm, 1.5 h: signal of interest, likely a blended eclipsing binary
   on the G=18.6 star 1.68 arcsec away; needs resolved photometry of that star. The free Kepler tests cannot
   decide (15:10 UTC, candidates/k512/): the neighbour's share of the aperture light changes only 0.86-0.98

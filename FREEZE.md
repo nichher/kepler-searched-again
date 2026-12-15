@@ -428,3 +428,152 @@ with their date and reason; results are reported against the plan below, not a p
 - RockPro64: scripts/rockpro64_apt_helper.sh (run once by hand as root on the board) gives the runner
   installs of named Ubuntu archive packages through one root-owned helper; the workflow uses it for
   octave-signal. Its signal check also passed when the package was missing (the pipe hid the exit code).
+
+## 2026-12-15 15:35 UTC: known-signal list was incomplete; main03; ora1; uspk1; launches
+- Correction: "none matching a KOI or TCE period" for the s20k and pilot vetter passes were checked against
+  DR25's 8,054 KOIs only. The cumulative table has 9,564 KOIs (every delivery), and there are Q1-Q16 and DR24
+  TCE lists too. Now in data/known/all_known_signals.csv with tools/analysis/xmatch_known.py (plus the Kirk 2016
+  EB catalogue). Of the 47 s20k passes, 16 match a known signal: K04084.02 (3937814, 10.73 d), K05283.01
+  (6442735, 18.78 d), K05849.01 (10989620), K04670.01 (9837828) are KOI candidates that DR25 did not
+  re-detect, K02768.02 (9008737) is confirmed, K04434.01 (2305311) a false positive, 11859811 a catalogued EB,
+  and eight more are DR24 / Q1-Q16 TCEs. So the five "closer look" stars of the 15:10 entry were known KOIs;
+  recovering DR24-era candidates that DR25 lost is a check that works, not a discovery. 31 passes are new,
+  all small (SNR 7-13) and most with a flag (giant, too long for the star, wide dip, centroid shift, annual);
+  none stands out. Of the pilot's 17 passes 13 are new; 12166755 and Kepler-512's 18.5 d stay new.
+- main03 report (reports/main03): 11,451 of 20,000 stars searched (8,500 missing: machines that never came up
+  or stopped early). On searched stars 877 of 1,915 DR25 TCEs recovered; confirmed planets 153/154,
+  candidates 66/70. Retry stage main03r1 (8,549 stars, data/lists/main03_retry1.txt, 8 machines) launched.
+- main04 and main05 launched at 15:12 with the main settings and 12 machines each (no KR_REWHITEN; rwk1 still
+  running). The vet workflow now uses 12 shards: with 20 it took every hosted job slot of the public repo and
+  the Vast controller jobs sat queued behind it. The v2.1 re-vet of 9,106 robust detections (pilot, s20k,
+  main01+02; candidates/periodic_revet_v21.csv) restarted on 12 shards.
+- ora1 (Oracle VM, NASA path, the 20 nasa1c stars): 17 ok, 3 failed (2996015 fails on Vast too; 10666592 and
+  3329204 hit the star timeout). On the 17, 238 per-duration maximum rows: 182 identical to Vast, MES
+  differences median 0, 95th percentile 0.035, largest 0.78 (a sub-threshold long-period row whose best period
+  moved). Different CPUs, same answers within noise; the VM is free but slow (~4,000 s a star).
+- uspk1 (USP search settings on 995 known-USP stars): only one machine returned, 358 stars (352 ok). On them,
+  confirmed USPs 19/19 and candidates 27/32 found at the right period; most false positives come back at twice
+  the period (EBs). Cost ~$1.75 per 1,000 stars, about 5x the main search; an all-star USP pass would cost
+  ~$300 and is not planned inside the main budget.
+
+## 2026-12-15 16:30 UTC: v2.1 re-vet done (on Oracle); vision models; Oracle, Vultr, RockPro64
+- Vetting moves to the Oracle VM (.github/workflows/vet-oracle.yml, branch vet-oracle-run): 20 processes in one
+  job, no hosted job slots used. The 9,106-row v2.1 re-vet took 687 s there (run 49586180895); the same list on
+  12 hosted shards (49575936885) is still running and will be compared row by row before hosted vetting is retired.
+- Re-vet result: 94 pass (pilot 17, s20k 44, main01+02 33); candidates/revet_v21_passes.csv. 28 match a known
+  signal (24 DR24 TCEs, 2 KOIs: K05283.01 candidate and K02768.02 confirmed, 1 Kirk EB, 1 Q1-Q16 TCE). Of the 66
+  new, 25 fail the DR25 star check (12 giants, 6 duration > 2x the central-transit duration, 5 radius > 22 Re,
+  2 no stellar row), 41 remain; most are 10-100 ppm signals at 0.5-5 d with hundreds to thousands of transits.
+- The five strongest short-period new ones all look like stellar or neighbour variability, not transits:
+  5632939 (0.529 d: 4+-4 ppm in the first half of the mission, 94+-4 in the second, brightening at phase 0.5,
+  centroid 2 px at 27 sigma), 5963726 (0.565 d: ~0 ppm in seasons 0 and 2, 61 in 1 and 3), 7191877 and
+  9107617 (brightening at phase 0.5, halves differ), 4833652 (same depth at phase 0.5, so the period is 0.355 d,
+  below TPS's 0.5 d floor; centroid 1.1 px at 15 sigma). Decision: test half-mission, season and phase-0.5
+  checks as vetter v2.2 rules on the held-out planets (main01+02) before applying them; no candidate is called
+  new until it survives those.
+- Vision triage (llm run 49582148663, Gemini through paid OpenRouter, no free-tier limit; $0.12): DeepSeek
+  v4.1 Flash 0.80 accuracy, 5/5 transit plots kept, 96 % others rejected; Gemini 3.1 Flash-Lite 0.83, 3.7 Flash
+  0.80, 3.6 Flash 0.77, each kept 4/5 (all miss single-transit 7541738). DeepSeek stays the vision model.
+- Oracle main-run share: none. The VM has no GPU; the NASA path there does 57-200 stars a day, roughly 150x the
+  cost per star of Vast ($0.36 per 1,000). Oracle does vetting and CPU analysis instead. Spend reported by Nick
+  at 16:06: $2.34; estimate ~$0.5 an hour while the VM runs (12 OCPU + 80 GB, list price, not confirmed on
+  Oracle's page), so the $300 credit lasts ~3 weeks of continuous running. This repo has no Oracle API key: the
+  VM is started and stopped only from Oracle's console.
+- Vultr: VULTR_API_KEY works (read-only listing 49392672667): $260 credit, but the only GPU plans (L40S) show 0
+  regions available, so no GPU profiling there. Not used; the whole main run costs ~$60 on Vast, so fold
+  profiling cannot save much.
+- RockPro64: Nick ran scripts/rockpro64_apt_helper.sh (sudoers parsed OK). rockpro64-run updated to nasa-gpu;
+  run 49583807131 installed octave-signal and is searching the 2 rk1 stars.
+
+## 2026-12-15 16:47 UTC: vetter v2.2; outside review of a sub-threshold search on planet hosts
+- vet_periodic v2.2 (branch vet-v22, merge after CI): fails antiphase / half-period (box at phase 0.5:
+  |depth| > 0.4 of the transit at > 4 sigma), half-mission (first vs second half differ by > 4 sigma),
+  seasonal (season depths chi2 p < 1e-3 and the shallowest season < 0.3 of the mean). On v2.1 passes:
+  held-out main01+02 confirmed 192 of 193 kept (lost K03237.01, seasonal), false positives 42 of 53 kept;
+  s20k confirmed 189 of 190 kept (lost K02045.03, antiphase), false positives 40 of 50 kept. The 94 re-vet
+  passes drop to 46. v2.2 is the vetter for everything from here on.
+- Outside review (Opus, relayed by Nick): best niche = extra planets around the ~3,069 DR25 KOI hosts, at MES
+  7.1-10 that DR25 vetting lost and 6.5-7.1 below the threshold. Checked against the repo: kr_search takes the
+  threshold as argv[2] and search_star.sh never passed it (now KR_THRESH, unset = 7.1); vet_periodic's snr
+  floor was fixed at 7 (now --min-snr, default 7); KR_INJECT_RANDOM injects 100-3,000 ppm, not a chosen MES.
+- Taken: (1) the host stage is gated on rwk1: re-whitening must bring later DR25 TCEs back near NASA's MES;
+  (2) if it does, a host stage at KR_THRESH=6.5 for P <= 30 d (7.1 above; no sub-threshold past 100 d) with
+  normal, KR_INVERT=1 and injected copies of the same hosts, injections set by MES from each star's noise;
+  (3) go/stop: proceed below 7.1 only if inverted-host detections that survive v2.2 with --min-snr 5.5 and
+  the stellar-density cut are <= 1 per 0.25-wide MES bin; never 6.0 without that.
+- Not taken as fact: the review's planet yields (20-60 candidates, 5-15 validatable) and its false-alarm
+  rates come from scaling and from our pilot inverted runs on stars without KOIs; they set expectations only.
+  Our own inverted-host run decides. 15-48 h durations, all-star USPs, giants and crowded apertures stay
+  out of the main budget, as before.
+
+## 2026-12-15 16:58 UTC: plot triage of the 20 new v2.2 passes (Oracle run 49594887435)
+- Already known candidates, recovered again by v2.2: KIC 11259686 (Kepler-512, 18.52 d) and KIC 12166755 (22.9 d).
+- Second signals around planet hosts, box-shaped, depths consistent transit to transit, centroid about
+  4 sigma (under 1 px): KIC 7287677 24.25 d 130 ppm (host K04815.01 at 18.37 d, ratio 1.32, no alias) and
+  KIC 7047824 8.47 d 164 ppm (host K02806.01 at 24.75 d, ratio 2.92, no alias). Plus KIC 5631257 5.03 d
+  62 ppm (no host; chi2 p 0.08, weak). These three go to stacked difference images and null epochs
+  (analysis-run, scripts/analysis/pdiff_v22_top.sh).
+- Not taken further (plot look): 9970558 (367.5 d, Kepler's orbit, centroid 11 sigma), 10161309 (step and
+  slow recovery, centroid 36 sigma: pixel sensitivity drop), 4355503 (jumps in the light curve), 5024146
+  (EB, depths 0 or 110,000 ppm), 3661206 (rotation-like phase curve), 5868059 (3 events, one half-depth),
+  7257373 (depth scatter, secondary 42 sigma), and the weak, outlier-heavy ones 4838376, 12307455,
+  11182570, 12109451, 3330643, 7021194, 4574195, 9150898 (depths 17-110 ppm, chi2 p 1e-7 to 1e-88 or
+  centroid 7-12 sigma).
+- Lesson for the vetter: half of these would go with "centroid sig > 6 and depth < 150 ppm" or a long-period
+  check against Kepler's 372 d orbit; held until tested on the confirmed set.
+
+## 2026-12-15 17:06 UTC: pixel and Gaia checks of the three new second signals
+- KIC 7287677 24.25 d (host K04815.01 at 18.37 d): on target. Stacked pixel depth 136 +- 21 ppm (6.6 sigma),
+  centroid 0.46" (1.85 sigma), PSF 1.10" (2.3 sigma); random epochs max SNR 2.2; no Gaia DR3 source within
+  12", target RUWE 1.05; expected duration from the DR25 density 4.5 h = fitted 4.5 h; about 1.1 Earth radii.
+  Now the lead new candidate (candidates/README.md). Runs: analysis 49596222455, 49596756336, 49597556029.
+- KIC 7047824 8.47 d (host K02806.01): source looks offset (centroid 1.6" at 21 sigma, PSF 3.1" at 4.9 sigma);
+  G=20.5 star at 5.2". Kept as "probably a background source", not followed.
+- KIC 5631257 5.03 d, 62 ppm: the target is a Gaia multiple (RUWE 15.8, multi-peak 59%) with a G=19.5
+  star at 2.0"; source cannot be told apart. Kept as weak, not followed.
+
+## 2026-12-15 17:12 UTC: KIC 7287677 transit fit; published DR25 limits reviewed (docs/dr25_known_issues.md)
+- KIC 7287677 24.25 d fit (analysis run 49598077929): 122 ppm, delta chi2 68.7 over no transit, T14 5.5 h,
+  flat in b up to 0.9. The implied stellar density at b=0 is 1.25 g/cc against DR25's 2.24; the star's own KOI
+  (K04815.01, same fit) gives 2.9 at b=0 and matches DR25 near b=0.35. So the new signal lasts about 20%
+  longer than a circular orbit around this star allows. Possible causes: eccentric orbit, or a source other
+  than the target (but the pixels and Gaia say on target). Not a failure; a point to report with it.
+- Nick asked for a search of published DR25 issues. Result in docs/dr25_known_issues.md (11 items with
+  sources). No unfixed DR25 bug is documented; the misses come from design choices: vetoes, a 35 h per-star
+  time limit (2,497 stars did not finish), multi-planet masking (later planets lose 5.5-15.9%), 0.5 d / 15 h
+  limits, harmonic removal under 3 d, strict periodicity, and Robovetter rejections (Kepler-1649 c).
+- Decisions: (1) planet-host stage stays first (gated on rwk1); (2) new small check: DR25 false positives
+  flagged only "not transit-like" that pass v2.2 (K01628.03, K07093.01, K02215.01 first); (3) vetter v3
+  candidate rules: V-shape test (15 DR25 EB false positives pass v2.2), periods near 372 d, sensitivity-drop
+  steps, each tested on the confirmed and FP sets before use; (4) find the DR25 timed-out star list.
+- 17:14 UTC: rescue check done. K01628.03 and K07093.01 are already CANDIDATE in the current cumulative KOI
+  table (DR25 table said false positive); K02215.01 is a 61 h, 29 Earth-radius signal: not a planet. Nothing
+  new. Our "new" list already uses the cumulative table (all_known_signals.csv, 9,564 KOI rows).
+
+## 2026-12-15 17:24 UTC: MES-targeted injections for the host stage (KR_INJ_MES), hosted vetting retired
+- export_tps.py: KR_INJECT_RANDOM=1 with KR_INJ_MES=lo,hi draws a target MES per star and sets the injected depth
+  to MES x (scatter of duration-long bin means, 1-day running median, per quarter) / sqrt(transits). The target
+  MES is written as a sixth field of the inj line; injection_recovery.py tables recovery by target MES. Tests:
+  tests/py/test_inj_depth.py (white noise within 15% of the box formula). CI 49600529544. Frozen runs unchanged.
+  Host-stage plan: KR_INJ_MES=5.5,9 with KR_INJ_PMIN=1 KR_INJ_PMAX=30 on the planet hosts, KR_THRESH=6.5.
+- Hosted vet run 49575936885 (v2.1) cancelled; Oracle runs vetter v2.2 from now on.
+
+## 2026-12-15 17:47 UTC: rwk1 result: re-whitening (KR_REWHITEN=1) is not adopted
+- rwk1 (vast run 49564746073) returned 247 of 1,012 stars: one machine failed its upload, the other ran out of
+  time at 247 of its 506. Compared on the 174 stars that are ok in both rwk1 and the masked pilot/s20k runs
+  (303 DR25 TCEs, tools/analysis/pilot_recovery.py on both):
+  - later TCEs recovered: masked 6 passes 64 of 129 (49.6%); re-whitened 10 passes 54 (41.9%), 6 of them only
+    after pass 6. First TCEs 170 of 174 in both.
+  - MES of later TCEs found by both: 0.950 of NASA's (masked) against 0.976 (re-whitened). The MES gain is real
+    but small.
+  - few-event detections (<=4 events, MES >= 7.1) in passes 2-6: 397 re-whitened against 232 masked. The line
+    that replaces each transit leaves artefacts that the next passes pick up as 3-4 event signals (example KIC
+    10212441: passes 2-10 all spurious, MES up to 116 on 3 events with unmasked MES under 4), so the passes run
+    out before the real second planet ("pass limit reached" 14 -> 44 TCEs).
+- Decision: the rule in the 15:00 entry (clear rise in later-TCE recovery, no rise in non-robust detections) is
+  not met. KR_REWHITEN stays off for main06-09 and no rerun of earlier KOI hosts. A better fill (transit
+  cadences set as gaps for the whitener, or a fitted model subtracted) is a later research item, tested on the
+  same 174 stars before any wider run.
+- The planet-host sub-threshold stage goes ahead without re-whitening (masked search as in the main run,
+  KR_THRESH=6.5, P <= 30 d, normal + inverted, KR_INJ_MES=5.5,9 injections), because its false-alarm control
+  and injections do not depend on re-whitening. Same go/stop rule as the 16:47 entry.
