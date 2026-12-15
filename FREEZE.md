@@ -211,3 +211,26 @@ with their date and reason; results are reported against the plan below, not a p
     collaborators" on.
   - The slb_shape findings (conservative stacked SNR, quadrature errors, the var_amp quantile, a
     many-event rule, input validation) go to Kitty (task 6/8), who owns that file.
+
+## 2026-12-14 night: pilot verdict (8,803 of 10,000 stars searched) and the next stage
+- Correction to the entry above: the laptop's "fill_outliers: function called with too many inputs"
+  is NASA bug #7, not Octave 11. The laptop and RockPro64 workflows never applied the patch that the
+  pods apply. scripts/get_nasa_code.sh now applies it everywhere. The laptop still runs Octave 11.1,
+  not the frozen 8.4, so its NASA-path results get checked against the Vast run on the same 20 stars
+  (lap3) before any are used.
+- Pilot report (tools/analysis/pilot_report.py, p10ks + p10kr; 1,197 stars still rerunning as p10kr2):
+  - 8,788 ok, 15 failed.
+  - Recovery by the frozen rule: 633 of 1,467 DR25 TCEs on searched stars (43%).
+  - Split by DR25 KOI disposition: confirmed planets 135/136 (99.3%), candidates 60/68 (88%),
+    false-positive KOIs 170/192, TCEs that never became a KOI 268/1,071 (25%; mostly systematics
+    that NASA's vetoes and DV also produce).
+  - The one confirmed planet missed: K00220.02 (KIC 7132798, P 4.125 d, MES 16.8), the second planet
+    of its star. The 8 missed candidates have MES 7.2-8.7 (threshold effects) or a pass limit.
+  - So the search finds planets; the low headline number comes from systematics TCEs.
+  - Cost: $0.32 per 1,000 stars (623 stars per pod-hour on RTX 3090s). Projection: 200,000 stars for
+    $64, inside the $200 rule.
+- Decision: continue in the frozen shuffled order with the pilot's configuration (KR_PASSES=6,
+  KR_SES_PEAKS=30, no clipping, because injC is still pending).
+  - Stage s20k: shuffled IDs 10101-30100 (data/lists/s20k.txt, random.Random(20261213), reproduces
+    pilot10k exactly), 10 x RTX 3090.
+  - The remaining ~170,000 stars follow once s20k's accounting and cost match the pilot.
