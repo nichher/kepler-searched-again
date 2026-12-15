@@ -89,7 +89,11 @@ release() { # release SHARD: delete a pod that failed to start and give back the
 while read -r id name _; do HAVE[${name##*-}]=$id; done < <(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
 for k in $(seq 0 $((NSH - 1))); do
   if [ -n "${HAVE[$k]:-}" ]; then
-    st=$(rp_ex "${HAVE[$k]}" 'test -f /root/started && echo yes' | jq -r '.stdout // empty' 2>/dev/null | tr -d '\n')
+    st=""; for i in 1 2 3 4; do   # an exec can fail for a moment: never delete a running pod on one missed answer
+      st=$(rp_ex "${HAVE[$k]}" 'test -f /root/started && echo yes || echo no' | jq -r '.stdout // empty' 2>/dev/null | tr -d '\n')
+      [ -n "$st" ] && break; sleep 15; done
+    if [ "$st" != no ] && [ -n "$(rp_pods | awk -v i="${HAVE[$k]}" '$1 == i && $4 == "RUNNING"')" ] && [ "$st" != yes ]; then
+      echo "kepler-pilot-$STAGE-$k: ${HAVE[$k]} running but not answering: kept (the collector will see)"; KEPT[$k]=1; continue; fi
     if [ "$st" = yes ]; then echo "kepler-pilot-$STAGE-$k: ${HAVE[$k]} already running, kept"; KEPT[$k]=1; continue; fi
     echo "kepler-pilot-$STAGE-$k: ${HAVE[$k]} never started: deleting"; rp_del "${HAVE[$k]}" > /dev/null
   fi
