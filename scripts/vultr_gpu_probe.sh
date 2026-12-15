@@ -2,6 +2,7 @@
 # ACTION=gpuprobe (.github/workflows/vultr.yml): what Cloud GPU can this Vultr account rent right now?
 # 1. every GPU plan type the API lists (vcg; also any plan whose id or gpu_type names a GPU), with price,
 #    the regions it is offered in and the regions where it is in stock (/regions/<r>/availability);
+# (PROBE_PLAN picks the plan to test; default the cheapest in stock)
 # 2. account limits Vultr reports; 3. if PROBE_CREATE=1: create the cheapest in-stock GPU plan once,
 #    print Vultr's exact answer (quota, stock or ok), and destroy it at once (trap; label kr-gpuprobe-<run>).
 # The key goes to api.vultr.com on curl's stdin only, never printed.
@@ -28,12 +29,13 @@ echo "== in stock now, per region (GPU plans only)"
 regions=$(api GET "regions?per_page=500" | jq -r '.regions[].id')
 : > "$T/instock.txt"
 for r in $regions; do
-  a=$(api GET "regions/$r/availability?type=vcg" 2>/dev/null | jq -r '.available_plans // [] | join(" ")')
+  a=$(api GET "regions/$r/availability" 2>/dev/null | jq -r '[.available_plans // [] | .[] | select(startswith("vcg-"))] | join(" ")')
   [ -n "$a" ] && { echo "$r: $a"; for p in $a; do echo "$p $r" >> "$T/instock.txt"; done; }
 done
 [ -s "$T/instock.txt" ] || echo "(no region reports any GPU plan in stock for this account)"
 if [ "${PROBE_CREATE:-0}" = 1 ] && [ -s "$T/instock.txt" ]; then
-  read -r plan region < <(while read -r p r; do c=$(grep -m1 "^$p " "$T/gpu_plans.txt" | grep -oE '\$[0-9.]+/h' | tr -d '$/h'); echo "${c:-999} $p $r"; done < "$T/instock.txt" | sort -n | head -1 | cut -d' ' -f2-)
+  if [ -n "${PROBE_PLAN:-}" ]; then read -r plan region < <(grep -m1 "^$PROBE_PLAN " "$T/instock.txt"); fi
+  [ -n "${plan:-}" ] || read -r plan region < <(while read -r p r; do c=$(grep -m1 "^$p " "$T/gpu_plans.txt" | grep -oE '\$[0-9.]+/h' | tr -d '$/h'); echo "${c:-999} $p $r"; done < "$T/instock.txt" | sort -n | head -1 | cut -d' ' -f2-)
   os=$(api GET "os?per_page=500" | jq -r '[.os[] | select(.name | startswith("Ubuntu 24.04")) | select(.arch == "x64")][0].id')
   echo "== test create: $plan in $region (destroyed at once)"
   body=$(jq -nc --arg r "$region" --arg p "$plan" --argjson o "$os" --arg l "$LABEL" '{region: $r, plan: $p, os_id: $o, label: $l, tags: ["kr-auto"], backups: "disabled"}')
