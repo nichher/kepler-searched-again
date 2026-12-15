@@ -66,10 +66,21 @@ static double *grid(double dur_h, double cph, double cpd, int32_t sr, double rho
   const double dur_cad = dur_h * cph * sr;
   /* KR_MIN_PERIOD (days, default 0.5 = DR25): stretch goal 4, ultra-short periods. The duty-cycle limit
      (duration <= 16% of the period) still applies, so short periods need short durations (KR_DURATIONS). */
-  static double minp_d = -1;
-  if (minp_d < 0) { const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5; }
-  double minP = fmax((dur_h / 24.0) / 0.16, minp_d) * cpd * sr;
-  double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
+  /* KR_MAX_PERIOD (days, default none) and KR_DUTY_MAX (default 0.16 = DR25) are for a cheap separate
+     ultra-short-period pass only (Kitty task 15): cap the grid at a few days and let durations up to
+     KR_DUTY_MAX of the period through, since real USP transits reach ~30% of the period. */
+  static double minp_d = -1, maxp_d = 0, duty = 0.16;
+  if (minp_d < 0) {
+    const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5;
+    const char *x = getenv("KR_MAX_PERIOD");
+    if (x && *x) { maxp_d = atof(x); if (!(maxp_d > minp_d)) { fprintf(stderr, "kr_search: ignoring KR_MAX_PERIOD '%s'\n", x); maxp_d = 0; } }
+    const char *y = getenv("KR_DUTY_MAX");
+    if (y && *y) { duty = atof(y); if (!(duty >= 0.01 && duty <= 0.5)) { fprintf(stderr, "kr_search: ignoring KR_DUTY_MAX '%s'\n", y); duty = 0.16; } }
+  }
+  double minP = fmax((dur_h / 24.0) / duty, minp_d) * cpd * sr;
+  double maxP_d = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd);
+  if (maxp_d > 0) maxP_d = fmin(maxP_d, maxp_d);
+  double maxP = maxP_d * cpd * sr;
   double maxSep = 4.0 * (1.0 - rho) * dur_cad;
   *step = fmin((1.0 - rho) * dur_cad, 1.0);
   int32_t cap = 1 << 21, k = 0;
