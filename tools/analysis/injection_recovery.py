@@ -43,7 +43,8 @@ def main():
                                 break
                     if hit:
                         break
-                rows.append(dict(kic=kic, P=P, depth_ppm=dep, dur_h=dur, recovered=int(bool(hit)),
+                rows.append(dict(kic=kic, P=P, depth_ppm=dep, dur_h=dur,
+                                 target_mes=float(p[6]) if len(p) > 6 else '', recovered=int(bool(hit)),
                                  det_P=hit[0] if hit else '', det_mes=hit[1] if hit else '',
                                  alias=hit[2] if hit else '', det_dur=hit[3] if hit else '',
                                  n_tce=len(tces)))
@@ -64,6 +65,8 @@ def main():
     tab('P', [0.2, 0.3, 0.4, 0.5, 0.7, 1.0001], 'by period (d)')
     tab('depth_ppm', [100, 200, 400, 800, 1600, 3001], 'by depth (ppm)')
     tab('dur_h', [0, 0.75, 1.0, 1.5, 3, 100], 'by duration (h)')
+    if all(r['target_mes'] != '' for r in rows):   # KR_INJ_MES runs: recovery against the target MES
+        tab('target_mes', [0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 9.0, 100], 'by target MES')
     return 0
 
 
