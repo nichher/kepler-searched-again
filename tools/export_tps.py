@@ -64,6 +64,32 @@ for _spec in _specs:
     _ok = np.isfinite(flux)
     flux[_ok] = flux[_ok] * (1.0 - _dep * 1e-6 * _shape[_ok])
     print(f'injected P={_P} d t0={_t0} depth={_dep} ppm dur={_dh} h: {int((_shape > 0).sum())} cadences')
+# KR_CLIP_SINGLE=K (e.g. 6): improvement over DR25 for single-event work. Cadences that deviate from
+# their neighbourhood by more than K robust sigma while BOTH neighbours do not (> 2 sigma) are gapped:
+# one-cadence spikes and dips (cosmic rays, pointing jitter, some quality-flagged points) that NASA's
+# outlier step lets through and that dominate the false single events. A real transit lasts >= 2
+# cadences (>= ~1 h); only sub-hour single-cadence transits would be lost. Off by default.
+_K = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+if _K > 0:
+    _ok = np.flatnonzero(np.isfinite(flux) & ~cadgap)
+    _x = flux[_ok]
+    if _x.size > 20:
+        from numpy.lib.stride_tricks import sliding_window_view as _swv
+        _pad = np.pad(_x, 4, mode='edge')
+        _win = _swv(_pad, 9)
+        _nb = np.delete(_win, 4, axis=1)                     # 8 neighbours, centre excluded
+        _med = np.median(_nb, axis=1)
+        _res = _x - _med                                      # residual from the local median
+        # robust sigma of the residuals over a ~2-day running window (8 neighbours alone are too few)
+        _w = 97
+        _rp = np.pad(np.abs(_res), _w // 2, mode='edge')
+        _sig = 1.4826 * np.median(_swv(_rp, _w), axis=1)
+        _sig = np.where(_sig > 0, _sig, np.inf)
+        _dev = np.abs(_res) / _sig
+        _left = np.r_[np.inf, _dev[:-1]]; _right = np.r_[_dev[1:], np.inf]
+        _bad = (_dev > _K) & (_left < 2) & (_right < 2)
+        flux[_ok[_bad]] = np.nan
+        print(f'clipped {int(_bad.sum())} single-cadence outliers (> {_K:g} sigma)')
 tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
 # KR_INVERT=1: inverted light curve (as DR25's false-alarm runs). Real transits become brightenings and
 # drop out; what the search then finds is false alarms, or genuine brightenings (self-lensing binaries: a
