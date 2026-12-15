@@ -3,7 +3,7 @@
 # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
 # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
 # (cgroup quota).
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2] [STOP_NEW] [VCPU]
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa] [STOP_NEW] [VCPU]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
@@ -37,11 +37,17 @@ ls build/mex build/mex_fast build/mex_gapfill
 gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o || { echo "kfold build failed"; exit 1; }
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_star.cu src/kfold_cuda.cu build/kfold.o -o build/fold_star -lgomp \
   || { echo "fold_star build failed"; exit 1; }
-nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
+nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
   || { echo "kr_search build failed"; exit 1; }
 nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke && ./build/cuda_smoke || { echo "CUDA does not work on this pod"; exit 3; }
-nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu build/kfold.o -o build/fold_gpu_check -lgomp \
+nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp \
   && OMP_NUM_THREADS=4 ./build/fold_gpu_check || { echo "GPU fold differs from the CPU reference on this pod"; exit 3; }
+if [ "$PIPE" = nasa ]; then   # NASA's full TPS with the GPU fold and the fast shims (scripts/nasa_star.sh)
+  make mex-gpu >> /root/build.log 2>&1 || { echo "mex-gpu build failed"; tail -20 /root/build.log; exit 1; }
+  ln -sfn "$PWD/third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private" \
+    tests/octave/fast_shims/@waveletClass/private
+  ls build/mex_gpu
+fi
 # gate: the C port must match the m-files bit for bit on this machine's BLAS / FFTW
 OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" > /root/unit.log 2>&1
 urc=$?
@@ -52,16 +58,20 @@ echo "unit check exit $urc"
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
 [ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
 [ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
+# pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
+if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
 NJOBS=${NJOBS:-$Q}
 # canonical decimal KICs, each once
 grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /root/stars_canon.txt
 echo "CPU allowance $Q (cgroup $(cat /sys/fs/cgroup/cpu.max 2>/dev/null), pod vCPU $VCPU, nproc $(nproc)) -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
 free -g | head -2
 export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context)
-export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-2}; mkdir -p "$KR_GPU_LOCK_DIR"
+# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context); 1:
+# two folds at once ran 3.8x slower each on an A4000 (its 4 MB L2 holds one star's arrays, not two)
+export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+[ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
 one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
   timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
   [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried

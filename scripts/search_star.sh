@@ -3,7 +3,7 @@
 # duration's positive-outlier haircut (Octave + the C gap-filling mex; tests/octave/pilot/stitch_dump.m)
 # -> C whitening, dropout check, de-emphasis, GPU fold and the multiple-planet search passes
 # (tools/kr_search.cu) -> $OUT/stars/KIC.txt (format: scripts/star_common.sh).
-# Usage: scripts/search_star.sh KIC OUTDIR   (env: KR_GAPFILL_MODE c|check|m, STOP_NEW, OCT_TIMEOUT, SEARCH_TIMEOUT)
+# Usage: scripts/search_star.sh KIC OUTDIR   (env: KR_GAPFILL_MODE c|check|m, STOP_NEW, OCT_TIMEOUT, SEARCH_TIMEOUT, KR_THRESH = detection threshold, default 7.1)
 KIC=$1; OUT=$2
 source "$(dirname "$0")/star_common.sh"
 t0=$(now)
@@ -15,8 +15,9 @@ timeout -k 30 "${OCT_TIMEOUT:-2400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.
   "addpath('$PWD/tests/octave/pilot'); stitch_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 || fail octave
 [ -f "$W/dump/meta.txt" ] || fail octave-output
 t2=$(now)
-timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" \
+timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" ${KR_THRESH:+"$KR_THRESH"} \
   > "$W/fold.txt" 2> "$W/fold.err" || fail search
+[ -s "$W/table.txt.inject" ] && cat "$W/table.txt.inject" >> "$W/fold.txt"   # injection tests: "inj kic P t0 depth dur"
 t3=$(now)
 st=$(awk -v k="$KIC" '$1 == "star" && $2 == k { print $3 }' "$W/fold.txt")
 grep 'gapfill-check\|astro-check\|fill_short_gaps.mex\|identify_astrophysical_events.mex' "$W/octave.log" > "$W/check.txt"

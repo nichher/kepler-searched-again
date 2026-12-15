@@ -30,7 +30,7 @@ while read -r id name cost status; do
   if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
     echo "not reachable: $(echo "$r" | head -c 200)"
     # a pod whose container has exited holds nothing we can still read: release it
-    echo "$r" | grep -q 'container is not running' && { echo "container exited: deleting"; echo "$id" >> /tmp/deletable; }
+    echo "$r" | grep -qi 'container is not running\|pod is not running' && { echo "container exited: deleting"; echo "$id" >> /tmp/deletable; }
     continue
   fi
   state=$(echo "$r" | jq -r .stdout | head -n 1)

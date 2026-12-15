@@ -4,3 +4,19 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
 `random.Random(20261213).shuffle(sorted(ids))`:
 - stage2.txt: the 10 stage-1 known-planet hosts + the first 100 shuffled IDs (check mode run)
 - pilot10k.txt: shuffled IDs 101..10100 (stage 4 pilot)
+- s20k.txt: shuffled IDs 10101..30100; s20k_shards789.txt: its lines with (line-1) mod 10 in 7..9 (relaunch)
+- main01.txt .. main09.txt: shuffled IDs 30101..200038 in blocks of 20,000 (main01 = 30101..50100, ..., main09 = 190101..200038, 9,938 IDs): the rest of the full run, in frozen order
+
+- `rw_koi1012.txt` (2026-12-15): the 1,012 stars of pilot10k + s20k that host a DR25 KOI of any
+  disposition (data/known/dr25_koi_ephem.csv), in frozen order. Stage rwk1 searches them again with
+  KR_REWHITEN=1 and 10 passes, to measure later-planet recovery against the masked passes.
+
+- `main0102_retry1.txt` (2026-12-15): the 22,614 stars of main01 + main02 with no result (report
+  reports/main01+main02, retry.txt), in frozen order. Five of the 20 machines never came up or failed at
+  start-up, and each machine has a fixed share of the list, so their shares were not searched. Stage
+  main0102r1 searches them with the main01 settings.
+- main03_retry1.txt: the 8,549 main03 stars without a result (reports/main03, retry.txt), in frozen order.
+  Stage main03r1 searches them with the main settings.
+- `hosts3069.txt` (2026-12-15): the 3,069 stars hosting a DR25 KOI with koi_pdisposition CANDIDATE, sorted by KIC (planet-host sub-threshold stage, FREEZE 16:47 and 17:47 entries).
+- main05_retry1.txt: the 10,020 main05 stars without a result after run 49572943218 (reports/main05/retry.txt).
+- main03_retry2.txt: the 2,175 main03 stars still without a result after main03 + main03r1 (reports/main03+main03r1/retry.txt).
