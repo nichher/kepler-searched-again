@@ -66,6 +66,19 @@ Units: times MJD days, T14 hours, depths/errors ppm (positive = dip).
 Importing this module does no network or file I/O.  Only numpy and
 scipy are required; astropy is used for FITS reading if importable.
 
+Masking another planet (task 18)
+--------------------------------
+--mask P,EPOCH_MJD,T14_H[,FACTOR] (repeatable) drops every cadence
+whose centre lies within FACTOR*T14/2 of a transit centre of that
+ephemeris (FACTOR defaults to 2), before windows are cut, so the
+masked planet contributes to neither the depth nor the
+hyperparameters.  The null shifts and per-year depths use the same
+masked light curve.  The run reports cadences dropped and candidate
+windows removed (windows that passed the cuts before masking and no
+longer do), and the mask is written to the out-json so gp_vet.py and
+gp_random_trials.py apply the same mask.  Without --mask the
+behaviour is unchanged.
+
 Usage
 -----
     python3 gp_depth.py --kic 12166755 --period 22.91204228 \
@@ -385,6 +398,81 @@ def transit_centres(t_min, t_max, period, epoch_mjd):
 
 
 # ---------------------------------------------------------------------------
+# Masking another ephemeris (--mask, task 18)
+# ---------------------------------------------------------------------------
+
+def parse_mask(spec):
+    """'P,EPOCH_MJD,T14_H[,FACTOR]' (or an equivalent dict) -> mask dict.
+
+    FACTOR defaults to 2.  Raises ValueError on a malformed spec.
+    """
+    if isinstance(spec, dict):
+        try:
+            mask = {"period_d": float(spec["period_d"]),
+                    "epoch_mjd": float(spec["epoch_mjd"]),
+                    "t14_h": float(spec["t14_h"]),
+                    "factor": float(spec.get("factor", 2.0))}
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("bad mask dict %r: %s" % (spec, e))
+    else:
+        parts = str(spec).split(",")
+        if len(parts) not in (3, 4):
+            raise ValueError(
+                "--mask wants P,EPOCH_MJD,T14_H[,FACTOR], got %r" % (spec,))
+        try:
+            vals = [float(x) for x in parts]
+        except ValueError:
+            raise ValueError("--mask values must be numbers, got %r" % (spec,))
+        mask = {"period_d": vals[0], "epoch_mjd": vals[1],
+                "t14_h": vals[2],
+                "factor": vals[3] if len(vals) == 4 else 2.0}
+    if not all(math.isfinite(v) for v in mask.values()):
+        raise ValueError("--mask values must be finite, got %r" % (spec,))
+    if mask["period_d"] <= 0 or mask["t14_h"] <= 0 or mask["factor"] <= 0:
+        raise ValueError(
+            "--mask period, T14 and FACTOR must be positive, got %r" % (spec,))
+    return mask
+
+
+def mask_drop(t, masks):
+    """Boolean array over cadence centres t: True where a mask drops it.
+
+    A cadence is dropped iff its centre is within FACTOR*T14/2 of a
+    transit centre epoch + n*period of any mask (phase distance).
+    """
+    t = np.asarray(t, dtype=float)
+    drop = np.zeros(t.size, dtype=bool)
+    for spec in masks or []:
+        m = parse_mask(spec)
+        half_d = 0.5 * m["factor"] * m["t14_h"] / 24.0
+        dt = (t - m["epoch_mjd"] + 0.5 * m["period_d"]) % m["period_d"] \
+            - 0.5 * m["period_d"]
+        drop |= np.abs(dt) <= half_d
+    return drop
+
+
+def apply_masks(lc, masks):
+    """(masked_lc, stats): lc with masked cadences dropped.
+
+    masks is a list of specs/dicts as parse_mask accepts; empty/None
+    returns lc unchanged.  stats counts cadences dropped in total and
+    per mask (a cadence hit by two masks counts once in the total).
+    """
+    masks = [parse_mask(m) for m in (masks or [])]
+    if not masks:
+        return lc, {"cadences_dropped": 0, "per_mask": []}
+    drop = mask_drop(lc["t"], masks)
+    keep = ~drop
+    masked = dict(lc)
+    for key in ("t", "y", "err", "quarter"):
+        masked[key] = lc[key][keep]
+    stats = {"cadences_dropped": int(drop.sum()),
+             "per_mask": [dict(m, cadences_dropped=int(
+                 mask_drop(lc["t"], [m]).sum())) for m in masks]}
+    return masked, stats
+
+
+# ---------------------------------------------------------------------------
 # Rotation kernel (celerite2 RotationTerm covariance, evaluated densely)
 # ---------------------------------------------------------------------------
 
@@ -590,11 +678,32 @@ def depth_by_year(windows, theta):
 # ---------------------------------------------------------------------------
 
 def analyse(kic, period, epoch_mjd, t14_h, cache, rot_period=23.2,
-            n_null=40, seed=12166755, half_d=1.5):
+            n_null=40, seed=12166755, half_d=1.5, masks=None):
+    masks = [parse_mask(m) for m in (masks or [])]
     files, source = fetch(kic, cache)
-    lc = load_pdcsap(files)
-    centres = transit_centres(lc["t"].min(), lc["t"].max(), period, epoch_mjd)
+    lc_raw = load_pdcsap(files)
+    centres = transit_centres(lc_raw["t"].min(), lc_raw["t"].max(),
+                              period, epoch_mjd)
+    lc, mask_stats = apply_masks(lc_raw, masks)
     windows = extract_windows(lc, centres, t14_h, half_d=half_d)
+    if masks:
+        windows_before = extract_windows(lc_raw, centres, t14_h,
+                                         half_d=half_d)
+        drop = mask_drop(lc_raw["t"], masks)
+        kept_tc = {round(w.tc, 9) for w in windows}
+        mask_stats.update({
+            "candidate_windows_before": len(windows_before),
+            "candidate_windows_after": len(windows),
+            "candidate_windows_removed": int(sum(
+                round(w.tc, 9) not in kept_tc for w in windows_before)),
+            "candidate_windows_with_cadences_dropped": int(sum(
+                bool(drop[np.abs(lc_raw["t"] - w.tc) <= half_d].any())
+                for w in windows_before)),
+            "candidate_in_transit_cadences_dropped": int(sum(
+                int((drop[np.abs(lc_raw["t"] - w.tc) <= half_d]
+                     & (w.template > 0.1)).sum())
+                for w in windows_before)),
+        })
     fit = fit_gp_depth(windows, rot_period=rot_period)
     null = null_test(lc, centres, period, t14_h, fit["theta"],
                      n_null=n_null, seed=seed, half_d=half_d)
@@ -604,11 +713,13 @@ def analyse(kic, period, epoch_mjd, t14_h, cache, rot_period=23.2,
         "kic": int(kic), "period_d": period, "epoch_mjd": epoch_mjd,
         "t14_h": t14_h, "rot_period_prior_d": rot_period,
         "fetch_source": source, "n_files": len(files),
-        "quarters_present": lc["quarters"],
+        "quarters_present": lc_raw["quarters"],
         "n_cadences_total": lc["n_total"],
-        "n_cadences_kept": int(lc["t"].size),
-        "t_min_mjd": float(lc["t"].min()), "t_max_mjd": float(lc["t"].max()),
-        "median_err_ppm": float(np.median(lc["err"])),
+        "n_cadences_kept": int(lc_raw["t"].size),
+        "t_min_mjd": float(lc_raw["t"].min()),
+        "t_max_mjd": float(lc_raw["t"].max()),
+        "median_err_ppm": float(np.median(lc_raw["err"])),
+        "mask": masks, "mask_stats": mask_stats,
         "n_transits_predicted": int(centres.size),
         "fit": fit, "null": null,
         "null_summary": {
@@ -642,18 +753,42 @@ def main(argv=None):
     ap.add_argument("--n-null", type=int, default=40)
     ap.add_argument("--seed", type=int, default=12166755)
     ap.add_argument("--half-window-d", type=float, default=1.5)
+    ap.add_argument("--mask", action="append", default=[],
+                    metavar="P,EPOCH_MJD,T14_H[,FACTOR]",
+                    help="drop cadences within FACTOR*T14/2 (default "
+                         "FACTOR 2) of this ephemeris's transits; "
+                         "repeatable")
     ap.add_argument("--out-json", default=None)
     a = ap.parse_args(argv)
 
+    try:
+        masks = [parse_mask(m) for m in a.mask]
+    except ValueError as e:
+        ap.error(str(e))
     r = analyse(a.kic, a.period, a.epoch_mjd, a.t14_h, a.cache,
                 rot_period=a.rot_period, n_null=a.n_null, seed=a.seed,
-                half_d=a.half_window_d)
+                half_d=a.half_window_d, masks=masks)
     fit, ns = r["fit"], r["null_summary"]
     print("KIC %d  P=%.8f d  epoch MJD %.6f  T14=%.2f h"
           % (r["kic"], r["period_d"], r["epoch_mjd"], r["t14_h"]))
     print("fetch: %s; %d files, quarters %s, %d/%d cadences kept"
           % (r["fetch_source"], r["n_files"], r["quarters_present"],
              r["n_cadences_kept"], r["n_cadences_total"]))
+    for m, ms in zip(r["mask"], r["mask_stats"]["per_mask"]):
+        print("mask P=%.8f d epoch MJD %.6f T14=%.2f h FACTOR=%.3g: "
+              "%d cadences dropped"
+              % (m["period_d"], m["epoch_mjd"], m["t14_h"], m["factor"],
+                 ms["cadences_dropped"]))
+    if r["mask"]:
+        ms = r["mask_stats"]
+        print("mask total: %d cadences dropped; candidate windows "
+              "%d -> %d (%d removed, %d with cadences dropped, "
+              "%d in-transit cadences dropped)"
+              % (ms["cadences_dropped"], ms["candidate_windows_before"],
+                 ms["candidate_windows_after"],
+                 ms["candidate_windows_removed"],
+                 ms["candidate_windows_with_cadences_dropped"],
+                 ms["candidate_in_transit_cadences_dropped"]))
     print("transits predicted %d, windows used %d (%d cadences, %d in-transit)"
           % (r["n_transits_predicted"], fit["n_windows"],
              fit["n_cadences"], fit["n_in_transit"]))

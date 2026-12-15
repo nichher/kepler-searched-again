@@ -307,3 +307,23 @@ with their date and reason; results are reported against the plan below, not a p
   23.319, 30.206 d); the per-year depths now agree (255, 304, 488, 430 ppm; chi2 ~3 for 3 dof, was 19).
   40,000 random period/epoch trials (5-60 d) in the same fit: SNR std 1.07, max 4.2, none at 5
   (tools/analysis/gp_random_trials.py). Remaining worry: P 22.91 d sits on the 22.9-23.5 d rotation period.
+
+## 2026-12-15 11:30 UTC — injB3/injC3 (ultra-short-period injections) and the clipping decision
+- injB3 (P >= 0.2 d grid, durations from 0.5 h): 254/300 recovered, 253 at the true period. injA (DR25
+  grid) recovered 222/300 but every one below 0.5 d at 2x or 3x the period.
+- injC3 (injB + KR_CLIP_SINGLE=6): 253/299 (one star timed out); two stars flip, one each way.
+- Decision: single-cadence clipping stays off. The main run's frozen configuration is unchanged. A
+  separate ultra-short-period pass (KR_MAX_PERIOD=2, KR_DUTY_MAX=0.35, durations 0.5-2 h) goes ahead
+  as research work after a timing pilot; table in docs/extensions.md.
+
+## 2026-12-15 11:45 UTC — main03 launched; ultra-short-period timing pilot
+- main03 (shuffled IDs 70101-90100) launched alongside main01/main02, run 49528594372, mixed GPU types.
+- uspk1 (research budget, tag research): the 995 stars of data/usp_known.csv with KR_MIN_PERIOD=0.15
+  KR_MAX_PERIOD=2 KR_DUTY_MAX=0.35 KR_DURATIONS=0.5-2 h, KR_PASSES=3 (2.77M periods vs 3.84M for DR25).
+  Measures cost per star and recovery of known ultra-short-period planets before any all-star USP pass.
+  Run 49528731797.
+
+## 2026-12-15 12:45 UTC — KIC 11259686 (Kepler-512) 18.52 d signal promoted to candidate
+- Survives masking Kepler-512 b (88+-10 ppm, 9.2 sigma; random-ephemeris trials max 3.5 sigma); on the target's
+  pixels; V-shaped and grazing-short (b ~0.97). Main risk: Gaia G=18.56 star 1.68 arcsec away (blended EB).
+  Details in candidates/README.md. gp_depth --mask (Kitty task 18) merged.
