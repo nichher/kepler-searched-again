@@ -3,7 +3,7 @@
 # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
 # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
 # (cgroup quota).
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa] [STOP_NEW] [VCPU]
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
@@ -71,6 +71,7 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+[ "$PIPE" = kbonus ] && STAR=scripts/kbonus_star.sh   # KBonus background sources (docs/background_stars.md); list = pids
 [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
 one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
   timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
