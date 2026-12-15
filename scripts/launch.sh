@@ -21,7 +21,8 @@ res_setup
 LEDGER=res/ledger.csv
 [ -f "$LEDGER" ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > "$LEDGER"
 reserved() { awk -F, -v t="$BUDGET_TAG" 'NR > 1 && $9 == t { s += $8 } END { printf "%.2f", s + 0 }' "$LEDGER"; }
-git archive --format=tar -o base.tar HEAD
+# pods need only src, scripts, Makefile and tests/{c,octave}: leave out data, results and docs so rp_upload stays small
+git archive --format=tar -o base.tar HEAD -- . ':!data' ':!candidates' ':!plots' ':!docs' ':!llm' ':!tests/py' ':!tests/data' ':!tests/fixtures'
 mkdir -p shards; rm -f shards/*
 grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
 CMD='s=$(date +%s); while [ ! -f /root/collected ]; do now=$(date +%s); if [ ! -f /root/started ] && [ $((now - s)) -gt 1800 ]; then break; fi; if [ -f /root/done ]; then lim=7200; [ "$(cat /root/exit_status 2>/dev/null)" = 0 ] || lim=1800; [ $((now - $(stat -c %Y /root/done))) -gt $lim ] && break; fi; sleep 60; done'
