@@ -269,3 +269,7 @@ with their date and reason; results are reported against the plan below, not a p
 - Free and cheap OpenRouter models: the review jobs in llm/ already exist (paid gpt-6.3-astra); a free-model
   review of the follow-up tools was added as a cheap first pass. It supplements Nick's MAI-2 reviews and
   does not replace them. No NVIDIA skill is available in these sessions, so no GPU-code review from it.
+- vet_periodic.py centroid error fixed (it divided by sqrt(n_tr) twice, so cen_sig was ~sqrt(n_tr) too large;
+  pilot median 18). The centroid-offset fail still also needs cen_offset_pix > 1. No pilot pass changes.
+- diff_image_periodic.py errors now come from a bootstrap over whole transits (one trend fit per transit makes its
+  cadences correlated); found by the free-model code review. KIC 12166755: 369 +- 65 ppm, PSF offset 0.73" (1.1 sigma).
