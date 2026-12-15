@@ -2,8 +2,9 @@
 # GPU test bench, run on a rented GPU machine from the repo root (scripts/vast_gpu_test.sh):
 # builds the GPU tools, runs fold_gpu_check (Kahan and screening folds against the CPU reference),
 # then times kr_search on a real star (Kepler-7 stitch dump in tests/data/k7_stitch, 14 DR25
-# durations, KR_PASSES=3) with each fold and checks that their fold/tce lines agree, and compares
-# one vs two concurrent searches on the GPU.
+# durations, KR_PASSES=1) with each fold and checks that their fold/tce lines agree, times the
+# period-tiled screen (KR_SCREEN_TILE=4, 8, 16) against the untiled one, and compares one vs two
+# concurrent searches on the GPU.
 set -o pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential libfftw3-dev bc >/dev/null 2>&1
@@ -31,6 +32,29 @@ for v in "0 0 0 512" "4 0 0 512" "4 1 0 512" "4 1 2 512" "8 0 0 512" "8 1 0 512"
 done
 echo "== best: U TABLE POLICY SMALL = $best, fold $bestt s per pass (Kahan $(fold_s /tmp/kahan.txt) s)"
 set -- $best; export KR_SCREEN_U=$1 KR_SCREEN_TABLE=$2 KR_SCREEN_POLICY=$3 KR_SCREEN_SMALL=$4
+# Period-tiled screen (KR_SCREEN_TILE=K periods per block, shared-memory windows reused across the K
+# periods; U/TABLE/POLICY do not apply to it, SMALL does). Against the untiled screen with the same
+# settings: fold seconds (best of 2, KR_PASSES=1), fold_gpu_check's exact results (3 fixtures and the
+# edge grids), how many batches ran tiled, and whether the fold/best/tce lines are IDENTICAL (fold
+# lines without their kernel-ms field, the others whole).
+cmp_lines() { awk '/^fold/ { $NF = "" } /^(fold|best|tce)/ { print }' "$1"; }
+tile_run() {   # $1 = KR_SCREEN_TILE value; sets tt (fold s), prints the check lines
+  KR_SCREEN_TILE=$1 OMP_NUM_THREADS=4 ./build/fold_gpu_check > /tmp/tchk.txt 2>/tmp/tchk.err; tchk=$?
+  tok=$(grep -c "bitwise (3 fixtures): 0 periods differ" /tmp/tchk.txt); eok=$(grep -c "edge grids.*bitwise: 0 periods differ" /tmp/tchk.txt)
+  tt=999; for rep in 1 2; do KR_SCREEN_TILE=$1 ./build/kr_search tests/data/k7_stitch > /tmp/tile$1.txt 2>/tmp/tile$1.err; x=$(fold_s /tmp/tile$1.txt); tt=$(echo "if (${x:-999} < $tt) ${x:-999} else $tt" | bc); done
+  cmp_lines /tmp/tile$1.txt > /tmp/tile$1.cmp
+  echo "   KR_SCREEN_TILE=$1: fold $tt s, fold_gpu_check exit $tchk, 3 fixtures $([ "$tok" = 1 ] && echo exact || echo FAIL), edge grids $([ "$eok" = 1 ] && echo exact || echo FAIL); $(grep -o 'screen batches tiled.*' /tmp/tchk.txt | head -1)"
+  grep -h "KR_SCREEN_TILE=.*batches tiled" /tmp/tile$1.err | tail -1 | sed 's/^/      kr_search: /'
+  grep -h "mismatch" /tmp/tchk.err | head -3 | sed 's/^/      /'
+}
+echo "== period-tiled screen, Kepler-7, 14 durations, 1 pass (SMALL=$KR_SCREEN_SMALL)"
+tile_run 0; t0=$tt; cp /tmp/tile0.cmp /tmp/untiled.cmp
+for k in 4 8 16; do
+  tile_run $k
+  nd=$(diff /tmp/untiled.cmp /tmp/tile$k.cmp | grep -c '^<'); nl=$(wc -l < /tmp/untiled.cmp)
+  echo "      fold/best/tce lines identical to the untiled screen: $(cmp -s /tmp/untiled.cmp /tmp/tile$k.cmp && [ "$nl" -gt 0 ] && echo YES || echo "NO ($nd of $nl differ)"); speed-up $(echo "scale=2; $t0 / $tt" | bc)x"
+done
+unset KR_SCREEN_TILE
 # Two searches sharing the GPU (KR_GPU_SLOTS=2) vs one at a time: does the GPU have room for a second search?
 export KR_GPU_LOCK_DIR=/tmp/gl; mkdir -p $KR_GPU_LOCK_DIR
 t0=$(date +%s.%N); KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1 & KR_GPU_SLOTS=1 ./build/kr_search tests/data/k7_stitch > /dev/null 2>&1; wait; t1=$(date +%s.%N)
