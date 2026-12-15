@@ -1,0 +1,116 @@
+# Stretch goal: stars nobody targeted (background, edge and FFI stars)
+
+Branch `stretch/background-stars`. Feasibility study and pilot, 2026-12-15. Nothing here touches the main
+run's branches, lists or budget. The pilot ran on free GitHub-hosted runners (public repo): $0 spent.
+
+## 1. Prior work: what has already been done
+
+| Work | What it did | Covers |
+|---|---|---|
+| **KBonus-BKG** (Martínez-Palomera, Hedges & Dotson 2023, AJ 166, 238; MAST HLSP `kbonus-bkg`, DOI 10.17909/7jbr-w430) | PSF photometry (Linearized Field Deblending, `psfmachine`) of every Gaia DR3 source with G < 19 on the long-cadence TPF pixels, PSF model from the FFIs. 606,900 light curves: **406,548 background sources** + 200,352 Kepler targets. CDPP < 100 ppm for G < 16. Files carry corrected PSF flux, 2-day-flattened PSF flux, aperture (SAP) flux, per-quarter centroids and apertures. | Item 1 (background stars) and item 2 (edge stars: sources partly on the stamp are in, with `psffrac` < 1) completely, for extraction. Item 3: the FFIs were used, for the PSF model. |
+| **KBonus-APEXBA** (Martínez-Palomera et al. 2022, AJ 163, 93) | Aperture photometry of 9,327 sources in the EXBA background super-apertures; BLS search: 1 planet candidate, 69 EBs. | The EXBA masks. |
+| **Betka, Kepler Bonus survey** (github.com/adambetka2/Kepler-Bonus-Survey; adambetka.com, Nov 2026; not peer reviewed) | v1 (Oct 2026): all 406,547 KBonus sources, custom deterministic + shallow BLS search, 0.2-1,000 d, 5 vetting gates: 989 BOIs + 2,438 weaker BOI*. v2: 57,889 M/K dwarfs in crowding-corrected SAP: 663 BOIs. **10 planets statistically validated** (adapted TRICERATOPS). v3 (KeplerX: TRASHDUMP iterative matched filter, MES >= 7.1, 0.5-500 d, INCInERATOr pixel localisation, calibrated on 23,127 injected/real/negative cases): **built, not started** as of 3 Dec 2026. Development recovery of v1: 542/687 known planets at 0.5-100 d, 10/47 above 100 d. | A full search of item 1, without a measured completeness or reliability. Full outcome ledger public (`results/kbonus-20261010/compact-signals.csv.gz`, 99,505 signals). |
+| **Bienias & Szabó 2025** (A&A 694, A209) | Pixel-level periodicity search of background pixels in the original Kepler field: 7 hot-Jupiter candidates (P 2.5-4.8 d); EB and RR Lyr surveys in earlier papers. | Deep short-period signals in background pixels. |
+| **neb-sky-results** (github.com/austrianer, 10 Dec 2026; hobby project) | BLS 0.7-20 d on ranks 20,000-24,999 of the KBonus M-dwarf subset with an inverted-flux control: 29 survivors vs 32 in the control, i.e. at the noise level. | A small M-dwarf slice. |
+| Kepler team: Bryson et al. 2013, Coughlin et al. 2014 | Pixel-level background-false-positive tests; ephemeris matching (contamination between targets). | The leakage problem in the other direction. |
+
+**Bottom line: item 1 is not unsearched.** The extraction exists and is public; a full transit search with
+10 validated planets exists; a TPS-like calibrated search (Betka v3) is ready to start. What has not been
+done is a search with NASA's own TPS and a DR25-style measured completeness (injections) and reliability
+(inverted / scrambled runs), and an independent check of the published BOIs.
+
+## 2. How many un-searched stars, and data
+
+From the KBonus source catalog (`hlsp_kbonus-bkg_kepler_kepler_source-catalog_kepler_v1.0_cat.fits`, 606,900
+rows; background = KIC not the TPF's own target, which gives 425,219 by this rule vs the paper's 406,548):
+
+| Background sources | G < 17 | G < 17.5 | G < 18 | G < 19 |
+|---|---:|---:|---:|---:|
+| PSF photometry in >= 1 quarter | 124,976 | 174,819 | 237,402 | 407,433 |
+| ... in >= 4 quarters | 92,106 | 126,182 | 168,071 | 279,981 |
+| ... in >= 8 quarters | 72,596 | 97,573 | 127,660 | 206,472 |
+
+By magnitude: G 14-15 15.8k, 15-16 35.1k, 16-17 70.6k, 17-18 117.6k, 18-19 179.2k. The median background
+source has only 16 % of its PSF on the stamp (`psffrac`); 307k have < 50 % (edge stars). Median quarters
+with data: 9-15 (G < 16) and 9-10 (G > 16): a background star falls on a stamp only in some roll seasons.
+Truly un-searched by anyone: none of these; by a calibrated TPS-grade search: all of them.
+
+Stars not in KBonus: Gaia sources fainter than G = 19 (a transit there needs a depth of several percent:
+EBs, giant planets around M dwarfs only), and sources whose PSF fit failed. Not worth a pipeline.
+
+Data volume (measured):
+- KBonus light curves: 4.8 TB in all (MAST), ~8 MB per file (11.5 MB for a 17-quarter one); background
+  only ~3.2 TB. Bulk: one cURL line per file from MAST's download API (`bulkdl.sh`, 606,900 lines), or lftp.
+  From this workspace one stream ran at 7.7 MB/s.
+- Kepler long-cadence TPFs (needed only to re-extract or to check candidates at the pixel level): 31 MB
+  gzipped per target over all quarters (30 random targets) -> **~6 TB** for ~200k targets, not ~1 TB. The
+  TPFs are on MAST's web archive; the STScI AWS mirror (`stpubdata`) has the light curves but listed no TPFs
+  for the targets tried.
+- Recommendation: **stream, don't store.** Each GPU worker fetches one 8 MB KBonus file per source
+  (1-2 s, much less than the search), as `scripts/kbonus_star.sh` does, and deletes it; only the converted
+  quarters of detected sources are kept for vetting. Nothing goes on Nick's machines. TPFs are fetched
+  per candidate (tens of MB each), never in bulk.
+
+## 3. Finding the stars
+
+Not needed as a separate step: KBonus already cross-matched Gaia DR3 (G < 19) to every stamp's WCS and
+records, per source, the TPF it is on (`tpforg`), the share of its PSF on the stamp (`psffrac`), the quarters
+with PSF and SAP photometry, CROWDSAP/FLFRCSAP and the KIC match. `tools/kbonus/make_pilot_list.py` selects from
+it. The FFIs are only needed for checks (contamination, a missing neighbour), as KBonus already used them for
+the PSF model.
+
+## 4. Extraction method
+
+Use **KBonus's PSF photometry (LFD) as the extraction**, and do not build a new one. It is the PRF/PSF method
+the brief proposes: a PSF model fitted on the FFIs, evaluated at Gaia DR3 positions in each TPF, all sources
+in the stamp fitted together (so a bright target's light is modelled, not apertured), with corrections for
+velocity aberration and focus changes. Rebuilding that with the Kepler PRF model would cost weeks and ~6 TB of
+TPF downloads to reach the same place.
+
+We use the **corrected PSF flux** (`FLUX`), not the 2-day-flattened one (`PSF_FLAT_FLUX`), which would erase
+transits longer than ~half a day and duplicates the detrending TPS does itself. Quarters without PSF flux
+are gaps (`KB_FLUX=psf`); SAP for background sources in 1-pixel apertures is dominated by the target's wings
+and would bring in leakage. Kept as an option (`KB_FLUX=auto|sap`).
+
+Which star the dip is on (every candidate):
+1. **Ephemeris match** against the stamp's target and nearby KOIs/TCEs/EBs (`data/known/all_known_signals.csv`):
+   a background source showing the target's period and epoch is leakage (`tools/kbonus/pilot_summary.py`).
+2. **Flux-deficit test across the stamp**: the same transit's absolute flux deficit (depth x mean flux) on
+   every KBonus source on the stamp; the true host has the largest one, and the others' are consistent with
+   their PSF overlap. Planned, not yet coded.
+3. **Pixel level**: difference image of the TPF in and out of transit (`tools/analysis/diff_image_periodic.py`)
+   against Gaia positions; INCInERATOr-style PRF localisation for the survivors.
+
+## 5. Pilot
+
+Sample (`data/lists/kbonus_pilot.txt`): one module-sized patch (0.5 deg radius around RA 298.93, Dec 40.41,
+the patch with the most usable KOI neighbours), background sources with G < 17.5 and PSF photometry in >= 8
+quarters: all 212 within 30" of a KOI host (leakage test) + 300 seeded random others = 512.
+
+Path: KBonus file -> `tools/kbonus/kbonus_to_llc.py` (per-quarter files shaped like Kepler light curves) ->
+the unchanged `tools/export_tps.py` -> NASA stitching (Octave) -> `kr_search` (CPU build, `-DFOLD_CPU`), DR25
+configuration, threshold 7.1. Runs: `.github/workflows/kbonus-pilot.yml`, normal (`kbp2`) and inverted
+(`kbp2i`, the false-alarm control).
+
+Throughput: the CPU fold is the bottleneck: one source took > 35 min on 2 cores (this workspace), ~15-20 min
+on a 4-core runner, against ~3 s on a GPU. Free runners are fine for 500 sources, not for 100,000.
+
+Results: PILOT_RESULTS
+
+## 6. Cost of a full run
+
+Main-run price: ~$0.72 per 1,000 stars (RunPod secure RTX 3090, FREEZE 2026-12-15); KBonus sources have
+fewer quarters, so this is an upper bound for the search. Per pass:
+
+| Sample | Sources | Search pass | Normal + inverted + scrambled + 25 % injections (3.25 passes) | Wall time on 8 GPUs |
+|---|---:|---:|---:|---:|
+| G < 17.5, PSF >= 8 quarters | 97,573 | $70 | **~$230** | ~1 day |
+| G < 18, PSF >= 4 quarters | 168,071 | $120 | ~$390 | ~2 days |
+| all background | 406,548 | $290 | ~$950 | ~4 days |
+
+Plus vetting on the Oracle/Vultr VMs (CPU, a few $) and MAST egress (free). The G < 17.5 tier fits the
+$500 research budget; the full catalogue does not.
+
+## 7. Recommendation
+
+RECOMMENDATION
