@@ -484,3 +484,24 @@ with their date and reason; results are reported against the plan below, not a p
   profiling cannot save much.
 - RockPro64: Nick ran scripts/rockpro64_apt_helper.sh (sudoers parsed OK). rockpro64-run updated to nasa-gpu;
   run 49583807131 installed octave-signal and is searching the 2 rk1 stars.
+
+## 2026-12-15 16:55 UTC: vetter v2.2; outside review of a sub-threshold search on planet hosts
+- vet_periodic v2.2 (branch vet-v22, merge after CI): fails antiphase / half-period (box at phase 0.5:
+  |depth| > 0.4 of the transit at > 4 sigma), half-mission (first vs second half differ by > 4 sigma),
+  seasonal (season depths chi2 p < 1e-3 and the shallowest season < 0.3 of the mean). On v2.1 passes:
+  held-out main01+02 confirmed 192 of 193 kept (lost K03237.01, seasonal), false positives 42 of 53 kept;
+  s20k confirmed 189 of 190 kept (lost K02045.03, antiphase), false positives 40 of 50 kept. The 94 re-vet
+  passes drop to 46. v2.2 is the vetter for everything from here on.
+- Outside review (Opus, relayed by Nick): best niche = extra planets around the ~3,069 DR25 KOI hosts, at MES
+  7.1-10 that DR25 vetting lost and 6.5-7.1 below the threshold. Checked against the repo: kr_search takes the
+  threshold as argv[2] and search_star.sh never passed it (now KR_THRESH, unset = 7.1); vet_periodic's snr
+  floor was fixed at 7 (now --min-snr, default 7); KR_INJECT_RANDOM injects 100-3,000 ppm, not a chosen MES.
+- Taken: (1) the host stage is gated on rwk1: re-whitening must bring later DR25 TCEs back near NASA's MES;
+  (2) if it does, a host stage at KR_THRESH=6.5 for P <= 30 d (7.1 above; no sub-threshold past 100 d) with
+  normal, KR_INVERT=1 and injected copies of the same hosts, injections set by MES from each star's noise;
+  (3) go/stop: proceed below 7.1 only if inverted-host detections that survive v2.2 with --min-snr 5.5 and
+  the stellar-density cut are <= 1 per 0.25-wide MES bin; never 6.0 without that.
+- Not taken as fact: the review's planet yields (20-60 candidates, 5-15 validatable) and its false-alarm
+  rates come from scaling and from our pilot inverted runs on stars without KOIs; they set expectations only.
+  Our own inverted-host run decides. 15-48 h durations, all-star USPs, giants and crowded apertures stay
+  out of the main budget, as before.
