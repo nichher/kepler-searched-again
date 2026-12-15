@@ -1,0 +1,1530 @@
+You are an independent reviewer (astronomy data analysis, Kepler pixel data, transit physics, numpy).
+Find real problems; do not pad the list. Each finding: severity (critical / high / medium / low), file and
+line numbers (listings are numbered), what goes wrong and for what input, and the smallest fix. Say
+"verified correct" briefly for what you checked and found right. If unsure, say what test would settle it.
+
+## Under review: candidate follow-up tools (files below)
+- diff_image.py: difference image for one transit from a Kepler target pixel file (TPF): in transit
+  |t-t0| < 0.4 T14, out 0.75-1.75 T14 each side, per-pixel linear trend, flux-weighted centroid of the
+  positive difference, offset from the catalogue position via the TPF WCS, bootstrap errors.
+- diff_image_periodic.py: the same stacked over every transit of a periodic candidate, quarters grouped by
+  CCD module/output and TPF shape, source position by positive-difference centroid and by a Gaussian
+  point-source fit (width fitted to the star's image), groups combined on the sky by inverse variance.
+- tess_single.py: searches TESS full-frame image cutouts for another transit of a Kepler single transit,
+  with injections to show whether TESS could have seen it.
+- stellar_density.py: expected T14 from stellar density, period limits for a single transit, the
+  gap-allowed minimum period, and a duration sanity flag.
+- vet_periodic.py: vets periodic detections (odd/even, secondary, per-transit consistency, SAP/PDC,
+  shape, centroid shift).
+
+## What to check
+1. Physics and statistics: T14 formula, the (1+k) term, limb darkening effects on depth, the centroid
+   and point-source methods (biases at low signal-to-noise, whether the bootstrap errors are honest),
+   combining quarters with different pixel orientations, WCS use and the cos(dec) factor.
+2. Time systems: BKJD, MJD, BTJD conversions.
+3. Data handling: quality flags, NaNs, gaps, transits at quarter edges, aperture masks.
+4. Anything that could make a background eclipsing binary look like it is on the target, or the reverse.
+
+
+===== FILE: tools/analysis/diff_image.py (180 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Pixel-level difference image for one transit event: where on the sky does the dimming come from?
+     3	
+     4	Usage: python3 tools/analysis/diff_image.py KIC EVENT_MJD DURATION_H [--out DIR] [--cache DIR]
+     5	                                            [--neighbour RA,DEC ...]
+     6	Downloads the long-cadence target pixel file (TPF) that covers the event from MAST's public S3 bucket,
+     7	then compares the mean image in transit (|t - t0| < 0.4 T14) with the mean image just before and after
+     8	(0.75 T14 to 1.75 T14 from t0 on each side, same total length), using cadences with quality 0.
+     9	  diff = out-of-transit - in-transit (positive where flux was lost).
+    10	Reports, in pixels and arcsec (from the TPF's WCS):
+    11	  - the flux-weighted centroid of the positive part of diff vs the target's catalogue position and the
+    12	    out-of-transit image centroid (an on-target event gives offsets well under a pixel, ~4 arcsec);
+    13	  - corr: Pearson correlation of diff with the out-of-transit image over the aperture's bounding box
+    14	    (on-target dimming makes diff a scaled copy of the star's image: corr near 1);
+    15	  - peak_snr: the strongest pixel in diff in units of its own noise (from the out-of-transit scatter).
+    16	With --neighbour, also the distance of the diff centroid to each listed star.
+    17	Writes DIR/KIC_diff.png and DIR/KIC_diff.json.
+    18	"""
+    19	import argparse, json, os, re, sys
+    20	import numpy as np
+    21	from astropy.io import fits
+    22	from astropy.wcs import WCS
+    23	import matplotlib
+    24	matplotlib.use('Agg')
+    25	import matplotlib.pyplot as plt
+    26	
+    27	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    28	from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
+    29	
+    30	KEPLER_PIX_ARCSEC = 3.98
+    31	
+    32	
+    33	def tpf_for(kic, mjd, cache):
+    34	    kp = f'{kic:09d}'
+    35	    d = os.path.join(cache, 'tpf', kp)
+    36	    os.makedirs(d, exist_ok=True)
+    37	    keys = []
+    38	    for top in ('tpf', 'target_pixel_files', 'tpfs'):
+    39	        pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+    40	        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    41	        if '<IsTruncated>false</IsTruncated>' not in xml:
+    42	            raise IOError('S3 listing truncated or malformed')
+    43	        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_lpd-targ\.fits(?:\.gz)?)</Key>', xml)))
+    44	        if keys:
+    45	            break
+    46	    if not keys:
+    47	        top = _get(f'{S3}/?list-type=2&prefix=kepler/public/&delimiter=/').decode()
+    48	        raise IOError(f'no long-cadence TPFs listed for {kic}; kepler/public/ holds '
+    49	                      + ' '.join(re.findall(r'<Prefix>([^<]+)</Prefix>', top)))
+    50	    bk = mjd - BKJD_TO_MJD
+    51	    for k in keys:
+    52	        p = os.path.join(d, os.path.basename(k))
+    53	        if not os.path.exists(p):
+    54	            tmp = p + f'.{os.getpid()}.part'
+    55	            open(tmp, 'wb').write(_get(f'{S3}/{k}'))
+    56	            fits.open(tmp).close()
+    57	            os.replace(tmp, p)
+    58	        with fits.open(p) as h:
+    59	            t = h[1].data['TIME']
+    60	            t = t[np.isfinite(t)]
+    61	            if len(t) and t.min() - 0.5 <= bk <= t.max() + 0.5:
+    62	                return p
+    63	    raise IOError(f'no TPF covers MJD {mjd} (BKJD {bk:.2f})')
+    64	
+    65	
+    66	def wmean(img, w):
+    67	    yy, xx = np.indices(img.shape)
+    68	    s = np.nansum(w)
+    69	    return float(np.nansum(w * xx) / s), float(np.nansum(w * yy) / s)
+    70	
+    71	
+    72	def analyse(path, mjd, dur_h, neighbours=()):
+    73	    with fits.open(path) as h:
+    74	        d = h[1].data
+    75	        t, flux, q = d['TIME'], d['FLUX'].astype(float), d['QUALITY']
+    76	        ap = h[2].data
+    77	        wcs = WCS(h[2].header)
+    78	        hdr0, hdr1 = h[0].header, h[1].header
+    79	        ra_t, dec_t = hdr0.get('RA_OBJ'), hdr0.get('DEC_OBJ')
+    80	        quarter = hdr0.get('QUARTER')
+    81	    t0 = mjd - BKJD_TO_MJD
+    82	    T = dur_h / 24.0
+    83	    good = (q == 0) & np.isfinite(t) & np.all(np.isfinite(flux.reshape(len(t), -1)) | (ap.reshape(-1) == 0), axis=1)
+    84	    dt = np.abs(t - t0)
+    85	    inn = good & (dt < 0.4 * T)
+    86	    out = good & (dt > 0.75 * T) & (dt < 1.75 * T)
+    87	    if inn.sum() < 3 or out.sum() < 6:
+    88	        raise ValueError(f'too few cadences: {inn.sum()} in transit, {out.sum()} out')
+    89	    # remove a linear trend per pixel fitted to the out-of-transit cadences
+    90	    X = np.vstack([np.ones(out.sum()), t[out] - t0]).T
+    91	    F = flux[out].reshape(out.sum(), -1)
+    92	    coef, *_ = np.linalg.lstsq(X, np.nan_to_num(F), rcond=None)
+    93	    model_in = (np.vstack([np.ones(inn.sum()), t[inn] - t0]).T @ coef)
+    94	    resid_out = F - X @ coef
+    95	    img_out = coef[0].reshape(flux.shape[1:])                     # out-of-transit image at t0
+    96	    diff = (model_in - flux[inn].reshape(inn.sum(), -1)).mean(0).reshape(flux.shape[1:])
+    97	    sig = (np.nanstd(resid_out, 0, ddof=2) / np.sqrt(inn.sum())).reshape(flux.shape[1:])
+    98	    snr = diff / sig
+    99	    inap = (ap & 2) > 0
+   100	    depth_ppm = 1e6 * np.nansum(diff[inap]) / np.nansum(img_out[inap])
+   101	    # centroids: positive diff within the pixels around the aperture (1-pixel margin)
+   102	    ys, xs = np.where(inap)
+   103	    box = np.zeros_like(inap)
+   104	    box[max(0, ys.min() - 1):ys.max() + 2, max(0, xs.min() - 1):xs.max() + 2] = True
+   105	    wd = np.where(box & (diff > 0), diff, 0.0)
+   106	    cx_d, cy_d = wmean(diff, wd)
+   107	    cx_o, cy_o = wmean(img_out, np.where(box, np.clip(img_out, 0, None), 0.0))
+   108	    xt, yt = (np.array(wcs.all_world2pix([[ra_t, dec_t]], 0))[0] if ra_t is not None else (np.nan, np.nan))
+   109	    a, b = img_out[box], diff[box]
+   110	    ok = np.isfinite(a) & np.isfinite(b)
+   111	    corr = float(np.corrcoef(a[ok], b[ok])[0, 1]) if ok.sum() > 3 else float('nan')
+   112	    # bootstrap the diff centroid over in-transit cadences for its uncertainty
+   113	    rng = np.random.default_rng(1)
+   114	    fin = flux[inn].reshape(inn.sum(), -1)
+   115	    cs = []
+   116	    for _ in range(300):
+   117	        i = rng.integers(0, inn.sum(), inn.sum())
+   118	        dd = (model_in[i] - fin[i]).mean(0).reshape(flux.shape[1:])
+   119	        cs.append(wmean(dd, np.where(box & (dd > 0), dd, 0.0)))
+   120	    cs = np.array(cs)
+   121	    ecx, ecy = np.nanstd(cs[:, 0]), np.nanstd(cs[:, 1])
+   122	    off_t = float(np.hypot(cx_d - xt, cy_d - yt))
+   123	    res = dict(tpf=os.path.basename(path), quarter=quarter, n_in=int(inn.sum()), n_out=int(out.sum()),
+   124	               depth_ppm=round(float(depth_ppm), 1), peak_snr=round(float(np.nanmax(snr[box])), 2),
+   125	               corr=round(corr, 3),
+   126	               diff_centroid_px=[round(cx_d, 3), round(cy_d, 3)], diff_centroid_err_px=[round(float(ecx), 3), round(float(ecy), 3)],
+   127	               target_px=[round(float(xt), 3), round(float(yt), 3)], image_centroid_px=[round(cx_o, 3), round(cy_o, 3)],
+   128	               offset_from_target_px=round(off_t, 3), offset_from_target_arcsec=round(off_t * KEPLER_PIX_ARCSEC, 2),
+   129	               offset_from_target_sigma=round(off_t / max(1e-6, float(np.hypot(ecx, ecy))), 2),
+   130	               offset_from_image_centroid_arcsec=round(float(np.hypot(cx_d - cx_o, cy_d - cy_o)) * KEPLER_PIX_ARCSEC, 2))
+   131	    nb = []
+   132	    for s in neighbours:
+   133	        r, dc = map(float, s.split(','))
+   134	        xn, yn = np.array(wcs.all_world2pix([[r, dc]], 0))[0]
+   135	        nb.append(dict(radec=s, px=[round(float(xn), 3), round(float(yn), 3)],
+   136	                       diff_centroid_distance_arcsec=round(float(np.hypot(cx_d - xn, cy_d - yn)) * KEPLER_PIX_ARCSEC, 2)))
+   137	    res['neighbours'] = nb
+   138	    return res, img_out, diff, snr, inap, (cx_d, cy_d), (xt, yt), [n['px'] for n in nb]
+   139	
+   140	
+   141	def plot(path, title, img_out, diff, snr, inap, cd, tg, nbs):
+   142	    fig, ax = plt.subplots(1, 3, figsize=(13, 4.2))
+   143	    for a, im, lab in zip(ax, (img_out, diff, snr), ('out of transit (e-/s)', 'out - in (e-/s)', 'difference SNR')):
+   144	        m = a.imshow(im, origin='lower', cmap='viridis' if a is ax[0] else 'RdBu_r',
+   145	                     vmin=None if a is ax[0] else -np.nanmax(np.abs(im)), vmax=None if a is ax[0] else np.nanmax(np.abs(im)))
+   146	        fig.colorbar(m, ax=a, fraction=0.046)
+   147	        yy, xx = np.where(inap)
+   148	        a.plot(xx, yy, 's', mfc='none', mec='w', ms=7, alpha=0.6)
+   149	        a.plot(*tg, 'r*', ms=14, mec='k', label='target (catalogue)')
+   150	        a.plot(*cd, 'kx', ms=12, mew=2.5, label='diff centroid')
+   151	        for n in nbs:
+   152	            a.plot(*n, 'o', mfc='none', mec='orange', ms=12, mew=2, label='neighbour')
+   153	        a.set_title(lab, fontsize=10)
+   154	    ax[0].legend(fontsize=7, loc='upper right')
+   155	    fig.suptitle(title, fontsize=10)
+   156	    fig.tight_layout()
+   157	    fig.savefig(path, dpi=90)
+   158	    plt.close(fig)
+   159	
+   160	
+   161	def main():
+   162	    ap = argparse.ArgumentParser()
+   163	    ap.add_argument('kic', type=int); ap.add_argument('mjd', type=float); ap.add_argument('dur_h', type=float)
+   164	    ap.add_argument('--out', default='diffimg'); ap.add_argument('--cache', default='lc_cache')
+   165	    ap.add_argument('--neighbour', nargs='*', default=[])
+   166	    a = ap.parse_args()
+   167	    os.makedirs(a.out, exist_ok=True)
+   168	    p = tpf_for(a.kic, a.mjd, a.cache)
+   169	    res, img_out, diff, snr, inap, cd, tg, nbs = analyse(p, a.mjd, a.dur_h, a.neighbour)
+   170	    res.update(kic=a.kic, mjd=a.mjd, dur_h=a.dur_h)
+   171	    title = (f"KIC {a.kic} MJD {a.mjd} Q{res['quarter']}: depth {res['depth_ppm']} ppm, peak SNR {res['peak_snr']}, "
+   172	             f"corr {res['corr']}, diff centroid {res['offset_from_target_arcsec']}\" from target "
+   173	             f"({res['offset_from_target_sigma']} sigma)")
+   174	    plot(os.path.join(a.out, f'{a.kic}_diff.png'), title, img_out, diff, snr, inap, cd, tg, nbs)
+   175	    json.dump(res, open(os.path.join(a.out, f'{a.kic}_diff.json'), 'w'), indent=1)
+   176	    print(json.dumps(res))
+   177	
+   178	
+   179	if __name__ == '__main__':
+   180	    sys.exit(main())
+
+
+===== FILE: tools/analysis/diff_image_periodic.py (335 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Pixel-level difference image for a periodic candidate, stacked over every transit in every quarter.
+     3	
+     4	Usage: python3 tools/analysis/diff_image_periodic.py KIC PERIOD_D EPOCH_MJD DURATION_H
+     5	                                                     [--out DIR] [--cache DIR] [--neighbour RA,DEC ...]
+     6	A shallow periodic signal (a few hundred ppm) is invisible in one transit's pixels, so this tool stacks.
+     7	For each long-cadence target pixel file (TPF) of the star, and each transit inside it:
+     8	  in transit: |t - tn| < 0.4 T14; out of transit: 0.75 T14 to 1.75 T14 from tn on each side;
+     9	  a per-pixel straight line is fitted to the out-of-transit cadences and each in-transit cadence gives
+    10	  one row of (model - flux) per pixel. Quality-0 cadences only.
+    11	Rows are pooled within a group of quarters that share the same pixels (same CCD module/output, same
+    12	TPF shape and the target on the same pixel to 0.05 px), because Kepler rotates by 90 degrees each quarter.
+    13	For each group:
+    14	  - depth in the optimal aperture, peak pixel SNR, correlation of the difference image with the star image;
+    15	  - the source position by two methods, each with a bootstrap error over the in-transit rows:
+    16	      centroid: flux-weighted centroid of the positive difference image (aperture box, 1 px margin);
+    17	      psf:      weighted least-squares fit of one Gaussian point source (width fitted to the star's image)
+    18	                to the whole difference image over the box, positive and negative pixels alike.
+    19	    The centroid is biased toward the middle of the box when the signal is weak (noise only adds positive
+    20	    pixels), and its bootstrap error does not include that bias; trust the psf fit for shallow signals.
+    21	  - converted to an offset on the sky (east, north, arcsec) from the catalogue position with the TPF's WCS.
+    22	Groups are combined by inverse-variance weighting on the sky. Writes DIR/KIC_pdiff.json and .png.
+    23	"""
+    24	import argparse, json, os, re, sys
+    25	import numpy as np
+    26	from astropy.io import fits
+    27	from astropy.wcs import WCS
+    28	import matplotlib
+    29	matplotlib.use('Agg')
+    30	import matplotlib.pyplot as plt
+    31	
+    32	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    33	from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
+    34	from diff_image import KEPLER_PIX_ARCSEC, wmean  # noqa: E402
+    35	
+    36	NBOOT = 300
+    37	
+    38	
+    39	def all_tpfs(kic, cache):
+    40	    kp = f'{kic:09d}'
+    41	    d = os.path.join(cache, 'tpf', kp)
+    42	    os.makedirs(d, exist_ok=True)
+    43	    keys = []
+    44	    for top in ('tpf', 'target_pixel_files', 'tpfs'):
+    45	        pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+    46	        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    47	        if '<IsTruncated>false</IsTruncated>' not in xml:
+    48	            raise IOError('S3 listing truncated or malformed')
+    49	        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_lpd-targ\.fits(?:\.gz)?)</Key>', xml)))
+    50	        if keys:
+    51	            break
+    52	    if not keys:
+    53	        raise IOError(f'no long-cadence TPFs listed for {kic}')
+    54	    paths = []
+    55	    for k in keys:
+    56	        p = os.path.join(d, os.path.basename(k))
+    57	        if not os.path.exists(p):
+    58	            tmp = p + f'.{os.getpid()}.part'
+    59	            open(tmp, 'wb').write(_get(f'{S3}/{k}'))
+    60	            fits.open(tmp).close()
+    61	            os.replace(tmp, p)
+    62	        paths.append(p)
+    63	    return paths
+    64	
+    65	
+    66	def quarter_rows(path, P, epoch_bk, T):
+    67	    """Per-cadence difference rows for every transit in one TPF (None if no usable transit)."""
+    68	    with fits.open(path) as h:
+    69	        d = h[1].data
+    70	        t, flux, q = np.asarray(d['TIME'], float), d['FLUX'].astype(float), d['QUALITY']
+    71	        ap = np.asarray(h[2].data)
+    72	        hdr2 = h[2].header
+    73	        h0 = h[0].header
+    74	    shape = flux.shape[1:]
+    75	    F = flux.reshape(len(t), -1)
+    76	    good = (q == 0) & np.isfinite(t) & np.all(np.isfinite(F) | (ap.reshape(-1) == 0), axis=1)
+    77	    F = np.nan_to_num(F)
+    78	    tg = t[good]
+    79	    if len(tg) == 0:
+    80	        return None
+    81	    n0, n1 = int(np.ceil((tg.min() - epoch_bk) / P - 0.1)), int(np.floor((tg.max() - epoch_bk) / P + 0.1))
+    82	    rows, imgs, used = [], [], []
+    83	    for n in range(n0, n1 + 1):
+    84	        tn = epoch_bk + n * P
+    85	        dt = np.abs(t - tn)
+    86	        inn = good & (dt < 0.4 * T)
+    87	        out = good & (dt > 0.75 * T) & (dt < 1.75 * T)
+    88	        # both sides of the transit must have data, or the line extrapolates
+    89	        if inn.sum() < 2 or (out & (t < tn)).sum() < 3 or (out & (t > tn)).sum() < 3:
+    90	            continue
+    91	        X = np.vstack([np.ones(out.sum()), t[out] - tn]).T
+    92	        coef, *_ = np.linalg.lstsq(X, F[out], rcond=None)
+    93	        model_in = np.vstack([np.ones(inn.sum()), t[inn] - tn]).T @ coef
+    94	        rows.append(model_in - F[inn])
+    95	        imgs.append(coef[0])
+    96	        used.append(n)
+    97	    if not rows:
+    98	        return None
+    99	    wcs = WCS(hdr2)
+   100	    ra_t, dec_t = h0.get('RA_OBJ'), h0.get('DEC_OBJ')
+   101	    xt, yt = np.array(wcs.all_world2pix([[ra_t, dec_t]], 0))[0]
+   102	    return dict(path=path, quarter=h0.get('QUARTER'), module=h0.get('MODULE'), output=h0.get('OUTPUT'),
+   103	                shape=shape, ap=ap, wcs=wcs, radec=(ra_t, dec_t), target_px=(float(xt), float(yt)),
+   104	                rows=np.vstack(rows), img=np.mean(imgs, 0), n_transits=len(used))
+   105	
+   106	
+   107	def group_key(r):
+   108	    return (r['module'], r['output'], r['shape'])
+   109	
+   110	
+   111	def sky_offset(wcs, radec, x, y):
+   112	    """(east, north) arcsec of pixel (x, y) from the catalogue position."""
+   113	    ra, dec = np.array(wcs.all_pix2world([[x, y]], 0))[0]
+   114	    return (float((ra - radec[0]) * np.cos(np.radians(radec[1])) * 3600), float((dec - radec[1]) * 3600))
+   115	
+   116	
+   117	def _gauss_grid(xs, ys, x0, y0, s):
+   118	    """Gaussian images, normalised to unit sum over the whole stamp, for arrays of centres x0, y0."""
+   119	    g = np.exp(-((xs[None] - x0[:, None]) ** 2 + (ys[None] - y0[:, None]) ** 2) / (2 * s * s))
+   120	    return g / (2 * np.pi * s * s)
+   121	
+   122	
+   123	def psf_fit(diff, w, box, s, x_start, y_start):
+   124	    """Best point-source position for diff over the box pixels, weights w = 1/sigma^2 (amplitude solved)."""
+   125	    yy, xx = np.where(box)
+   126	    d, ww = diff[box], w[box]
+   127	    best = (np.nan, np.nan, -np.inf)
+   128	    cx, cy, half, step = x_start, y_start, 3.0, 0.15
+   129	    for _ in range(3):
+   130	        gx = np.arange(cx - half, cx + half + 1e-9, step)
+   131	        gy = np.arange(cy - half, cy + half + 1e-9, step)
+   132	        X0, Y0 = [a.ravel() for a in np.meshgrid(gx, gy)]
+   133	        keep = (X0 >= xx.min() - 1) & (X0 <= xx.max() + 1) & (Y0 >= yy.min() - 1) & (Y0 <= yy.max() + 1)
+   134	        X0, Y0 = X0[keep], Y0[keep]
+   135	        G = _gauss_grid(xx, yy, X0, Y0, s)
+   136	        num = (G * (ww * d)[None]).sum(1)
+   137	        den = (G * G * ww[None]).sum(1)
+   138	        gain = np.where(num > 0, num * num / den, -np.inf)       # chi2 reduction, positive amplitude only
+   139	        i = int(np.argmax(gain))
+   140	        best = (X0[i], Y0[i], gain[i])
+   141	        cx, cy, half, step = X0[i], Y0[i], 3 * step, step / 5
+   142	    return best[0], best[1]
+   143	
+   144	
+   145	def psf_width(img, box):
+   146	    """Gaussian width (px) that best matches the star's image near its brightest pixel."""
+   147	    yy, xx = np.where(box)
+   148	    v = img[box]
+   149	    j = int(np.argmax(v))
+   150	    near = (np.abs(xx - xx[j]) <= 1) & (np.abs(yy - yy[j]) <= 1)
+   151	    best = (1.0, np.inf)
+   152	    for s in np.arange(0.5, 2.51, 0.05):
+   153	        X0, Y0 = [a.ravel() for a in np.meshgrid(xx[j] + np.arange(-0.5, 0.51, 0.1), yy[j] + np.arange(-0.5, 0.51, 0.1))]
+   154	        G = _gauss_grid(xx[near], yy[near], X0, Y0, s)
+   155	        A = (G * v[near][None]).sum(1) / (G * G).sum(1)
+   156	        r = ((v[near][None] - A[:, None] * G) ** 2).sum(1) / (v[near] ** 2).sum()
+   157	        if r.min() < best[1]:
+   158	            best = (s, r.min())
+   159	    return float(best[0])
+   160	
+   161	
+   162	def analyse_group(qs, rng):
+   163	    rows = np.vstack([q['rows'] for q in qs])
+   164	    w = np.array([len(q['rows']) for q in qs], float)
+   165	    img = np.average([q['img'] for q in qs], axis=0, weights=w)
+   166	    q0 = qs[0]
+   167	    shape, ap, wcs, radec = q0['shape'], q0['ap'], q0['wcs'], q0['radec']
+   168	    xt, yt = q0['target_px']
+   169	    img2 = img.reshape(shape)
+   170	    diff = rows.mean(0).reshape(shape)
+   171	    sig = (rows.std(0, ddof=1) / np.sqrt(len(rows))).reshape(shape)
+   172	    inap = (ap & 2) > 0
+   173	    ys, xs = np.where(inap)
+   174	    box = np.zeros_like(inap)
+   175	    box[max(0, ys.min() - 1):ys.max() + 2, max(0, xs.min() - 1):xs.max() + 2] = True
+   176	    depth = 1e6 * diff[inap].sum() / img2[inap].sum()
+   177	    a, b = img2[box], diff[box]
+   178	    corr = float(np.corrcoef(a, b)[0, 1])
+   179	    cx_o, cy_o = wmean(img2, np.where(box, np.clip(img2, 0, None), 0.0))
+   180	
+   181	    width = psf_width(img2, box)
+   182	    wpix = 1.0 / np.where(sig > 0, sig, np.inf) ** 2
+   183	
+   184	    def est(dd):
+   185	        c = wmean(dd, np.where(box & (dd > 0), dd, 0.0))
+   186	        return c, psf_fit(dd, wpix, box, width, cx_o, cy_o)
+   187	
+   188	    (cxd, cyd), (sx, sy) = est(diff)
+   189	    boots_c, boots_s = [], []
+   190	    for _ in range(NBOOT):
+   191	        i = rng.integers(0, len(rows), len(rows))
+   192	        c, s = est(rows[i].mean(0).reshape(shape))
+   193	        boots_c.append(sky_offset(wcs, radec, *c))
+   194	        boots_s.append(sky_offset(wcs, radec, *s))
+   195	    out = dict(quarters=[q['quarter'] for q in qs], module=q0['module'], output=q0['output'],
+   196	               n_transits=int(sum(q['n_transits'] for q in qs)), n_in=int(len(rows)),
+   197	               depth_ppm=round(float(depth), 1), depth_err_ppm=round(float(
+   198	                   1e6 * np.sqrt((sig[inap] ** 2).sum()) / img2[inap].sum()), 1),
+   199	               peak_snr=round(float(np.nanmax((diff / sig)[box])), 2), corr=round(corr, 3),
+   200	               psf_width_px=round(width, 2))
+   201	    for name, (x, y), bs in (('centroid', (cxd, cyd), boots_c), ('psf', (sx, sy), boots_s)):
+   202	        bs = np.array(bs)
+   203	        e = np.nanstd(bs, 0)
+   204	        out[name] = dict(east_arcsec=round(sky_offset(wcs, radec, x, y)[0], 3),
+   205	                         north_arcsec=round(sky_offset(wcs, radec, x, y)[1], 3),
+   206	                         err_east=round(float(e[0]), 3), err_north=round(float(e[1]), 3))
+   207	    out['image_centroid'] = dict(zip(('east_arcsec', 'north_arcsec'),
+   208	                                     [round(v, 3) for v in sky_offset(wcs, radec, cx_o, cy_o)]))
+   209	    return out, img2, diff, diff / sig, inap, (xt, yt), (cxd, cyd), (sx, sy)
+   210	
+   211	
+   212	def combine(groups, name):
+   213	    E, N, wE, wN = [], [], [], []
+   214	    for g in groups:
+   215	        m = g[name]
+   216	        if not (np.isfinite(m['east_arcsec']) and m['err_east'] > 0 and m['err_north'] > 0):
+   217	            continue
+   218	        E.append(m['east_arcsec']); N.append(m['north_arcsec'])
+   219	        wE.append(1 / m['err_east'] ** 2); wN.append(1 / m['err_north'] ** 2)
+   220	    if not E:
+   221	        return None
+   222	    E, N, wE, wN = map(np.array, (E, N, wE, wN))
+   223	    e, n = float((E * wE).sum() / wE.sum()), float((N * wN).sum() / wN.sum())
+   224	    se, sn = float(1 / np.sqrt(wE.sum())), float(1 / np.sqrt(wN.sum()))
+   225	    chi2 = float((((E - e) ** 2) * wE).sum() + (((N - n) ** 2) * wN).sum())
+   226	    return dict(east_arcsec=round(e, 3), north_arcsec=round(n, 3), err_east=round(se, 3), err_north=round(sn, 3),
+   227	                offset_arcsec=round(float(np.hypot(e, n)), 3),
+   228	                offset_sigma=round(float(np.hypot(e / se, n / sn)), 2),
+   229	                chi2=round(chi2, 1), dof=int(2 * len(E) - 2))
+   230	
+   231	
+   232	def run(kic, P, epoch_mjd, dur_h, cache, neighbours=()):
+   233	    epoch_bk = epoch_mjd - BKJD_TO_MJD
+   234	    T = dur_h / 24.0
+   235	    qs = [r for r in (quarter_rows(p, P, epoch_bk, T) for p in all_tpfs(kic, cache)) if r is not None]
+   236	    if not qs:
+   237	        raise ValueError('no transit has usable pixel data')
+   238	    return analyse_quarters(qs, neighbours)
+   239	
+   240	
+   241	def analyse_quarters(qs, neighbours=()):
+   242	    rng = np.random.default_rng(7)
+   243	    groups, images = {}, []
+   244	    for q in qs:
+   245	        groups.setdefault(group_key(q), []).append(q)
+   246	    res_groups = []
+   247	    for key in sorted(groups, key=str):
+   248	        members = groups[key]
+   249	        # split further if the target is not on the same pixel to 0.05 px
+   250	        sub = {}
+   251	        for q in members:
+   252	            sub.setdefault(tuple(np.round(np.array(q['target_px']) / 0.05).astype(int)), []).append(q)
+   253	        for qq in sub.values():
+   254	            g, img, diff, snr, inap, tg, cd, sh = analyse_group(qq, rng)
+   255	            res_groups.append(g)
+   256	            images.append((g, snr, inap, tg, cd, sh))
+   257	    res = dict(groups=res_groups, centroid=combine(res_groups, 'centroid'), psf=combine(res_groups, 'psf'))
+   258	    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 for g in res_groups])
+   259	    res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
+   260	    res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+   261	    nb = []
+   262	    for s in neighbours:
+   263	        r, dc = map(float, s.split(','))
+   264	        ra0, dec0 = qs[0]['radec']
+   265	        e, n = (r - ra0) * np.cos(np.radians(dec0)) * 3600, (dc - dec0) * 3600
+   266	        item = dict(radec=s, east_arcsec=round(e, 2), north_arcsec=round(n, 2))
+   267	        for name in ('centroid', 'psf'):
+   268	            c = res[name]
+   269	            if c:
+   270	                item[f'{name}_distance_arcsec'] = round(float(np.hypot(c['east_arcsec'] - e, c['north_arcsec'] - n)), 2)
+   271	        nb.append(item)
+   272	    res['neighbours'] = nb
+   273	    return res, images
+   274	
+   275	
+   276	def plot(path, title, res, images):
+   277	    k = min(len(images), 4)
+   278	    best = sorted(images, key=lambda x: -x[0]['peak_snr'])[:k]
+   279	    fig, ax = plt.subplots(1, k + 1, figsize=(3.6 * (k + 1), 3.8))
+   280	    ax = np.atleast_1d(ax)
+   281	    for a, (g, snr, inap, tg, cd, sh) in zip(ax, best):
+   282	        v = np.nanmax(np.abs(snr))
+   283	        m = a.imshow(snr, origin='lower', cmap='RdBu_r', vmin=-v, vmax=v)
+   284	        fig.colorbar(m, ax=a, fraction=0.046)
+   285	        yy, xx = np.where(inap)
+   286	        a.plot(xx, yy, 's', mfc='none', mec='k', ms=6, alpha=0.4)
+   287	        a.plot(*tg, 'r*', ms=13, mec='k')
+   288	        a.plot(*cd, 'kx', ms=10, mew=2)
+   289	        a.plot(*sh, 'g+', ms=12, mew=2)
+   290	        a.set_title(f"Q{','.join(map(str, g['quarters']))[:22]} SNR, depth {g['depth_ppm']}", fontsize=8)
+   291	    a = ax[-1]
+   292	    for name, c in (('centroid', 'k'), ('psf', 'g')):
+   293	        for g in res['groups']:
+   294	            m = g[name]
+   295	            a.errorbar(m['east_arcsec'], m['north_arcsec'], xerr=m['err_east'], yerr=m['err_north'],
+   296	                       fmt='o', color=c, alpha=0.35, ms=3)
+   297	        cmb = res[name]
+   298	        if cmb:
+   299	            a.errorbar(cmb['east_arcsec'], cmb['north_arcsec'], xerr=cmb['err_east'], yerr=cmb['err_north'],
+   300	                       fmt='s', color=c, ms=8, label=f"{name}: {cmb['offset_arcsec']}\" ({cmb['offset_sigma']} sig)")
+   301	    for n in res['neighbours']:
+   302	        a.plot(n['east_arcsec'], n['north_arcsec'], 'o', mfc='none', mec='orange', ms=12, mew=2)
+   303	    a.plot(0, 0, 'r*', ms=14, mec='k')
+   304	    lim = 8
+   305	    a.set_xlim(lim, -lim); a.set_ylim(-lim, lim)
+   306	    a.set_xlabel('east (arcsec)'); a.set_ylabel('north (arcsec)')
+   307	    a.legend(fontsize=7)
+   308	    a.set_title('source offset by quarter group', fontsize=9)
+   309	    fig.suptitle(title, fontsize=9)
+   310	    fig.tight_layout()
+   311	    fig.savefig(path, dpi=90)
+   312	    plt.close(fig)
+   313	
+   314	
+   315	def main():
+   316	    ap = argparse.ArgumentParser()
+   317	    ap.add_argument('kic', type=int); ap.add_argument('period', type=float)
+   318	    ap.add_argument('epoch_mjd', type=float); ap.add_argument('dur_h', type=float)
+   319	    ap.add_argument('--out', default='diffimg'); ap.add_argument('--cache', default='lc_cache')
+   320	    ap.add_argument('--neighbour', nargs='*', default=[])
+   321	    a = ap.parse_args()
+   322	    os.makedirs(a.out, exist_ok=True)
+   323	    res, images = run(a.kic, a.period, a.epoch_mjd, a.dur_h, a.cache, a.neighbour)
+   324	    res.update(kic=a.kic, period_d=a.period, epoch_mjd=a.epoch_mjd, dur_h=a.dur_h)
+   325	    c, s = res['centroid'] or {}, res['psf'] or {}
+   326	    title = (f"KIC {a.kic} P={a.period} d: stacked depth {res['depth_ppm']}+-{res['depth_err_ppm']} ppm; "
+   327	             f"centroid {c.get('offset_arcsec')}\" ({c.get('offset_sigma')} sig), "
+   328	             f"PSF fit {s.get('offset_arcsec')}\" ({s.get('offset_sigma')} sig) from target")
+   329	    plot(os.path.join(a.out, f'{a.kic}_pdiff.png'), title, res, images)
+   330	    json.dump(res, open(os.path.join(a.out, f'{a.kic}_pdiff.json'), 'w'), indent=1)
+   331	    print(json.dumps({k: res[k] for k in ('depth_ppm', 'depth_err_ppm', 'centroid', 'psf', 'neighbours')}))
+   332	
+   333	
+   334	if __name__ == '__main__':
+   335	    sys.exit(main())
+
+
+===== FILE: tools/analysis/tess_single.py (167 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Look for another transit of a Kepler single-transit candidate in TESS full-frame images.
+     3	
+     4	Usage: python3 tools/analysis/tess_single.py KIC DEPTH_PPM DURATION_H [--radec RA,DEC] [--out DIR]
+     5	                                             [--size 11] [--cache DIR]
+     6	TESS has observed the Kepler field in many sectors since 2019. For each sector that covers the star
+     7	(TESScut), this makes simple aperture photometry from an FFI cutout (aperture: pixels within 1.5 px of the
+     8	star; background: median of pixels beyond 4 px; quality 0 only), and slides a box of the candidate's duration over the
+     9	light curve, measuring each box against a straight-line baseline fitted to the day on either side. It reports:
+    10	  - per sector: cadence, the noise of one duration-long box (ppm), the expected SNR of the candidate's
+    11	    depth, and the fraction of injected copies of the candidate (box of DEPTH_PPM, DURATION_H at random
+    12	    times) recovered at SNR >= 7: can TESS see this transit at all?
+    13	  - the deepest box dips found (time, depth, SNR) for a person to look at; a real second transit would be a
+    14	    dip near DEPTH_PPM at SNR >= 7 that is not at a sector or orbit edge.
+    15	TESS pixels are 21 arcsec, so the aperture includes neighbours: a dip here confirms a period, not the source.
+    16	Writes DIR/KIC_tess.json and DIR/KIC_tess.png. RA/Dec default to the Kepler light-curve header.
+    17	"""
+    18	import argparse, glob, io, json, os, sys, urllib.parse, zipfile
+    19	import numpy as np
+    20	from astropy.io import fits
+    21	import matplotlib
+    22	matplotlib.use('Agg')
+    23	import matplotlib.pyplot as plt
+    24	
+    25	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    26	from vet_events import fetch, _get  # noqa: E402
+    27	
+    28	TESSCUT = 'https://mast.stsci.edu/tesscut/api/v0.1'
+    29	BTJD_TO_MJD = 2457000.0 - 2400000.5
+    30	
+    31	
+    32	def radec_from_kepler(kic, cache):
+    33	    p = fetch(kic, cache)[0]
+    34	    h = fits.getheader(p, 0)
+    35	    return float(h['RA_OBJ']), float(h['DEC_OBJ'])
+    36	
+    37	
+    38	def sectors(ra, dec):
+    39	    q = urllib.parse.urlencode(dict(ra=ra, dec=dec, radius='0m'))
+    40	    return sorted({int(r['sector']) for r in json.loads(_get(f'{TESSCUT}/sector?{q}'))['results']})
+    41	
+    42	
+    43	def cutout(ra, dec, sector, size, cache):
+    44	    p = os.path.join(cache, f'tess_{ra:.5f}_{dec:.5f}_{sector}_{size}.fits')
+    45	    if not os.path.exists(p):
+    46	        q = urllib.parse.urlencode(dict(ra=ra, dec=dec, x=size, y=size, sector=sector))
+    47	        z = zipfile.ZipFile(io.BytesIO(_get(f'{TESSCUT}/astrocut?{q}')))
+    48	        names = [n for n in z.namelist() if n.endswith('.fits')]
+    49	        if not names:
+    50	            raise IOError(f'no cutout for sector {sector}')
+    51	        open(p + '.part', 'wb').write(z.read(names[0]))
+    52	        os.replace(p + '.part', p)
+    53	    return p
+    54	
+    55	
+    56	def photometry(path):
+    57	    with fits.open(path) as h:
+    58	        d = h[1].data
+    59	        t, f, q = d['TIME'], d['FLUX'].astype(float), d['QUALITY']
+    60	    n = f.shape[1]
+    61	    yy, xx = np.indices(f.shape[1:])
+    62	    c = (n - 1) / 2
+    63	    r = np.hypot(xx - c, yy - c)
+    64	    ap, bk = r <= 1.5, r > 4
+    65	    bkg = np.nanmedian(f[:, bk], axis=1)
+    66	    flux = np.nansum(f[:, ap], axis=1) - ap.sum() * bkg
+    67	    ok = (q == 0) & np.isfinite(t) & np.isfinite(flux) & (flux > 0)
+    68	    t, flux = t[ok], flux[ok]
+    69	    return t + BTJD_TO_MJD, flux / np.nanmedian(flux)
+    70	
+    71	
+    72	def local_depth(t, y, tc, dur, base=1.0):
+    73	    """depth of a box of length dur at tc against a straight line fitted to the flux from dur/2 + 0.1 d to
+    74	    dur/2 + base d on both sides (the box itself never enters the baseline). NaN without both sides."""
+    75	    dt = t - tc
+    76	    m_in = np.abs(dt) < dur / 2
+    77	    m_out = (np.abs(dt) > dur / 2 + 0.1) & (np.abs(dt) < dur / 2 + base)
+    78	    if m_in.sum() < 3 or (dt[m_out] < 0).sum() < 5 or (dt[m_out] > 0).sum() < 5:
+    79	        return np.nan, int(m_in.sum())
+    80	    c = np.polyfit(dt[m_out], y[m_out], 1)
+    81	    return float(np.mean(np.polyval(c, dt[m_in]) - y[m_in]) / c[1]), int(m_in.sum())
+    82	
+    83	
+    84	def box_scan(t, y, dur, step):
+    85	    """local box depth on a grid of times; noise = robust scatter of all box depths (includes red noise)."""
+    86	    cad = np.median(np.diff(t))
+    87	    grid = np.arange(t.min() + dur / 2, t.max() - dur / 2, step)
+    88	    dep = np.full(len(grid), np.nan)
+    89	    for i, tc in enumerate(grid):
+    90	        d, k = local_depth(t, y, tc, dur)
+    91	        if k >= 0.7 * dur / cad:
+    92	            dep[i] = d
+    93	    v = dep[np.isfinite(dep)]
+    94	    sig = 1.4826 * np.median(np.abs(v - np.median(v))) if v.size > 20 else np.nan
+    95	    return grid, dep, sig
+    96	
+    97	
+    98	def analyse_sector(t, y, depth, dur, rng, n_inj=200):
+    99	    cad = np.median(np.diff(t))
+   100	    grid, dep, sig = box_scan(t, y, dur, max(cad, dur / 6))
+   101	    # injection: put the candidate at random times and measure its box depth there the same way
+   102	    rec, ok = 0, 0
+   103	    for _ in range(n_inj):
+   104	        tc = rng.uniform(t.min() + dur, t.max() - dur)
+   105	        m = np.abs(t - tc) < dur / 2
+   106	        if m.sum() < 0.7 * dur / cad:
+   107	            continue
+   108	        d, _ = local_depth(t, y * np.where(m, 1 - depth, 1.0), tc, dur)
+   109	        if not np.isfinite(d):
+   110	            continue
+   111	        ok += 1
+   112	        rec += d / sig >= 7
+   113	    res = y / np.median(y) - 1
+   114	    return res, grid, dep, sig, (rec / ok if ok else np.nan)
+   115	
+   116	
+   117	def main():
+   118	    ap = argparse.ArgumentParser()
+   119	    ap.add_argument('kic', type=int); ap.add_argument('depth_ppm', type=float); ap.add_argument('dur_h', type=float)
+   120	    ap.add_argument('--radec'); ap.add_argument('--out', default='tess'); ap.add_argument('--size', type=int, default=11)
+   121	    ap.add_argument('--cache', default='lc_cache')
+   122	    a = ap.parse_args()
+   123	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.cache, exist_ok=True)
+   124	    ra, dec = map(float, a.radec.split(',')) if a.radec else radec_from_kepler(a.kic, a.cache)
+   125	    depth, dur = a.depth_ppm * 1e-6, a.dur_h / 24
+   126	    rng = np.random.default_rng(1)
+   127	    secs = sectors(ra, dec)
+   128	    print(f'KIC {a.kic} RA {ra:.5f} Dec {dec:.5f}: TESS sectors {secs}', flush=True)
+   129	    summary, dips, panels = [], [], []
+   130	    for s in secs:
+   131	        try:
+   132	            t, y = photometry(cutout(ra, dec, s, a.size, a.cache))
+   133	            if len(t) < 100:
+   134	                raise ValueError('too few good cadences')
+   135	            res, grid, dep, sig, frac = analyse_sector(t, y, depth, dur, rng)
+   136	        except Exception as e:
+   137	            summary.append(dict(sector=s, error=str(e)[:120])); print(s, 'error', e, flush=True); continue
+   138	        cad_min = round(float(np.median(np.diff(t))) * 1440, 1)
+   139	        row = dict(sector=s, n=len(t), cadence_min=cad_min, mjd_range=[round(float(t.min()), 2), round(float(t.max()), 2)],
+   140	                   box_noise_ppm=round(sig * 1e6, 1), expected_snr=round(depth / sig, 2), injected_recovered=round(float(frac), 3))
+   141	        summary.append(row); print(json.dumps(row), flush=True)
+   142	        good = np.isfinite(dep)
+   143	        for i in np.argsort(-np.where(good, dep, -np.inf))[:3]:
+   144	            if good[i]:
+   145	                dips.append(dict(sector=s, mjd=round(float(grid[i]), 3), depth_ppm=round(float(dep[i]) * 1e6, 1),
+   146	                                 snr=round(float(dep[i] / sig), 2)))
+   147	        panels.append((s, t, res, grid, dep, sig))
+   148	    dips.sort(key=lambda d: -d['snr'])
+   149	    out = dict(kic=a.kic, ra=ra, dec=dec, depth_ppm=a.depth_ppm, dur_h=a.dur_h, sectors=summary, top_dips=dips[:15])
+   150	    json.dump(out, open(os.path.join(a.out, f'{a.kic}_tess.json'), 'w'), indent=1)
+   151	    if panels:
+   152	        fig, ax = plt.subplots(len(panels), 1, figsize=(12, 1.8 * len(panels) + 0.5), squeeze=False)
+   153	        for k, (s, t, res, grid, dep, sig) in enumerate(panels):
+   154	            a_ = ax[k, 0]
+   155	            a_.plot(t, res * 1e6, ',', color='0.6')
+   156	            a_.plot(grid, -dep * 1e6, '-', color='C0', lw=0.8)
+   157	            a_.axhline(-a.depth_ppm, color='r', lw=0.6, ls='--')
+   158	            a_.set_ylim(-4 * a.depth_ppm, 3 * a.depth_ppm)
+   159	            a_.set_ylabel(f'S{s} ppm', fontsize=8)
+   160	        ax[0, 0].set_title(f'KIC {a.kic} in TESS FFIs: grey residuals, blue {a.dur_h} h box mean, red = candidate depth', fontsize=9)
+   161	        ax[-1, 0].set_xlabel('MJD')
+   162	        fig.tight_layout(); fig.savefig(os.path.join(a.out, f'{a.kic}_tess.png'), dpi=80); plt.close(fig)
+   163	    print(json.dumps(dict(top_dips=dips[:10])))
+   164	
+   165	
+   166	if __name__ == '__main__':
+   167	    sys.exit(main())
+
+
+===== FILE: tools/analysis/stellar_density.py (563 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Stellar density and transit-duration tools for Kepler single-transit work.
+     3	
+     4	Purpose
+     5	-------
+     6	Given a Kepler target's mean stellar density rho (from the DR25 stellar
+     7	table in the NASA Exoplanet Archive), this module answers the duration
+     8	questions that come up when vetting single-transit candidates:
+     9	
+    10	  * How long should a transit last at a given period?      t14_expected()
+    11	  * What period does an observed duration imply?           period_from_duration()
+    12	  * What is the shortest period a single transit can have,
+    13	    given its duration and the data gaps around it?        single_transit_period_range()
+    14	                                                             gap_period_min()
+    15	  * Is an observed duration plausible for its period?      duration_flag()
+    16	
+    17	Physics
+    18	-------
+    19	For a circular orbit the total transit duration T14 (first to fourth
+    20	contact) is set by the period P, the mean stellar density rho, the impact
+    21	parameter b, and the radius ratio k = Rp/R*:
+    22	
+    23	    a/R*  = (G * rho * P^2 / (3*pi))^(1/3)          (Kepler's third law,
+    24	                                                       planet mass neglected)
+    25	    T14   = (P/pi) * arcsin( sqrt((1+k)^2 - b^2)
+    26	                             / ((a/R*) * sin(i)) )
+    27	    sin(i) = sqrt(1 - (b/(a/R*))^2)
+    28	
+    29	This is the exact geometric form (no small-angle approximation).  The
+    30	(1+k) term matters: T14 is first-to-fourth contact, so the chord is set
+    31	by (1+k), not 1.  Note that including (1+k) changes single-transit period
+    32	inversions at the ~10% level for k ~ 0.03: for KIC 10284655 (T14 ~ 15 h,
+    33	depth ~1170 ppm, rho = 1.665 g/cm3) the b=0 period is ~602 d with the
+    34	(1+k) term and ~666 d without it.  Earlier task-7 numbers quoted ~667 d
+    35	because they neglected (1+k); ~602 d is the consistent value.
+    36	
+    37	Units (everywhere, no exceptions)
+    38	---------------------------------
+    39	  P, periods ......... days
+    40	  T14, durations ..... hours
+    41	  rho ................ g/cm3
+    42	  depth .............. dimensionless fraction (0.00117, NOT 1170 ppm;
+    43	                       values >= 1 raise ValueError to catch ppm mistakes)
+    44	  b .................. dimensionless impact parameter
+    45	  times (t_obs, t0) .. days, any consistent epoch (MJD, BKJD, ...)
+    46	
+    47	Assumptions
+    48	-----------
+    49	  * Circular orbit.  An eccentric transit near apastron lasts longer than
+    50	    the circular value at the same period, so a "too long" duration or a
+    51	    true period below the b=0 minimum is possible for eccentric orbits.
+    52	  * rho is the mean stellar density; planet mass is neglected.
+    53	  * T14 is the geometric first-to-fourth-contact duration; limb darkening
+    54	    does not enter its definition (it does affect fitted durations at a
+    55	    small level, ignored here).
+    56	
+    57	Stellar densities
+    58	-----------------
+    59	fetch_dr25_stellar() downloads the DR25 stellar table (keplerstellar rows
+    60	with st_delivname='q1_q17_dr25_stellar') from the NASA Exoplanet Archive
+    61	TAP service to a CSV.  It is the only function that touches the network,
+    62	and only when called; importing this module does no network or file I/O.
+    63	rho_star() / rho_from_row() then read rho from that CSV, preferring the
+    64	tabulated dens column, then mass+radius, then logg+radius.
+    65	
+    66	Usage
+    67	-----
+    68	    python3 -c "import stellar_density as sd; print(sd.fetch_dr25_stellar('dr25_stellar.csv'))"
+    69	    rho, err_plus, err_minus = sd.rho_star(5780885)          # Kepler-7
+    70	    print(sd.t14_expected(4.8855, rho, b=0.0, depth=0.0074584))
+    71	    print(sd.single_transit_period_range(15.0, 1.665, depth=0.00117))
+    72	    print(sd.duration_flag(4.8855, 5.16165, rho, depth=0.0074584))
+    73	
+    74	Pure numpy + standard library.
+    75	"""
+    76	import csv
+    77	import math
+    78	import os
+    79	import tempfile
+    80	import urllib.parse
+    81	import urllib.request
+    82	
+    83	import numpy as np
+    84	
+    85	# Physical constants (cgs where applicable).
+    86	G_CGS = 6.67430e-8          # gravitational constant, cm3 g-1 s-2
+    87	RHO_SUN = 1.408             # mean solar density, g/cm3
+    88	R_SUN_CM = 6.957e10         # solar radius, cm
+    89	SECONDS_PER_DAY = 86400.0
+    90	
+    91	DEFAULT_CSV = "dr25_stellar.csv"
+    92	
+    93	TAP_SYNC_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+    94	
+    95	# Columns fetched from keplerstellar.  NOTE (flag for review): this is
+    96	# Claude's requested list plus logg_err1/logg_err2, added because the
+    97	# logg+radius fallback in rho_from_row() needs a logg uncertainty.
+    98	# Column names verified against the live TAP schema 2026-12-14 (unprefixed).
+    99	DR25_COLUMNS = [
+   100	    "kepid", "teff", "logg", "logg_err1", "logg_err2",
+   101	    "radius", "radius_err1", "radius_err2",
+   102	    "mass", "mass_err1", "mass_err2",
+   103	    "dens", "dens_err1", "dens_err2", "kepmag",
+   104	]
+   105	
+   106	
+   107	# ---------------------------------------------------------------------------
+   108	# Fetching the DR25 stellar table (the only network code in this module)
+   109	# ---------------------------------------------------------------------------
+   110	
+   111	def dr25_stellar_tap_url():
+   112	    """Return the TAP sync URL for the DR25 stellar table (no network)."""
+   113	    query = (
+   114	        "select " + ",".join(DR25_COLUMNS)
+   115	        + " from keplerstellar"
+   116	        + " where st_delivname='q1_q17_dr25_stellar'"
+   117	        + " order by kepid"
+   118	    )
+   119	    return TAP_SYNC_URL + "?" + urllib.parse.urlencode(
+   120	        {"query": query, "format": "csv"})
+   121	
+   122	
+   123	def _validate_and_write_csv(text, out_csv, min_rows=1000):
+   124	    """Validate TAP CSV text and write it atomically to out_csv.
+   125	
+   126	    Raises RuntimeError (with a snippet of the response) if the archive
+   127	    returned an error page / VOTable instead of CSV, or too few rows.
+   128	    Returns the number of data rows written.
+   129	    """
+   130	    lines = text.splitlines()
+   131	    header = lines[0] if lines else ""
+   132	    if "kepid" not in header.split(","):
+   133	        raise RuntimeError(
+   134	            "TAP response does not look like the expected CSV "
+   135	            "(no kepid column in header). First 500 chars:\n" + text[:500])
+   136	    n_rows = sum(1 for line in lines[1:] if line.strip())
+   137	    if n_rows < min_rows:
+   138	        raise RuntimeError(
+   139	            "TAP response has only %d data rows (expected >= %d); "
+   140	            "refusing to write %s. First 500 chars:\n%s"
+   141	            % (n_rows, min_rows, out_csv, text[:500]))
+   142	    out_dir = os.path.dirname(os.path.abspath(out_csv))
+   143	    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".dr25_", suffix=".tmp")
+   144	    try:
+   145	        with os.fdopen(fd, "w", newline="") as f:
+   146	            f.write(text)
+   147	        os.replace(tmp_path, out_csv)
+   148	    except BaseException:
+   149	        if os.path.exists(tmp_path):
+   150	            os.unlink(tmp_path)
+   151	        raise
+   152	    return n_rows
+   153	
+   154	
+   155	def fetch_dr25_stellar(out_csv=DEFAULT_CSV, timeout=300):
+   156	    """Download the DR25 stellar table to out_csv; return the row count.
+   157	
+   158	    TAP query to the NASA Exoplanet Archive for keplerstellar rows with
+   159	    st_delivname='q1_q17_dr25_stellar' (see DR25_COLUMNS), ordered by kepid.
+   160	    The response is validated (kepid header, >= 1000 rows) and written
+   161	    atomically, so a failed fetch never clobbers a good CSV.  Intended to
+   162	    run where the archive is reachable (e.g. GitHub Actions).
+   163	    """
+   164	    url = dr25_stellar_tap_url()
+   165	    with urllib.request.urlopen(url, timeout=timeout) as resp:
+   166	        text = resp.read().decode("utf-8", errors="replace")
+   167	    return _validate_and_write_csv(text, out_csv)
+   168	
+   169	
+   170	# ---------------------------------------------------------------------------
+   171	# Stellar density from a DR25 row / CSV
+   172	# ---------------------------------------------------------------------------
+   173	
+   174	def _as_float(value):
+   175	    """float(value), or nan for blanks / None / unparseable cells.
+   176	
+   177	    The archive CSV has blank cells for missing values; those must fall
+   178	    through to the next density path rather than crash.
+   179	    """
+   180	    if value is None:
+   181	        return float("nan")
+   182	    try:
+   183	        return float(value)
+   184	    except (TypeError, ValueError):
+   185	        return float("nan")
+   186	
+   187	
+   188	def _err_pair(rho, frac_plus_terms, frac_minus_terms):
+   189	    """Asymmetric errors from fractional-error terms added in quadrature.
+   190	
+   191	    Each side is nan if any of its input errors is missing/non-finite.
+   192	    """
+   193	    def combine(terms):
+   194	        if any(not math.isfinite(t) for t in terms):
+   195	            return float("nan")
+   196	        return rho * math.sqrt(sum(t * t for t in terms))
+   197	    return combine(frac_plus_terms), combine(frac_minus_terms)
+   198	
+   199	
+   200	def rho_from_row(row):
+   201	    """Mean stellar density from one DR25 row dict.
+   202	
+   203	    Returns (rho, err_plus, err_minus, source) with rho in g/cm3,
+   204	    err_plus/err_minus positive magnitudes in g/cm3 (nan if unknown), and
+   205	    source in {'dens', 'mass_radius', 'logg_radius'} recording which path
+   206	    was used.  Preference order:
+   207	
+   208	      1. 'dens': tabulated dens, errors dens_err1 / |dens_err2|.
+   209	      2. 'mass_radius': rho = RHO_SUN * M / R^3 (M, R in solar units).
+   210	         Asymmetric quadrature on M and R.  Note DR25 mass and radius
+   211	         errors are correlated (same isochrone fit), so this overestimates
+   212	         the density error; it is a conservative fallback only.
+   213	      3. 'logg_radius': rho = 3 * 10^logg / (4*pi*G*R), R in cm
+   214	         (from g = G*M/R^2 and rho = 3*M/(4*pi*R^3)).  logg errors are in
+   215	         dex, converted to fractional via ln(10) * err.
+   216	
+   217	    Archive convention: err1 is the + error, err2 the - error (negative).
+   218	    Raises ValueError if no path has usable inputs.
+   219	    """
+   220	    dens = _as_float(row.get("dens"))
+   221	    if math.isfinite(dens) and dens > 0:
+   222	        err_plus = _as_float(row.get("dens_err1"))
+   223	        err_minus = abs(_as_float(row.get("dens_err2")))
+   224	        return dens, err_plus, err_minus, "dens"
+   225	
+   226	    mass = _as_float(row.get("mass"))
+   227	    radius = _as_float(row.get("radius"))
+   228	    if math.isfinite(mass) and mass > 0 and math.isfinite(radius) and radius > 0:
+   229	        rho = RHO_SUN * mass / radius ** 3
+   230	        # rho rises with M and falls with R^3, so the + side pairs
+   231	        # mass_err1 with |radius_err2| and vice versa.
+   232	        err_plus, err_minus = _err_pair(
+   233	            rho,
+   234	            [_as_float(row.get("mass_err1")) / mass,
+   235	             3.0 * abs(_as_float(row.get("radius_err2"))) / radius],
+   236	            [abs(_as_float(row.get("mass_err2"))) / mass,
+   237	             3.0 * _as_float(row.get("radius_err1")) / radius])
+   238	        return rho, err_plus, err_minus, "mass_radius"
+   239	
+   240	    logg = _as_float(row.get("logg"))
+   241	    if math.isfinite(logg) and math.isfinite(radius) and radius > 0:
+   242	        rho = 3.0 * 10.0 ** logg / (4.0 * math.pi * G_CGS * radius * R_SUN_CM)
+   243	        ln10 = math.log(10.0)
+   244	        err_plus, err_minus = _err_pair(
+   245	            rho,
+   246	            [ln10 * _as_float(row.get("logg_err1")),
+   247	             abs(_as_float(row.get("radius_err2"))) / radius],
+   248	            [ln10 * abs(_as_float(row.get("logg_err2"))),
+   249	             _as_float(row.get("radius_err1")) / radius])
+   250	        return rho, err_plus, err_minus, "logg_radius"
+   251	
+   252	    raise ValueError(
+   253	        "no usable density inputs in row (need dens, or mass+radius, "
+   254	        "or logg+radius): %r" % (row,))
+   255	
+   256	
+   257	# Parsed-CSV cache: {(abspath, mtime_ns, size): {kepid: row_dict}}.
+   258	_CSV_CACHE = {}
+   259	
+   260	
+   261	def _load_csv(csv_path):
+   262	    st = os.stat(csv_path)
+   263	    key = (os.path.abspath(csv_path), st.st_mtime_ns, st.st_size)
+   264	    if key not in _CSV_CACHE:
+   265	        rows = {}
+   266	        with open(csv_path, newline="") as f:
+   267	            for row in csv.DictReader(f):
+   268	                kepid = _as_float(row.get("kepid"))
+   269	                if math.isfinite(kepid):
+   270	                    rows[int(kepid)] = row
+   271	        _CSV_CACHE.clear()  # only ever keep the latest table
+   272	        _CSV_CACHE[key] = rows
+   273	    return _CSV_CACHE[key]
+   274	
+   275	
+   276	def rho_star(kepid, csv_path=DEFAULT_CSV):
+   277	    """(rho, err_plus, err_minus) in g/cm3 for kepid from a DR25 CSV.
+   278	
+   279	    The CSV is parsed once and cached (keyed by path, mtime, size), so
+   280	    repeated calls are cheap.  Raises KeyError for an unknown kepid and
+   281	    ValueError if the row has no usable density inputs (see rho_from_row;
+   282	    use that directly if you need to know which path was taken).
+   283	    """
+   284	    rows = _load_csv(csv_path)
+   285	    kepid = int(kepid)
+   286	    if kepid not in rows:
+   287	        raise KeyError("kepid %d not in %s" % (kepid, csv_path))
+   288	    rho, err_plus, err_minus, _source = rho_from_row(rows[kepid])
+   289	    return rho, err_plus, err_minus
+   290	
+   291	
+   292	# ---------------------------------------------------------------------------
+   293	# Transit duration <-> period
+   294	# ---------------------------------------------------------------------------
+   295	
+   296	def _validate_depth(depth):
+   297	    """Return k = sqrt(depth), or 0.0 if depth is None.  Raises ValueError."""
+   298	    if depth is None:
+   299	        return 0.0
+   300	    depth = float(depth)
+   301	    if not math.isfinite(depth) or depth < 0.0 or depth >= 1.0:
+   302	        raise ValueError(
+   303	            "depth must be a dimensionless fraction in [0, 1), got %r "
+   304	            "(did you pass ppm? divide by 1e6)" % (depth,))
+   305	    return math.sqrt(depth)
+   306	
+   307	
+   308	def t14_expected(P, rho, b=0.0, depth=None):
+   309	    """Expected total transit duration T14 in hours (circular orbit).
+   310	
+   311	    P in days, rho in g/cm3, b dimensionless, depth a dimensionless
+   312	    fraction (None -> k=0, i.e. neglect the planet radius in the chord).
+   313	    P and b may be scalars or numpy arrays (broadcast against each other;
+   314	    rho may also be an array).  Returns a float for scalar input, an
+   315	    ndarray otherwise.  Returns 0.0 where b >= 1+k (no transit).
+   316	
+   317	    Raises ValueError for P <= 0, rho <= 0, b < 0, non-finite inputs, or
+   318	    depth outside [0, 1).
+   319	    """
+   320	    k = _validate_depth(depth)
+   321	    P_arr = np.asarray(P, dtype=float)
+   322	    rho_arr = np.asarray(rho, dtype=float)
+   323	    b_arr = np.asarray(b, dtype=float)
+   324	    if not (np.all(np.isfinite(P_arr)) and np.all(P_arr > 0)):
+   325	        raise ValueError("P must be positive and finite (days), got %r" % (P,))
+   326	    if not (np.all(np.isfinite(rho_arr)) and np.all(rho_arr > 0)):
+   327	        raise ValueError("rho must be positive and finite (g/cm3), got %r" % (rho,))
+   328	    if not (np.all(np.isfinite(b_arr)) and np.all(b_arr >= 0)):
+   329	        raise ValueError("b must be >= 0 and finite, got %r" % (b,))
+   330	
+   331	    P_b, rho_b, b_b = np.broadcast_arrays(P_arr, rho_arr, b_arr)
+   332	    a_over_r = (G_CGS * rho_b * (P_b * SECONDS_PER_DAY) ** 2
+   333	                / (3.0 * math.pi)) ** (1.0 / 3.0)
+   334	    chord = np.sqrt(np.maximum((1.0 + k) ** 2 - b_b ** 2, 0.0))
+   335	    sin_i = np.sqrt(np.maximum(1.0 - (b_b / a_over_r) ** 2, 0.0))
+   336	    # Guard sin_i = 0 (b >= a/R*, geometrically impossible for a real
+   337	    # transit); the clip then caps the arcsin argument at 1.
+   338	    arg = chord / np.maximum(a_over_r * sin_i, 1e-300)
+   339	    t14_h = (P_b / math.pi) * np.arcsin(np.clip(arg, 0.0, 1.0)) * 24.0
+   340	    t14_h = np.where(b_b >= 1.0 + k, 0.0, t14_h)
+   341	    if t14_h.ndim == 0:
+   342	        return float(t14_h)
+   343	    return t14_h
+   344	
+   345	
+   346	def period_from_duration(T14_h, rho, b=0.0, depth=None):
+   347	    """Period in days whose circular-orbit T14 equals T14_h (hours).
+   348	
+   349	    Numerical inversion of t14_expected() by bisection on log10(P) over
+   350	    1e-3..1e7 d, so it is exactly consistent with t14_expected() including
+   351	    the arcsin, sin(i), and (1+k) terms.  Raises ValueError if T14_h <= 0,
+   352	    rho <= 0, b >= 1+k (no transit at any period), or depth is invalid.
+   353	    """
+   354	    k = _validate_depth(depth)
+   355	    T14_h = float(T14_h)
+   356	    rho = float(rho)
+   357	    b = float(b)
+   358	    if not math.isfinite(T14_h) or T14_h <= 0:
+   359	        raise ValueError("T14_h must be positive and finite, got %r" % (T14_h,))
+   360	    if not math.isfinite(rho) or rho <= 0:
+   361	        raise ValueError("rho must be positive and finite, got %r" % (rho,))
+   362	    if not math.isfinite(b) or b < 0:
+   363	        raise ValueError("b must be >= 0 and finite, got %r" % (b,))
+   364	    if b >= 1.0 + k:
+   365	        raise ValueError(
+   366	            "b=%r >= 1+k=%r: no transit, duration is zero at every period"
+   367	            % (b, 1.0 + k))
+   368	    lo, hi = -3.0, 7.0  # log10(P/days) bracket
+   369	    if t14_expected(10.0 ** lo, rho, b=b, depth=depth) >= T14_h:
+   370	        raise ValueError("T14_h=%r is shorter than any period in bracket" % (T14_h,))
+   371	    if t14_expected(10.0 ** hi, rho, b=b, depth=depth) <= T14_h:
+   372	        raise ValueError("T14_h=%r is longer than any period in bracket" % (T14_h,))
+   373	    for _ in range(200):
+   374	        mid = 0.5 * (lo + hi)
+   375	        if t14_expected(10.0 ** mid, rho, b=b, depth=depth) < T14_h:
+   376	            lo = mid
+   377	        else:
+   378	            hi = mid
+   379	        if hi - lo < 1e-12:
+   380	            break
+   381	    return 10.0 ** (0.5 * (lo + hi))
+   382	
+   383	
+   384	def gap_period_min(t_obs, t0, T14_h, p_search_min=None):
+   385	    """Smallest period the data gaps allow for a single transit, in days.
+   386	
+   387	    t_obs is the array of observed cadence times (days, any epoch), t0 the
+   388	    observed transit centre (same epoch), T14_h the duration in hours.
+   389	    Returns the smallest P >= p_search_min such that every other predicted
+   390	    transit t0 + n*P (integer n != 0) either falls outside the observed
+   391	    baseline [t_obs.min(), t_obs.max()] or hides in a data gap, where
+   392	    "hides" means no observed cadence lies within T14/2 of the predicted
+   393	    centre (the whole transit would be unobserved).
+   394	
+   395	    p_search_min defaults to max(T14_h/24, 0.5) days.  The answer is at
+   396	    most max(t0 - t_min, t_max - t0) + epsilon (at that period every other
+   397	    transit is outside the baseline).
+   398	
+   399	    Method: the set of "seen" centres is the union of [t_i - T14/2,
+   400	    t_i + T14/2] over cadences, merged into coverage blocks and clipped to
+   401	    the baseline.  Each block forbids an interval of P for each harmonic n;
+   402	    the answer is the first gap in the union of forbidden intervals at or
+   403	    above p_search_min.  For Kepler-like cadences and hour-scale T14 the
+   404	    blocks number in the dozens, so this is fast even for ~70k cadences
+   405	    (cost scales as n_blocks * baseline / p_search_min).
+   406	
+   407	    Approximation: a predicted centre within T14/2 of any cadence counts
+   408	    as seen.  In practice a partial/grazing event at a gap edge might
+   409	    still be missed, so this is conservative: the true gap-allowed
+   410	    minimum could be slightly smaller than the value returned.
+   411	    """
+   412	    t_obs = np.asarray(t_obs, dtype=float).ravel()
+   413	    t_obs = np.sort(t_obs[np.isfinite(t_obs)])
+   414	    if t_obs.size == 0:
+   415	        raise ValueError("t_obs is empty")
+   416	    t0 = float(t0)
+   417	    T14_h = float(T14_h)
+   418	    if not math.isfinite(t0):
+   419	        raise ValueError("t0 must be finite, got %r" % (t0,))
+   420	    if not math.isfinite(T14_h) or T14_h <= 0:
+   421	        raise ValueError("T14_h must be positive and finite, got %r" % (T14_h,))
+   422	    if p_search_min is None:
+   423	        p_search_min = max(T14_h / 24.0, 0.5)
+   424	    p_search_min = float(p_search_min)
+   425	    if not math.isfinite(p_search_min) or p_search_min <= 0:
+   426	        raise ValueError("p_search_min must be positive, got %r" % (p_search_min,))
+   427	
+   428	    half = T14_h / 48.0  # half duration, days
+   429	    t_min, t_max = float(t_obs[0]), float(t_obs[-1])
+   430	    p_upper = max(t0 - t_min, t_max - t0)
+   431	    if p_search_min > p_upper:
+   432	        return p_search_min
+   433	
+   434	    # Merge [t_i - half, t_i + half] into coverage blocks, clip to baseline.
+   435	    starts = t_obs - half
+   436	    ends = t_obs + half
+   437	    block_a = [starts[0]]
+   438	    block_b = [ends[0]]
+   439	    for s, e in zip(starts[1:], ends[1:]):
+   440	        if s <= block_b[-1]:
+   441	            if e > block_b[-1]:
+   442	                block_b[-1] = e
+   443	        else:
+   444	            block_a.append(s)
+   445	            block_b.append(e)
+   446	    blocks = [(max(a, t_min), min(b, t_max))
+   447	              for a, b in zip(block_a, block_b) if min(b, t_max) > max(a, t_min)]
+   448	
+   449	    # Forbidden P intervals: t0 + n*P in a block (n >= 1) or t0 - n*P in a
+   450	    # block.  n only matters while the interval can reach p_search_min.
+   451	    n_max = int((t_max - t_min) / p_search_min) + 1
+   452	    n = np.arange(1, n_max + 1, dtype=float)
+   453	    lo_list, hi_list = [], []
+   454	    for a, b in blocks:
+   455	        if b > t0:
+   456	            lo_list.append((a - t0) / n)
+   457	            hi_list.append((b - t0) / n)
+   458	        if a < t0:
+   459	            lo_list.append((t0 - b) / n)
+   460	            hi_list.append((t0 - a) / n)
+   461	    if not lo_list:
+   462	        return p_search_min
+   463	    lo = np.concatenate(lo_list)
+   464	    hi = np.concatenate(hi_list)
+   465	    keep = (hi >= p_search_min) & (lo <= p_upper) & (hi > 0)
+   466	    lo = np.maximum(lo[keep], p_search_min)
+   467	    hi = np.minimum(hi[keep], p_upper)
+   468	    order = np.argsort(lo)
+   469	    lo, hi = lo[order], hi[order]
+   470	
+   471	    # Sweep the merged forbidden union for the first allowed P.
+   472	    eps = 1e-9
+   473	    covered_end = p_search_min
+   474	    started = False
+   475	    for l, h in zip(lo, hi):
+   476	        if not started:
+   477	            if l > p_search_min:
+   478	                return p_search_min
+   479	            started = True
+   480	            covered_end = h
+   481	        elif l > covered_end:
+   482	            # First gap: just past the end of the forbidden union so far.
+   483	            return covered_end * (1.0 + eps) + eps
+   484	        elif h > covered_end:
+   485	            covered_end = h
+   486	    if not started:
+   487	        return p_search_min
+   488	    # Forbidden all the way to p_upper; just past it everything is outside
+   489	    # the baseline.
+   490	    return p_upper * (1.0 + eps) + eps
+   491	
+   492	
+   493	def single_transit_period_range(T14_h, rho, depth=None, t_obs=None, t0=None):
+   494	    """Period constraints for a single observed transit.
+   495	
+   496	    T14_h in hours, rho in g/cm3, depth a dimensionless fraction.
+   497	    Returns a dict:
+   498	      p_b0, p_b05, p_b09 : period in days implied by the duration at
+   499	                           b = 0, 0.5, 0.9 (circular orbit, inverting
+   500	                           t14_expected).  p_b0 is the minimum period for
+   501	                           a circular orbit: higher b means a shorter
+   502	                           chord, so a longer period is needed to stretch
+   503	                           the duration back to T14_h.
+   504	      p_gap_min          : smallest period the data gaps allow (see
+   505	                           gap_period_min), or None if t_obs/t0 not given.
+   506	                           t_obs (cadence times, days) and t0 (transit
+   507	                           centre, same epoch) must be given together.
+   508	
+   509	    Caveat: eccentricity breaks the p_b0 floor.  A transit near apastron
+   510	    is slower and longer than circular, so the true period can be below
+   511	    p_b0.  The duration-implied periods also inherit the rho uncertainty
+   512	    directly: T14 ~ P^(1/3) * rho^(-1/3) at fixed b, so at fixed T14 the
+   513	    implied P is proportional to rho (a 2x denser star means a 2x longer
+   514	    period for the same duration).
+   515	    """
+   516	    if (t_obs is None) != (t0 is None):
+   517	        raise ValueError("t_obs and t0 must be given together (or neither)")
+   518	    result = {
+   519	        "p_b0": period_from_duration(T14_h, rho, b=0.0, depth=depth),
+   520	        "p_b05": period_from_duration(T14_h, rho, b=0.5, depth=depth),
+   521	        "p_b09": period_from_duration(T14_h, rho, b=0.9, depth=depth),
+   522	        "p_gap_min": None,
+   523	    }
+   524	    if t_obs is not None:
+   525	        result["p_gap_min"] = gap_period_min(t_obs, t0, T14_h)
+   526	    return result
+   527	
+   528	
+   529	def duration_flag(P, T14_obs_h, rho, depth=None):
+   530	    """Sanity-check an observed duration against its period and rho.
+   531	
+   532	    Returns (ratio, flag) where ratio = T14_obs_h / t14_expected(P, rho,
+   533	    b=0, depth) and flag is one of:
+   534	      'ok'            0.15 <= ratio <= 1.5
+   535	      'too_long'      ratio > 1.5: longer than even a central transit
+   536	                      allows.  Likely an eclipsing binary on a giant or a
+   537	                      background blend; can also be an eccentric transit
+   538	                      near apastron, or a wrong rho.
+   539	      'very_grazing'  ratio < 0.15: chord much shorter than central, so
+   540	                      b is very close to 1+k (ratio is roughly
+   541	                      sqrt((1+k)^2 - b^2) / (1+k)).
+   542	      'invalid'       non-finite or non-positive P / T14_obs_h / rho, or
+   543	                      depth outside [0, 1).  Returns (nan, 'invalid')
+   544	                      instead of raising, for pipeline use.
+   545	    """
+   546	    try:
+   547	        P = float(P)
+   548	        T14_obs_h = float(T14_obs_h)
+   549	        rho = float(rho)
+   550	        _validate_depth(depth)
+   551	    except (TypeError, ValueError):
+   552	        return float("nan"), "invalid"
+   553	    if not (math.isfinite(P) and P > 0
+   554	            and math.isfinite(T14_obs_h) and T14_obs_h > 0
+   555	            and math.isfinite(rho) and rho > 0):
+   556	        return float("nan"), "invalid"
+   557	    ratio = T14_obs_h / t14_expected(P, rho, b=0.0, depth=depth)
+   558	    if ratio > 1.5:
+   559	        return ratio, "too_long"
+   560	    if ratio < 0.15:
+   561	        return ratio, "very_grazing"
+   562	    return ratio, "ok"
+   563	
+
+
+===== FILE: tools/analysis/vet_periodic.py (244 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vet periodic detections (pilot_report.py candidates.csv) on the Kepler light curves: a small
+     3	Robovetter-like set of tests, one plot and one metrics row per candidate.
+     4	
+     5	Usage: vet_periodic.py CANDIDATES.csv --outdir DIR [--cache lc_cache] [--top N] [--min-events 3]
+     6	Input columns: kic, period_d, epoch_mjd, duration_h (others are carried through).
+     7	
+     8	Per candidate (PDCSAP, quality == 0, each quarter detrended by a running median that skips the
+     9	transits; window max(1 d, 4 x duration)):
+    10	  depth_ppm, snr        box depth in the transit window; error from the scatter of out-of-transit
+    11	                        means over windows of the transit's length (white + red noise)
+    12	  odd_even_sig          |depth(odd) - depth(even)| / error (same floor): an EB at twice the period
+    13	  sec_depth_ppm, sec_sig, sec_phase   deepest box dip at phases 0.1-0.9 (secondary eclipse)
+    14	  n_tr, chi2_p          transits with >= 50 % coverage; consistency of their depths (chi2 p-value; per-transit error floor 10 % of the depth)
+    15	  max_frac              largest single transit's share of the total depth SNR^2 (1 event driving it)
+    16	  sap_ratio             SAP depth / PDC depth (PDC artefacts give ~0 or >> 1)
+    17	  shape                 depth in the outer half of the window / depth in the central half
+    18	                        (box ~1, U-shaped transit ~0.6-0.9, V-shaped grazing EB lower)
+    19	  cen_sig, cen_dx_mpix, cen_dy_mpix   flux-weighted centroid shift in transit vs out (MOM_CENTR1/2,
+    20	                        each quarter detrended like the flux); a significant shift means the dip
+    21	                        is probably on another star
+    22	Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig >= 5 and
+    23	sec_depth > 0.1 depth), chi2_p_drop1 > 1e-3 (worst transit dropped), max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3 and cen_offset_pix > 1), 0 < depth
+    24	< 50,000 ppm. Each failed test is named in `fails`. A pass is a candidate for a human look, not a planet.
+    25	"""
+    26	import argparse, csv, math, os, sys
+    27	import numpy as np
+    28	from astropy.io import fits
+    29	from scipy import stats
+    30	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    31	from vet_events import fetch, BKJD_TO_MJD, CAD  # noqa: E402
+    32	import matplotlib
+    33	matplotlib.use('Agg')
+    34	import matplotlib.pyplot as plt  # noqa: E402
+    35	
+    36	
+    37	def load_lc(files):
+    38	    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy')}
+    39	    for f in files:
+    40	        with fits.open(f) as h:
+    41	            d = h[1].data; qn = h[0].header.get('QUARTER', -1)
+    42	            t = np.asarray(d['TIME'], float) + BKJD_TO_MJD
+    43	            for k, c in (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX')):
+    44	                x = np.asarray(d[c], float); m = np.nanmedian(x); cols[k].append(x / m if m else x)
+    45	            for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
+    46	                cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
+    47	            cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
+    48	    return {k: np.concatenate(v) for k, v in cols.items()}
+    49	
+    50	
+    51	def detrend(t, x, qt, intr, win_d):
+    52	    """x / running median (or x - running median for centroids: caller decides), per quarter,
+    53	    with in-transit cadences excluded from the median."""
+    54	    import pandas as pd
+    55	    trend = np.full(x.size, np.nan)
+    56	    w = max(5, int(round(win_d / CAD)) | 1)
+    57	    for qn in np.unique(qt):
+    58	        s = qt == qn
+    59	        y = x[s].copy(); y[intr[s]] = np.nan
+    60	        trend[s] = pd.Series(y).rolling(w, center=True, min_periods=max(3, w // 4)).median().to_numpy()
+    61	    return trend
+    62	
+    63	
+    64	def box(res, m):
+    65	    v = res[m]; v = v[np.isfinite(v)]
+    66	    return (-np.mean(v), v.size) if v.size else (np.nan, 0)
+    67	
+    68	
+    69	def noise_per_window(res, oot, n):
+    70	    """error of the mean of n consecutive cadences: max(white/sqrt(n), scatter of n-cadence means)"""
+    71	    v = res[oot & np.isfinite(res)]
+    72	    if v.size < 10 * max(n, 1):
+    73	        return np.nan
+    74	    white = 1.4826 * np.median(np.abs(v - np.median(v))) / math.sqrt(max(n, 1))
+    75	    k = v.size // max(n, 1)
+    76	    means = v[:k * n].reshape(k, n).mean(1) if n > 1 else v
+    77	    red = 1.4826 * np.median(np.abs(means - np.median(means)))
+    78	    return max(white, red)
+    79	
+    80	
+    81	def vet(c, files):
+    82	    P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
+    83	    lc = load_lc(files)
+    84	    t, q, qt = lc['t'], lc['q'], lc['qt']
+    85	    good = (q == 0) & np.isfinite(t) & np.isfinite(lc['pdc'])
+    86	    for k in lc:
+    87	        lc[k] = lc[k][good]
+    88	    t, qt = lc['t'], lc['qt']
+    89	    ph = (t - ep + 0.5 * P) % P - 0.5 * P              # days from the nearest transit centre
+    90	    epn = np.round((t - ep) / P).astype(int)           # transit number
+    91	    intr = np.abs(ph) < 0.5 * dur
+    92	    mask = np.abs(ph) < 1.0 * dur                       # excluded from the trend
+    93	    win = max(1.0, 4 * dur)
+    94	    res = lc['pdc'] / detrend(t, lc['pdc'], qt, mask, win) - 1
+    95	    sres = lc['sap'] / detrend(t, lc['sap'], qt, mask, win) - 1
+    96	    oot = ~mask & np.isfinite(res)
+    97	    nin = max(1, int(round(dur / CAD)))
+    98	    sig1 = noise_per_window(res, oot, nin)              # error of one transit's mean depth
+    99	    out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2))
+   100	    # per-transit depths
+   101	    tr = []
+   102	    for n in np.unique(epn[intr]):
+   103	        m = intr & (epn == n)
+   104	        if m.sum() >= 0.5 * nin:
+   105	            d, k = box(res, m)
+   106	            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
+   107	                continue
+   108	            e = sig1 * math.sqrt(nin / k)
+   109	            tr.append((n, d, e))
+   110	    out['n_tr'] = len(tr)
+   111	    if not tr or not np.isfinite(sig1):
+   112	        out.update(fails='no-data', **{'pass': 0}); return out, None
+   113	    d = np.array([x[1] for x in tr]); e = np.array([x[2] for x in tr]); w = 1 / e ** 2
+   114	    depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
+   115	    out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
+   116	    # consistency tests use an error floor of 10 % of the depth per transit: at high SNR the
+   117	    # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
+   118	    e = np.hypot(e, 0.10 * abs(depth)); w = 1 / e ** 2
+   119	    tr = [(n, dd, ee) for (n, dd, _), ee in zip(tr, e)]
+   120	    chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
+   121	    out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
+   122	    # one bad transit (partial coverage, a flare, a detrending edge) is tolerated: p after dropping the worst
+   123	    if dof > 1:
+   124	        worst = int(np.argmax(w * (d - depth) ** 2)); k2 = np.ones(len(d), bool); k2[worst] = False
+   125	        dm = np.sum(w[k2] * d[k2]) / np.sum(w[k2])
+   126	        out['chi2_p_drop1'] = float(stats.chi2.sf(float(np.sum(w[k2] * (d[k2] - dm) ** 2)), dof - 1))
+   127	    else:
+   128	        out['chi2_p_drop1'] = out['chi2_p']
+   129	    s2 = w * d * np.abs(d); out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
+   130	    # odd / even
+   131	    odd = np.array([x[0] % 2 == 1 for x in tr])
+   132	    def wm(sel):
+   133	        if not sel.any(): return np.nan, np.nan
+   134	        ww = w[sel]; return np.sum(ww * d[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))
+   135	    (do, eo), (de, ee) = wm(odd), wm(~odd)
+   136	    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee), 2) if np.isfinite(do + de) else np.nan
+   137	    # secondary eclipse: deepest box dip at phases 0.1-0.9
+   138	    phase = ((t - ep) / P) % 1.0
+   139	    best = (0.0, np.nan, np.nan)
+   140	    for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
+   141	        m = np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P
+   142	        dd, k = box(res, m)
+   143	        if k >= nin:
+   144	            es = sig1 * math.sqrt(nin / k) if k else np.nan
+   145	            if np.isfinite(dd) and dd / es > best[0]:
+   146	                best = (dd / es, dd, p0)
+   147	    out['sec_sig'] = round(best[0], 2); out['sec_depth_ppm'] = round(best[1] * 1e6, 1) if np.isfinite(best[1]) else np.nan
+   148	    out['sec_phase'] = round(best[2], 3) if np.isfinite(best[2]) else np.nan
+   149	    # SAP / PDC
+   150	    sd, _ = box(sres, intr); out['sap_ratio'] = round(sd / depth, 2) if depth > 0 else np.nan
+   151	    # shape: outer half vs central half of the window
+   152	    dc, _ = box(res, np.abs(ph) < 0.25 * dur); do2, _ = box(res, intr & (np.abs(ph) >= 0.25 * dur))
+   153	    out['shape'] = round(do2 / dc, 2) if dc and np.isfinite(dc) and dc > 0 else np.nan
+   154	    # centroid shift (milli-pixels), in transit vs out, per-quarter detrended
+   155	    sigs = []
+   156	    for key, name in (('cx', 'cen_dx_mpix'), ('cy', 'cen_dy_mpix')):
+   157	        x = lc[key]
+   158	        if np.isfinite(x).sum() < 100:
+   159	            out[name] = np.nan; continue
+   160	        r = x - detrend(t, x, qt, mask, win)
+   161	        dshift, k = box(-r, intr)          # box() returns minus the mean
+   162	        en = noise_per_window(r, oot & np.isfinite(r), nin)
+   163	        ecen = en * math.sqrt(nin / max(k, 1)) / math.sqrt(max(len(tr), 1)) if np.isfinite(en) else np.nan
+   164	        out[name] = round(dshift * 1e3, 3)
+   165	        if np.isfinite(ecen) and ecen > 0:
+   166	            sigs.append(dshift / ecen)
+   167	    out['cen_sig'] = round(float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan), 2)
+   168	    # implied offset of the dimming source from the target, in pixels (shift / fractional depth);
+   169	    # 1 Kepler pixel = 3.98 arcsec. Only an offset that is both significant and large means another star.
+   170	    if depth > 0 and np.isfinite(out.get('cen_dx_mpix', np.nan)) and np.isfinite(out.get('cen_dy_mpix', np.nan)):
+   171	        out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
+   172	    else:
+   173	        out['cen_offset_pix'] = np.nan
+   174	    return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
+   175	
+   176	
+   177	def verdict(o, min_events):
+   178	    if o.get('fails') == 'no-data':
+   179	        return
+   180	    f = []
+   181	    g = lambda k: o.get(k, np.nan)
+   182	    if not g('snr') >= 7: f.append('snr')
+   183	    if o['n_tr'] < min_events: f.append('few-transits')
+   184	    if g('odd_even_sig') >= 3: f.append('odd-even')
+   185	    if g('sec_sig') >= 5 and g('sec_depth_ppm') > 0.1 * g('depth_ppm'): f.append('secondary')
+   186	    if not g('chi2_p_drop1') > 1e-3: f.append('inconsistent-depths')
+   187	    if not g('max_frac') < 0.5: f.append('one-event')
+   188	    if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+   189	    if g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: f.append('centroid-offset')
+   190	    if not 0 < g('depth_ppm') < 50000: f.append('depth')
+   191	    o['fails'] = ' '.join(f); o['pass'] = int(not f)
+   192	
+   193	
+   194	def plot(path, o, p):
+   195	    fig, ax = plt.subplots(1, 3, figsize=(15, 3.6))
+   196	    ph = p['ph'] * 24; s = np.abs(ph) < 3 * p['dur'] * 24
+   197	    ax[0].plot(ph[s], p['res'][s] * 1e6, '.', ms=1.5, color='0.6')
+   198	    edges = np.linspace(-3 * p['dur'] * 24, 3 * p['dur'] * 24, 61)
+   199	    idx = np.digitize(ph[s], edges); rr = p['res'][s]
+   200	    bm = [np.nanmedian(rr[idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(edges))]
+   201	    ax[0].plot(0.5 * (edges[1:] + edges[:-1]), bm, 'o-', ms=3, color='C0')
+   202	    ax[0].axvspan(-12 * p['dur'], 12 * p['dur'], color='C1', alpha=0.15)
+   203	    ax[0].set_title(f"KIC {o['kic']} P={o['period_d']:.5f} d, depth {o.get('depth_ppm')} ppm, SNR {o.get('snr')}", fontsize=9)
+   204	    ax[0].set_xlabel('hours from transit'); ax[0].set_ylabel('ppm')
+   205	    n = [x[0] for x in p['tr']]; d = [x[1] * 1e6 for x in p['tr']]; e = [x[2] * 1e6 for x in p['tr']]
+   206	    ax[1].errorbar(n, d, e, fmt='o', ms=3); ax[1].axhline(p['depth'] * 1e6, color='C1')
+   207	    ax[1].set_title(f"per transit: chi2 p {o.get('chi2_p', float('nan')):.2g}, odd/even {o.get('odd_even_sig')} sig, max share {o.get('max_frac')}", fontsize=9)
+   208	    ax[1].set_xlabel('transit number')
+   209	    ph1 = p['phase']; bins = np.linspace(0, 1, 201); idx = np.digitize(ph1, bins)
+   210	    bm = [np.nanmedian(p['res'][idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(bins))]
+   211	    ax[2].plot(0.5 * (bins[1:] + bins[:-1]), bm, '.-', ms=2)
+   212	    if np.isfinite(p['sec'][2]): ax[2].axvline(p['sec'][2], color='C3', alpha=0.4)
+   213	    ax[2].set_title(f"full phase: sec {o.get('sec_depth_ppm')} ppm ({o.get('sec_sig')} sig); centroid {o.get('cen_sig')} sig; {o.get('fails') or 'PASS'}", fontsize=9)
+   214	    ax[2].set_xlabel('phase'); fig.tight_layout(); fig.savefig(path, dpi=85); plt.close(fig)
+   215	
+   216	
+   217	def main():
+   218	    ap = argparse.ArgumentParser()
+   219	    ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
+   220	    ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
+   221	    a = ap.parse_args()
+   222	    os.makedirs(a.outdir, exist_ok=True)
+   223	    rows = list(csv.DictReader(open(a.csv)))[:a.top]
+   224	    outs = []
+   225	    for c in rows:
+   226	        try:
+   227	            o, p = vet(c, fetch(int(c['kic']), a.cache))
+   228	            verdict(o, a.min_events)
+   229	            if p is not None:
+   230	                plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
+   231	        except Exception as ex:
+   232	            o = dict(kic=c['kic'], period_d=c['period_d'], fails=f'error: {str(ex)[:80]}', **{'pass': 0})
+   233	        outs.append(o)
+   234	        print(o['kic'], o.get('period_d'), o.get('fails') or 'PASS', file=sys.stderr, flush=True)
+   235	    keys = []
+   236	    for o in outs:
+   237	        keys += [k for k in o if k not in keys]
+   238	    with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
+   239	        w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(outs)
+   240	    print(f"{sum(o.get('pass', 0) for o in outs)} of {len(outs)} pass", file=sys.stderr)
+   241	
+   242	
+   243	if __name__ == '__main__':
+   244	    main()
