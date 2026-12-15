@@ -42,3 +42,15 @@ flare 9, variable 11, eb 1, unclear 3, slb-like 2 (KIC 11299616, 5788354). By ey
 nothing (55605.0), so it is effectively a single short event (a small flare is as likely); 5788354 is
 a variable star (the "pulses" are bumps in its wiggles). No self-lensing candidate from the first 4,349
 stars. Tool improvement: require >= 2 events with data and a visible pulse in each.
+
+## Single/double transits, round 2 (p10ks + p10kr, 8,803 stars), 2026-12-14
+
+- p10kr machine 0's upload was truncated (checksum mismatch): 1,197 stars lost; rerun as p10kr2 (data/lists/p10kr_missing.txt).
+- shared_glitches on all 8,803 stars: 88 intervals, 4.9% of the time span.
+- single_events: 804 single and 42 double candidates. Published long-period planets recovered blind: Kepler-700 c (6191521), KIC 9662267, 6342758, 10683701 and, new this round, 10197310 (all Kawahara & Masuda 2019). 12 stars of the known_longperiod list were in the searched set.
+- vet_events (red-noise SNR, SAP/PDC, step, wiggle): 14 singles pass; doubles: only Kepler-700 c passes both events.
+- By eye (singles_round2_a.png, singles_round2_b.png), the 11 passes that are not in the published list:
+  - KIC 10284655 (MJD 55990.74, ~1,170 ppm, ~15 h): clean box-shaped dip in PDC and SAP, no step. Best new single-transit candidate; needs pixel-level and Gaia checks.
+  - KIC 7541738 (55481.57, ~670 ppm, 15 h) and 7694531 (56185.19, ~340 ppm, 10.5 h): marginal, on a wiggly or noisy baseline.
+  - Rejected: 8694723 (flux jump and flagged cadences), 11231635 and 11968678 (level steps at a gap; one_sided=1), 9812169, 9883214 and 6294922 (stellar variability), 4570936 and 6880321 (one-cadence drops).
+- Vetting lesson: one-sided events at a gap still pass the step test (Kitty's task 3 finding). Make one_sided plus a level change a veto.
