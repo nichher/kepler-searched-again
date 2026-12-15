@@ -89,6 +89,13 @@ def resolve(spec):
                 out += gemini_models(int(s.split(':')[2]) if s.count(':') == 2 else 2)
             except Exception as e:
                 print('gemini: model list failed:', type(e).__name__, str(e)[:80], flush=True)
+        elif s.startswith('or-gemini'):   # Gemini Flash image models through OpenRouter (cheapest first)
+            n = int(s.split(':')[1]) if ':' in s else 2
+            models = models or image_models()
+            g = sorted([m for m in models if m['id'].startswith('google/gemini') and 'flash' in m['id']
+                        and not m['id'].endswith(':free')], key=lambda m: float(m['pricing'].get('prompt') or 1))
+            print('openrouter gemini flash models:', ' '.join(m['id'] for m in g), flush=True)
+            out += [m['id'] for m in g[:n]]
         elif s.startswith('auto'):
             n = int(s.split(':')[1]) if ':' in s else 3
             models = models or image_models()
@@ -122,6 +129,7 @@ class Spend:
         return self.cost >= self.cap
 
 
+BYOK = {}   # model -> replies OpenRouter served with the user's own provider key (usage.is_byok)
 DEADLINE = [float('inf')]   # time.time() after which no new request starts (--minutes)
 
 
@@ -191,6 +199,8 @@ def ask(model, png, key, spend):
         try:
             r = get(API + '/chat/completions', key, body)
             spend.add(float((r.get('usage') or {}).get('cost') or 0))
+            if (r.get('usage') or {}).get('is_byok'):
+                BYOK[model] = BYOK.get(model, 0) + 1
             ch = (r.get('choices') or [{}])[0]
             txt = (ch.get('message') or {}).get('content') or ''
             if not txt.strip():
@@ -220,6 +230,7 @@ def run_model(model, pngs, key, spend):
         rows = list(ex.map(one, pngs))
     errs = collections.Counter(r['why'] for r in rows if r['verdict'] == 'error')
     print(f"{model}: {sum(r['verdict'] in VERDICTS for r in rows)}/{len(rows)} answered"
+          + (f"; {BYOK[model]} served with your own provider key (BYOK)" if BYOK.get(model) else '')
           + (f'; errors {dict(errs)}' if errs else ''), flush=True)
     return rows
 
