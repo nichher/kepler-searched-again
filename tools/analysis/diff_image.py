@@ -34,13 +34,19 @@ def tpf_for(kic, mjd, cache):
     kp = f'{kic:09d}'
     d = os.path.join(cache, 'tpf', kp)
     os.makedirs(d, exist_ok=True)
-    pre = f'kepler/public/tpf/{kp[:4]}/{kp}/'
-    xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
-    if '<IsTruncated>false</IsTruncated>' not in xml:
-        raise IOError('S3 listing truncated or malformed')
-    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_lpd-targ\.fits\.gz)</Key>', xml)))
+    keys = []
+    for top in ('tpf', 'target_pixel_files', 'tpfs'):
+        pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+        if '<IsTruncated>false</IsTruncated>' not in xml:
+            raise IOError('S3 listing truncated or malformed')
+        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_lpd-targ\.fits(?:\.gz)?)</Key>', xml)))
+        if keys:
+            break
     if not keys:
-        raise IOError(f'no long-cadence TPFs listed for {kic}')
+        top = _get(f'{S3}/?list-type=2&prefix=kepler/public/&delimiter=/').decode()
+        raise IOError(f'no long-cadence TPFs listed for {kic}; kepler/public/ holds '
+                      + ' '.join(re.findall(r'<Prefix>([^<]+)</Prefix>', top)))
     bk = mjd - BKJD_TO_MJD
     for k in keys:
         p = os.path.join(d, os.path.basename(k))
