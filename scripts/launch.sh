@@ -48,9 +48,10 @@ while [ ! -f /root/collected ]; do now=\$(date +%s); if [ ! -f /root/started ] &
 EOS
 }
 # offers in order of preference: the fold is GPU-bound, so the most GPU per dollar first
-SPECS=("COMMUNITY|NVIDIA GeForce RTX 3090" "SECURE|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA GeForce RTX 4090"
-       "COMMUNITY|NVIDIA RTX A5000" "SECURE|NVIDIA RTX A5000" "COMMUNITY|NVIDIA RTX A4500" "SECURE|NVIDIA GeForce RTX 4090"
-       "COMMUNITY|NVIDIA RTX A4000" "SECURE|NVIDIA RTX A4000")
+# (no RTX 4090: kfold_cuda_screen.cu does not yet build for sm_89; every 4090 pod failed its build on 2026-12-15)
+SPECS=("COMMUNITY|NVIDIA GeForce RTX 3090" "SECURE|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA RTX A5000"
+       "SECURE|NVIDIA RTX A5000" "COMMUNITY|NVIDIA RTX A4500" "SECURE|NVIDIA RTX A4500"
+       "COMMUNITY|NVIDIA RTX A4000" "SECURE|NVIDIA RTX A4000" "COMMUNITY|NVIDIA GeForce RTX 3090 Ti")
 declare -A POD TRIES BORN RATE GPUN SKIP OK HAVE KEPT; NOBUDGET=0
 create() { # create SHARD: first offer that is in stock, within MAX_RATE and budget. 0 created, 1 none, 2 budget
   local k=$1 name="kepler-pilot-$STAGE-$1" vc spec cloud gpu stop stop_new body pod id rate a
