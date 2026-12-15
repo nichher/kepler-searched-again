@@ -51,6 +51,7 @@ def main():
     ap.add_argument('--strong', type=float, default=8.0)
     ap.add_argument('--deep', type=float, default=30.0)
     ap.add_argument('--merge-days', type=float, default=0.5)
+    ap.add_argument('--contrast', type=float, default=2.5, help='event SES / star noise floor')
     ap.add_argument('--out', default='anomalies')
     a = ap.parse_args()
     known = se.load_known(a.tce, a.koi)
@@ -76,6 +77,19 @@ def main():
         if not events:
             continue
         nk = len(known.get(kic, ()))
+        # the star's own noise floor per duration (median SES of ranks >= 10): a variable star has a high
+        # floor, and its 'events' are just its variability; anomalies must stand out from it
+        fl = defaultdict(list)
+        for e in ev:
+            if e[2] >= 10:
+                fl[e[1]].append(e[3])
+        floor = {d: sorted(v)[len(v) // 2] for d, v in fl.items() if len(v) >= 5}
+        def contrast(e):
+            f0 = floor.get(e[1])
+            return e[3] / f0 if f0 and f0 > 0 else 0.0
+        events = [e for e in events if contrast(e) >= a.contrast]
+        if not events:
+            continue
         long_ev = [e for e in events if e[1] >= 9]
         if len(long_ev) >= 3 and not fits_period([e[4] for e in long_ev]):
             rows.append(dict(kic=kic, category='dipper', score=round(sum(e[3] for e in long_ev), 1),
