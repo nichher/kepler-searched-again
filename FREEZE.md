@@ -242,3 +242,20 @@ with their date and reason; results are reported against the plan below, not a p
   shape, and the source offset from the centroid shift. Checked on Kepler-7 b and Kepler-10 c (pass) and
   EB KIC 6153219 (fails). Kepler-90's long-period planet fails 'secondary' because the other planets'
   transits fall at other phases: a known limitation on multi-planet stars.
+
+## 2026-12-15 early: tools, vetting and decisions (Claude, taking over from the other chat)
+- Artifact zip downloads are blocked from the cloud sessions. collect.yml (push branch collect-run, collect.conf)
+  copies a run's CSVs and the plots of its passes to branch `collected`. analysis.yml (push branch analysis-run,
+  analysis.conf) runs network-only checks on a free runner and commits the output there too.
+- vet_periodic.py: transits with fewer than half their cadences are skipped (fixed 4 crashes out of 1,728).
+- KIC 10284655: the pixel difference image puts the dimming on the target (0.11 arcsec, 0.34 sigma), and TESS is
+  too noisy to see this transit (details in candidates/README.md). It stays the lead candidate.
+- Decisions on ideas from Nick (2026-12-15):
+  - Videos of pixel data for a video-capable model: not now. A static difference image answers the same question
+    (where the dimming is) with a number, and it is checked on Kepler-7 b. Revisit only if vision triage on
+    static plots works and a neighbour question remains open.
+  - Other light-curve surveys: TESS checked for KIC 10284655 and too noisy. Ground surveys (ZTF, ASAS-SN,
+    ATLAS) have per-point errors of 1% or worse on these stars, so a 0.1% transit is out of reach. Kepler
+    remains the data set; other surveys only for deep (>1%) events or for star properties.
+  - Cheap OpenRouter models: calibrate vision triage on llm/vt_pilot (30 plots, all labelled now) with free and
+    the cheapest paid image models (llm/vision_triage.py, cap $0.50 a run) before using it on vetting plots.

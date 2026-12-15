@@ -66,3 +66,16 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   shift, so the 8-arcsec neighbour is disfavoured. Plot: plots/KIC10284655_single_centroid.png.
   Remaining: pixel-level (TPF) difference image, a radial-velocity or high-resolution-imaging search in
   the literature, and the stellar density check (Kitty task 9).
+- KIC 10284655, pixel-level difference image (tools/analysis/diff_image.py, Q12 TPF, 2026-12-15): depth 1,145 ppm,
+  peak pixel SNR 14.0, difference image correlates with the star's image (r = 0.954). The difference centroid
+  lies 0.11 arcsec (0.34 sigma) from the catalogue position, so the dimming is on the target; the 8-arcsec
+  neighbour (2 px) is excluded. Same tool on Kepler-7 b: 6,999 ppm, r = 0.996, 0.21 arcsec.
+  Plots: plots/KIC10284655_diff.png, plots/KIC5780885_diff.png.
+- KIC 10284655 in TESS (tools/analysis/tess_single.py, FFI cutouts, sectors 14, 15, 40, 41, 54, 55, 74, 75, 81, 82):
+  15-hour noise 806-3,412 ppm per sector, so a 1,050 ppm transit would have SNR 0.3-1.3. Injections are
+  recovered 0-4% of the time. TESS cannot confirm or refute a second transit; the deepest TESS dips are
+  systematics. Plot: plots/KIC10284655_tess.png.
+- Periodic vetting of the pilot's 1,728 detections (run 49482772011): 1 pass, KIC 12166755 (P 22.912 d, 337 ppm,
+  SNR 7.07, 47 transits, centroid offset 0.15 px). By eye it is weak; watch list only. Near-misses looked at by
+  eye: 3649159 (depths 850/500/220 ppm, inconsistent), 11467509 and 4578644 (stellar variability), 2853889 and
+  6953912 (1.4 and 1.8 px offsets: background sources), 365-375 d periods (annual systematics).
