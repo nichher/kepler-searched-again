@@ -16,8 +16,13 @@ api() {   # api METHOD PATH [JSON] -> body on stdout; prints HTTP code and Vultr
   if [ "${code:0:1}" = 2 ]; then cat "$T/b"; rm -f "$T/b"; return 0; fi
   echo "HTTP $code from $m $p: $(jq -r '.error? // empty' "$T/b" 2>/dev/null | head -c 400)" >&2; rm -f "$T/b"; return 1
 }
-destroy() { [ -n "$ID" ] && { api DELETE "instances/$ID" > /dev/null && echo "destroyed $ID" || echo "DESTROY FAILED for $ID: destroy it in the console" >&2; }; ID=""; }
+# destroy: retries for up to 5 min (a fresh instance is "locked" while it installs and refuses DELETE with 409)
+del_inst() { local i; for i in $(seq 1 20); do api DELETE "instances/$1" > /dev/null && { echo "destroyed $1"; return 0; }; sleep 15; done
+             echo "DESTROY FAILED for $1: destroy it in the console" >&2; return 1; }
+destroy() { [ -n "$ID" ] && del_inst "$ID"; ID=""; }
 trap destroy EXIT
+# leftovers from earlier probes (label kr-gpuprobe-<run id>); never touches other instances
+for old in $(api GET "instances?per_page=500" | jq -r '.instances[]? | select(.label | startswith("kr-gpuprobe-")) | .id'); do echo "leftover probe instance $old"; del_inst "$old"; done
 echo "== account"; api GET account | jq '{balance: .account.balance, pending_charges: .account.pending_charges}'
 echo "== instances on the account now (each counts toward Vultr's monthly fee limit at its monthly price)"
 api GET "plans?type=all&per_page=500" | jq -r '.plans[] | "\(.id) \(.monthly_cost)"' > "$T/allplans.txt" || true
