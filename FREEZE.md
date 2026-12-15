@@ -577,3 +577,13 @@ with their date and reason; results are reported against the plan below, not a p
 - The planet-host sub-threshold stage goes ahead without re-whitening (masked search as in the main run,
   KR_THRESH=6.5, P <= 30 d, normal + inverted, KR_INJ_MES=5.5,9 injections), because its false-alarm control
   and injections do not depend on re-whitening. Same go/stop rule as the 16:47 entry.
+
+## 2026-12-15 18:23 UTC: ExoMiner cross-check (docs/exominer_check.md)
+
+- NASA's released ExoMiner has no Kepler weights, so it cannot score our new signals; we use the
+  published DR25 per-TCE scores (ApJ 926, 120, Table 3) instead.
+- None of our leads' new signals is a DR25 TCE, so ExoMiner says nothing about them. Leads list unchanged.
+- 74 DR25 KOI false positives score >= 0.5; 32 are now confirmed, 42 still false positives, none in our 20 new passes.
+- Pixel checks on the three "not transit-like" rescues: K08151.01 is off-target (false positive stands);
+  K04073.01 is not significant in our light curve; K07968.01 is on target and goes on the research list
+  for a per-event check against detector artifacts. No pipeline change.
