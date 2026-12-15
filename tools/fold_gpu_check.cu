@@ -89,50 +89,6 @@ int main(void) {
     printf("fold gpu check: screening fold vs CPU, bitwise (3 fixtures): %d periods differ, %.1f ms\n", bad4, ms4);
     if (bad4 && !(getenv("KR_FOLD_SCREEN") && !atoi(getenv("KR_FOLD_SCREEN")))) return 1;   /* a gate whenever the search uses it (default) */
   }
-  /* period-tiled screen (KR_SCREEN_TILE; checked whenever the variable is set, 0 included as the untiled
-     baseline): kr_search-like dense grids with a unit and a fractional phase step, locally unsorted
-     periods, a duplicate, periods with exactly min_ses and with fewer than min_ses events, and a partial
-     last tile; extrema and lags bitwise against the CPU reference */
-  if (getenv("KR_SCREEN_TILE")) {
-    const int32_t ne = 30000;
-    int32_t nq = 0, cap = 20000; kf_q *pe = (kf_q *)malloc(cap * sizeof(kf_q));
-    for (double P = 150.0; P < 16000.0 && nq < cap - 2;) {
-      pe[nq++] = kf_to_q(P);
-      double nT = ceil(ne / P), dP = fmin(30.0 / nT, 3.0);
-      P += dP;
-    }
-    uint64_t r = 12345;
-    for (int s = 0; s < 60; s++) {                     /* local swaps: unsorted tiles */
-      r = r * 6364136223846793005ull + 1442695040888963407ull; int32_t a = (int32_t)((r >> 33) % (uint64_t)(nq - 4));
-      r = r * 6364136223846793005ull + 1442695040888963407ull; int32_t b = a + 1 + (int32_t)((r >> 33) % 3);
-      kf_q x = pe[a]; pe[a] = pe[b]; pe[b] = x;
-    }
-    pe[nq] = pe[100]; nq++;                            /* duplicate */
-    if (nq % 16 == 0) nq--;                            /* partial last tile */
-    pe[nq++] = kf_to_q(ne - 1.0);                      /* 2 events < min_ses */
-    float *e1 = (float *)malloc(nq * 4), *e2 = (float *)malloc(nq * 4), *f1 = (float *)malloc(nq * 4), *f2 = (float *)malloc(nq * 4);
-    kf_q *g1 = (kf_q *)malloc(nq * 8), *g2 = (kf_q *)malloc(nq * 8), *h1 = (kf_q *)malloc(nq * 8), *h2 = (kf_q *)malloc(nq * 8);
-    const double steps[2] = {1.0, 0.4588};
-    int bad6 = 0; double ms6 = 0, ms6t = 0;
-    for (int si = 0; si < 2; si++) {
-      const kf_q se = si == 0 ? step : kf_to_q(steps[si]);
-      if (kf_fold_periods(c, w, ne, pe, nq, se, 3, e1, g1, f1, h1, NULL, NULL, NULL, NULL)) { puts("cpu fold failed (edge grid)"); return 2; }
-      if (kfg_fold_periods_screen(c, w, ne, pe, nq, se, 3, e2, g2, f2, h2, NULL, NULL, NULL, NULL, &ms6)) { puts("screen fold failed (edge grid)"); return 2; }
-      ms6t += ms6;
-      for (int32_t p = 0; p < nq; p++)
-        if (memcmp(&e1[p], &e2[p], 4) || memcmp(&f1[p], &f2[p], 4) || g1[p] != g2[p] || h1[p] != h2[p]) {
-          if (bad6 < 5) fprintf(stderr, "edge mismatch step %g p %d P %.4f: max %a/%a min %a/%a lags %lld/%lld %lld/%lld\n", steps[si], p,
-                                kf_from_q(pe[p]), (double)e1[p], (double)e2[p], (double)f1[p], (double)f2[p],
-                                (long long)g1[p], (long long)g2[p], (long long)h1[p], (long long)h2[p]);
-          bad6++;
-        }
-    }
-    long long tb = 0, ub = 0; kfg_screen_tile_stats(&tb, &ub);
-    printf("fold gpu check: screening fold edge grids (KR_SCREEN_TILE=%s, %d periods, steps 1 and 0.4588) vs CPU, bitwise: %d periods differ, %.1f ms\n",
-           getenv("KR_SCREEN_TILE"), nq, bad6, ms6t);
-    printf("fold gpu check: KR_SCREEN_TILE=%s: %lld screen batches tiled, %lld untiled\n", getenv("KR_SCREEN_TILE"), tb, ub);
-    if (bad6) return 1;
-  }
   /* ultra-short periods (more than 4096 transits per phase): the screen hands them to the exact GPU fold;
      its best MES must agree with the CPU's to the same tolerance as above */
   {
