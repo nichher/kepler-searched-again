@@ -588,7 +588,7 @@ with their date and reason; results are reported against the plan below, not a p
   K04073.01 is not significant in our light curve; K07968.01 is on target and goes on the research list
   for a per-event check against detector artifacts. No pipeline change.
 
-## 2026-12-15 18:45 UTC: period-tiled fold kernel rejected; compiler report; Vultr NASA-path comparison started
+## 2026-12-15 18:37 UTC: period-tiled fold kernel rejected; compiler report; Vultr NASA-path comparison started
 
 - Compiler report (scripts/analysis/cuda_inspect.sh, sm_86 and sm_89): every production fold kernel uses
   36-50 registers with no spills, so register pressure is not what limits the fold.
