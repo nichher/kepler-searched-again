@@ -19,3 +19,7 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
   Stage main03r1 searches them with the main settings.
 - main05_retry1.txt: the 10,020 main05 stars without a result after run 49572943218 (reports/main05/retry.txt).
 - main03_retry2.txt: the 2,175 main03 stars still without a result after main03 + main03r1 (reports/main03+main03r1/retry.txt).
+- `nasa_cmp150.txt` (2026-12-15): 150 KIC IDs drawn from main01.txt by
+  `random.Random(20261215).sample(ids, 150)` (ids in main01's file order), sorted by number. Stage nasacmp1
+  runs NASA's own TPS on them (.github/workflows/vultr.yml, ACTION=nasa, docs/vultr_nasa.md) to compare
+  the GPU rewrite star by star on a larger sample than nasa_test20.
