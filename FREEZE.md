@@ -633,3 +633,15 @@ with their date and reason; results are reported against the plan below, not a p
   an A10 lists at $2/GPU-h, ~12x Vast per star, and trial GPU limits are usually 0.
 - Decision (Nick, 20:01 UTC): keep the current spend setup (Vast and RunPod for the GPU search), stop
   optimising it; Oracle and Vultr do CPU work only (vetting, NASA-path comparison, analysis).
+
+## 2026-12-15 20:45 UTC: vetter v2.3 (review of v2.2); re-vet of the 20 new passes unchanged
+- MAI-2 review of v2.2 (7 findings, relayed by Nick), each checked against the code. Fixed in v2.3 (merge f77d2b4,
+  CI tests 49641861700, cuda-build 49641861697): half/season checks on the clipped transits; season from each
+  transit's own quarter; phase-0.5 box clipped and failing only with >= 3 windows, none holding half the signal
+  (else warn ph05-sparse); unavailable checks named in warn; zero/non-finite noise = no-data; cutoffs as CLI
+  options (defaults unchanged, vet_cfg column); kr_search / search_star.sh / --min-snr reject bad thresholds.
+  Not taken: fixed calendar mission-midpoint split (median split kept). Seen in tests: odd-even (v2.1) is also
+  unclipped and fails on one flared transit; not changed (calibrated rule, not in the review).
+- Re-vet (vet-oracle run 49642733869, vo5): v2.3 and frozen v2.2 side by side on the 20 new v2.2 passes
+  (KIC 7287677 and 11259686 included, search ephemerides): 20/20 pass in both, no verdict changes; 9970558 gets
+  warn no-season; half_z / season_p / ph05 values move on the 6 rows with a clipped event, none near a cutoff.
