@@ -13,8 +13,8 @@ the same dip in SAP flux (so not made by PDC's corrections).
 Input: CSV with columns kic, time_mjd, dur_h (single_events.py output; double candidates are passed with
 --double: t1_mjd/t2_mjd). Downloads long-cadence FITS from STScI's AWS mirror into --cache.
 Output: --outdir/<kic>.png and --outdir/metrics.csv, with pass=1 for events that look transit-like by the
-numbers (SNR >= 7 in PDC, same depth in SAP within 2x, >= 3 unflagged in-event cadences and < 50% of them
-flagged, no step > 4 sigma, out-of-event variability < 1.5x the depth, no data gap within the event).
+numbers (SNR >= 7 in PDC with red noise included, no step > 4 sigma, variability < 1.5x the depth, same depth in SAP within 2x, >= 3 unflagged in-event
+cadences covering >= 60% of the event and < 50% flagged, no step > 4 sigma, out-of-event variability < 1.5x the depth, no data gap within the event).
 Pass is a pre-filter for looking, not a verdict.
 Usage: vet_events.py candidates.csv --top 40 --outdir vet --cache lc_cache
 """
@@ -29,22 +29,62 @@ S3 = 'https://stpubdata.s3.amazonaws.com'
 BKJD_TO_MJD = 2454833.0 - 2400000.5
 
 
+def _get(url, tries=6):
+    """GET with bounded exponential backoff on transient errors (connection refused/reset, timeouts, 5xx)."""
+    import time, urllib.error
+    for i in range(tries):
+        try:
+            return urllib.request.urlopen(url, timeout=60).read()
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or i == tries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            if i == tries - 1:
+                raise
+        time.sleep(min(60, 2 ** i) + 0.1 * i)
+
+
 def fetch(kic, cache):
+    """All long-cadence FITS of a star. The cache is trusted only when a manifest written after a complete,
+    untruncated S3 listing and full download says so; downloads go to a per-process temp name and are
+    checked (opens as FITS, has the light-curve columns) before the atomic rename. One process per star
+    at a time (lock file)."""
+    import fcntl
     kp = f'{kic:09d}'
     d = os.path.join(cache, kp)
-    if os.path.isdir(d) and glob.glob(os.path.join(d, '*_llc.fits')):
-        return sorted(glob.glob(os.path.join(d, '*_llc.fits')))
     os.makedirs(d, exist_ok=True)
-    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
-    xml = urllib.request.urlopen(f'{S3}/?list-type=2&prefix={pre}', timeout=60).read().decode()
-    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
-    out = []
-    for k in keys:
-        p = os.path.join(d, os.path.basename(k))
-        if not os.path.exists(p):
-            urllib.request.urlretrieve(f'{S3}/{k}', p + '.part'); os.replace(p + '.part', p)
-        out.append(p)
-    return out
+    man = os.path.join(d, 'MANIFEST')
+    with open(os.path.join(d, '.lock'), 'w') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if os.path.exists(man):
+            names = open(man).read().split()
+            paths = [os.path.join(d, n) for n in names]
+            if names and all(os.path.exists(x) for x in paths):
+                return paths
+        pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+        if '<IsTruncated>false</IsTruncated>' not in xml:
+            raise IOError(f'S3 listing for {kic} truncated or malformed')
+        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+        if not keys:
+            raise IOError(f'no light curves listed for {kic}')
+        out = []
+        for k in keys:
+            p = os.path.join(d, os.path.basename(k))
+            if not os.path.exists(p):
+                tmp = f'{p}.{os.getpid()}.part'
+                with open(tmp, 'wb') as f:
+                    f.write(_get(f'{S3}/{k}'))
+                with fits.open(tmp) as h:          # integrity: must parse and carry the columns we use
+                    cols = h[1].columns.names
+                    if not {'TIME', 'PDCSAP_FLUX', 'SAP_FLUX', 'SAP_QUALITY'} <= set(cols):
+                        raise IOError(f'{k}: missing light-curve columns')
+                os.replace(tmp, p)
+            out.append(p)
+        with open(man + '.tmp', 'w') as f:
+            f.write('\n'.join(os.path.basename(x) for x in out) + '\n')
+        os.replace(man + '.tmp', man)
+        return out
 
 
 def load(files):
@@ -60,34 +100,60 @@ def load(files):
     return (np.concatenate(T), np.concatenate(P), np.concatenate(S), np.concatenate(Q), np.concatenate(QT))
 
 
+CAD = 29.4243814 / 1440   # long cadence, days
+
+
 def metrics(t, f, q, tc, dur_h):
+    """Shape metrics of one event. Baselines are 1 d on each side, kept clear of the event by half a
+    duration (or 0.1 d) so a slightly off-centre or long event does not leak into them. The depth error
+    includes red noise: the scatter of duration-long bin means away from the event, not only the
+    per-cadence scatter / sqrt(n)."""
     d = dur_h / 24
     ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
     t, f = t[ok], f[ok]
     inn = np.abs(t - tc) <= d / 2
-    pre = (t >= tc - d / 2 - 1.0) & (t < tc - d / 2 - 0.1 * d)
-    post = (t > tc + d / 2 + 0.1 * d) & (t <= tc + d / 2 + 1.0)
-    if inn.sum() < 2 or pre.sum() < 5 or post.sum() < 5:
-        return dict(n_in=int(inn.sum()), depth_ppm=np.nan, n_good_in=int(inn.sum()), snr=np.nan, step_sig=np.nan, wiggle=np.nan, gap_near=1)
-    base = np.median(np.r_[f[pre], f[post]])
-    noise = 1.4826 * np.median(np.abs(np.r_[f[pre], f[post]] - base))
+    m = max(0.5 * d, 0.1)
+    pre = (t >= tc - d / 2 - m - 1.0) & (t < tc - d / 2 - m)
+    post = (t > tc + d / 2 + m) & (t <= tc + d / 2 + m + 1.0)
+    n_exp = max(1, int(round(d / CAD)))
+    valid_frac = round(min(1.0, inn.sum() / n_exp), 2)
+    span = np.abs(t - tc) <= 2 * d + 0.5
+    cover = span.sum() / max(1, int(round((4 * d + 1.0) / CAD)))
+    near = np.sort(t[span])
+    gap_near = int(near.size < 2 or np.max(np.diff(near)) > 0.1 or cover < 0.8)
+    bad = dict(n_in=int(inn.sum()), n_good_in=int(inn.sum()), valid_frac_in=valid_frac, depth_ppm=np.nan,
+               snr=np.nan, step_sig=np.nan, wiggle=np.nan, gap_near=1, one_sided=1)
+    # a transit next to a data gap keeps a one-sided baseline (real ones do sit at gap edges)
+    two_sided = pre.sum() >= 5 and post.sum() >= 5
+    if inn.sum() < 2 or (pre.sum() < 5 and post.sum() < 5):
+        return bad
+    bl = np.r_[f[pre], f[post]]
+    base = np.median(bl)
+    white = 1.4826 * np.median(np.abs(bl - base))
     depth = base - np.median(f[inn])
-    step = np.median(f[pre]) - np.median(f[post])
-    # wider context: scatter of 'depth-like' dips across +-3 days (variability) relative to noise
-    ctx = np.abs(t - tc) <= 3
-    nk = max(3, int(d * 48))   # smooth over one event duration; 'valid' so edges are not zero-padded
-    sm = np.convolve(f[ctx], np.ones(nk) / nk, mode='valid') if ctx.sum() > nk + 5 else f[ctx]
-    # exclude the event itself from the variability estimate
-    tm = t[ctx][nk // 2: nk // 2 + sm.size] if ctx.sum() > nk + 5 else t[ctx]
-    sm = sm[np.abs(tm - tc) > d] if np.any(np.abs(tm - tc) > d) else sm
+    step = np.median(f[pre]) - np.median(f[post]) if two_sided else 0.0
+    # red noise on the event's own timescale: MAD of means of n_in-cadence bins in +-3 d, event excluded
+    ctx = (np.abs(t - tc) <= 3) & (np.abs(t - tc) > d / 2 + m)
+    nb = max(2, int(inn.sum()))
+    fc = f[ctx]
+    k = fc.size // nb
+    red = 1.4826 * np.median(np.abs(fc[:k * nb].reshape(k, nb).mean(1) - base)) if k >= 5 else np.nan
+    err = max(white / math.sqrt(max(inn.sum(), 1)), red if math.isfinite(red) else 0.0)
+    # variability around the event, on the event's timescale, relative to the depth
+    nk = max(3, int(d / CAD))
+    cf = f[(np.abs(t - tc) <= 3)]; ct = t[(np.abs(t - tc) <= 3)]
+    if cf.size > nk + 5:
+        sm = np.convolve(cf, np.ones(nk) / nk, mode='valid'); tm = ct[nk // 2: nk // 2 + sm.size]
+        sm = sm[np.abs(tm - tc) > d / 2 + m] if np.any(np.abs(tm - tc) > d / 2 + m) else sm
+    else:
+        sm = cf
     wig = (np.percentile(sm, 95) - np.percentile(sm, 5)) / depth if depth > 0 else np.inf
-    # data gap within a duration of the event?
-    near = np.sort(t[np.abs(t - tc) <= 2 * d + 0.5])
-    gap_near = int(near.size < 2 or np.max(np.diff(near)) > 0.1)
-    return dict(n_in=int(inn.sum()), depth_ppm=round(depth * 1e6, 1),
-                n_good_in=int(inn.sum()),
-                snr=round(depth / (noise / math.sqrt(max(inn.sum(), 1))), 1) if noise > 0 else np.nan,
-                step_sig=round(step / (noise / math.sqrt(min(pre.sum(), post.sum()))), 1) if noise > 0 else np.nan,
+    return dict(n_in=int(inn.sum()), n_good_in=int(inn.sum()), valid_frac_in=valid_frac,
+                depth_ppm=round(depth * 1e6, 1),
+                snr=round(depth / err, 1) if err > 0 else np.nan,
+                # step in units of the same (red-noise-aware) error: a slow trend is not a sudden step
+                step_sig=round(step / (err * math.sqrt(2)), 1) if err > 0 else np.nan,
+                one_sided=int(not two_sided),
                 wiggle=round(wig, 2), gap_near=gap_near)
 
 
@@ -99,7 +165,7 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.outdir, exist_ok=True)
     rows = list(csv.DictReader(open(a.csv)))[:a.top]
-    out = []
+    out, failed = [], []
     for r in rows:
         kic = int(r['kic'])
         events = ([(float(r['t1_mjd']), float(r['dur1_h'])), (float(r['t2_mjd']), float(r['dur2_h']))]
@@ -107,7 +173,7 @@ def main():
         try:
             t, pdc, sap, q, qt = load(fetch(kic, a.cache))
         except Exception as e:
-            print(f'{kic}: download/read failed: {e}', file=sys.stderr); continue
+            print(f'{kic}: download/read failed: {e}', file=sys.stderr); failed.append((kic, str(e))); continue
         fig, axs = plt.subplots(len(events), 2, figsize=(12, 3.2 * len(events)), squeeze=False)
         for j, (tc, dur) in enumerate(events):
             m = metrics(t, pdc, q, tc, dur); ms = metrics(t, sap, q, tc, dur)
@@ -132,10 +198,16 @@ def main():
         f = lambda k: float(r[k]) if r[k] is not None else float('nan')
         d, sd = f('depth_ppm'), f('sap_depth_ppm')
         r['pass'] = int(f('snr') >= 7 and d > 0 and sd > 0 and 0.5 < sd / d < 2 and r['n_good_in'] >= 3
-                        and f('flagged_frac_in') < 0.5 and abs(f('step_sig')) < 4 and f('wiggle') < 1.5 and r['gap_near'] == 0)
+                        and f('flagged_frac_in') < 0.5 and f('valid_frac_in') >= 0.6 and abs(f('step_sig')) < 4 and f('wiggle') < 1.5)
+        # gap_near and one_sided stay as flags for the person looking, not as vetoes
     if out:
         with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
             w = csv.DictWriter(f, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+    with open(os.path.join(a.outdir, 'failed.csv'), 'w') as fh:
+        fh.write('kic,error\n' + ''.join(f'{k},"{e}"\n' for k, e in failed))
+    if failed:
+        print(f'{len(failed)} of {len(rows)} stars could not be vetted (see failed.csv)', file=sys.stderr)
+        return 2
     return 0
 
 

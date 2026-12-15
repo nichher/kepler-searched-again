@@ -170,3 +170,18 @@ with their date and reason; results are reported against the plan below, not a p
 - New: tools/analysis/single_events.py (single/double-transit candidates from ses lines, glitch-masked,
   known TCE/KOI transits removed with a wider window around strong signals) and
   tools/analysis/vet_events.py (light-curve plots + shape metrics around events).
+
+## 2026-12-14 — MAI-2 review 6: single_events.py, vet_events.py
+- single_events: all ses lines of a KIC aggregated over files (deduplicated); input validation; known
+  signals need finite kepid/period/epoch, blank/bad duration -> 6 h, unknown MES treated as strong (+3 d
+  ringing window), --ttv-days 0.3 timing allowance; events clustered transitively before picking each
+  cluster's strongest; noise floor needs >= 5 lower-rank values (falls back to the lower half of the list);
+  a single is disqualified only by competitors that pass the same contrast test (n_competing reported);
+  doubles need separation >= max(1.5 d, 3 x duration).
+- vet_events: S3 listing must say IsTruncated=false; cache trusted only via a MANIFEST written after a
+  complete download; per-process temp files, FITS column check, per-star lock; retries with backoff;
+  failed.csv + exit 2 when any star could not be vetted. Metrics: baselines kept clear of the event by
+  max(0.5 dur, 0.1 d); SNR uses max(white/sqrt(n), red noise of duration-long bin means); step in the same
+  units; valid_frac_in >= 0.6 required; gap_near and one-sided baselines are flags, not vetoes.
+- Check: Kepler-700 c (both transits), KIC 6342758, 10683701, and 9662267 transit 2 pass; the four
+  marginal "new" events (SNR 2-6 with red noise) and two cosmic-ray events fail.
