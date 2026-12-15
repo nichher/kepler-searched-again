@@ -19,9 +19,22 @@ transits; window max(1 d, 4 x duration)):
   cen_sig, cen_dx_mpix, cen_dy_mpix   flux-weighted centroid shift in transit vs out (MOM_CENTR1/2,
                         each quarter detrended like the flux); a significant shift means the dip
                         is probably on another star
-Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig >= 5 and
-sec_depth > 0.1 depth), chi2_p_drop1 > 1e-3 (worst transit dropped), max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3 and cen_offset_pix > 1), 0 < depth
-< 50,000 ppm. Each failed test is named in `fails`. A pass is a candidate for a human look, not a planet.
+  null_chi2red, chi2_p_cal, chi2_p_clip, n_clip   the same per-transit depth test at 4 empty phases
+                        (each detrended with its own window masked, like the transit): the median
+                        reduced chi2 there calibrates the per-transit errors, which the out-of-transit
+                        scatter underestimates (~1.3x in chi2 on confirmed planets). chi2_p_cal uses
+                        the calibrated errors; chi2_p_clip also drops transits more than 4.5 sigma off,
+                        at most max(1, 2 %) of them
+  n_other, n_masked_other   --known CSV (kic, period_d, epoch_mjd, duration_h): other known transits on
+                        the same star (another planet, an EB) are cut out before anything is measured
+                        (+-1 duration around each; entries at the candidate's period or 2x, 1/2x skipped)
+  crowdsap              median CROWDSAP of the quarters (target's share of the aperture flux)
+Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
+>= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3
+and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
+centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3 (look at a difference image).
+Tuned on s20k (Dec 15 2026): 185 of 195 confirmed DR25 planets pass (v1: 98), 197 of 245 DR25 false
+positives fail, with --known = all DR25 KOIs. A pass is a candidate for a human look, not a planet.
 """
 import argparse, csv, math, os, sys
 import numpy as np
@@ -35,10 +48,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 
 def load_lc(files):
-    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy')}
+    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy', 'crowd')}
     for f in files:
         with fits.open(f) as h:
             d = h[1].data; qn = h[0].header.get('QUARTER', -1)
+            cols['crowd'].append(np.full(len(d), float(h[1].header.get('CROWDSAP', np.nan) or np.nan)))
             t = np.asarray(d['TIME'], float) + BKJD_TO_MJD
             for k, c in (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX')):
                 x = np.asarray(d[c], float); m = np.nanmedian(x); cols[k].append(x / m if m else x)
@@ -78,11 +92,48 @@ def noise_per_window(res, oot, n):
     return max(white, red)
 
 
-def vet(c, files):
+NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
+
+
+def other_mask(t, P, others):
+    """Cadences within +-1 duration of another known transit on the star (other planets, an EB).
+    Entries at the candidate's own period, or 2x / 1/2x / 3x / 1/3x of it, are the same signal: skipped."""
+    m = np.zeros(t.size, bool); used = 0
+    for (Po, epo, duro) in others:
+        r = Po / P
+        if any(abs(r / k - 1) < 0.005 for k in (1, 2, 0.5, 3, 1 / 3)):
+            continue
+        used += 1
+        m |= np.abs((t - epo + 0.5 * Po) % Po - 0.5 * Po) < 1.0 * duro
+    return m, used
+
+
+def event_depths(res, ph, epn, dur, nin, sig1):
+    intr = np.abs(ph) < 0.5 * dur
+    tr = []
+    for n in np.unique(epn[intr]):
+        m = intr & (epn == n)
+        if m.sum() >= 0.5 * nin:
+            d, k = box(res, m)
+            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
+                continue
+            tr.append((n, d, sig1 * math.sqrt(nin / k)))
+    return tr
+
+
+def chi2_wm(d, w):
+    dm = np.sum(w * d) / np.sum(w)
+    return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
+
+
+def vet(c, files, others=()):
     P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
     lc = load_lc(files)
     t, q, qt = lc['t'], lc['q'], lc['qt']
     good = (q == 0) & np.isfinite(t) & np.isfinite(lc['pdc'])
+    om, n_other = other_mask(t, P, others)
+    n_masked = int((good & om).sum())
+    good &= ~om
     for k in lc:
         lc[k] = lc[k][good]
     t, qt = lc['t'], lc['qt']
@@ -96,17 +147,12 @@ def vet(c, files):
     oot = ~mask & np.isfinite(res)
     nin = max(1, int(round(dur / CAD)))
     sig1 = noise_per_window(res, oot, nin)              # error of one transit's mean depth
-    out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2))
+    out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2),
+               n_other=n_other, n_masked_other=n_masked)
+    cr = lc.get('crowd')
+    out['crowdsap'] = round(float(np.nanmedian(cr)), 3) if cr is not None and np.isfinite(cr).any() else np.nan
     # per-transit depths
-    tr = []
-    for n in np.unique(epn[intr]):
-        m = intr & (epn == n)
-        if m.sum() >= 0.5 * nin:
-            d, k = box(res, m)
-            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
-                continue
-            e = sig1 * math.sqrt(nin / k)
-            tr.append((n, d, e))
+    tr = event_depths(res, ph, epn, dur, nin, sig1) if np.isfinite(sig1) else []
     out['n_tr'] = len(tr)
     if not tr or not np.isfinite(sig1):
         out.update(fails='no-data', **{'pass': 0}); return out, None
@@ -115,7 +161,8 @@ def vet(c, files):
     out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
     # consistency tests use an error floor of 10 % of the depth per transit: at high SNR the
     # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
-    e = np.hypot(e, 0.10 * abs(depth)); w = 1 / e ** 2
+    floor = 0.10 * abs(depth)
+    e = np.hypot(e, floor); w = 1 / e ** 2
     tr = [(n, dd, ee) for (n, dd, _), ee in zip(tr, e)]
     chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
     out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
@@ -126,6 +173,36 @@ def vet(c, files):
         out['chi2_p_drop1'] = float(stats.chi2.sf(float(np.sum(w[k2] * (d[k2] - dm) ** 2)), dof - 1))
     else:
         out['chi2_p_drop1'] = out['chi2_p']
+    # calibrate the per-transit errors on empty phases, each detrended with its own window masked
+    # (the transit's trend is interpolated across a masked window, out-of-transit cadences are not,
+    # so the out-of-transit scatter underestimates a masked window's error)
+    reds = []
+    for f in NULL_PHASES:
+        if min(f, 1 - f) * P < 2 * dur:
+            continue
+        epk = ep + f * P
+        phk = (t - epk + 0.5 * P) % P - 0.5 * P
+        mk = mask | (np.abs(phk) < 1.0 * dur)
+        resk = lc['pdc'] / detrend(t, lc['pdc'], qt, mk, win) - 1
+        trk = event_depths(resk, phk, np.round((t - epk) / P).astype(int), dur, nin, sig1)
+        if len(trk) >= 3:
+            ek = np.hypot(np.array([x[2] for x in trk]), floor)
+            c2, dk = chi2_wm(np.array([x[1] for x in trk]), 1 / ek ** 2)
+            reds.append(c2 / dk)
+    s2 = float(np.median(reds)) if reds else np.nan
+    out['null_chi2red'] = round(s2, 3) if reds else np.nan
+    scale = max(1.0, s2) if reds else 1.0
+    out['chi2_p_cal'] = float(stats.chi2.sf(chi2 / scale, dof)) if dof > 0 else 1.0
+    keep = np.ones(len(d), bool); nmax = max(1, int(math.ceil(0.02 * len(d))))
+    while keep.sum() > 2 and (~keep).sum() < nmax:
+        dm = np.sum(w[keep] * d[keep]) / np.sum(w[keep])
+        z2 = np.where(keep, w * (d - dm) ** 2 / scale, -1)
+        if z2.max() <= 4.5 ** 2:
+            break
+        keep[int(np.argmax(z2))] = False
+    out['n_clip'] = int((~keep).sum())
+    c2, dk = chi2_wm(d[keep], w[keep])
+    out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
     s2 = w * d * np.abs(d); out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
     # odd / even
     odd = np.array([x[0] % 2 == 1 for x in tr])
@@ -133,7 +210,8 @@ def vet(c, files):
         if not sel.any(): return np.nan, np.nan
         ww = w[sel]; return np.sum(ww * d[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))
     (do, eo), (de, ee) = wm(odd), wm(~odd)
-    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee), 2) if np.isfinite(do + de) else np.nan
+    # errors scaled by the empty-phase calibration, like the depth-consistency test
+    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale), 2) if np.isfinite(do + de) else np.nan
     # secondary eclipse: deepest box dip at phases 0.1-0.9
     phase = ((t - ep) / P) % 1.0
     best = (0.0, np.nan, np.nan)
@@ -160,7 +238,9 @@ def vet(c, files):
         r = x - detrend(t, x, qt, mask, win)
         dshift, k = box(-r, intr)          # box() returns minus the mean
         en = noise_per_window(r, oot & np.isfinite(r), nin)
-        ecen = en * math.sqrt(nin / max(k, 1)) / math.sqrt(max(len(tr), 1)) if np.isfinite(en) else np.nan
+        # en is the error of one transit-length mean; k in-transit cadences over all transits make
+        # k / nin such means. (Dividing again by sqrt(n_tr) counted the transits twice.)
+        ecen = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
         out[name] = round(dshift * 1e3, 3)
         if np.isfinite(ecen) and ecen > 0:
             sigs.append(dshift / ecen)
@@ -177,18 +257,25 @@ def vet(c, files):
 def verdict(o, min_events):
     if o.get('fails') == 'no-data':
         return
-    f = []
+    f, warn = [], []
     g = lambda k: o.get(k, np.nan)
+    s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
     if not g('snr') >= 7: f.append('snr')
     if o['n_tr'] < min_events: f.append('few-transits')
     if g('odd_even_sig') >= 3: f.append('odd-even')
-    if g('sec_sig') >= 5 and g('sec_depth_ppm') > 0.1 * g('depth_ppm'): f.append('secondary')
-    if not g('chi2_p_drop1') > 1e-3: f.append('inconsistent-depths')
+    # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
+    # transit depth, eclipsing-binary secondaries usually far more
+    if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'): f.append('secondary')
+    if not g('chi2_p_clip') > 1e-3: f.append('inconsistent-depths')
     if not g('max_frac') < 0.5: f.append('one-event')
     if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
-    if g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: f.append('centroid-offset')
+    # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+    # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+    # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+    if g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
+    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
     if not 0 < g('depth_ppm') < 50000: f.append('depth')
-    o['fails'] = ' '.join(f); o['pass'] = int(not f)
+    o['fails'] = ' '.join(f); o['warn'] = ' '.join(warn); o['pass'] = int(not f)
 
 
 def plot(path, o, p):
@@ -218,13 +305,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
     ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
+    ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
+    known = {}
+    if a.known:
+        for r in csv.DictReader(open(a.known)):
+            try:
+                known.setdefault(str(int(r['kic'])), []).append((float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24))
+            except (ValueError, KeyError):
+                continue
     os.makedirs(a.outdir, exist_ok=True)
     rows = list(csv.DictReader(open(a.csv)))[:a.top]
     outs = []
     for c in rows:
         try:
-            o, p = vet(c, fetch(int(c['kic']), a.cache))
+            o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
             verdict(o, a.min_events)
             if p is not None:
                 plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
