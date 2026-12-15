@@ -6,3 +6,4 @@ set -u
 PY=${PY:-python3}
 $PY tools/analysis/event_systematics.py 9839062 424.623345 55050.75955 9.666 \
     --out "$OUT/k07968" --cache "${CACHE:-lc_cache}" --radius 0.35 --nmax 30
+echo "== neighbours.csv"; cat "$OUT/k07968/neighbours.csv"
