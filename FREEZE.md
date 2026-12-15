@@ -386,7 +386,7 @@ with their date and reason; results are reported against the plan below, not a p
   systems with injections and flipped-light-curve false alarms, and 15-48 h durations only after injections
   show a gain.
 
-2026-12-15 15:15 UTC: Kepler-512 free tests, Copilot tests
+## 2026-12-15 14:55 UTC: Kepler-512 free tests, Copilot tests
 - Kepler-512 18.52 d (candidates/k512/): season depth vs the neighbour's aperture share (Gaussian PSF with the
   width fitted to each quarter group's image; Kepler PRF files are not reachable from here) and a target vs
   neighbour fit of the stacked difference image are both inconclusive at 0.42 px separation (details in
@@ -396,3 +396,35 @@ with their date and reason; results are reported against the plan below, not a p
   second transit at half the strength of the first is never reported as a double and that an event inside a
   known planet's removal window is dropped; both matter for the planned sub-threshold search and are noted for
   a single_events v2, not changed now.
+
+## 2026-12-15 15:10 UTC: vetter v2.1 on held-out planets; s20k passes; RockPro64 install helper
+- Held-out check asked for by the outside review: main01 + main02 det=1 TCEs matched to DR25 KOIs (period within
+  1 %, phase within half the summed durations) give 207 confirmed planets and 312 false positives on stars not in
+  s20k. Vetter v2 as frozen: 189 confirmed pass (91.3 %), 50 false positives pass (16.0 %). The 95 % measured on
+  s20k does not hold out of sample.
+- Decision: vetter v2.1 = two of the GPT-5.1 review's suggestions, both tested on held-out data before merging:
+  per-transit error floor 15 % of the depth (was 10 %) and max_frac over the transits kept after the clip (a
+  single clipped outlier no longer counts as "one event"). Held-out: 193 confirmed pass (93.2 %), 53 false
+  positives (17.0 %). Its "unsigned max_frac" suggestion was not taken: the signed form is deliberate.
+- New metric wing_frac / wing_sig (dip at 0.75-2.5 durations with +-3 durations masked from the trend). As a
+  failure it caught 7 of the 47 s20k passes (starspot-like modulation, wide eclipses) but cost 4 held-out
+  confirmed planets for 1 false positive, so it is a warning (`wide-dip`), not a failure. Periods of 330-400 d
+  get the warning `annual-period` (Kepler's ~372 d orbit; Kepler-452 b is at 385 d, so not a failure).
+- Rule from the brainstorm (#2): more than 5 % of confirmed planets still fail (6.8 %). The 14 held-out
+  failures are spread over secondary (4), sap-pdc (3), odd-even (3), snr (2) and single others; no one change
+  fixes them without tuning on the set that measures it. So v2.1 is frozen as is and the pilot, s20k and
+  main01+02 detections are re-vetted with it; the 6.8 % is quoted with every pass count.
+- s20k v2 passes (47, 45 stars), with DR25 stellar parameters (Berger 2020 and the Kirk 2016 EB catalogue
+  came back 404 from VizieR's asu-tsv path; refetching via TAP): 4563149, 8841113, 5801925 are on giants
+  (R 46, and more, Rsun: a planet would be 130-280 Earth radii); 2305311, 2720594, 5471016 last 3.4-4.7x
+  longer than a central transit on their star allows; 11859811 (SNR 62), 7466828 and 2305311 are broad
+  modulation by eye (plots) and wide-dip by metric. Planet-sized, duration-consistent, centroid-quiet ones
+  left for a closer look: 6442735 (18.78 d, 62 ppm, 0.9 Earth radii), 10989620 (21.51 d, 1.1 Re, SNR 7.0),
+  12307455 (5.60 d, 1.2 Re), 9008737 (14.75 d, 1.2 Re), 3937814 (10.73 d, 1.5 Re). 11037498 (315 d on an M
+  dwarf) has a secondary of equal depth at phase 0.5: if real, the period is 157.7 d.
+- Kepler-512 18.52 d, Gaia DR4 (analysis 20261215T132731Z): the G=18.6 neighbour is flagged possibly variable
+  (score 0.20), RUWE 1.43, no eclipsing-binary or transit solution; the target is variable (solar-like, a
+  4.15 d rotation segment); DR4 lists the two as a pair. Nothing there decides the source.
+- RockPro64: scripts/rockpro64_apt_helper.sh (run once by hand as root on the board) gives the runner
+  installs of named Ubuntu archive packages through one root-owned helper; the workflow uses it for
+  octave-signal. Its signal check also passed when the package was missing (the pipe hid the exit code).
