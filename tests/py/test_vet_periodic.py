@@ -69,6 +69,16 @@ def test_null_calibration_tracks_red_noise():
     assert red > white, (white, red)
 
 
+def test_wings_flag_modulation_not_transit():
+    o = run(fake_lc(6))
+    assert abs(o['wing_frac']) < 0.3 and 'wide-dip' not in o['warn'], o
+    # a 400 ppm sinusoid at the candidate's period, no transit: the dip runs far past the window
+    lc = fake_lc(6, depth=0.0)
+    lc['pdc'] = lc['pdc'] - 400e-6 * np.cos(2 * np.pi * (lc['t'] - 55000.3) / 5.0)
+    o = run(lc)
+    assert o['wing_frac'] > 0.3 and o['wing_sig'] > 3 and 'wide-dip' in o['warn'], o
+
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):
