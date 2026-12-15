@@ -52,7 +52,7 @@ def main():
     rows, cost = [], 0.0
     for p in sorted(glob.glob(os.path.join(a.pngdir, '*.png')))[:a.max]:
         b64 = base64.b64encode(open(p, 'rb').read()).decode()
-        body = {'model': model, 'max_tokens': 300, 'usage': {'include': True},
+        body = {'model': model, 'max_tokens': 2500, 'usage': {'include': True},
                 'messages': [{'role': 'user', 'content': [
                     {'type': 'text', 'text': PROMPT},
                     {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + b64}}]}]}
