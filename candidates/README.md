@@ -34,3 +34,11 @@ Foreman-Mackey+2016, Wang+2015 (Planet Hunters) and Herman+2019 before looking f
   two pulsating/variable stars. No self-lensing-like pulse (symmetric, flat-topped, few hours, ~0.1%).
 - Needed next: a symmetry test (flares rise faster than they fade), removal of stars with known EB or
   DR25 TCE periods near the event times, and a variability veto, before looking at the rest.
+
+### Shape test (tools/analysis/slb_shape.py, written by Kitty, reviewed and run by Claude)
+On KOI-3278 + all 26 filtered candidates (candidates/slb_candidates_p10ki2.csv): KOI-3278 slb-like;
+flare 9, variable 11, eb 1, unclear 3, slb-like 2 (KIC 11299616, 5788354). By eye: 11299616 has one
+~1,000 ppm, ~1 h brightening with data (MJD 55256.8); its other predicted events fall in gaps or show
+nothing (55605.0), so it is effectively a single short event (a small flare is as likely); 5788354 is
+a variable star (the "pulses" are bumps in its wiggles). No self-lensing candidate from the first 4,349
+stars. Tool improvement: require >= 2 events with data and a visible pulse in each.
