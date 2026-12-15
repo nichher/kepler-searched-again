@@ -428,3 +428,30 @@ with their date and reason; results are reported against the plan below, not a p
 - RockPro64: scripts/rockpro64_apt_helper.sh (run once by hand as root on the board) gives the runner
   installs of named Ubuntu archive packages through one root-owned helper; the workflow uses it for
   octave-signal. Its signal check also passed when the package was missing (the pipe hid the exit code).
+
+## 2026-12-15 15:40 UTC: known-signal list was incomplete; main03; ora1; uspk1; launches
+- Correction: "none matching a KOI or TCE period" for the s20k and pilot vetter passes was checked against
+  DR25's 8,054 KOIs only. The cumulative table has 9,564 KOIs (every delivery), and there are Q1-Q16 and DR24
+  TCE lists too. Now in data/known/all_known_signals.csv with tools/analysis/xmatch_known.py (plus the Kirk 2016
+  EB catalogue). Of the 47 s20k passes, 16 match a known signal: K04084.02 (3937814, 10.73 d), K05283.01
+  (6442735, 18.78 d), K05849.01 (10989620), K04670.01 (9837828) are KOI candidates that DR25 did not
+  re-detect, K02768.02 (9008737) is confirmed, K04434.01 (2305311) a false positive, 11859811 a catalogued EB,
+  and eight more are DR24 / Q1-Q16 TCEs. So the five "closer look" stars of the 15:10 entry were known KOIs;
+  recovering DR24-era candidates that DR25 lost is a check that works, not a discovery. 31 passes are new,
+  all small (SNR 7-13) and most with a flag (giant, too long for the star, wide dip, centroid shift, annual);
+  none stands out. Of the pilot's 17 passes 13 are new; 12166755 and Kepler-512's 18.5 d stay new.
+- main03 report (reports/main03): 11,451 of 20,000 stars searched (8,500 missing: machines that never came up
+  or stopped early). On searched stars 877 of 1,915 DR25 TCEs recovered; confirmed planets 153/154,
+  candidates 66/70. Retry stage main03r1 (8,549 stars, data/lists/main03_retry1.txt, 8 machines) launched.
+- main04 and main05 launched at 15:12 with the main settings and 12 machines each (no KR_REWHITEN; rwk1 still
+  running). The vet workflow now uses 12 shards: with 20 it took every hosted job slot of the public repo and
+  the Vast controller jobs sat queued behind it. The v2.1 re-vet of 9,106 robust detections (pilot, s20k,
+  main01+02; candidates/periodic_revet_v21.csv) restarted on 12 shards.
+- ora1 (Oracle VM, NASA path, the 20 nasa1c stars): 17 ok, 3 failed (2996015 fails on Vast too; 10666592 and
+  3329204 hit the star timeout). On the 17, 238 per-duration maximum rows: 182 identical to Vast, MES
+  differences median 0, 95th percentile 0.035, largest 0.78 (a sub-threshold long-period row whose best period
+  moved). Different CPUs, same answers within noise; the VM is free but slow (~4,000 s a star).
+- uspk1 (USP search settings on 995 known-USP stars): only one machine returned, 358 stars (352 ok). On them,
+  confirmed USPs 19/19 and candidates 27/32 found at the right period; most false positives come back at twice
+  the period (EBs). Cost ~$1.75 per 1,000 stars, about 5x the main search; an all-star USP pass would cost
+  ~$300 and is not planned inside the main budget.
