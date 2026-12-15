@@ -34,7 +34,7 @@ Look carefully before answering. Reply with ONLY a JSON object, no other text:
 {"verdict": "...", "confidence": 0.0-1.0, "why": "<= 25 words"}"""
 
 
-def get(url, key=None, body=None, timeout=240):
+def get(url, key=None, body=None, timeout=90):
     h = {'Content-Type': 'application/json', 'X-Title': 'kepler-tps-rewrite'}
     if key:
         h['Authorization'] = 'Bearer ' + key
@@ -87,9 +87,14 @@ class Spend:
         return self.cost >= self.cap
 
 
+DEADLINE = [float('inf')]   # time.time() after which no new request starts (--minutes)
+
+
 def ask(model, png, key, spend):
     if not model.endswith(':free') and spend.over():
         return {'verdict': 'skipped', 'why': 'max-cost reached'}
+    if time.time() > DEADLINE[0]:
+        return {'verdict': 'skipped', 'why': 'time limit'}
     b64 = base64.b64encode(open(png, 'rb').read()).decode()
     body = {'model': model, 'max_tokens': 6000, 'temperature': 0, 'usage': {'include': True},
             'reasoning': {'effort': 'low', 'exclude': True},
@@ -97,7 +102,9 @@ def ask(model, png, key, spend):
                 {'type': 'text', 'text': PROMPT},
                 {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + b64}}]}]}
     last = ''
-    for attempt in range(4):
+    for attempt in range(3):
+        if time.time() > DEADLINE[0]:
+            return {'verdict': 'skipped', 'why': 'time limit'}
         try:
             r = get(API + '/chat/completions', key, body)
             spend.add(float((r.get('usage') or {}).get('cost') or 0))
@@ -110,7 +117,7 @@ def ask(model, png, key, spend):
             return parse(txt)
         except urllib.error.HTTPError as e:
             last = f'HTTP {e.code}'
-            time.sleep(20 * (attempt + 1) if e.code == 429 else 5)
+            time.sleep(15 * (attempt + 1) if e.code == 429 else 5)
         except Exception as e:
             last = str(e)[:120]
             time.sleep(5 * (attempt + 1))
@@ -178,7 +185,9 @@ def main():
     ap.add_argument('--models', default='auto:3'); ap.add_argument('--model', help='same as --models')
     ap.add_argument('--labels'); ap.add_argument('--max', type=int, default=5000)
     ap.add_argument('--max-cost', type=float, default=1.0); ap.add_argument('--votes', type=int, default=3)
+    ap.add_argument('--minutes', type=float, default=35, help='start no request after this many minutes')
     a = ap.parse_args()
+    DEADLINE[0] = time.time() + 60 * a.minutes
     key = os.environ['OPENROUTER_API_KEY']
     models = resolve(a.model or a.models)
     print('models:', ' '.join(models), flush=True)
