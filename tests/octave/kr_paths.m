@@ -21,7 +21,14 @@ function kr_paths(which_code)
     % has them as its private/: link them into the shim's class folder (Octave follows the link).
     pv = fullfile(here, 'fast_shims', '@waveletClass', 'private');
     if ~exist(pv, 'dir')
-      system(sprintf('ln -sfn "%s" "%s"', fullfile(m, 'common', 'mfiles', 'wavelet', '@waveletClass', 'private'), pv));
+      % made under a unique name and renamed into place (rename is atomic: parallel runs never see a half link;
+      % pilot_pod_run.sh makes it before starting stars, this is for local runs)
+      tmp = sprintf('%s.tmp%d', pv, getpid());
+      system(sprintf('ln -sfn "%s" "%s" && mv -T "%s" "%s"', ...
+        fullfile(m, 'common', 'mfiles', 'wavelet', '@waveletClass', 'private'), tmp, tmp, pv));
+    end
+    if ~exist(fullfile(pv, 'extend_flux.m'), 'file') && isempty(dir(fullfile(pv, '*.m')))
+      error('kr_paths: %s does not point at NASA''s @waveletClass/private helpers', pv);
     end
     addpath(fullfile(here, 'fast_shims'), '-begin');
     addpath(fullfile(root, 'build', 'mex_gpu'), '-begin');

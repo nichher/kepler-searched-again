@@ -59,8 +59,9 @@ $(B)/whiten_golden: tools/whiten_golden.c $(B)/whiten.o
 mex: | $(B)
 	@command -v mkoctfile >/dev/null || { echo "mkoctfile missing (apt install octave-dev)"; exit 1; }
 	@mkdir -p $(B)/mex
+	# GCC 14+ makes NASA's int32-output-via-mxGetPr (moving_max.c, harmless) an error: keep it a warning
 	cd $(B)/mex && for f in fold_phases find_ses_in_mes fold_periods median_filter moving_max; do \
-	  [ -f $$f.mex ] || mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
+	  [ -f $$f.mex ] || CFLAGS="$$(mkoctfile -p CFLAGS) -Wno-error=incompatible-pointer-types" mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -I$(abspath $(NASA_MEX)) -o $$f.mex $(abspath $(NASA_MEX))/$$f.c >/dev/null 2>&1; done
 	@mkdir -p $(B)/mex_fast
 	cd $(B)/mex && { [ median_filter_fast.mex -nt $(abspath src/mex/median_filter_fast.c) ] || \
 	  mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o median_filter_fast.mex $(abspath src/mex/median_filter_fast.c) >/dev/null; }
@@ -83,6 +84,13 @@ mex-gpu: mex | $(B)
 # C port of NASA's TPS short-gap filling as a drop-in mex (KR_GAPFILL_MEX=1) + unit-test mex.
 # fill_short_gaps_orig.m (NASA's m-file under a new name) is the mex's fallback and check reference.
 GAPFILL_SRC = src/gapfill.c src/octnum.c
+# CPU-only machines (laptop runner): NASA's own fold_periods (build/mex) plus the C period-grid mex the
+# fast shims need; no CUDA.
+mex-cpu: mex | $(B)
+	@mkdir -p $(B)/mex_gpu
+	rm -f $(B)/mex_gpu/fold_periods.mex
+	cd $(B)/mex_gpu && CFLAGS='-O2 -ffp-contract=off' mkoctfile --mex -o compute_periods_mex.mex $(abspath src/mex/compute_periods_mex.c)
+
 gapfill-mex: | $(B)
 	@command -v mkoctfile >/dev/null || { echo "mkoctfile missing (apt install octave-dev)"; exit 1; }
 	@mkdir -p $(B)/mex_gapfill

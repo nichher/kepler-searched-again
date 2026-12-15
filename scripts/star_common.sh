@@ -10,8 +10,17 @@ case "$KIC" in ''|*[!0-9]*) echo "bad KIC '$KIC'" >&2; exit 2;; esac
 KIC=$((10#$KIC))
 [ "${STOP_NEW:-0}" -gt 0 ] && [ "$(date +%s)" -ge "$STOP_NEW" ] && exit 99
 KICP=$(printf '%09d' "$KIC")
-W=/root/work/$KIC
-rm -rf "$W"; mkdir -p "$W/fits" "$OUT/stars" "$OUT/tmp" "$OUT/fail"
+mkdir -p "$OUT/stars" "$OUT/tmp" "$OUT/fail" "$OUT/locks"
+# One run per KIC at a time (two runs would share the work folder and result names): hold a lock for the
+# whole script; a second run of the same KIC exits 3 without touching anything.
+exec 9>"$OUT/locks/$KIC.lock"
+flock -n 9 || { echo "$KIC: already running in another process" >&2; exit 3; }
+# A finished ok/partial result is kept: a rerun (diagnostics) must set FORCE=1 to replace it.
+if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$KIC.txt" ] && head -1 "$OUT/stars/$KIC.txt" | grep -qE '^status [0-9]+ (ok|partial)'; then
+  echo "$KIC: result exists (FORCE=1 to rerun)" >&2; exit 0
+fi
+W=${WORK_ROOT:-/root/work}/$KIC
+rm -rf "$W"; mkdir -p "$W/fits"
 now() { date +%s.%N; }
 finish() {   # finish "STATUS ...": write the result file whole, then clean up
   { echo "status $KIC $1"; [ -s "$W/fold.txt" ] && cat "$W/fold.txt"
@@ -20,7 +29,7 @@ finish() {   # finish "STATUS ...": write the result file whole, then clean up
   rm -rf "$W"
 }
 fail() {     # fail STAGE: keep a log, record the failure, no search output
-  { echo "== $KIC failed at $1"; tail -n 60 "$W/octave.log" 2>/dev/null; cat "$W/fold.err" "$W/export.log" 2>/dev/null; } > "$OUT/fail/$KIC.log"
+  { echo "== $KIC failed at $1 (pid $$, $(date -u +%FT%TZ))"; tail -n 60 "$W/octave.log" 2>/dev/null; cat "$W/fold.err" "$W/export.log" 2>/dev/null; } > "$OUT/fail/$KIC.log"
   rm -f "$W/fold.txt" "$W/check.txt"
   finish "fail $1"; exit 1
 }

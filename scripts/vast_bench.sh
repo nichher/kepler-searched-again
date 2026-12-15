@@ -13,11 +13,25 @@ GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 
 V() { vastai "$@"; }
 log() { echo "[$LABEL] $*"; }
 q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" '.[$r] // empty')   # RANK-th cheapest: several machines of one type
+# hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+# Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+# by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+# most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
-guard="(sleep $(( ${HOURS:-2} * 3600 )); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+# The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
+# or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
+st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
+need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 ))
+if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
+  log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
+  HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
+fi
+guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
 r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
 iid=$(echo "$r" | jq -r '.new_contract // empty')
 [ -n "$iid" ] || { log "create failed: $r"; exit 2; }
@@ -47,7 +61,7 @@ SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c
   || { log "runner did not start"; exit 3; }
 t0=$(date +%s)
 while ! SSH 'test -f /root/done' 2>/dev/null; do
-  [ $(( $(date +%s) - t0 )) -lt $(( (15 + ${RUN_MIN:-30} + 45) * 60 )) ] || { log "timeout waiting for the run"; break; }
+  [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
   sleep 60
 done
 SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true

@@ -106,7 +106,7 @@ for k in stars:
         sec = any(rel(d) < PTOL2 and ref_overlap(t, d) for d in ds)
         if st != 'ok': c = st.split()[0]
         elif prim:
-            first = min(prim, key=lambda d: d['ps']); c = f"recovered pass {first['ps']}"
+            first = min(prim, key=lambda d: d['ps']); c = f"recovered pass {first['ps']} mes {first['mes']:.2f}"
             maskdep += first['ps'] > 1 and first['mes_unmasked'] < a.thr
         elif any(rel(d) <= PTOL for d in ds): c = 'ephemeris wrong'
         elif any(rel(d, r) <= PTOL for d in ds for r in (1 / 3, 0.5, 2, 3)): c = 'harmonic only'

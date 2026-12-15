@@ -3,7 +3,9 @@ Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, 
 Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
 Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
 KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search)."""
-import glob, sys, numpy as np
+import glob, os, sys, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from inj_depth import target_depth_ppm  # noqa: E402  (tools/inj_depth.py)
 from astropy.io import fits
 d, out = sys.argv[1], sys.argv[2]
 c_start, c_end = int(sys.argv[3]), int(sys.argv[4])
@@ -34,19 +36,101 @@ cadgap = ~present
 # Cadences in no file keep quarter -1: NASA's stitching treats quarters < 0 as inter-quarter gaps
 # (it relabels intra-quarter gaps itself, get_segments_and_gap_fill_info.m).
 qf = qtr.copy()
-# KR_INVERT=1: inverted light curve (as DR25's false-alarm runs: flux reflected about its median, per
-# quarter). Real transits become brightenings and drop out; what the search then finds is false alarms,
-# or genuine brightenings (self-lensing binaries: a white dwarf magnifying its companion once per orbit).
-import os
-if os.environ.get('KR_INVERT') == '1':
-    for q in np.unique(qtr[qtr >= 0]):
-        sel = (qtr == q) & np.isfinite(flux) & ~cadgap
-        if sel.any():
-            med = np.median(flux[sel]); flux[sel] = 2 * med - flux[sel]
+# KR_INJECT="P_days,t0_mjd,depth_ppm,dur_h[;...]": injection tests (stretch goal 4). Each signal is a
+# trapezoid transit (ingress/egress 10% of the duration each) multiplied into the valid flux before
+# anything else (inversion, gap fill), so the search sees it exactly as it would a real one. Planet
+# recovery = the search reporting a detection at that period/epoch.
+import os as _os
+_specs = list(filter(None, (_os.environ.get('KR_INJECT') or '').split(';')))
+# KR_INJECT_RANDOM=1: one random signal per star, seeded by the KIC (reproducible): period log-uniform in
+# [KR_INJ_PMIN, KR_INJ_PMAX] days (default 0.2-1.0), depth log-uniform 100-3000 ppm, duration = a
+# circular-orbit Sun-like duration (13 h x (P/365 d)^(1/3)) times U(0.3, 1) (random impact parameter),
+# epoch uniform in one period from the start.
+if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
+    _r = np.random.default_rng(kic)
+    _pmin = float(_os.environ.get('KR_INJ_PMIN', '0.2')); _pmax = float(_os.environ.get('KR_INJ_PMAX', '1.0'))
+    _P = float(np.exp(_r.uniform(np.log(_pmin), np.log(_pmax))))
+    _dh = float(13.0 * (_P / 365.25) ** (1 / 3) * _r.uniform(0.3, 1.0))
+    _dep = float(np.exp(_r.uniform(np.log(100), np.log(3000))))
+    _t0 = float(np.nanmin(mid) + bkjd2mjd + _r.uniform(0, _P))
+    _mesr = _os.environ.get('KR_INJ_MES')
+    if _mesr:   # KR_INJ_MES="lo,hi": depth set for a target MES drawn uniform in [lo, hi] (host-stage tests)
+        _lo, _hi = (float(x) for x in _mesr.split(','))
+        _mes = float(_r.uniform(_lo, _hi))
+        _dep = target_depth_ppm(flux, qtr, mid + bkjd2mjd, _P, _t0, _dh, _mes)
+        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f},{_mes:.3f}')
+    else:
+        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f}')
+if _specs:
+    with open(out + '.inject', 'w') as _f:
+        _f.write(''.join(f'inj {kic} ' + s_.replace(',', ' ') + '\n' for s_ in _specs))
+for _spec in _specs:
+    _P, _t0, _dep, _dh = (float(x) for x in _spec.split(',')[:4])
+    _tm = mid + bkjd2mjd                                   # cadence mid times, MJD
+    _ph = ((_tm - _t0) / _P + 0.5) % 1.0 - 0.5             # phase in (-0.5, 0.5]
+    _x = np.abs(_ph * _P) / (_dh / 24.0)                  # |dt| in units of the duration
+    _shape = np.clip((0.5 - _x) / 0.1, 0.0, 1.0)           # 1 inside, linear ingress/egress, 0 outside
+    _ok = np.isfinite(flux)
+    flux[_ok] = flux[_ok] * (1.0 - _dep * 1e-6 * _shape[_ok])
+    print(f'injected P={_P} d t0={_t0} depth={_dep} ppm dur={_dh} h: {int((_shape > 0).sum())} cadences')
+# KR_CLIP_SINGLE=K (e.g. 6): improvement over DR25 for single-event work. Cadences that deviate from
+# their neighbourhood by more than K robust sigma while BOTH neighbours do not (> 2 sigma) are gapped:
+# one-cadence spikes and dips (cosmic rays, pointing jitter, some quality-flagged points) that NASA's
+# outlier step lets through and that dominate the false single events. A real transit lasts >= 2
+# cadences (>= ~1 h); only sub-hour single-cadence transits would be lost. Off by default.
+_K = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+if _K > 0:
+    _ok = np.flatnonzero(np.isfinite(flux) & ~cadgap)
+    _x = flux[_ok]
+    if _x.size > 20:
+        from numpy.lib.stride_tricks import sliding_window_view as _swv
+        _pad = np.pad(_x, 4, mode='edge')
+        _win = _swv(_pad, 9)
+        _nb = np.delete(_win, 4, axis=1)                     # 8 neighbours, centre excluded
+        _med = np.median(_nb, axis=1)
+        _res = _x - _med                                      # residual from the local median
+        # robust sigma of the residuals over a ~2-day running window (8 neighbours alone are too few)
+        _w = 97
+        _rp = np.pad(np.abs(_res), _w // 2, mode='edge')
+        _sig = 1.4826 * np.median(_swv(_rp, _w), axis=1)
+        _sig = np.where(_sig > 0, _sig, np.inf)
+        _dev = np.abs(_res) / _sig
+        _left = np.r_[np.inf, _dev[:-1]]; _right = np.r_[_dev[1:], np.inf]
+        _bad = (_dev > _K) & (_left < 2) & (_right < 2)
+        flux[_ok[_bad]] = np.nan
+        print(f'clipped {int(_bad.sum())} single-cadence outliers (> {_K:g} sigma)')
 tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
+# KR_INVERT=1: inverted light curve (as DR25's false-alarm runs). Real transits become brightenings and
+# drop out; what the search then finds is false alarms, or genuine brightenings (self-lensing binaries: a
+# white dwarf magnifying its companion once per orbit).
+# The reflection point is the median NASA itself takes: quarter stitching (median_correct_time_series.m)
+# subtracts and divides by the median of each data segment. A segment is a quarter's cadences from its
+# first to its last valid one (gaps touching an inter-quarter gap become part of it,
+# get_segments_and_gap_fill_info.m); gaps inside a segment have been filled by linear interpolation
+# between valid cadences (fill_optional_field_values.m) when the median is taken. Linear interpolation
+# commutes with the reflection, so reflecting the valid cadences about that median m gives a segment
+# whose NASA median is again m: NASA's normalized inverted series is then exactly the negative of the
+# normal one, with the same scale. Gaps, uncertainties and quality flags are unchanged.
+# Not mirrored: TPS fills positive whitened outliers only, so after inversion ordinary dips (now upward)
+# are trimmed and brightenings are not. That is NASA's DR25 inverted-run behaviour too, so the false-alarm
+# rate of this run compares with NASA's published inverted TCEs, not with the normal run's.
+import os
+INVERT = os.environ.get('KR_INVERT') == '1'
+if INVERT:
+    for q in np.unique(qtr[qtr >= 0]):
+        cad = np.flatnonzero(qtr == q)
+        good = cad[~tgtgap[cad]]
+        if good.size == 0:
+            continue
+        seg = np.arange(good.min(), good.max() + 1)
+        vals = np.interp(seg, good, flux[good])          # NASA's linear fill of intra-segment gaps
+        med = np.median(vals)
+        flux[good] = 2 * med - flux[good]
 flux[tgtgap] = 0; sig[tgtgap] = 0
 tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
                        flux, sig, tgtgap, cadgap, qf, qual])
-np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', '%.6f', '%.6f', '%d', '%d', '%d', '%d'])
+# inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
+ffmt = '%.17g' if INVERT else '%.6f'
+np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
 assert okt.sum() >= 2, 'need at least two valid timestamps'
 print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')
