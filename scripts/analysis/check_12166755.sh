@@ -1,11 +1,11 @@
 #!/bin/bash
-# KIC 12166755 (the one periodic pass of the pilot vetting: P 22.91204 d, epoch MJD 54964.7776, 2.5 h, 337 ppm).
+# KIC 12166755 (the one periodic pass of the pilot vetting: P 22.91204228 d, epoch MJD 54964.7776, 2.5 h, 337 ppm).
 # 1. Stacked pixel difference image over every transit (and Kepler-7 b as an on-target check).
 # 2. Catalogue rows: DR25 stellar, KOI (cumulative), DR25 TCE, DR25 inverted/scrambled are in the repo already;
 #    Gaia DR3 sources within 20 arcsec.
 # 3. Expected duration for the DR25 stellar density (stellar_density.py).
 set -u
-python3 tools/analysis/diff_image_periodic.py 12166755 22.91204 54964.777627 2.5 --out "$OUT" --cache /tmp/c \
+python3 tools/analysis/diff_image_periodic.py 12166755 22.91204228 54970.907567 2.5 --out "$OUT" --cache /tmp/c \
   || echo "12166755 pdiff failed"
 python3 tools/analysis/diff_image_periodic.py 5780885 4.885488596 54966.777 5.16 --out "$OUT" --cache /tmp/c \
   || echo "Kepler-7 pdiff failed"
