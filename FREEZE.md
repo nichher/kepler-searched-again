@@ -619,3 +619,17 @@ with their date and reason; results are reported against the plan below, not a p
   two CCD modules, no rolling-band bits, 30 same-channel neighbours flat at each. Not a systematic. But the star
   has 9 % deep, 21 h eclipses at BKJD 764.95 and 1189.58 (Kirk 2016 EB, P 424.615 d); K07968.01 is at phase
   0.71: the secondary eclipse of an eccentric EB. Off the research list.
+
+## 2026-12-15 20:20 UTC: machine replacement; RunPod main06; no GPU on Vultr or Oracle
+- Vast (vast-run d6225e9): scripts/vast_machine.sh replaces a machine that never starts (no offer, create failed,
+  no SSH, upload failed, runner not started): same GPU, then the next offers, then RTX 4080 / 4070 Ti / 3090,
+  up to 3 tries. main05 lost 4 of 12 shares to machines that never answered. Retries running: main05r1
+  (10,020 stars, 8 GPUs) and main03r2 (2,175 stars, 2 GPUs).
+- RunPod main06 (pilot-launch 4336ac6): the first launch failed because the pod upload had grown to 5.6 MB
+  (data, plots, candidates); launch.sh now ships only src, scripts and tests/{c,octave} (0.41 MB gz).
+  MAX_RATE 0.50 so secure 3090s qualify (~$0.72 per 1,000 stars); community stock was nearly empty.
+- Vultr GPU: plans in stock (A16 $0.47/h, A40 $1.71/h, A100 $2.40/h; no L40S), but every create is refused with
+  "maximum monthly fee limit"; the running CPU VM counts $960/month against it. Oracle: no API key in the repo;
+  an A10 lists at $2/GPU-h, ~12x Vast per star, and trial GPU limits are usually 0.
+- Decision (Nick, 20:01 UTC): keep the current spend setup (Vast and RunPod for the GPU search), stop
+  optimising it; Oracle and Vultr do CPU work only (vetting, NASA-path comparison, analysis).
