@@ -64,7 +64,11 @@ static double *read_f64(const char *dir, const char *name, long *n) {
 static double *grid(double dur_h, double cph, double cpd, int32_t sr, double rho, int32_t n_lc, int32_t n_sr,
                     double *step, int32_t *np) {
   const double dur_cad = dur_h * cph * sr;
-  double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
+  /* KR_MIN_PERIOD (days, default 0.5 = DR25): stretch goal 4, ultra-short periods. The duty-cycle limit
+     (duration <= 16% of the period) still applies, so short periods need short durations (KR_DURATIONS). */
+  static double minp_d = -1;
+  if (minp_d < 0) { const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5; }
+  double minP = fmax((dur_h / 24.0) / 0.16, minp_d) * cpd * sr;
   double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
   double maxSep = 4.0 * (1.0 - rho) * dur_cad;
   *step = fmin((1.0 - rho) * dur_cad, 1.0);
@@ -254,6 +258,21 @@ int main(int argc, char **argv) {
   double *fill = read_f64(dir, "fillidx.f64", &nfi), *outl = read_f64(dir, "outidx.f64", &nou);
   double *disc = read_f64(dir, "discidx.f64", &nd), *dp0 = read_f64(dir, "deemph0.f64", &ndp);
   double *durs = read_f64(dir, "durations.f64", &ndur);
+  /* KR_DURATIONS="0.5,0.75,1,...,24" (hours): stretch goal 4, a wider trial-duration grid than DR25's
+     1.5-15 h (ultra-short-period planets have sub-hour transits; long-period giants around evolved stars
+     last more than 15 h). Replaces the list from the dump. */
+  if (getenv("KR_DURATIONS") && *getenv("KR_DURATIONS")) {
+    char *buf = strdup(getenv("KR_DURATIONS")), *tok, *sp = NULL; long m = 0;
+    double *nd2 = (double *)xmalloc(64 * sizeof(double));
+    for (tok = strtok_r(buf, ", ", &sp); tok && m < 64; tok = strtok_r(NULL, ", ", &sp)) {
+      double v = atof(tok);
+      if (!(v >= 0.25 && v <= 72)) { fprintf(stderr, "kr_search: bad KR_DURATIONS entry '%s'\n", tok); return 2; }
+      nd2[m++] = v;
+    }
+    free(buf);
+    if (m == 0) { fprintf(stderr, "kr_search: KR_DURATIONS is empty\n"); return 2; }
+    free(durs); durs = nd2; ndur = m;
+  }
   if (n != ncad || nl != n || no != n || ndp != n) { fprintf(stderr, "%ld: inconsistent inputs\n", kic); return 2; }
   int *lab = (int *)xmalloc(n * sizeof(int));
   unsigned char *out = (unsigned char *)xmalloc(n);
