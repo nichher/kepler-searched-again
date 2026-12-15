@@ -47,6 +47,11 @@ Units: times MJD days, T14 hours, depths/errors ppm (positive = dip),
 slopes ppm/day.  Only numpy and scipy (via gp_depth) are required;
 network use is only what gp_depth.fetch already does.
 
+If the gp_depth fit was run with --mask, the mask recorded in the
+fit json is applied here too (same cadences dropped before windows
+are cut), so the vetting sees exactly the light curve the depth fit
+saw; --mask P,EPOCH_MJD,T14_H[,FACTOR] (repeatable) overrides it.
+
 Usage
 -----
     python3 gp_vet.py --fit gp_depth_12166755.json --cache lc_cache \
@@ -328,12 +333,14 @@ def gp_slope_at_transit(window, theta):
 # The four tests
 # ---------------------------------------------------------------------------
 
-def vet(lc, period, epoch_mjd, t14_h, theta):
+def vet(lc, period, epoch_mjd, t14_h, theta, masks=None):
     """Run tests (a)-(d) on a loaded light curve.  Returns a dict with
     one sub-dict per test plus "lines": the four printed lines."""
     theta = np.asarray(theta, dtype=float)
+    masks = [gd.parse_mask(m) for m in (masks or [])]
     centres = gd.transit_centres(lc["t"].min(), lc["t"].max(),
                                  period, epoch_mjd)
+    lc, mask_stats = gd.apply_masks(lc, masks)
     windows = extract_windows(lc, centres, t14_h)
     if not windows:
         raise ValueError("no primary windows to vet")
@@ -414,6 +421,7 @@ def vet(lc, period, epoch_mjd, t14_h, theta):
               "hyper": dict(zip(("sigma_ppm", "period_d", "q0", "dq",
                                  "jitter_ppm"),
                                 (float(v) for v in gd._unpack(theta)))),
+              "mask": masks, "mask_stats": mask_stats,
               "full_depth": full, "odd_even": odd_even,
               "secondary": secondary, "shape": shape,
               "slope_split": slope_split}
@@ -465,7 +473,9 @@ def format_lines(r):
 # ---------------------------------------------------------------------------
 
 def load_fit(path):
-    """(kic, period, epoch_mjd, t14_h, theta) from a gp_depth out-json."""
+    """(kic, period, epoch_mjd, t14_h, theta, masks) from a gp_depth
+    out-json; masks is the --mask list recorded by gp_depth (may be
+    empty for fits made without --mask)."""
     with open(path) as f:
         d = json.load(f)
     fit = d.get("fit", d)
@@ -481,7 +491,9 @@ def load_fit(path):
     t14 = d.get("t14_h", d.get("t14"))
     if d.get("kic") is None or period is None or epoch is None or t14 is None:
         raise ValueError("%s: missing kic/period_d/epoch_mjd/t14_h" % path)
-    return int(d["kic"]), float(period), float(epoch), float(t14), theta
+    masks = [gd.parse_mask(m) for m in (d.get("mask") or [])]
+    return (int(d["kic"]), float(period), float(epoch), float(t14),
+            theta, masks)
 
 
 def main(argv=None):
@@ -489,17 +501,31 @@ def main(argv=None):
     ap.add_argument("--fit", required=True,
                     help="gp_depth --out-json file (ephemeris + MAP hyper)")
     ap.add_argument("--cache", default="lc_cache")
+    ap.add_argument("--mask", action="append", default=None,
+                    metavar="P,EPOCH_MJD,T14_H[,FACTOR]",
+                    help="override the mask recorded in the fit json; "
+                         "repeatable")
     ap.add_argument("--out-json", default=None)
     a = ap.parse_args(argv)
 
-    kic, period, epoch_mjd, t14_h, theta = load_fit(a.fit)
+    kic, period, epoch_mjd, t14_h, theta, masks = load_fit(a.fit)
+    if a.mask is not None:
+        try:
+            masks = [gd.parse_mask(m) for m in a.mask]
+        except ValueError as e:
+            ap.error(str(e))
     start = time.time()
     files, source = gd.fetch(kic, a.cache)
     lc = gd.load_pdcsap(files)
-    result = vet(lc, period, epoch_mjd, t14_h, theta)
+    result = vet(lc, period, epoch_mjd, t14_h, theta, masks=masks)
     result.update({"kic": kic, "fit_file": a.fit, "fetch_source": source,
                    "n_files": len(files),
                    "elapsed_s": time.time() - start})
+    for m in result["mask"]:
+        print("mask P=%.8f d epoch MJD %.6f T14=%.2f h FACTOR=%.3g "
+              "(%d cadences dropped)"
+              % (m["period_d"], m["epoch_mjd"], m["t14_h"], m["factor"],
+                 result["mask_stats"]["cadences_dropped"]))
     for line in result["lines"]:
         print(line)
     if a.out_json:

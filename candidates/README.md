@@ -161,8 +161,22 @@ KOI, DR24 KOI and Q1-Q16 TCE tables, analysis run collected/analysis/20261215T11
   found and masked in pass 1). Weak: the strongest event (transit 8, ~550 ppm, 36% of the signal) is 1.3 h
   from a Kepler-512 b transit, depths are inconsistent (chi2 p 1.7e-8) and 1.5 h is short for an 18.5 d
   orbit around a 1.36 Rsun star (grazing at best). Next: refit with b's transits masked wider.
+  UPDATE 12:45 UTC (Kitty task 18, reproduced by Claude): with b's transits masked (gp_depth --mask, factor 2
+  or 3) the depth is 88+-10 ppm, 9.2 sigma; 40 null shifts max 24 ppm; 10,000 random ephemerides (5-60 d)
+  max SNR 3.5. gp_vet: odd/even -0.7 sigma, no secondary at phase 0.5 (2+-10 ppm), but V-shaped (trapezoid
+  beats box by delta chi2 14) and T14 1.5 h vs 6.2 h central, so b = 0.97 if on this star. Per year
+  119/99/47/98 ppm (Q9-12 about 2 sigma low). Pixel difference image (13 quarter groups): 99+-18 ppm on the
+  target's pixels, image correlation mostly 0.6-0.9; the inverse-variance offset is dominated by one
+  two-transit group and is not trustworthy. Gaia DR3: a G=18.56 source 1.68 arcsec away (5.95 mag fainter,
+  no parallax), too close to separate with Kepler pixels; a 2% eclipse on it would mimic 88 ppm. Status:
+  candidate (KIC 11259686, P 18.52384 d), not in any KOI/TCE list; main risk is a blended eclipsing binary.
+  Needs high-resolution imaging or the faint star's colour to go further.
 - 5868059, 695.6 d, 337 ppm, 12.5 h, 3 events: no KOI, TCE or Kepler planet on the star. Depths 170/435/435
-  ppm and a 6.6-sigma centroid shift during transit point to a nearby star. Next: pixel-level look.
+  ppm and a 6.6-sigma centroid shift during transit. Pixel-level look (diff_image_periodic.py, 11:55 UTC):
+  each event is in a different quarter. Q16 (418+-52 ppm) is on the target (PSF offset 1.3 arcsec, image
+  correlation 0.79); Q9 (464 ppm) is a plus/minus pixel pair 3.6 arcsec away with correlation 0.02, which
+  looks like a pointing jump, not a dimming; Q1 (228+-125 ppm) is too weak to place. So the 695.6 d period
+  rests on one clean event: treat the Q16 dip (MJD ~56366.9) as a single-transit candidate on the target.
 - 9466571, 370.5 d, 912 ppm, 3 events: no KOI or TCE; the events sit at data-gap edges with sparse
   points, depths 300/1000/1400 ppm and a 7.7-sigma centroid shift. Most likely systematics.
 No new planet candidate from s20k yet; 11259686 and 5868059 stay on the follow-up list.

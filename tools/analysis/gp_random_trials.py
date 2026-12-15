@@ -5,6 +5,8 @@ Holds the GP hyperparameters at the candidate's MAP fit (from gp_depth.py --out-
 box depth / error at N random log-uniform periods in [PMIN, PMAX] d with random epochs, same T14.
 Prints the SNR distribution and the top trials; writes all trials to --out (JSON).
 Usage: gp_random_trials.py --fit FIT.json --cache DIR [--n 10000] [--seed 1] [--pmin 5] [--pmax 60] [--out f.json]
+If the fit was run with gp_depth --mask, that mask (recorded in the fit json) is applied to the light curve
+before the trials, so random ephemerides are scored on the same cadences as the candidate; --mask overrides it.
 Run with OMP_NUM_THREADS=1 (BLAS threads oversubscribe and slow it down ~50x when several run at once).
 """
 import argparse, json, os, sys
@@ -22,12 +24,18 @@ def main(argv=None):
     ap.add_argument('--pmin', type=float, default=5.0)
     ap.add_argument('--pmax', type=float, default=60.0)
     ap.add_argument('--min-windows', type=int, default=10)
+    ap.add_argument('--mask', action='append', default=None, metavar='P,EPOCH_MJD,T14_H[,FACTOR]',
+                    help='override the mask recorded in the fit json; repeatable')
     ap.add_argument('--out', default=None)
     a = ap.parse_args(argv)
     d = json.load(open(a.fit))
     theta, t14 = d['fit']['theta'], d['t14_h']
+    masks = [g.parse_mask(m) for m in (a.mask if a.mask is not None else (d.get('mask') or []))]
     files, _ = g.fetch(d['kic'], a.cache)
-    lc = g.load_pdcsap(files)
+    lc, mask_stats = g.apply_masks(g.load_pdcsap(files), masks)
+    for m in masks:
+        print('mask P=%.8f d epoch MJD %.6f T14=%.2f h FACTOR=%.3g (%d cadences dropped)'
+              % (m['period_d'], m['epoch_mjd'], m['t14_h'], m['factor'], mask_stats['cadences_dropped']))
     rng = np.random.default_rng(a.seed)
     t0 = float(lc['t'].min())
     rows = []
@@ -47,7 +55,7 @@ def main(argv=None):
     for k in (3, 4, 5, 6):
         print('  SNR >= %d: %d' % (k, int((snr >= k).sum())))
     if a.out:
-        json.dump({'kic': d['kic'], 'candidate_snr': real, 'trials': rows}, open(a.out, 'w'))
+        json.dump({'kic': d['kic'], 'candidate_snr': real, 'mask': masks, 'mask_stats': mask_stats, 'trials': rows}, open(a.out, 'w'))
     return 0
 
 
