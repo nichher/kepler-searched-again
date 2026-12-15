@@ -322,3 +322,8 @@ with their date and reason; results are reported against the plan below, not a p
   KR_MAX_PERIOD=2 KR_DUTY_MAX=0.35 KR_DURATIONS=0.5-2 h, KR_PASSES=3 (2.77M periods vs 3.84M for DR25).
   Measures cost per star and recovery of known ultra-short-period planets before any all-star USP pass.
   Run 49528731797.
+
+## 2026-12-15 12:45 UTC — KIC 11259686 (Kepler-512) 18.52 d signal promoted to candidate
+- Survives masking Kepler-512 b (88+-10 ppm, 9.2 sigma; random-ephemeris trials max 3.5 sigma); on the target's
+  pixels; V-shaped and grazing-short (b ~0.97). Main risk: Gaia G=18.56 star 1.68 arcsec away (blended EB).
+  Details in candidates/README.md. gp_depth --mask (Kitty task 18) merged.
