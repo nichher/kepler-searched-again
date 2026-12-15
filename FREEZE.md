@@ -305,4 +305,5 @@ with their date and reason; results are reported against the plan below, not a p
   (tools/analysis/gp_depth.py, task 13) gives 384 +- 51 ppm (7.5 sigma) at the candidate ephemeris and only
   92-195 ppm (1.9-4.4 sigma) at the four noise peaks that matched it in white-noise SNR (19.108, 22.824,
   23.319, 30.206 d); the per-year depths now agree (255, 304, 488, 430 ppm; chi2 ~3 for 3 dof, was 19).
-  Remaining worry: P 22.91 d sits on the 22.9-23.5 d rotation period.
+  40,000 random period/epoch trials (5-60 d) in the same fit: SNR std 1.07, max 4.2, none at 5
+  (tools/analysis/gp_random_trials.py). Remaining worry: P 22.91 d sits on the 22.9-23.5 d rotation period.
