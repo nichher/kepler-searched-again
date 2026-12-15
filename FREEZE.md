@@ -557,3 +557,23 @@ with their date and reason; results are reported against the plan below, not a p
   tests/py/test_inj_depth.py (white noise within 15% of the box formula). CI 49600529544. Frozen runs unchanged.
   Host-stage plan: KR_INJ_MES=5.5,9 with KR_INJ_PMIN=1 KR_INJ_PMAX=30 on the planet hosts, KR_THRESH=6.5.
 - Hosted vet run 49575936885 (v2.1) cancelled; Oracle runs vetter v2.2 from now on.
+
+## 2026-12-15 17:47 UTC: rwk1 result: re-whitening (KR_REWHITEN=1) is not adopted
+- rwk1 (vast run 49564746073) returned 247 of 1,012 stars: one machine failed its upload, the other ran out of
+  time at 247 of its 506. Compared on the 174 stars that are ok in both rwk1 and the masked pilot/s20k runs
+  (303 DR25 TCEs, tools/analysis/pilot_recovery.py on both):
+  - later TCEs recovered: masked 6 passes 64 of 129 (49.6%); re-whitened 10 passes 54 (41.9%), 6 of them only
+    after pass 6. First TCEs 170 of 174 in both.
+  - MES of later TCEs found by both: 0.950 of NASA's (masked) against 0.976 (re-whitened). The MES gain is real
+    but small.
+  - few-event detections (<=4 events, MES >= 7.1) in passes 2-6: 397 re-whitened against 232 masked. The line
+    that replaces each transit leaves artefacts that the next passes pick up as 3-4 event signals (example KIC
+    10212441: passes 2-10 all spurious, MES up to 116 on 3 events with unmasked MES under 4), so the passes run
+    out before the real second planet ("pass limit reached" 14 -> 44 TCEs).
+- Decision: the rule in the 15:00 entry (clear rise in later-TCE recovery, no rise in non-robust detections) is
+  not met. KR_REWHITEN stays off for main06-09 and no rerun of earlier KOI hosts. A better fill (transit
+  cadences set as gaps for the whitener, or a fitted model subtracted) is a later research item, tested on the
+  same 174 stars before any wider run.
+- The planet-host sub-threshold stage goes ahead without re-whitening (masked search as in the main run,
+  KR_THRESH=6.5, P <= 30 d, normal + inverted, KR_INJ_MES=5.5,9 injections), because its false-alarm control
+  and injections do not depend on re-whitening. Same go/stop rule as the 16:47 entry.
