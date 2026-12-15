@@ -31,6 +31,7 @@ BKJD_TO_MJD = 2454833.0 - 2400000.5
 
 def load_known(tce_csv, koi_csv):
     known = defaultdict(list)   # kic -> [(period_d, t0_mjd, dur_h, mes)]
+    nbad = 0
     for path, kp, kt, kd, km in ((tce_csv, 'tce_period', 'tce_time0bk', 'tce_duration', 'tce_max_mult_ev'),
                                  (koi_csv, 'koi_period', 'koi_time0bk', 'koi_duration', 'koi_max_mult_ev')):
         if not path:
@@ -38,23 +39,31 @@ def load_known(tce_csv, koi_csv):
         with open(path) as f:
             for r in csv.DictReader(f):
                 try:
-                    p, t0, d = float(r[kp]), float(r[kt]) + BKJD_TO_MJD, float(r[kd] or 3)
-                    try:
-                        mes = float(r.get(km) or 0)
-                    except ValueError:
-                        mes = 0.0
+                    kic, p, t0 = int(r['kepid']), float(r[kp]), float(r[kt]) + BKJD_TO_MJD
+                    d = float(r[kd]) if (r.get(kd) or '').strip() else 6.0      # blank duration: generous default
                 except (ValueError, KeyError, TypeError):
-                    continue
-                if p > 0 and math.isfinite(p) and math.isfinite(t0):
-                    known[int(r['kepid'])].append((p, t0, d, mes))
+                    nbad += 1; continue
+                try:
+                    mes = float(r.get(km) or 'nan')
+                except ValueError:
+                    mes = float('nan')
+                if not (kic > 0 and p > 0 and math.isfinite(p) and math.isfinite(t0)):
+                    nbad += 1; continue
+                if not (math.isfinite(d) and d > 0):
+                    d = 6.0
+                known[kic].append((p, t0, d, mes))
+    if nbad:
+        print(f'warning: {nbad} known-signal rows skipped (bad kepid/period/epoch)', file=sys.stderr)
     return known
 
 
-def at_known_transit(t, signals):
+def at_known_transit(t, signals, ttv_days=0.3):
     for p, t0, d, mes in signals:
-        # a very strong known signal (deep eclipse) rings through the whitening filter for days:
-        # its single-event peaks can sit well away from the eclipse itself
-        w = max(1.5 * d / 24.0, 0.25) + (3.0 if mes > 100 else 1.0 if mes > 30 else 0.0)
+        # a very strong known signal (deep eclipse) rings through the whitening filter for days: its
+        # single-event peaks can sit well away from the eclipse; unknown MES counts as strong (conservative).
+        # ttv_days: allowance for transit-timing variations of known planets (linear ephemeris only).
+        extra = 3.0 if (not math.isfinite(mes) or mes > 100) else 1.0 if mes > 30 else 0.0
+        w = max(1.5 * d / 24.0, 0.25) + extra + ttv_days
         ph = (t - t0) / p
         if abs(ph - round(ph)) * p <= w:
             return True
@@ -76,24 +85,30 @@ def load_glitches(path, pad):
 
 
 def read_stars(dirs):
+    """All ses lines of each KIC, over every file (retries, split outputs), exact duplicates removed."""
+    by_kic = defaultdict(set)
+    nbad = 0
     for d in dirs:
         for f in glob.glob(os.path.join(d, '**', '*.txt'), recursive=True):
-            ev = []
             with open(f, errors='replace') as fh:
                 for line in fh:
                     if not line.startswith('ses '):
                         continue
                     p = line.split()
-                    if len(p) not in (6, 7):
-                        continue
                     try:
+                        if len(p) not in (6, 7):
+                            raise ValueError
                         kic, dur, rank, ses, t = int(p[1]), float(p[2]), int(p[3]), float(p[4]), float(p[5])
+                        if not (kic > 0 and rank >= 1 and math.isfinite(dur) and 0 < dur <= 48
+                                and math.isfinite(ses) and math.isfinite(t)):
+                            raise ValueError
                     except ValueError:
-                        continue
-                    if math.isfinite(ses) and math.isfinite(t):
-                        ev.append((kic, dur, rank, ses, t, len(p) == 7 and p[6] == '1'))
-            if ev:
-                yield ev[0][0], ev
+                        nbad += 1; continue
+                    by_kic[kic].add((kic, dur, rank, ses, t, len(p) == 7 and p[6] == '1'))
+    if nbad:
+        print(f'warning: {nbad} malformed ses lines skipped', file=sys.stderr)
+    for kic in sorted(by_kic):
+        yield kic, sorted(by_kic[kic], key=lambda e: (e[1], e[2]))
 
 
 def main():
@@ -110,6 +125,8 @@ def main():
     ap.add_argument('--pair-ratio', type=float, default=1.5)
     ap.add_argument('--merge-days', type=float, default=0.5)
     ap.add_argument('--keep-edge', action='store_true')
+    ap.add_argument('--ttv-days', type=float, default=0.3, help='timing allowance around known transits')
+    ap.add_argument('--min-floor-n', type=int, default=5, help='lower-rank SES values needed for a noise floor')
     ap.add_argument('--out', default='single_events')
     a = ap.parse_args()
 
@@ -119,26 +136,32 @@ def main():
     nstars = n_noisy = 0
     for kic, ev in read_stars(a.dirs):
         nstars += 1
-        floor = defaultdict(list)
+        # noise floor per duration: median of the star's lower-ranked peaks (ranks >= 10; if the list is
+        # shorter, the lower half of what there is), and only with at least --min-floor-n values
+        lists = defaultdict(list)
         for _, dur, rank, ses, t, edge in ev:
-            if rank >= 10:
-                floor[dur].append(ses)
-        floor = {d: statistics.median(v) for d, v in floor.items() if v}
+            lists[dur].append((rank, ses))
+        floor = {}
+        for d, v in lists.items():
+            low = [x for r, x in v if r >= 10] or [x for r, x in sorted(v)[len(v) // 2:]]
+            if len(low) >= a.min_floor_n:
+                floor[d] = statistics.median(low)
         cand = []
         for _, dur, rank, ses, t, edge in ev:
             if ses < a.min_ses or (edge and not a.keep_edge) or in_glitch(t):
                 continue
-            if at_known_transit(t, known.get(kic, ())):
+            if at_known_transit(t, known.get(kic, ()), a.ttv_days):
                 continue
             cand.append((t, ses, dur))
         cand.sort()
-        merged = []   # [t, ses, dur]
-        for t, ses, dur in cand:
-            if merged and t - merged[-1][0] <= a.merge_days:
-                if ses > merged[-1][1]:
-                    merged[-1] = [t, ses, dur]
+        # cluster by consecutive gaps (transitive), then keep each cluster's strongest member
+        clusters = []
+        for e in cand:
+            if clusters and e[0] - clusters[-1][-1][0] <= a.merge_days:
+                clusters[-1].append(e)
             else:
-                merged.append([t, ses, dur])
+                clusters.append([e])
+        merged = [list(max(c, key=lambda e: e[1])) for c in clusters]
         if not merged:
             continue
         def contrast(e):
@@ -149,15 +172,20 @@ def main():
         if not strong:
             continue
         top = strong[0]
+        # competing events disqualify a single only if they pass the same contrast test; weaker-contrast
+        # competitors are reported (n_competing) for the vetting step instead of dropping the star
         others = [e for e in merged if e is not top and e[1] >= a.second * top[1]]
-        if len(strong) == 1 and not others:
+        hard = [e for e in others if contrast(e) >= a.contrast]
+        if len(strong) == 1 and not hard:
             singles.append(dict(kic=kic, time_mjd=round(top[0], 4), ses=top[1], dur_h=top[2],
                                 floor=floor.get(top[2]), contrast=round(contrast(top), 2),
-                                n_events=len(merged), known=len(known.get(kic, ()))))
+                                n_events=len(merged), n_competing=len(others), known=len(known.get(kic, ()))))
         elif len(strong) == 2:
             b = strong[1]
             peers = [e for e in merged if e is not top and e is not b and e[1] >= a.second * b[1]]
-            if (top[1] / b[1] <= a.pair_ratio and max(top[2], b[2]) / min(top[2], b[2]) <= 2 and not peers):
+            min_sep = max(1.5, 3 * max(top[2], b[2]) / 24.0)   # two lobes of one long event are not a double
+            if (abs(top[0] - b[0]) >= min_sep and top[1] / b[1] <= a.pair_ratio
+                    and max(top[2], b[2]) / min(top[2], b[2]) <= 2 and not peers):
                 doubles.append(dict(kic=kic, t1_mjd=round(min(top[0], b[0]), 4), t2_mjd=round(max(top[0], b[0]), 4),
                                     sep_d=round(abs(top[0] - b[0]), 3), ses1=top[1], ses2=b[1],
                                     dur1_h=top[2], dur2_h=b[2],
