@@ -82,3 +82,18 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
 - Periodic vetting of the p10kr2 robust list (run 49486050665, 247 detections): 0 passes. Best near-miss
   KIC 9897089 (P 0.781 d, 602 ppm, SNR 21) has a secondary of 717 ppm at phase 0.5, deeper than the primary:
   an eclipsing binary at twice the period. The rest fail on SNR or several tests.
+- KIC 12166755 follow-up (2026-12-15; P 22.91204 d, epoch MJD 54970.9076, 2.5 h, 337 ppm). It stays a candidate:
+  - The signal is real in the data: vet_periodic at 40 random epochs gives SNR at most 2.7 (none reach 7.1);
+    a local straight-line depth gives 331 +- 42 ppm (PDC) and 307 +- 42 ppm (SAP).
+  - It is in the pixels and on the target: the stacked difference image over 43 transits in 6 CCD layouts
+    (tools/analysis/diff_image_periodic.py) gives 364 +- 59 ppm (6.1 sigma); a point-source fit puts the source
+    0.35 arcsec from the catalogue position (0.4 sigma, errors ~0.9 arcsec). Plot: plots/KIC12166755_pdiff.png.
+    The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
+  - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
+    ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
+    2x: the true depth is ~650-830 ppm. DR25 treats it as one K dwarf (Teff 4842 K, R 0.82 Rsun, rho 2.04 g/cc).
+    Treating the host as one of two similar K dwarfs, Rp is roughly 2-2.5 Earth radii; the 2.5 h duration vs
+    4.6 h for a central transit needs b ~0.85. Gaia list: candidates/gaia_12166755.csv.
+  - Not a KOI and no DR25 TCE. Weak flags: odd/even 2.2 sigma, a 136 ppm dip at phase 0.34 (2.9 sigma).
+  - Remaining risk: one star of the pair could be an eclipsing binary seen grazing and diluted. Next: literature
+    and archive checks (Kitty), the shape (V or U) from a fit, and whether the pair is bound (Gaia parallaxes).

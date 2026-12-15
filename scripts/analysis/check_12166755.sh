@@ -1,5 +1,5 @@
 #!/bin/bash
-# KIC 12166755 (the one periodic pass of the pilot vetting: P 22.91204228 d, epoch MJD 54964.7776, 2.5 h, 337 ppm).
+# KIC 12166755 (the one periodic pass of the pilot vetting: P 22.91204228 d, epoch MJD 54970.9076, 2.5 h, 337 ppm).
 # 1. Stacked pixel difference image over every transit (and Kepler-7 b as an on-target check).
 # 2. Catalogue rows: DR25 stellar, KOI (cumulative), DR25 TCE, DR25 inverted/scrambled are in the repo already;
 #    Gaia DR3 sources within 20 arcsec.

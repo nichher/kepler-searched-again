@@ -19,7 +19,10 @@ For each group:
     The centroid is biased toward the middle of the box when the signal is weak (noise only adds positive
     pixels), and its bootstrap error does not include that bias; trust the psf fit for shallow signals.
   - converted to an offset on the sky (east, north, arcsec) from the catalogue position with the TPF's WCS.
-Groups are combined by inverse-variance weighting on the sky. Writes DIR/KIC_pdiff.json and .png.
+Groups are combined by inverse-variance weighting on the sky. The positions mean something only when the
+stacked pixel depth is significant (positions_meaningful: depth at least 3 sigma). On bright stars the
+statistical errors are tiny and a systematic floor of about 0.3 arcsec remains (Kepler-7 b: 0.29 arcsec).
+Writes DIR/KIC_pdiff.json and .png.
 """
 import argparse, json, os, re, sys
 import numpy as np
@@ -258,6 +261,9 @@ def analyse_quarters(qs, neighbours=()):
     w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 for g in res_groups])
     res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
     res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+    # positions mean nothing when the pixels show no dip: both methods then fit noise
+    res['pixel_detection_sigma'] = round(res['depth_ppm'] / max(res['depth_err_ppm'], 1e-9), 1)
+    res['positions_meaningful'] = bool(res['pixel_detection_sigma'] >= 3)
     nb = []
     for s in neighbours:
         r, dc = map(float, s.split(','))
@@ -323,12 +329,13 @@ def main():
     res, images = run(a.kic, a.period, a.epoch_mjd, a.dur_h, a.cache, a.neighbour)
     res.update(kic=a.kic, period_d=a.period, epoch_mjd=a.epoch_mjd, dur_h=a.dur_h)
     c, s = res['centroid'] or {}, res['psf'] or {}
-    title = (f"KIC {a.kic} P={a.period} d: stacked depth {res['depth_ppm']}+-{res['depth_err_ppm']} ppm; "
+    title = (f"KIC {a.kic} P={a.period} d: stacked depth {res['depth_ppm']}+-{res['depth_err_ppm']} ppm "
+             f"({res['pixel_detection_sigma']} sig); "
              f"centroid {c.get('offset_arcsec')}\" ({c.get('offset_sigma')} sig), "
              f"PSF fit {s.get('offset_arcsec')}\" ({s.get('offset_sigma')} sig) from target")
     plot(os.path.join(a.out, f'{a.kic}_pdiff.png'), title, res, images)
     json.dump(res, open(os.path.join(a.out, f'{a.kic}_pdiff.json'), 'w'), indent=1)
-    print(json.dumps({k: res[k] for k in ('depth_ppm', 'depth_err_ppm', 'centroid', 'psf', 'neighbours')}))
+    print(json.dumps({k: res[k] for k in ('depth_ppm', 'depth_err_ppm', 'pixel_detection_sigma', 'positions_meaningful', 'centroid', 'psf', 'neighbours')}))
 
 
 if __name__ == '__main__':

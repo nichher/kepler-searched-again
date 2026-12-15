@@ -259,3 +259,13 @@ with their date and reason; results are reported against the plan below, not a p
     remains the data set; other surveys only for deep (>1%) events or for star properties.
   - Cheap OpenRouter models: calibrate vision triage on llm/vt_pilot (30 plots, all labelled now) with free and
     the cheapest paid image models (llm/vision_triage.py, cap $0.50 a run) before using it on vetting plots.
+- diff_image_periodic.py (new): difference image stacked over all transits of a periodic candidate, grouped by
+  CCD layout, source position by centroid and by a point-source fit, combined on the sky. Checked on a synthetic
+  4-quarter case (on target vs neighbour 8 arcsec away) and on Kepler-7 b (0.29 arcsec, a systematic floor).
+  The positive-difference centroid is biased toward the box centre at low SNR; the point-source fit is the
+  number to use. Positions are only meaningful when the stacked pixel depth is at least 3 sigma.
+- KIC 12166755 stays a candidate after pixel, null and catalogue checks, with a caveat: Gaia shows it is two
+  stars 0.26 arcsec apart (details in candidates/README.md).
+- Free and cheap OpenRouter models: the review jobs in llm/ already exist (paid gpt-6.3-astra); a free-model
+  review of the follow-up tools was added as a cheap first pass. It supplements Nick's MAI-2 reviews and
+  does not replace them. No NVIDIA skill is available in these sessions, so no GPU-code review from it.
