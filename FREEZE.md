@@ -645,3 +645,12 @@ with their date and reason; results are reported against the plan below, not a p
 - Re-vet (vet-oracle run 49642733869, vo5): v2.3 and frozen v2.2 side by side on the 20 new v2.2 passes
   (KIC 7287677 and 11259686 included, search ephemerides): 20/20 pass in both, no verdict changes; 9970558 gets
   warn no-season; half_z / season_p / ph05 values move on the 6 rows with a clipped event, none near a cutoff.
+
+## 2026-12-15 — new research direction: glow (BEER phase-curve) search
+- tools/analysis/glow_search.py: non-transiting companions from reflection, beaming and ellipsoidal modulation
+  (P 0.5-10 d) in PDCSAP, with coherence, harmonic, mass, reflection and rotation tests against starspots.
+  Plan: docs/glow_search_plan.md; pilot: docs/glow_pilot.md (Kepler-76, HAT-P-7, KOI-13 recovered; 4 of 340 quiet
+  stars pass at z >= 30, 1 at z >= 100: a coherent non-planetary binary signal). Synthetic test in CI.
+- Vetter check: vet_periodic v2.3 keeps the HAT-P-7, KOI-13 and Kepler-76 occultations (secondary/transit
+  0.9-2.0 % against the 3 % cut); it would fail hot Jupiters with a/R* below ~4-5 and high albedo or strong
+  thermal emission. No vetter change made.
