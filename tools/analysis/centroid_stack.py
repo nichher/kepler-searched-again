@@ -29,10 +29,15 @@ Method (gp_vet-style windows):
      absolute reference pixel cancels.
   3. Optionally mask another planet's transits (--mask, same
      P,EPOCH_MJD,T14_H[,FACTOR] convention as gp_depth.py).
-  4. Cut +-half_days windows around each predicted transit centre
-     (windows need >= 2 cadences with template > 0.5 and >= 30
-     cadences, as in gp_depth).  Fit, jointly over all windows and
-     separately for east and north:
+  4. Cut +-half_days windows around each predicted transit centre.  A
+     window is used only with >= 2 cadences of template > 0.5, >= 30
+     cadences, and >= min_oot_side (default 10, ~5 h) cadences with
+     template == 0 on EACH side of the transit, so the per-window
+     offset/slope is interpolated across the transit rather than
+     extrapolated from one side; half_days must leave room for that
+     (half_days >= T14/2 + (min_oot_side + 1) cadences).  Fit, jointly
+     over all windows, east and north with one shared design and one
+     shared cadence set:
 
          centroid = window offset + window slope * dt
                     + per-quarter POS_CORR coefficients (2 per quarter)
@@ -43,13 +48,31 @@ Method (gp_vet-style windows):
      slow drift (thermal, velocity aberration); POS_CORR absorbs
      pointing motion, which dominates the raw MOM_CENTR wander
      (~0.03-0.1 pix over a quarter, vs ~2e-4 pix cadence-to-cadence).
-  5. Errors three ways: formal OLS, jackknife over windows, and
-     empirical nulls (same fit at epochs shifted by U[2, P-2] d).
-     The formal error alone is optimistic -- residual centroid noise
-     is correlated and occasional cadence jumps survive quality flags
-     -- so quote the jackknife/null scale.  An iterative sigma clip
-     (default 6 x MAD of residuals, 3 passes) removes jump cadences;
-     the same clipping is applied to the null fits.
+     The fit is by SVD of the column-normalised design; a rank-deficient
+     design or condition number > 1e8 makes the result indeterminate.
+  5. Errors three ways: formal OLS (2x2, from the residual covariance of
+     the two axes), jackknife over windows (2x2: each deleted window
+     gives an (east, north) vector), and empirical nulls (same fit at
+     epochs offset by phase U[m, 1-m] of the period, m = (half_days +
+     T14/2 + 1 cadence) / P, so no null window holds the real transit;
+     for periods too short for that, the real in-transit cadences are
+     removed and m = (T14 + 2 cadences) / P).  The formal error alone is
+     optimistic -- residual centroid noise is correlated and occasional
+     cadence jumps survive quality flags -- so quote the jackknife/null
+     scale.  For a neighbour direction u the report gives
+     z = (shift . u) / sqrt(u^T C u) with the jackknife covariance C, and
+     the same against the predicted blend shift.  An iterative sigma
+     clip (default 6 x MAD of residuals per axis, up to 3 passes; a
+     cadence clipped on either axis leaves both) removes jump cadences,
+     and the reported shift always comes from one final fit on the final
+     sample; the same clipping is applied to the null fits.
+
+Limits: periods shorter than 2 * half_days (windows would overlap) are
+reported as INDETERMINATE (exit code 3), as is any ephemeris with fewer
+than 3 usable windows.  With the 30-cadence rule that means periods
+below ~0.6 d can never be measured here; they need multi-event blocks or
+a global phase model with drift terms, which is not implemented.  For
+periods of ~0.6-3 d pass a smaller --half-days.
 
 Units: times MJD, T14 hours, shifts milliarcsec (mas) in the report,
 arcsec internally.  Only numpy is required; astropy is used for FITS
@@ -190,7 +213,21 @@ def parse_mask(spec):
         parts.append(2.0)
     if len(parts) != 4:
         raise ValueError("mask must be P,EPOCH_MJD,T14_H[,FACTOR]: %r" % spec)
-    return tuple(parts)
+    return _validate_mask(tuple(parts))
+
+
+def _validate_mask(mask):
+    """(P, epoch_mjd, t14_h, factor): finite, P/T14/factor > 0."""
+    if len(mask) != 4:
+        raise ValueError("mask must have 4 values (P, EPOCH_MJD, T14_H, "
+                         "FACTOR): %r" % (mask,))
+    mp, mepoch, mt14, mfactor = (float(x) for x in mask)
+    if not all(np.isfinite([mp, mepoch, mt14, mfactor])):
+        raise ValueError("mask values must be finite: %r" % (mask,))
+    if mp <= 0 or mt14 <= 0 or mfactor <= 0:
+        raise ValueError("mask period, T14 and factor must be > 0: %r"
+                         % (mask,))
+    return (mp, mepoch, mt14, mfactor)
 
 
 def load_centroids(files, masks=()):
@@ -198,6 +235,7 @@ def load_centroids(files, masks=()):
     arbitrary per-quarter zero point), pos_east/pos_north (arcsec)."""
     T, Q, E, N, PE, PN = [], [], [], [], [], []
     n_total = n_masked = 0
+    masks = [_validate_mask(m) for m in masks]
     for path in files:
         quarter, cols, aperture = _read_llc(path)
         t = np.asarray(cols["TIME"], float) + BKJD_TO_MJD
@@ -238,12 +276,55 @@ def load_centroids(files, masks=()):
 # Stack fit
 # ---------------------------------------------------------------------------
 
+class Indeterminate(ValueError):
+    """The stack cannot give a centroid shift for this ephemeris and data
+    (e.g. period too short for independent windows, too few windows with
+    out-of-transit baseline on both sides, rank-deficient design).  A
+    ValueError subclass so callers that catch ValueError still work."""
+
+
 def box_template(t, tc, t14_h):
     """Box of width T14 convolved with the long cadence, in [0, 1]."""
     half = 0.5 * t14_h / 24.0
     lo = np.maximum(t - 0.5 * CAD_D, tc - half)
     hi = np.minimum(t + 0.5 * CAD_D, tc + half)
     return np.clip(hi - lo, 0.0, None) / CAD_D
+
+
+def _finite_pos(name, x):
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number, got %r" % (name, x))
+    if not np.isfinite(x) or x <= 0:
+        raise ValueError("%s must be finite and > 0, got %r" % (name, x))
+    return x
+
+
+def validate_ephemeris(period, epoch_mjd, t14_h, half_days, min_oot_side=10):
+    """Check the ephemeris and window size before any data is loaded.
+
+    Raises ValueError for invalid numbers and when +-half_days cannot hold
+    the transit plus min_oot_side out-of-transit cadences on each side."""
+    period = _finite_pos("period", period)
+    t14_h = _finite_pos("t14_h", t14_h)
+    half_days = _finite_pos("half_days", half_days)
+    try:
+        epoch_mjd = float(epoch_mjd)
+    except (TypeError, ValueError):
+        raise ValueError("epoch_mjd must be a number, got %r" % (epoch_mjd,))
+    if not np.isfinite(epoch_mjd):
+        raise ValueError("epoch_mjd must be finite, got %r" % (epoch_mjd,))
+    if int(min_oot_side) < 1:
+        raise ValueError("min_oot_side must be >= 1")
+    need = t14_h / 48.0 + CAD_D + int(min_oot_side) * CAD_D
+    if half_days < need:
+        raise ValueError(
+            "half_days=%.4f d is too short for T14=%.2f h: each side needs "
+            "%d out-of-transit cadences beyond ingress/egress "
+            "(half_days >= %.4f d)" % (half_days, t14_h, int(min_oot_side),
+                                       need))
+    return period, epoch_mjd, t14_h, half_days
 
 
 def _design(quarter, pos_e, pos_n, template, dt, win):
@@ -262,100 +343,250 @@ def _design(quarter, pos_e, pos_n, template, dt, win):
     return np.column_stack(cols)
 
 
+MAX_COND = 1e8      # on the column-normalised design
+
+
+def _ols(X, Y):
+    """Least squares by SVD of the column-normalised design.
+
+    Y is (n,) or (n, k).  Returns beta (p[,k]), unscaled covariance
+    (X^T X)^-1 (p,p), residuals, and the condition number of the
+    column-normalised X.  Raises Indeterminate on rank deficiency or a
+    condition number above MAX_COND (the shift would be numerically
+    meaningless even if an inverse exists)."""
+    n, p = X.shape
+    if n <= p:
+        raise Indeterminate("design has %d rows for %d parameters" % (n, p))
+    norms = np.sqrt((X * X).sum(axis=0))
+    if np.any(norms == 0):
+        raise Indeterminate("design has an all-zero column")
+    Xs = X / norms
+    U, s, Vt = np.linalg.svd(Xs, full_matrices=False)
+    tol = s[0] * max(n, p) * np.finfo(float).eps
+    rank = int((s > tol).sum())
+    cond = float(s[0] / s[-1]) if s[-1] > 0 else float("inf")
+    if rank < p:
+        raise Indeterminate("design rank %d < %d parameters" % (rank, p))
+    if cond > MAX_COND:
+        raise Indeterminate("design condition number %.3g > %.0e"
+                            % (cond, MAX_COND))
+    V = Vt.T / s                       # (p, p): columns v_i / s_i
+    beta_s = V @ (U.T @ Y)
+    beta = beta_s / (norms[:, None] if beta_s.ndim == 2 else norms)
+    cov_s = V @ V.T
+    cov = cov_s / np.outer(norms, norms)
+    resid = Y - X @ beta
+    return beta, cov, resid, cond
+
+
 def _ols_shift(X, y):
-    # Normal equations: the design is well conditioned after the
-    # window/POS_CORR columns, and this is far faster than an SVD
-    # lstsq when called for every jackknife/null fit.
-    xtx = X.T @ X
-    try:
-        cov_unscaled = np.linalg.inv(xtx)
-        beta = cov_unscaled @ (X.T @ y)
-    except np.linalg.LinAlgError:
-        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-        cov_unscaled = np.linalg.pinv(xtx)
-    resid = y - X @ beta
+    """(shift, formal_err, resid, scatter) for one axis (kept for callers)."""
+    beta, cov, resid, _ = _ols(X, y)
     dof = max(len(y) - X.shape[1], 1)
     s2 = float(resid @ resid) / dof
-    return float(beta[-1]), float(np.sqrt(max(s2 * cov_unscaled[-1, -1],
-                                              0.0))), resid, \
-        float(np.sqrt(s2))
+    return float(beta[-1]), float(np.sqrt(max(s2 * cov[-1, -1], 0.0))), \
+        resid, float(np.sqrt(s2))
+
+
+def _window_ok(template, dt, min_in, min_oot_side, min_cadences):
+    """Per-window acceptance: enough in-transit cadences, enough strictly
+    out-of-transit (template == 0) cadences before AND after the transit,
+    and enough cadences overall.  Returns (ok, n_in, n_pre, n_post)."""
+    oot = template == 0
+    n_in = int((template > 0.5).sum())
+    n_pre = int((oot & (dt < 0)).sum())
+    n_post = int((oot & (dt > 0)).sum())
+    ok = (n_in >= min_in and n_pre >= min_oot_side
+          and n_post >= min_oot_side and len(dt) >= min_cadences)
+    return ok, n_in, n_pre, n_post
+
+
+def _select_windows(k, template, dt, idx, min_in, min_oot_side,
+                    min_cadences):
+    """Subset of cadence indices idx whose windows pass _window_ok."""
+    keep = np.zeros(len(idx), bool)
+    reasons = {"few_in": 0, "one_sided": 0, "few_cadences": 0}
+    kk = k[idx]
+    for w in np.unique(kk):
+        m = kk == w
+        ok, n_in, n_pre, n_post = _window_ok(
+            template[idx[m]], dt[idx[m]], min_in, min_oot_side, min_cadences)
+        if ok:
+            keep |= m
+        elif n_in < min_in:
+            reasons["few_in"] += 1
+        elif n_pre < min_oot_side or n_post < min_oot_side:
+            reasons["one_sided"] += 1
+        else:
+            reasons["few_cadences"] += 1
+    return idx[keep], reasons
+
+
+def _fit_2d(data, template, dt, k, use):
+    """Joint east/north fit on one cadence set (same design for both axes).
+
+    Returns shift (2,), formal covariance (2,2), residuals (n,2), residual
+    covariance (2,2) per cadence, condition number."""
+    X = _design(data["quarter"][use], data["pos_east"][use],
+                data["pos_north"][use], template[use], dt[use], k[use])
+    Y = np.column_stack([data["east"][use], data["north"][use]])
+    beta, cov, resid, cond = _ols(X, Y)
+    dof = max(len(use) - X.shape[1], 1)
+    S = resid.T @ resid / dof
+    return beta[-1].copy(), S * cov[-1, -1], resid, S, cond
 
 
 def fit_shift(data, period, epoch_mjd, t14_h, half_days=1.5,
-              clip_sigma=6.0, clip_passes=3):
+              clip_sigma=6.0, clip_passes=3, min_in=2, min_oot_side=10,
+              min_cadences=30, min_windows=3, jackknife=True,
+              return_index=False):
     """Stacked (east, north) centroid shift in arcsec for one ephemeris.
 
-    Returns dict with shift/err per axis (arcsec), residual scatter,
-    window/cadence counts, and the per-window jackknife error.
+    Windows: cadences with |t - tc| <= half_days, accepted only with
+    >= min_in cadences of template > 0.5, >= min_oot_side cadences of
+    template == 0 on EACH side of the transit, and >= min_cadences in
+    all (so the per-window offset/slope is interpolated across the
+    transit, never extrapolated).  Both axes share one design and one
+    cadence set (a cadence clipped on either axis is dropped from both),
+    so the formal and jackknife errors form 2x2 covariances.
+
+    Raises ValueError for invalid inputs and Indeterminate when the data
+    cannot support a fit (see the module docstring, short periods).
     """
+    period, epoch_mjd, t14_h, half_days = validate_ephemeris(
+        period, epoch_mjd, t14_h, half_days, min_oot_side)
+    if period < 2.0 * half_days:
+        raise Indeterminate(
+            "period %.4f d < 2*half_days = %.4f d: windows would overlap. "
+            "Use a smaller --half-days if one window can still hold the "
+            "transit and its baseline; shorter periods need multi-event "
+            "blocks or a global phase model (not implemented)"
+            % (period, 2 * half_days))
     t = data["t"]
-    k = np.round((t - epoch_mjd) / period)
+    k = np.round((t - epoch_mjd) / period).astype(int)
     tc = epoch_mjd + k * period
     dt = t - tc
     template = box_template(t, tc, t14_h)
-    inwin = np.abs(dt) <= half_days
-    keep = np.zeros(len(t), bool)
-    for w in set(k[inwin].astype(int)):
-        m = inwin & (k == w)
-        if (template[m] > 0.5).sum() >= 2 and m.sum() >= 30:
-            keep |= m
-    if keep.sum() == 0:
-        raise ValueError("no usable transit windows")
-    idx = np.where(keep)[0]
-    result = {"n_cadences": int(keep.sum()),
-              "n_windows": int(len(set(k[keep].astype(int)))),
-              "template_sum": float(template[keep].sum())}
-    shifts = {}
-    for axis in ("east", "north"):
-        y_all = data[axis]
-        use = idx.copy()
-        for _ in range(clip_passes + 1):
-            X = _design(data["quarter"][use], data["pos_east"][use],
-                        data["pos_north"][use], template[use], dt[use],
-                        k[use])
-            shift, err, resid, scatter = _ols_shift(X, y_all[use])
-            if clip_sigma is None:
-                break
-            mad = 1.4826 * np.median(np.abs(resid - np.median(resid)))
-            if mad == 0:
-                break
-            bad = np.abs(resid - np.median(resid)) > clip_sigma * mad
+    idx0 = np.where(np.abs(dt) <= half_days)[0]
+    idx, reasons = _select_windows(k, template, dt, idx0, min_in,
+                                   min_oot_side, min_cadences)
+    n_win_cand = int(len(np.unique(k[idx0])))
+    if len(np.unique(k[idx])) < min_windows:
+        raise Indeterminate(
+            "%d usable windows (< %d) of %d with data; rejected: %s"
+            % (len(np.unique(k[idx])), min_windows, n_win_cand, reasons))
+
+    use = idx.copy()
+    passes_done = 0
+    if clip_sigma is not None and clip_passes > 0:
+        for _ in range(clip_passes):
+            _, _, resid, _, _ = _fit_2d(data, template, dt, k, use)
+            bad = np.zeros(len(use), bool)
+            for j in range(2):
+                r = resid[:, j] - np.median(resid[:, j])
+                mad = 1.4826 * np.median(np.abs(r))
+                if mad > 0:
+                    bad |= np.abs(r) > clip_sigma * mad
+            passes_done += 1
             if not bad.any():
                 break
             use = use[~bad]
-        # Jackknife over windows (same clipped cadence set).
-        wins = sorted(set(k[use].astype(int)))
-        jk = []
+            # Clipping can thin a window below the acceptance rules.
+            use, _ = _select_windows(k, template, dt, use, min_in,
+                                     min_oot_side, min_cadences)
+            if len(np.unique(k[use])) < min_windows:
+                raise Indeterminate("fewer than %d windows left after "
+                                    "clipping" % min_windows)
+    # Final fit always on the final sample.
+    shift, cov_formal, resid, S, cond = _fit_2d(data, template, dt, k, use)
+
+    wins = np.unique(k[use])
+    cov_jk = np.full((2, 2), np.nan)
+    jk = np.zeros((0, 2))
+    if jackknife:
+        vals = []
         for w in wins:
             sub = use[k[use] != w]
-            X = _design(data["quarter"][sub], data["pos_east"][sub],
-                        data["pos_north"][sub], template[sub], dt[sub],
-                        k[sub])
-            jk.append(_ols_shift(X, y_all[sub])[0])
-        jk = np.array(jk)
-        # Jackknife variance ((n-1)/n) * sum((theta_(i) - mean)^2).
-        jk_err = float(np.sqrt((len(jk) - 1) / len(jk)
-                               * np.sum((jk - jk.mean()) ** 2))) \
-            if len(jk) > 1 else float("nan")
-        shifts[axis] = {"shift_arcsec": shift, "formal_err_arcsec": err,
-                        "jackknife_err_arcsec": jk_err,
-                        "resid_scatter_arcsec": scatter,
-                        "n_clipped": int(len(idx) - len(use))}
-    result.update(shifts)
+            vals.append(_fit_2d(data, template, dt, k, sub)[0])
+        jk = np.array(vals)
+        d = jk - jk.mean(axis=0)
+        cov_jk = (len(jk) - 1) / len(jk) * (d.T @ d)
+
+    result = {"status": "ok",
+              "n_cadences": int(len(use)),
+              "n_windows": int(len(wins)),
+              "n_windows_with_data": n_win_cand,
+              "windows_rejected": reasons,
+              "template_sum": float(template[use].sum()),
+              "n_clipped": int(len(idx) - len(use)),
+              "clip_passes_done": passes_done,
+              "cond": cond,
+              "shift_arcsec": shift.tolist(),
+              "cov_formal_arcsec2": cov_formal.tolist(),
+              "cov_jackknife_arcsec2": cov_jk.tolist(),
+              "jackknife_shifts_arcsec": jk.tolist()}
+    for j, axis in enumerate(("east", "north")):
+        result[axis] = {
+            "shift_arcsec": float(shift[j]),
+            "formal_err_arcsec": float(np.sqrt(cov_formal[j, j])),
+            "jackknife_err_arcsec": float(np.sqrt(cov_jk[j, j]))
+            if jackknife else float("nan"),
+            "resid_scatter_arcsec": float(np.sqrt(S[j, j])),
+            "n_clipped": int(len(idx) - len(use))}
+    if return_index:
+        result["use_index"] = use      # ndarray, not JSON; for tests
     return result
 
 
 def null_shifts(data, period, epoch_mjd, t14_h, n_null=40, seed=19,
-                half_days=1.5):
-    """fit_shift at epochs shifted by U[2, P-2] d; returns (n,2) arcsec."""
+                half_days=1.5, max_tries=None, **fit_kw):
+    """fit_shift at epochs offset from the real one; returns (n,2) arcsec.
+
+    The offset is phase * period with phase ~ U[margin, 1 - margin],
+    margin = (half_days + T14/2 + 1 cadence) / period, so no null window
+    contains the real transit.  When the period is too short for that
+    (P <= 2 * margin days), the real in-transit cadences (+-T14/2 + 1
+    cadence) are removed from the data instead and the margin becomes
+    (T14 + 2 cadences) / period, so null and real transits never overlap.
+    Draws whose fit is Indeterminate are skipped (counted in the
+    returned info) up to max_tries draws in all."""
+    n_null = int(n_null)
+    if n_null < 0:
+        raise ValueError("n_null must be >= 0")
+    period, epoch_mjd, t14_h, half_days = validate_ephemeris(
+        period, epoch_mjd, t14_h, half_days,
+        fit_kw.get("min_oot_side", 10))
     rng = np.random.default_rng(seed)
-    out = []
-    for _ in range(n_null):
-        shift_d = rng.uniform(2.0, period - 2.0)
-        r = fit_shift(data, period, epoch_mjd + shift_d, t14_h,
-                      half_days=half_days)
-        out.append([r["east"]["shift_arcsec"], r["north"]["shift_arcsec"]])
-    return np.array(out)
+    margin_d = half_days + t14_h / 48.0 + CAD_D
+    d = data
+    mode = "window-margin"
+    if period <= 2.0 * margin_d:
+        mode = "real-transit-masked"
+        tt = data["t"]
+        ph = ((tt - epoch_mjd + 0.5 * period) % period) - 0.5 * period
+        keep = np.abs(ph) > t14_h / 48.0 + CAD_D
+        d = {key: (v[keep] if isinstance(v, np.ndarray) and v.shape
+                   and len(v) == len(tt) else v) for key, v in data.items()}
+        margin_d = t14_h / 24.0 + 2 * CAD_D
+        if period <= 2.0 * margin_d:
+            raise Indeterminate("period too short for null epochs")
+    lo, hi = margin_d / period, 1.0 - margin_d / period
+    if max_tries is None:
+        max_tries = 3 * n_null + 10
+    out, failed, tries = [], 0, 0
+    while len(out) < n_null and tries < max_tries:
+        tries += 1
+        off = rng.uniform(lo, hi) * period
+        try:
+            r = fit_shift(d, period, epoch_mjd + off, t14_h,
+                          half_days=half_days, jackknife=False, **fit_kw)
+        except Indeterminate:
+            failed += 1
+            continue
+        out.append(r["shift_arcsec"])
+    info = {"mode": mode, "failed": failed, "tries": tries,
+            "phase_range": [lo, hi]}
+    return np.array(out).reshape(-1, 2), info
 
 
 def predicted_shift(depth_ppm, source_offset_arcsec):
@@ -364,25 +595,62 @@ def predicted_shift(depth_ppm, source_offset_arcsec):
     return -depth_ppm * 1e-6 * np.asarray(source_offset_arcsec, float)
 
 
+def projection_z(shift, cov, direction):
+    """Projection of a 2-D shift on a direction and its z-score.
+
+    u = direction / |direction|; returns (shift@u, sqrt(u^T C u),
+    (shift@u) / sqrt(u^T C u))."""
+    u = np.asarray(direction, float)
+    nu = np.linalg.norm(u)
+    if not np.isfinite(nu) or nu == 0:
+        raise ValueError("direction must be a finite non-zero vector")
+    u = u / nu
+    C = np.asarray(cov, float)
+    proj = float(np.asarray(shift, float) @ u)
+    sig = float(np.sqrt(u @ C @ u))
+    return proj, sig, proj / sig if sig > 0 else float("nan")
+
+
+def chi2_2d(diff, cov):
+    """diff^T C^-1 diff for a 2-D difference (2 degrees of freedom)."""
+    diff = np.asarray(diff, float)
+    return float(diff @ np.linalg.solve(np.asarray(cov, float), diff))
+
+
 def analyse(kic, period, epoch_mjd, t14_h, cache, masks=(), n_null=40,
-            half_days=1.5, files=None):
+            half_days=1.5, files=None, min_oot_side=10):
+    validate_ephemeris(period, epoch_mjd, t14_h, half_days, min_oot_side)
+    if int(n_null) < 0:
+        raise ValueError("n_null must be >= 0")
+    for m in masks:
+        _validate_mask(m)
     if files is None:
         try:
             import gp_depth
-            files = gp_depth.fetch(kic, cache)
         except Exception:
             raise RuntimeError(
                 "gp_depth.fetch unavailable; pass files= or run in the "
                 "repo next to gp_depth.py")
+        files, _source = gp_depth.fetch(kic, cache)
     data = load_centroids(files, masks=masks)
-    fit = fit_shift(data, period, epoch_mjd, t14_h, half_days=half_days)
-    nulls = null_shifts(data, period, epoch_mjd, t14_h, n_null=n_null,
-                        half_days=half_days) if n_null else np.zeros((0, 2))
-    return {"kic": kic, "period": period, "epoch_mjd": epoch_mjd,
-            "t14_h": t14_h, "masks": [list(m) for m in masks],
-            "quarters": data["quarters"], "n_total": data["n_total"],
-            "n_masked": data["n_masked"], "fit": fit,
-            "null_shifts_mas": (nulls * 1000.0).tolist()}
+    res = {"kic": kic, "period": period, "epoch_mjd": epoch_mjd,
+           "t14_h": t14_h, "half_days": half_days,
+           "masks": [list(m) for m in masks],
+           "quarters": data["quarters"], "n_total": data["n_total"],
+           "n_kept": int(len(data["t"])), "n_masked": data["n_masked"]}
+    try:
+        fit = fit_shift(data, period, epoch_mjd, t14_h, half_days=half_days,
+                        min_oot_side=min_oot_side)
+    except Indeterminate as e:
+        res.update({"status": "indeterminate", "reason": str(e)})
+        return res
+    nulls, info = (null_shifts(data, period, epoch_mjd, t14_h, n_null=n_null,
+                               half_days=half_days,
+                               min_oot_side=min_oot_side)
+                   if n_null else (np.zeros((0, 2)), {}))
+    res.update({"status": "ok", "fit": fit, "null_info": info,
+                "null_shifts_mas": (nulls * 1000.0).tolist()})
+    return res
 
 
 def _mas(x):
@@ -390,25 +658,36 @@ def _mas(x):
 
 
 def report(res, depth_ppm=None, neighbour=None):
+    head = "KIC %s  P=%.8f d  epoch MJD %.6f  T14=%.2f h" % (
+        res["kic"], res["period"], res["epoch_mjd"], res["t14_h"])
+    if res.get("status") == "indeterminate":
+        return "\n".join([head, "INDETERMINATE: " + res["reason"]])
     fit = res["fit"]
     lines = [
-        "KIC %s  P=%.8f d  epoch MJD %.6f  T14=%.2f h" % (
-            res["kic"], res["period"], res["epoch_mjd"], res["t14_h"]),
-        "quarters %s; %d cadences kept, %d masked; %d windows, "
-        "%d cadences in windows, template sum %.1f" % (
-            res["quarters"], res["n_total"], res["n_masked"],
-            fit["n_windows"], fit["n_cadences"], fit["template_sum"]),
+        head,
+        "quarters %s; %d cadences kept of %d, %d masked; %d windows used "
+        "of %d with data (rejected %s), %d cadences, template sum %.1f, "
+        "%d clipped, design cond %.3g" % (
+            res["quarters"], res.get("n_kept", -1), res["n_total"],
+            res["n_masked"], fit["n_windows"], fit["n_windows_with_data"],
+            fit["windows_rejected"], fit["n_cadences"], fit["template_sum"],
+            fit["n_clipped"], fit["cond"]),
     ]
     for axis in ("east", "north"):
         a = fit[axis]
         lines.append(
             "%s shift %+.3f mas (formal +-%.3f, jackknife +-%.3f); "
-            "resid scatter %.2f mas/cadence, %d clipped" % (
+            "resid scatter %.2f mas/cadence" % (
                 axis, _mas(a["shift_arcsec"]),
                 _mas(a["formal_err_arcsec"]),
                 _mas(a["jackknife_err_arcsec"]),
-                _mas(a["resid_scatter_arcsec"]), a["n_clipped"]))
-    nulls = np.array(res["null_shifts_mas"])
+                _mas(a["resid_scatter_arcsec"])))
+    cj = np.array(fit["cov_jackknife_arcsec2"])
+    rho = cj[0, 1] / np.sqrt(cj[0, 0] * cj[1, 1])
+    shift = np.array(fit["shift_arcsec"])
+    lines.append("jackknife east/north correlation %+.2f; 2-D chi2 vs no "
+                 "shift %.2f (2 dof)" % (rho, chi2_2d(shift, cj)))
+    nulls = np.array(res["null_shifts_mas"]).reshape(-1, 2)
     if len(nulls):
         for i, axis in enumerate(("east", "north")):
             v = nulls[:, i]
@@ -418,28 +697,38 @@ def report(res, depth_ppm=None, neighbour=None):
                     axis, np.median(v),
                     1.4826 * np.median(np.abs(v - np.median(v))),
                     v.std(ddof=1), v.min(), v.max(), len(v)))
+        info = res.get("null_info", {})
+        if info:
+            lines.append("null epochs: %s, %d draws failed"
+                         % (info["mode"], info["failed"]))
     if depth_ppm and neighbour:
-        pred = predicted_shift(depth_ppm, neighbour) * 1000.0
-        meas = np.array([fit["east"]["shift_arcsec"],
-                         fit["north"]["shift_arcsec"]]) * 1000.0
+        pred = predicted_shift(depth_ppm, neighbour)
         u = -np.asarray(neighbour, float)
-        u = u / np.linalg.norm(u)
+        p_m, s_m, z_m = projection_z(shift, cj, u)
+        p_p = float(pred @ (u / np.linalg.norm(u)))
+        z_diff = (p_m - p_p) / s_m
         lines.append(
             "predicted shift if source is the neighbour at "
-            "(%+.2f, %+.2f) arcsec and depth %.1f ppm: "
-            "(%+.3f, %+.3f) mas; measured projection on the "
-            "away-from-neighbour direction %+.3f mas vs predicted "
-            "%+.3f mas; on-target prediction ~0" % (
-                neighbour[0], neighbour[1], depth_ppm, pred[0], pred[1],
-                float(meas @ u), float(pred @ u)))
-        if len(nulls):
-            proj = nulls @ u
+            "(%+.2f, %+.2f) arcsec and depth %.1f ppm: (%+.3f, %+.3f) mas; "
+            "on-target prediction ~0" % (
+                neighbour[0], neighbour[1], depth_ppm, _mas(pred[0]),
+                _mas(pred[1])))
+        lines.append(
+            "away-from-neighbour projection: measured %+.3f +- %.3f mas "
+            "(jackknife, 2-D cov) -> z = %+.2f vs 0 (on target); "
+            "predicted %+.3f mas -> measured - predicted z = %+.2f; "
+            "2-D chi2 vs neighbour prediction %.2f (2 dof)" % (
+                _mas(p_m), _mas(s_m), z_m, _mas(p_p), z_diff,
+                chi2_2d(shift - pred, cj)))
+        if len(nulls) > 2:
+            proj = nulls / 1000.0 @ (u / np.linalg.norm(u))
+            sd = proj.std(ddof=1)
             lines.append(
-                "null projection: median %+.3f mas, MAD-std %.3f, "
-                "std %.3f, range [%+.3f, %+.3f]" % (
-                    np.median(proj),
-                    1.4826 * np.median(np.abs(proj - np.median(proj))),
-                    proj.std(ddof=1), proj.min(), proj.max()))
+                "null projection: median %+.3f mas, std %.3f, range "
+                "[%+.3f, %+.3f]; with null std: z vs 0 %+.2f, "
+                "measured - predicted z %+.2f" % (
+                    _mas(np.median(proj)), _mas(sd), _mas(proj.min()),
+                    _mas(proj.max()), p_m / sd, (p_m - p_p) / sd))
     return "\n".join(lines)
 
 
@@ -454,23 +743,37 @@ def main(argv=None):
                     help="P,EPOCH_MJD,T14_H[,FACTOR], repeatable")
     ap.add_argument("--half-days", type=float, default=1.5)
     ap.add_argument("--nulls", type=int, default=40)
+    ap.add_argument("--min-oot-side", type=int, default=10,
+                    help="out-of-transit cadences needed on each side of "
+                         "a transit for its window to be used")
     ap.add_argument("--depth-ppm", type=float, default=None)
     ap.add_argument("--neighbour", default=None,
                     help="source offset 'east_arcsec,north_arcsec'")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args(argv)
-    masks = [parse_mask(s) for s in args.mask]
+    try:
+        masks = [parse_mask(s) for s in args.mask]
+        if args.nulls < 0:
+            raise ValueError("--nulls must be >= 0")
+        validate_ephemeris(args.period, args.epoch_mjd, args.t14_h,
+                           args.half_days, args.min_oot_side)
+        neighbour = None
+        if args.neighbour:
+            neighbour = tuple(float(x) for x in args.neighbour.split(","))
+            if len(neighbour) != 2 or not np.all(np.isfinite(neighbour)):
+                raise ValueError("--neighbour must be 'east,north' arcsec")
+    except ValueError as e:
+        ap.error(str(e))
     res = analyse(args.kic, args.period, args.epoch_mjd, args.t14_h,
                   args.cache, masks=masks, n_null=args.nulls,
-                  half_days=args.half_days)
-    neighbour = None
-    if args.neighbour:
-        neighbour = tuple(float(x) for x in args.neighbour.split(","))
+                  half_days=args.half_days, min_oot_side=args.min_oot_side)
     print(report(res, depth_ppm=args.depth_ppm, neighbour=neighbour))
     if args.out_json:
         with open(args.out_json, "w") as f:
             json.dump(res, f, indent=2)
-    return 0
+    # Exit 3 = indeterminate (no usable fit), so scripts cannot mistake it
+    # for a measured shift.
+    return 0 if res.get("status") == "ok" else 3
 
 
 if __name__ == "__main__":
