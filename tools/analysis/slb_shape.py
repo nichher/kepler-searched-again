@@ -21,7 +21,14 @@ This tool separates them with five checks, per event and stacked over all events
      does not. A narrow deep dip within 2 d of the pulse (ringing next to an eclipse) is
      also flagged. Peak amplitude is gated too: SLB pulses are 0.05-0.2%, so a stacked peak
      above 0.3% is a flare or variable whatever its shape.
-  5. Verdict: slb-like / flare / eb / variable / unclear, one line per candidate.
+  5. Verdict: slb-like / flare / eb / variable / unclear, one line per candidate. slb-like
+     additionally requires a repeating pulse: at least 2 events with data, a pulse above
+     3 sigma in at least 2 events, and those significant events must be a majority of the
+     events with data (covered events showing nothing count against it; events in gaps are
+     already excluded). Per-event SNR is box amplitude over its white+red-noise error,
+     inflated in quadrature by var_amp/4 (out-of-event variability on pulse timescales,
+     p95-p5 converted to an approximate sigma), so bumps riding on stellar wiggles do not
+     count as significant pulses. Raw and gate SNRs are both reported.
 Input: CSV with columns kic, P (days), ep (epoch of one pulse, MJD), dur (hours), nev
 (nev optional; common aliases P_d/period, ep_mjd/epoch, dur_h are accepted). Light curves
 come from vet_events.fetch()/load() (long-cadence PDCSAP, per-quarter median normalised,
@@ -155,7 +162,8 @@ def analyse(t, f, q, P, ep, dur_h):
         tail, terr, _ = box_amp(d, r, s, red, dur, 2 * dur)
         asym = (dec - rise) / amp if amp > 0 else np.nan
         asym_err = math.hypot(rerr, derr) / amp if amp > 0 else np.nan
-        rows.append(dict(tc=tc, amp=amp, amp_err=aerr, n=n, asym=asym, asym_err=asym_err,
+        rows.append(dict(tc=tc, amp=amp, amp_err=aerr, n=n, snr=amp / aerr if aerr > 0 else np.nan,
+                         asym=asym, asym_err=asym_err,
                          tail_frac=tail / amp if amp > 0 else np.nan))
     amps = np.array([r['amp'] for r in rows]); aerrs = np.array([r['amp_err'] for r in rows])
     good = np.isfinite(amps) & np.isfinite(aerrs) & (aerrs > 0)
@@ -235,7 +243,14 @@ def analyse(t, f, q, P, ep, dur_h):
         ib = np.digitize(DT[pk], edges)
         bm = [np.median(R[pk][ib == i]) for i in range(1, len(edges)) if (ib == i).sum() >= 2]
         peak = float(np.max(bm)) if bm else np.nan
-    out = dict(peak_ppm=peak * 1e6, nev=len(ev), shift_h=round(shift * 24, 2), amp_ppm=amp * 1e6,
+    var_sig = var_amp / 4 if np.isfinite(var_amp) else 0.0
+    for r in rows:
+        r['snr_gate'] = (r['amp'] / math.hypot(r['amp_err'], var_sig)
+                         if np.isfinite(r['amp_err']) and r['amp_err'] > 0 else np.nan)
+    nev_sig = int(np.sum(np.array([r['snr_gate'] for r in rows], dtype=float) >= 3))
+    out = dict(peak_ppm=peak * 1e6, nev=len(ev), nev_sig=nev_sig,
+               event_snr=';'.join(f"{r['snr']:.1f}" for r in rows),
+               event_snr_gate=';'.join(f"{r['snr_gate']:.1f}" for r in rows), shift_h=round(shift * 24, 2), amp_ppm=amp * 1e6,
                amp_err_ppm=amp_err * 1e6,
                amp_snr=float(np.nanmax([amp / amp_err if amp_err > 0 else np.nan,
                                         amp / (red if np.isfinite(red) and red > 0 else np.nan),
@@ -276,6 +291,10 @@ def verdict(m):
     if flare_shape and (m['asym'] > 0.1 or m['tail_frac'] > 0.05 or inconsistent):
         return 'flare', (f"flare template better by dchi2={m['dchi2']:.0f}, "
                          f"asym {m['asym']:.2f}+-{m['asym_err']:.2f}, tail {m['tail_frac']:.2f}")
+    if m.get('nev_sig', 0) < 2 or 2 * m.get('nev_sig', 0) <= m.get('nev', 0):
+        return 'unclear', (f"pulse not repeating: {m.get('nev_sig', 0)} of {m.get('nev', 0)} events "
+                           f"above 3 sigma (gate SNR {m.get('event_snr_gate', '?')}); "
+                           f"need >= 2 and a majority")
     if (abs(m['asym']) < 0.35 and (abs(asym_sig) < 4 or m['dchi2'] < -50)
             and m["tail_frac"] < 0.5
             and (not np.isfinite(m['dchi2']) or m['dchi2'] < 25)
@@ -326,7 +345,8 @@ def main():
         if a.plot and 'stack' in m:
             plot_stack(os.path.join(a.outdir, f'{kic}.png'), kic, m, dur_h)
         print(f"KIC {kic}: {m['verdict']} — {m['reason']} "
-              f"(nev {m.get('nev')}, amp {m.get('amp_ppm', float('nan')):.0f} ppm)")
+              f"(nev {m.get('nev')}, nev_sig {m.get('nev_sig')}, gate SNR {m.get('event_snr_gate', '?')}, "
+              f"amp {m.get('amp_ppm', float('nan')):.0f} ppm)")
         keep = {k: v for k, v in m.items() if k not in ('per_event', 'stack')}
         out.append(dict(kic=kic, P=P, ep=ep, dur_h=dur_h, **keep))
     keys = sorted({k for r in out for k in r})
