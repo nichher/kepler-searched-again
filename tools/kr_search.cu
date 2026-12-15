@@ -40,6 +40,11 @@
    records a failure) instead of a crash or a truncated output file. */
 static void *xmalloc(size_t b) { void *p = malloc(b ? b : 1); if (!p) { fprintf(stderr, "kr_search: out of memory (%zu bytes)\n", b); exit(3); } return p; }
 static void *xcalloc(size_t n, size_t b) { void *p = calloc(n ? n : 1, b ? b : 1); if (!p) { fprintf(stderr, "kr_search: out of memory (%zu x %zu bytes)\n", n, b); exit(3); } return p; }
+/* any finite sample in sv[lo..hi] below thr (a valley between two SES peaks) */
+static int ses_valley(const double *sv, long lo, long hi, double thr) {
+  for (long i = lo; i <= hi; i++) if (!isnan(sv[i]) && sv[i] < thr) return 1;
+  return 0;
+}
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 
 static double *read_f64(const char *dir, const char *name, long *n) {
@@ -59,7 +64,11 @@ static double *read_f64(const char *dir, const char *name, long *n) {
 static double *grid(double dur_h, double cph, double cpd, int32_t sr, double rho, int32_t n_lc, int32_t n_sr,
                     double *step, int32_t *np) {
   const double dur_cad = dur_h * cph * sr;
-  double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
+  /* KR_MIN_PERIOD (days, default 0.5 = DR25): stretch goal 4, ultra-short periods. The duty-cycle limit
+     (duration <= 16% of the period) still applies, so short periods need short durations (KR_DURATIONS). */
+  static double minp_d = -1;
+  if (minp_d < 0) { const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5; }
+  double minP = fmax((dur_h / 24.0) / 0.16, minp_d) * cpd * sr;
   double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
   double maxSep = 4.0 * (1.0 - rho) * dur_cad;
   *step = fmin((1.0 - rho) * dur_cad, 1.0);
@@ -249,6 +258,21 @@ int main(int argc, char **argv) {
   double *fill = read_f64(dir, "fillidx.f64", &nfi), *outl = read_f64(dir, "outidx.f64", &nou);
   double *disc = read_f64(dir, "discidx.f64", &nd), *dp0 = read_f64(dir, "deemph0.f64", &ndp);
   double *durs = read_f64(dir, "durations.f64", &ndur);
+  /* KR_DURATIONS="0.5,0.75,1,...,24" (hours): stretch goal 4, a wider trial-duration grid than DR25's
+     1.5-15 h (ultra-short-period planets have sub-hour transits; long-period giants around evolved stars
+     last more than 15 h). Replaces the list from the dump. */
+  if (getenv("KR_DURATIONS") && *getenv("KR_DURATIONS")) {
+    char *buf = strdup(getenv("KR_DURATIONS")), *tok, *sp = NULL; long m = 0;
+    double *nd2 = (double *)xmalloc(64 * sizeof(double));
+    for (tok = strtok_r(buf, ", ", &sp); tok && m < 64; tok = strtok_r(NULL, ", ", &sp)) {
+      double v = atof(tok);
+      if (!(v >= 0.25 && v <= 72)) { fprintf(stderr, "kr_search: bad KR_DURATIONS entry '%s'\n", tok); return 2; }
+      nd2[m++] = v;
+    }
+    free(buf);
+    if (m == 0) { fprintf(stderr, "kr_search: KR_DURATIONS is empty\n"); return 2; }
+    free(durs); durs = nd2; ndur = m;
+  }
   if (n != ncad || nl != n || no != n || ndp != n) { fprintf(stderr, "%ld: inconsistent inputs\n", kic); return 2; }
   int *lab = (int *)xmalloc(n * sizeof(int));
   unsigned char *out = (unsigned char *)xmalloc(n);
@@ -361,26 +385,30 @@ int main(int argc, char **argv) {
         for (long i = bi - hw < 0 ? 0 : bi - hw; !edge && i <= bi + hw && i < 3 * n; i++) if (isnan(sv[i])) edge = 1;
         printf("ses %ld %.2f %d %.4f %.6f %d\n", kic, durs[k], r + 1, bv, orig[k] + ((double)bi / 3) / cpd, edge);
         /* Suppress this event: at least +-hw; beyond that, while SES stays above half the peak, bridging
-           dips below it shorter than one pulse width (ringing of one event); never more than hw + 4 pulse
-           widths each side (a high SES floor must not swallow other events). */
+           dips below it shorter than one pulse width that stay above a quarter of the peak (ringing of
+           one event; a deeper valley means a separate event); never more than hw + 4 pulse widths each
+           side (a high SES floor must not swallow other events). */
         double lv = 0.5 * bv;
         long cap = hw + 4 * w, a = bi, b = bi;
 #define ABOVE(j) (!isnan(sv[j]) && sv[j] > lv)
+        /* VALLEY(lo, hi): SES drops below a quarter of the peak somewhere in [lo, hi] -> two events */
+#define VALLEY(lo, hi) ses_valley(sv, (lo), (hi), 0.25 * bv)
         while (a > 0 && bi - (a - 1) <= cap) {
           long j = a - 1, kk, hit = -1;
           if (bi - j <= hw || ABOVE(j)) { a = j; continue; }
           for (kk = j; kk >= 0 && j - kk < w && bi - kk <= cap; kk--) if (ABOVE(kk)) { hit = kk; break; }
-          if (hit < 0) break;
+          if (hit < 0 || VALLEY(hit, j)) break;   /* a deep valley between: a separate event */
           a = hit;
         }
         while (b < 3 * n - 1 && (b + 1) - bi <= cap) {
           long j = b + 1, kk, hit = -1;
           if (j - bi <= hw || ABOVE(j)) { b = j; continue; }
           for (kk = j; kk < 3 * n && kk - j < w && kk - bi <= cap; kk++) if (ABOVE(kk)) { hit = kk; break; }
-          if (hit < 0) break;
+          if (hit < 0 || VALLEY(j, hit)) break;
           b = hit;
         }
 #undef ABOVE
+#undef VALLEY
         for (long i = a; i <= b; i++) used[i] = 1;
       }
     }

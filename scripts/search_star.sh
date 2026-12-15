@@ -17,6 +17,7 @@ timeout -k 30 "${OCT_TIMEOUT:-2400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.
 t2=$(now)
 timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" \
   > "$W/fold.txt" 2> "$W/fold.err" || fail search
+[ -s "$W/table.txt.inject" ] && cat "$W/table.txt.inject" >> "$W/fold.txt"   # injection tests: "inj kic P t0 depth dur"
 t3=$(now)
 st=$(awk -v k="$KIC" '$1 == "star" && $2 == k { print $3 }' "$W/fold.txt")
 grep 'gapfill-check\|astro-check\|fill_short_gaps.mex\|identify_astrophysical_events.mex' "$W/octave.log" > "$W/check.txt"
