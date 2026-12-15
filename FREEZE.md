@@ -549,3 +549,11 @@ with their date and reason; results are reported against the plan below, not a p
 - 17:14 UTC: rescue check done. K01628.03 and K07093.01 are already CANDIDATE in the current cumulative KOI
   table (DR25 table said false positive); K02215.01 is a 61 h, 29 Earth-radius signal: not a planet. Nothing
   new. Our "new" list already uses the cumulative table (all_known_signals.csv, 9,564 KOI rows).
+
+## 2026-12-15 17:25 UTC: MES-targeted injections for the host stage (KR_INJ_MES), hosted vetting retired
+- export_tps.py: KR_INJECT_RANDOM=1 with KR_INJ_MES=lo,hi draws a target MES per star and sets the injected depth
+  to MES x (scatter of duration-long bin means, 1-day running median, per quarter) / sqrt(transits). The target
+  MES is written as a sixth field of the inj line; injection_recovery.py tables recovery by target MES. Tests:
+  tests/py/test_inj_depth.py (white noise within 15% of the box formula). CI 49600529544. Frozen runs unchanged.
+  Host-stage plan: KR_INJ_MES=5.5,9 with KR_INJ_PMIN=1 KR_INJ_PMAX=30 on the planet hosts, KR_THRESH=6.5.
+- Hosted vet run 49575936885 (v2.1) cancelled; Oracle runs vetter v2.2 from now on.
