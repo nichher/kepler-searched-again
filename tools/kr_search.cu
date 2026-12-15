@@ -192,6 +192,69 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
 
 static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
 
+/* Zero the fold inputs, in every duration, of all samples whose pulse centre lies strictly inside
+   (1.5 D + d)/2 of a transit centre of a detection (duration D at index kd, origin orig[kd], period pc
+   and lag in kd's samples). */
+static void mask_detection(float **cfs, float **nfs, long ndur, const double *durs, const double *orig,
+                           double cph, double cpd, int sr, long nsr, double pc, double lag, long kd, double dd) {
+  for (long k = 0; k < ndur; k++) {
+    if (!cfs[k]) continue;
+    double half = 0.5 * (1.5 * dd + durs[k]) * cph * sr;
+    double c0 = lag + (orig[kd] - orig[k]) * cpd * sr;
+    while (c0 - pc + half > 0) c0 -= pc;
+    for (double c = c0; c < nsr + half; c += pc) {
+      long a = (long)floor(c - half) + 1, b = (long)ceil(c + half) - 1;
+      if (a < 0) a = 0;
+      if (b > nsr - 1) b = nsr - 1;
+      for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+    }
+  }
+}
+
+/* KR_REWHITEN: replace a detection's in-transit cadences (+-0.75 D + 1 cadence around each transit) in
+   the flux by a straight line between the medians of the unreplaced cadences of the same quarter just
+   before and after (max(D, 6 cadences) each side), so that the next pass's whitening no longer sees
+   the removed planet. Returns the number of cadences replaced. */
+static long remove_transits(double *flux, unsigned char *repl, const int *lab, long n, double t0, double cpd,
+                            double cph, double period_d, double epoch_mjd, double dur_h, double *buf) {
+  double hw = 0.75 * dur_h * cph + 1.0;
+  long refw = (long)lround(dur_h * cph); if (refw < 6) refw = 6;
+  long nrep = 0;
+  double c = (epoch_mjd - t0) * cpd, pcad = period_d * cpd;
+  while (c - pcad + hw >= 0) c -= pcad;
+  for (; c - hw < n; c += pcad) {
+    long a = (long)ceil(c - hw), b = (long)floor(c + hw);
+    if (a < 0) a = 0;
+    if (b > n - 1) b = n - 1;
+    if (a > b) continue;
+    int q = lab[(a + b) / 2];
+    double y[2] = {NAN, NAN}, x[2] = {0, 0};
+    for (int side = 0; side < 2; side++) {
+      long m = 0; double xs = 0;
+      for (long j = 1; j <= 4 * refw && m < refw; j++) {
+        long i = side == 0 ? a - j : b + j;
+        if (i < 0 || i >= n) break;
+        if (lab[i] != q || repl[i] || isnan(flux[i])) continue;
+        buf[m++] = flux[i]; xs += i;
+      }
+      if (m == 0) continue;
+      for (long u = 1; u < m; u++) { double v = buf[u]; long w2 = u - 1; while (w2 >= 0 && buf[w2] > v) { buf[w2 + 1] = buf[w2]; w2--; } buf[w2 + 1] = v; }
+      y[side] = m % 2 ? buf[m / 2] : 0.5 * (buf[m / 2 - 1] + buf[m / 2]);
+      x[side] = xs / m;
+    }
+    if (isnan(y[0]) && isnan(y[1])) continue;
+    if (isnan(y[0])) { y[0] = y[1]; x[0] = x[1] - 1; }
+    if (isnan(y[1])) { y[1] = y[0]; x[1] = x[0] + 1; }
+    for (long i = a; i <= b; i++) {
+      if (lab[i] != q) continue;
+      double f = (i - x[0]) / (x[1] - x[0]);
+      flux[i] = y[0] + f * (y[1] - y[0]);
+      if (!repl[i]) { repl[i] = 1; nrep++; }
+    }
+  }
+  return nrep;
+}
+
 /* GPU slots: with KR_GPU_LOCK_DIR set, hold one of KR_GPU_SLOTS (default 2) lock files while folding,
    so that only that many processes use the GPU (and hold a CUDA context) at a time. Returns the
    locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting. */
@@ -446,6 +509,19 @@ int main(int argc, char **argv) {
     for (long i = 0; i < nsr; i++) npos0[k] += nfs[k][i] > 0;
   }
   int grid_fail = 0;
+  /* KR_REWHITEN=1: after each detection, remove its transits from the flux and whiten again (DV's
+     multiple-planet search gaps and refills the flux; masking the fold inputs alone keeps the removed
+     planet in the whitening's noise estimate). Off by default (the frozen configuration). */
+  int rewhite = getenv("KR_REWHITEN") && atoi(getenv("KR_REWHITEN")) > 0;
+  int ndh = 0; long nrep_tot = 0;
+  double *dh_pc = (double *)xcalloc((size_t)maxpass + 1, sizeof(double)), *dh_lag = (double *)xcalloc((size_t)maxpass + 1, sizeof(double));
+  double *dh_d = (double *)xcalloc((size_t)maxpass + 1, sizeof(double));
+  long *dh_k = (long *)xcalloc((size_t)maxpass + 1, sizeof(long));
+  double *fluxm = NULL, *rbuf = NULL; unsigned char *repl = NULL;
+  if (rewhite) {
+    fluxm = (double *)xmalloc((size_t)n * sizeof(double)); memcpy(fluxm, flux, (size_t)n * sizeof(double));
+    repl = (unsigned char *)xcalloc((size_t)n, 1); rbuf = (double *)xmalloc((size_t)n * sizeof(double));
+  }
   for (int pass = 1; pass <= maxpass; pass++) {
     double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
     long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
@@ -534,18 +610,30 @@ int main(int argc, char **argv) {
     /* mask: for trial duration d (origin o_d), a sample i is removed when its pulse centre lies
        strictly inside (1.5 D + d)/2 of a transit centre of the detection (duration D, origin o_D):
        centre in d's samples = lag + j P + (o_D - o_d) cpd sr */
-    for (long k = 0; k < ndur; k++) {
-      if (!cfs[k]) continue;
-      double half = 0.5 * (1.5 * pb_d + durs[k]) * cph * sr;
-      double c0 = pb_lag + (orig[pb_k] - orig[k]) * cpd * sr;
-      while (c0 - pb_pc + half > 0) c0 -= pb_pc;
-      for (double c = c0; c < nsr + half; c += pb_pc) {
-        long a = (long)floor(c - half) + 1, b = (long)ceil(c + half) - 1;
-        if (a < 0) a = 0;
-        if (b > nsr - 1) b = nsr - 1;
-        for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+    dh_pc[ndh] = pb_pc; dh_lag[ndh] = pb_lag; dh_k[ndh] = pb_k; dh_d[ndh] = pb_d; ndh++;
+    if (rewhite) {
+      /* remove the detection's transits from the flux, whiten again, rebuild every duration's fold
+         inputs and mask all detections so far on them */
+      long nrep = remove_transits(fluxm, repl, lab, n, t0, cpd, cph, pb_p, pb_e, pb_d, rbuf);
+      wh_star_free(&st);
+      if (wh_star_init(&st, ctx, fluxm, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: rewhitening init failed\n", kic); return 1; }
+      int nbad = 0;
+      for (long k = 0; k < ndur; k++) {
+        if (!cfs[k]) continue;
+        int width = wh_pulse_width(cph, durs[k]), vw = wh_variance_window(width, varx);
+        if (wh_whitening_coefficients(&st, vw, w) || wh_hires(&st, w, width, ch, nh)) { nbad++; continue; }
+        for (long i = 0; i < 3 * n; i++) {
+          double wv = wsr_d[i];
+          cfs[k][i] = (float)(ch[i] * wv);
+          nfs[k][i] = wv == 0 ? 0.0f : (float)(nh[i] * nh[i]);
+        }
       }
-    }
+      printf("rewhiten %ld %d cadences %ld total %ld failed_durations %d\n", kic, pass, nrep, (long)0 + nrep_tot + nrep, nbad);
+      nrep_tot += nrep;
+      for (int h = 0; h < ndh; h++)
+        mask_detection(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, dh_pc[h], dh_lag[h], dh_k[h], dh_d[h]);
+    } else
+      mask_detection(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, pb_pc, pb_lag, pb_k, pb_d);
   }
   for (long k = 0; k < ndur; k++) { free(cfs0[k]); free(nfs0[k]); }
   free(cfs0); free(nfs0); free(npos0); free(orig);
