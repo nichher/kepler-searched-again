@@ -19,6 +19,10 @@ api() {   # api METHOD PATH [JSON] -> body on stdout; prints HTTP code and Vultr
 destroy() { [ -n "$ID" ] && { api DELETE "instances/$ID" > /dev/null && echo "destroyed $ID" || echo "DESTROY FAILED for $ID: destroy it in the console" >&2; }; ID=""; }
 trap destroy EXIT
 echo "== account"; api GET account | jq '{balance: .account.balance, pending_charges: .account.pending_charges}'
+echo "== instances on the account now (each counts toward Vultr's monthly fee limit at its monthly price)"
+api GET "plans?type=all&per_page=500" | jq -r '.plans[] | "\(.id) \(.monthly_cost)"' > "$T/allplans.txt" || true
+api GET "instances?per_page=500" | jq -r '.instances[]? | "\(.id) \(.label) \(.plan) \(.status) \(.region)"' | while read -r id l p st r; do
+  m=$(grep -m1 "^$p " "$T/allplans.txt" | cut -d' ' -f2); echo "$id $l $p $st $r monthly \$${m:-?}"; done
 echo "== all plans that look like GPU plans (any type)"
 for t in vcg all; do api GET "plans?type=$t&per_page=500" || true; done | jq -s -r '
   [.[].plans[]? | select((.type // "") == "vcg" or ((.id // "") | test("gpu|vcg|a16|a40|l40|a100|h100"; "i")) or (.gpu_type != null))]
@@ -37,6 +41,12 @@ if [ "${PROBE_CREATE:-0}" = 1 ] && [ -s "$T/instock.txt" ]; then
   if [ -n "${PROBE_PLAN:-}" ]; then read -r plan region < <(grep -m1 "^$PROBE_PLAN " "$T/instock.txt"); fi
   [ -n "${plan:-}" ] || read -r plan region < <(while read -r p r; do c=$(grep -m1 "^$p " "$T/gpu_plans.txt" | grep -oE '\$[0-9.]+/h' | tr -d '$/h'); echo "${c:-999} $p $r"; done < "$T/instock.txt" | sort -n | head -1 | cut -d' ' -f2-)
   os=$(api GET "os?per_page=500" | jq -r '[.os[] | select(.name | startswith("Ubuntu 24.04")) | select(.arch == "x64")][0].id')
+  if [ "${PROBE_TINY:-0}" = 1 ]; then
+    echo "== headroom test: smallest CPU plan vc2-1c-1gb (\$5/month) in $region, destroyed at once"
+    tb=$(jq -nc --arg r "$region" --argjson o "$os" --arg l "$LABEL" '{region: $r, plan: "vc2-1c-1gb", os_id: $o, label: $l, tags: ["kr-auto"], backups: "disabled"}')
+    if tout=$(api POST instances "$tb"); then ID=$(echo "$tout" | jq -r '.instance.id // empty'); echo "TINY CREATE OK ($ID): some room is left under the limit"; sleep 10; destroy
+    else echo "TINY CREATE REFUSED: no room at all under the limit"; fi
+  fi
   echo "== test create: $plan in $region (destroyed at once)"
   body=$(jq -nc --arg r "$region" --arg p "$plan" --argjson o "$os" --arg l "$LABEL" '{region: $r, plan: $p, os_id: $o, label: $l, tags: ["kr-auto"], backups: "disabled"}')
   if out=$(api POST instances "$body"); then ID=$(echo "$out" | jq -r '.instance.id // empty'); echo "CREATE OK: instance $ID ($plan, $region): this plan can be rented"
