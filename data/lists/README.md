@@ -15,3 +15,5 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
   reports/main01+main02, retry.txt), in frozen order. Five of the 20 machines never came up or failed at
   start-up, and each machine has a fixed share of the list, so their shares were not searched. Stage
   main0102r1 searches them with the main01 settings.
+- main03_retry1.txt: the 8,549 main03 stars without a result (reports/main03, retry.txt), in frozen order.
+  Stage main03r1 searches them with the main settings.
