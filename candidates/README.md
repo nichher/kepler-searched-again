@@ -59,3 +59,10 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
   - KIC 7541738: inconclusive (clean field, Rp ~3.6, P >= 355 d, but the event should have repeated unless b > ~0.69 or the orbit is eccentric).
   - KIC 7694531: leans blend or artefact (RUWE 1.236; needs a grazing b > ~0.87; a viable neighbour 4.6 mag fainter).
 - vet_events now vetoes one-sided and gap-adjacent events, which leaves 11 round-2 single passes.
+- KIC 10284655, light-curve centroid check (tools/analysis/vet_periodic.py in single-event mode, MOM_CENTR1/2,
+  2026-12-14): depth 1,049 ppm, red-noise SNR 14.8, SAP/PDC 1.07, U-shaped (outer/central depth 0.67).
+  In-transit centroid shift is 0.07/-0.15 milli-pixel (1.9 sigma), implying the dimming source lies
+  0.15 px (~0.6 arcsec) from the target. A neighbour 8 arcsec (2 px) away would show about 13 times that
+  shift, so the 8-arcsec neighbour is disfavoured. Plot: plots/KIC10284655_single_centroid.png.
+  Remaining: pixel-level (TPF) difference image, a radial-velocity or high-resolution-imaging search in
+  the literature, and the stellar density check (Kitty task 9).
