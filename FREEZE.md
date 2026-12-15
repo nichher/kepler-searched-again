@@ -605,3 +605,17 @@ with their date and reason; results are reported against the plan below, not a p
   into a star-by-star comparison with our main01 results (report COMPARE_STAGE).
 - main06 settings are ready on vast-run (12 machines, no A4000, main settings). Launch waits until main0102r1
   and main04 finish, because the Vast balance is about $52 and the host stage is also running on it.
+
+## 2026-12-15 20:35 UTC: vetter v2.2 completeness on injections; K07968.01 is an EB secondary (Oracle)
+
+- Vetter completeness (vet-oracle runs 49636342060, 49636967029; docs/vetter_completeness_inj.md on
+  vet-oracle-run): v2.2 with vo3's VET_ARGS on the recovered injections, injection re-applied to the light
+  curve (tools/analysis/vet_inject.py), detected ephemeris: injB3 168/254 pass (66 %), injC3 157/253 (62 %).
+  By period 0.2-0.3 d 33 %, 0.7-1 d 91 %. Failures: inconsistent-depths (durations < 0.75 h, 1-2 cadences)
+  and secondary (duty cycle > 0.12: the phase 0.1-0.9 window overlaps the transit). Transits >= 1 h with duty
+  < 0.12 pass 64/70 (91 %). True ephemeris does not help (116/254). Fix both tests before any USP stage;
+  the main run's P >= 0.5 d grid is mostly outside these limits.
+- K07968.01 (run 49637329394, docs/k07968_events.md): 3 events of 3.6-4.1 ppt, SNR 31-43, in PDC and SAP, on
+  two CCD modules, no rolling-band bits, 30 same-channel neighbours flat at each. Not a systematic. But the star
+  has 9 % deep, 21 h eclipses at BKJD 764.95 and 1189.58 (Kirk 2016 EB, P 424.615 d); K07968.01 is at phase
+  0.71: the secondary eclipse of an eccentric EB. Off the research list.
