@@ -185,3 +185,29 @@ with their date and reason; results are reported against the plan below, not a p
   units; valid_frac_in >= 0.6 required; gap_near and one-sided baselines are flags, not vetoes.
 - Check: Kepler-700 c (both transits), KIC 6342758, 10683701, and 9662267 transit 2 pass; the four
   marginal "new" events (SNR 2-6 with red noise) and two cosmic-ray events fail.
+
+## 2026-12-14 evening: clipping, NASA path, platforms
+- Single-cadence clipping (KR_CLIP_SINGLE=6, export_tps): clip500 vs noclip500, the same 500 stars and
+  code. SES >= 7.1 events go from 7409 to 7100 (-4%), SES >= 8 from 5687 to 5412 (-5%). DR25 TCE
+  matches: 0 lost, 1 gained (KIC 10356840). DECISION: provisional ON for the production single-event
+  search, pending the injB/injC check that clipping costs no ultra-short-period recoveries. Both
+  runs are still in progress on Vast.
+- NASA path nasa1c (20 stars, STAR_TIMEOUT 9300 s): 19 ok, 1 timeout (KIC 2996015: the "analysis
+  of prospective detections" loop takes ~850 s per pulse duration). The period matches DR25 TCE 1
+  on 9 of 10 stars whose TCE 1 has MES > 13. The mismatches (2983000, 3869649, 3558145) are DR25 TCEs
+  that never became KOIs; no detections on the 7 stars without a TCE. TPS time 167-5489 s per star.
+- Octave 11.1 (laptop, Ubuntu 26.04) fails every star with "fill_outliers: function called with too
+  many inputs" (the waveletClass private helper, called from augment_outlier_vectors). Octave 8.4
+  (Vast, RockPro64) is fine. Under test: lap2 without the fast shims.
+- vet_events writes a per-star checkpoint (metrics.partial.jsonl) and resumes after a kill.
+- MAI-2 review 7 (slb_shape, vet_events, self-hosted workflows), 2026-12-14.
+  - vet_events: checkpoint v2 (one line per candidate, keyed by mode, KIC and every event time and
+    duration; accepted only when complete), fsync, out-dir lock, duplicate input rows skipped.
+  - vet_events: one-sided or gap-adjacent events no longer pass; they get review=1 if SNR >= 7. On
+    round 2 this removes exactly the 3 passes rejected by eye (11231635, 11968678, 6294922).
+  - Self-hosted workflows: permissions contents: read, checkout persist-credentials: false.
+  - MAI-2 said fork-PR approval is unnecessary here. That is wrong: a fork PR can add its own
+    workflow file that targets the self-hosted labels, so keep "require approval for all outside
+    collaborators" on.
+  - The slb_shape findings (conservative stacked SNR, quadrature errors, the var_amp quantile, a
+    many-event rule, input validation) go to Kitty (task 6/8), who owns that file.

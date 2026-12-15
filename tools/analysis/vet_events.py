@@ -18,7 +18,7 @@ cadences covering >= 60% of the event and < 50% flagged, no step > 4 sigma, out-
 Pass is a pre-filter for looking, not a verdict.
 Usage: vet_events.py candidates.csv --top 40 --outdir vet --cache lc_cache
 """
-import argparse, csv, glob, json, math, os, re, sys, urllib.request
+import argparse, csv, fcntl, glob, json, math, os, re, sys, urllib.request
 import numpy as np
 from astropy.io import fits
 import matplotlib
@@ -166,23 +166,36 @@ def main():
     os.makedirs(a.outdir, exist_ok=True)
     rows = list(csv.DictReader(open(a.csv)))[:a.top]
     out, failed = [], []
-    part = os.path.join(a.outdir, 'metrics.partial.jsonl')
-    done = {}  # (kic, first event time) -> rows, from an earlier killed run
+    # Checkpoint: one JSON line per finished candidate, {"key", "n", "rows"}; a killed run resumes from it.
+    # The key is the full candidate identity (mode, KIC, every event time and duration), a group is accepted
+    # only with all its rows, and the out dir is locked so two vetters never share a checkpoint.
+    part = os.path.join(a.outdir, 'metrics.partial.v2.jsonl')
+    lockf = open(os.path.join(a.outdir, '.vet.lock'), 'w')
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f'{a.outdir} is in use by another vet_events run')
+    done = {}
     if os.path.exists(part):
         for ln in open(part):
             try:
                 x = json.loads(ln)
             except ValueError:
-                continue  # half-written last line
-            done.setdefault(x['_key'], []).append(x)
+                continue  # half-written last line: that candidate is simply redone
+            if isinstance(x, dict) and len(x.get('rows', [])) == x.get('n') and sorted(r['event'] for r in x['rows']) == list(range(1, x['n'] + 1)):
+                done[x['key']] = x['rows']
+    seen = set()
     for r in rows:
         kic = int(r['kic'])
-        key = f"{kic}:{r.get('t1_mjd') or r.get('time_mjd')}"
-        if key in done:
-            out.extend({k: v for k, v in x.items() if k != '_key'} for x in done[key]); continue
-        n0 = len(out)
         events = ([(float(r['t1_mjd']), float(r['dur1_h'])), (float(r['t2_mjd']), float(r['dur2_h']))]
                   if a.double else [(float(r['time_mjd']), float(r['dur_h']))])
+        key = ('double' if a.double else 'single') + f':{kic}:' + ';'.join(f'{tc:.5f}/{d:g}' for tc, d in events)
+        if key in seen:
+            continue  # duplicate input row
+        seen.add(key)
+        if key in done:
+            out.extend(done[key]); continue
+        n0 = len(out)
         try:
             t, pdc, sap, q, qt = load(fetch(kic, a.cache))
         except Exception as e:
@@ -206,15 +219,18 @@ def main():
                     ax.set_title(f'KIC {kic} event {j+1}: dur {dur} h, depth {m["depth_ppm"]} ppm, SNR {m["snr"]}, step {m["step_sig"]}σ, wiggle {m["wiggle"]}', fontsize=9)
                     ax.legend(fontsize=7, loc='lower left')
         fig.tight_layout(); fig.savefig(os.path.join(a.outdir, f'{kic}.png'), dpi=90); plt.close(fig)
-        with open(part, 'a') as pf:  # checkpoint: a killed run resumes from here
-            pf.write(''.join(json.dumps(dict(x, _key=key), default=float) + '\n' for x in out[n0:]))
+        with open(part, 'a') as pf:
+            pf.write(json.dumps(dict(key=key, n=len(events), rows=out[n0:]), default=float) + '\n')
+            pf.flush(); os.fsync(pf.fileno())
         print(f'{kic}: done', file=sys.stderr)
     for r in out:
         f = lambda k: float(r[k]) if r[k] is not None else float('nan')
         d, sd = f('depth_ppm'), f('sap_depth_ppm')
         r['pass'] = int(f('snr') >= 7 and d > 0 and sd > 0 and 0.5 < sd / d < 2 and r['n_good_in'] >= 3
-                        and f('flagged_frac_in') < 0.5 and f('valid_frac_in') >= 0.6 and abs(f('step_sig')) < 4 and f('wiggle') < 1.5)
-        # gap_near and one_sided stay as flags for the person looking, not as vetoes
+                        and f('flagged_frac_in') < 0.5 and f('valid_frac_in') >= 0.6 and abs(f('step_sig')) < 4 and f('wiggle') < 1.5
+                        and not r.get('one_sided') and not r.get('gap_near'))
+        # an event with a baseline on one side only, or next to a gap, cannot be step-tested: it goes to review
+        r['review'] = int(not r['pass'] and (bool(r.get('one_sided')) or bool(r.get('gap_near'))) and f('snr') >= 7)
     if out:
         with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
             w = csv.DictWriter(f, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
