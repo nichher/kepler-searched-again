@@ -103,6 +103,8 @@ def vet(c, files):
         m = intr & (epn == n)
         if m.sum() >= 0.5 * nin:
             d, k = box(res, m)
+            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
+                continue
             e = sig1 * math.sqrt(nin / k)
             tr.append((n, d, e))
     out['n_tr'] = len(tr)
