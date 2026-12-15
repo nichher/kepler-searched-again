@@ -273,3 +273,8 @@ with their date and reason; results are reported against the plan below, not a p
   pilot median 18). The centroid-offset fail still also needs cen_offset_pix > 1. No pilot pass changes.
 - diff_image_periodic.py errors now come from a bootstrap over whole transits (one trend fit per transit makes its
   cadences correlated); found by the free-model code review. KIC 12166755: 369 +- 65 ppm, PSF offset 0.73" (1.1 sigma).
+- KIC 12166755 downgraded to "weak, probably noise": the star rotates in ~23.2-23.5 d and its light curve gives
+  box peaks as strong as the 22.91 d candidate at unrelated periods (23.397 d, 22.824 d). New check for every
+  periodic candidate before calling it real: scripts/analysis/peak_windows.py at a few nearby windows (and the
+  rotation period if known); the candidate must stand clearly above them. A fixed-period random-epoch null test
+  (vet_null.py) is not enough because it ignores the search over period.

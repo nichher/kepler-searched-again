@@ -100,6 +100,16 @@ stars. Tool improvement: require >= 2 events with data and a visible pulse in ea
     mildly worse (delta chi2 2.6) but need a host density of 0.09-0.17 g/cc, i.e. an evolved star, not a
     K dwarf. Kepler-7 b with the same script: b 0, a/R* 7.9, k 0.079 (literature ~0.5, 6.6, 0.083: the
     straight-line detrending biases the shape a little). Plot: plots/KIC12166755_fit.png.
+  - DOWNGRADED 2026-12-15 (rotation and look-elsewhere): the star rotates in 23.2-23.5 d (McQuillan 2014: 23.50 d,
+    8,374 ppm; Santos 2019: 23.21 d; found by Kitty, task 12). scripts/analysis/rotation_check.py: depth does not
+    track the local flux slope or level (p 0.6-0.9) and the signal is sharp in trial period (FWHM 0.003 d, as
+    expected for a real transit), but the depth changes from year to year (Q1-4 24 +- 95, Q5-8 376 +- 99,
+    Q9-12 524 +- 70, Q13-17 267 +- 82 ppm; chi2 19 for 3 dof; Kepler-7 b gives 4.4). And the light curve makes
+    peaks just as strong at unrelated periods: with the same per-transit depths, P 23.397 d (next to the rotation
+    period) gives white SNR 7.6 and empirical SNR 5.8 against the candidate's 7.9 and 5.3, and 22.824 d gives 7.3
+    (scripts/analysis/peak_windows.py, rot_scan.py; searched only ~2 d of period). So the 22.91 d signal is not
+    distinguishable from this spotted star's own noise peaks. Status: weak candidate, probably noise; a
+    rotation-aware (GP) depth and null test is Kitty's task 13.
     The Gaia stars 13.7-19.7 arcsec away (G 18.5-20.1) are excluded by position.
   - But the "star" is two stars: Gaia DR3 resolves two sources 0.26 arcsec apart (G 16.35 and 16.10; RUWE 3.79,
     ipd_frac_multi_peak 92). Kepler cannot separate them. The transit is on one of them and is diluted about
