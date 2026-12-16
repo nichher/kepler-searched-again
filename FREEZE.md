@@ -728,3 +728,9 @@ with their date and reason; results are reported against the plan below, not a p
   main06 shards 0, 2, 4, 5, 6 (data/lists/main06_tail1.txt, 3,300 stars; those pods would not reach them before
   their stop) on 5 Vast machines; stars searched twice are counted once. Live vetting cut to 4 hosted jobs
   (run 49752646885) because the Vast controller runs queued for hosted job slots.
+
+## 2026-12-16 11:35 UTC — main06–09 status, retry staged (refresh)
+- Saved to pilot-results: main06–09 69,292 of 69,938 stars. Missing 646: 354 main06 (the main06v share whose machine never reported), 292 main07 (rtx-4080-0 ran out of time).
+- Retry list data/lists/main0607_retry1.txt (vast-run f53ebcd), stage main0607r1 on 2× RTX 3090, ACTION=offers until launched.
+- Live vetting: all 426 batches vetted, 65 passing rows; 15 match older KOI/DR24/Q1Q16 signals not in the DR25 match tables (e.g. KIC 8474892 = K05520.01 FP, 9147029 = K05626.01, 10743597 = K00989). Final report must cross-match against data/known/all_known_signals.csv, not DR25 only.
+- Vast credit 59.02 at 11:25 UTC; one instance left (main06v-rtx-3090-1, 0.251/h) is removed by its run's cleanup. RunPod 26.77, no pods.
