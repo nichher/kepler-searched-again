@@ -207,7 +207,7 @@ def chi2_wm(d, w):
     return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
 
 
-def window_cov(cols, sel, nin, t, min_windows=12):
+def window_cov(cols, sel, nin, t, min_windows=30, max_cond=1e4):
     """Covariance of n-cadence means of the columns (rows of `cols`), from windows formed only inside contiguous runs
     of `sel` cadences (a time gap > 1.5 cadences ends a run), so no window bridges a gap or a quarter edge
     (v2.4, review finding 2). None when fewer than min_windows windows exist (the caller treats that as indeterminate)."""
@@ -222,7 +222,14 @@ def window_cov(cols, sel, nin, t, min_windows=12):
             means.append([c[w].mean() for c in cols])
     if len(means) < min_windows:
         return None
-    return np.cov(np.array(means).T, ddof=1)
+    C = np.cov(np.array(means).T, ddof=1)
+    # a near-singular estimate (few windows for 3 parameters, a constant column) is unusable (review of cd6a7df)
+    if not np.all(np.isfinite(C)) or np.any(np.diag(C) <= 0):
+        return None
+    dn = 1 / np.sqrt(np.diag(C))                    # judge the conditioning on the correlation matrix: the columns
+    if np.linalg.cond(C * np.outer(dn, dn)) > max_cond:   # differ in scale by orders of magnitude
+        return None
+    return C
 
 
 def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
@@ -255,6 +262,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
             continue
         sd = np.array([rx[it].mean(), ry[it].mean()]); dq = float(-res[it].mean())
         Cs = C3[:2, :2] * nin / k; vd = float(C3[2, 2]) * nin / k
+        cds_pix = C3[:2, 2] * nin / k * -1.0     # Cov(s, d): d is minus the residual mean
         try:
             Wd = np.linalg.inv(Cs)
         except np.linalg.LinAlgError:
@@ -263,7 +271,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
         ss = cd @ sd; Cq = cd @ Cs @ cd.T
         Wq = np.linalg.inv(Cq)
         sky_A += Wq; sky_b += Wq @ ss
-        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd))
+        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, cds=cd @ cds_pix))
     if not quarters:
         return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short) if nq_wcs else None
     out = dict(indeterminate=False, nq=len(quarters), nq_wcs=nq_wcs, nq_short=nq_short)
@@ -271,19 +279,49 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
         return float(math.sqrt(max(v @ A @ v, 0.0)))
     Sd = np.linalg.solve(det_A, det_b); out['det_shift'] = Sd; out['det_sig'] = sig(Sd, det_A)
     Ss = np.linalg.solve(sky_A, sky_b); out['sky_shift'] = Ss; out['shift_sig'] = sig(Ss, sky_A)
-    o = np.zeros(2)
-    for _ in range(4):                    # the depth error enters the weights through o: iterate
-        A = np.zeros((2, 2)); b = np.zeros(2)
-        for x in quarters:
-            W = np.linalg.inv(x['Cq'] + np.outer(o, o) * x['vd'])
-            A += x['dq'] ** 2 * W; b += x['dq'] * W @ x['ss']
-        try:
-            o = np.linalg.solve(A, b)
-        except np.linalg.LinAlgError:
-            return dict(out, indeterminate=True)
-    out['offset'] = o; out['offset_cov'] = np.linalg.inv(A); out['offset_sig'] = sig(o, A)
     out['quarters'] = ';'.join(f"{x['q']}:{x['sd'][0] * 1e3:.4g}:{x['sd'][1] * 1e3:.4g}:{x['ss'][0] * 3.6e6:.4g}:"
                                f"{x['ss'][1] * 3.6e6:.4g}:{x['dq'] * 1e6:.4g}" for x in quarters)
+    # Source offset o (arcsec on the sky) from s_q = d_q o: maximum likelihood with each quarter's residual covariance
+    #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
+    # (centroid-depth cross-covariance kept), over quarters whose depth is positive at >= 2 sigma; the covariance of o
+    # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
+    fitq = [x for x in quarters if x['dq'] > 0 and x['dq'] / math.sqrt(x['vd']) >= 2]
+    out['nq_fit'] = len(fitq)
+    if not fitq:
+        out['offset_indeterminate'] = True
+        return out
+    k_as = 3600.0                                          # deg -> arcsec: the fit works in arcsec
+    Q = [(x['dq'], x['ss'] * k_as, x['Cq'] * k_as ** 2, x['vd'], x['cds'] * k_as) for x in fitq]
+    def m2lnl(o):
+        tot = 0.0
+        for dq, ss, Cq, vd, cds in Q:
+            S = Cq + np.outer(o, o) * vd - np.outer(o, cds) - np.outer(cds, o)
+            sgn, ld = np.linalg.slogdet(S)
+            if sgn <= 0:
+                return 1e300
+            r = ss - dq * o
+            tot += r @ np.linalg.solve(S, r) + ld
+        return tot
+    A0 = sum(dq ** 2 * np.linalg.inv(Cq) for dq, ss, Cq, vd, cds in Q)
+    b0 = sum(dq * np.linalg.inv(Cq) @ ss for dq, ss, Cq, vd, cds in Q)
+    o0 = np.linalg.solve(A0, b0)
+    from scipy.optimize import minimize
+    res_o = minimize(m2lnl, o0, method='Nelder-Mead', options=dict(xatol=1e-6, fatol=1e-8, maxiter=4000))
+    o = res_o.x
+    h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
+    H = np.zeros((2, 2)); f0 = m2lnl(o)
+    for i in range(2):
+        for j in range(2):
+            ei = np.eye(2)[i] * h; ej = np.eye(2)[j] * h
+            H[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej) + m2lnl(o - ei - ej)) / (4 * h * h)
+    try:
+        cov = 2.0 * np.linalg.inv(H)
+        if not np.all(np.isfinite(cov)) or np.any(np.linalg.eigvalsh(cov) <= 0):
+            raise np.linalg.LinAlgError
+    except np.linalg.LinAlgError:
+        cov = np.linalg.inv(A0)                            # fall back to the linear GLS covariance
+    out['offset'] = o; out['offset_cov'] = cov
+    out['offset_sig'] = float(math.sqrt(max(o @ np.linalg.solve(cov, o), 0.0)))
     return out
 
 
@@ -480,13 +518,22 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
             out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
             out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale, 2)
-            off = sky['offset'] * 3600; ce = np.sqrt(np.diag(sky['offset_cov'])) * 3600 * cen_scale
-            out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
-            out['cen_offset_err_arcsec'] = round(float(np.hypot(*ce)), 3)
-            # the implied source offset from the photocentre, fitted per quarter (review finding 4)
-            out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
-            out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
-            out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
+            out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
+            out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
+            if sky.get('offset_indeterminate') or 'offset' not in sky:
+                out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
+            else:
+                off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
+                out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
+                out['cen_offset_ra_err_arcsec'] = round(float(math.sqrt(cov[0, 0])), 3)
+                out['cen_offset_dec_err_arcsec'] = round(float(math.sqrt(cov[1, 1])), 3)
+                out['cen_offset_corr'] = round(float(cov[0, 1] / math.sqrt(cov[0, 0] * cov[1, 1])), 3)
+                out['cen_offset_err_arcsec'] = round(float(math.sqrt(np.trace(cov))), 3)
+                # the implied source offset from the photocentre, fitted per quarter (review findings 1, 4)
+                out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
+                out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
+                out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
+                out['cen_offset_indeterminate'] = 0
             out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
             out['cen_quarters'] = sky['quarters']   # q:dx_mpix:dy_mpix:dra_mas:ddec_mas:depth_ppm per quarter
     # v2.2 consistency (stellar or neighbour variability passes the box tests): depth in the two halves of
@@ -590,7 +637,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # v2.4 (review finding 3, minimum form): the v2.3 mission-average centroid (cen_sig_det) is strong but the per-quarter
     # estimate is not. A star's pixel axes keep their sky orientation in every season (Kepler's 4-fold focal plane), so
     # this is a disagreement between estimators, not a frame effect; neither result clears the star on its own.
-    if g('cen_sig_det') >= 5 and not g('cen_sig') >= 3: warn.append('centroid-disagree')
+    # compares like with like (review of cd6a7df): two shift significances, v2.3's pooled one and the calibrated
+    # per-quarter combination, only when the per-quarter one is determinate
+    if (o.get('cen_indeterminate') == 0 and np.isfinite(g('cen_shift_sig')) and np.isfinite(g('cen_sig_det'))
+            and g('cen_sig_det') >= 5 and g('cen_shift_sig') < 3):
+        warn.append('centroid-disagree')
     if o.get('cen_indeterminate') == 1: warn.append('centroid-indeterminate')
     if not 0 < g('depth_ppm') < 50000: f.append('depth')
     # dip not confined to the transit window (modulation, wide eclipse): see wing_frac in vet()
