@@ -1,0 +1,686 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+## This review: the per-star pipeline and the rented-machine scripts, as of 2026-12-16
+search_star.sh/star_common.sh run one star (download -> tools/export_tps.py -> Octave stitch -> kr_search) and write
+$OUT/stars/KIC.txt, or a fail line. kbonus_star.sh/kbonus_download.sh are the KBonus variant (background stars:
+MAST file -> tools/kbonus/kbonus_to_llc.py -> same pipeline). pilot_pod_run.sh runs a star list on one rented machine
+(~90 stars in parallel, GPU slots). kbonus_vast_machine.sh and vast_bench.sh rent a Vast.ai machine, copy the repo, run
+pilot_pod_run.sh, pull results every PULL_MIN minutes, and must destroy the machine on every exit path (it bills by the
+hour). Look for: money leaks (a machine that can outlive the run or the self-destroy guard), silent data loss (results
+overwritten, partial files counted as done, a failure reported as success, retry lists that miss stars), races between
+parallel stars (shared temp files, locks, the download cache), quoting/word-splitting bugs on real paths, wrong exit
+codes, set -e/pipefail gaps, and in export_tps.py: wrong cadence/quarter alignment, time-system mistakes (BKJD vs MJD
+offsets), gap flags, the inverted-light-curve option, the KR_TABLE_BIN binary copy.
+
+
+===== FILE: scripts/search_star.sh (35 lines) =====
+     1	#!/bin/bash
+     2	# One star, pipeline v2: MAST light curves -> NASA TPS through quarter stitching and the first
+     3	# duration's positive-outlier haircut (Octave + the C gap-filling mex; tests/octave/pilot/stitch_dump.m)
+     4	# -> C whitening, dropout check, de-emphasis, GPU fold and the multiple-planet search passes
+     5	# (tools/kr_search.cu) -> $OUT/stars/KIC.txt (format: scripts/star_common.sh).
+     6	# Usage: scripts/search_star.sh KIC OUTDIR   (env: KR_GAPFILL_MODE c|check|m, STOP_NEW, OCT_TIMEOUT, SEARCH_TIMEOUT, KR_THRESH = detection threshold, default 7.1)
+     7	KIC=$1; OUT=$2
+     8	# KR_THRESH, when set, must be a plain positive decimal number (kr_search also refuses anything else)
+     9	if [ -n "${KR_THRESH:-}" ] && ! [[ "$KR_THRESH" =~ ^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$ && ! "$KR_THRESH" =~ ^[0.]+([eE].*)?$ ]]; then
+    10	  echo "search_star.sh: KR_THRESH must be a number > 0, got '$KR_THRESH'" >&2; exit 2
+    11	fi
+    12	source "$(dirname "$0")/star_common.sh"
+    13	t0=$(now)
+    14	download
+    15	t1=$(now)
+    16	python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/export.log" 2>&1 || fail export
+    17	rm -rf "$W/fits"
+    18	timeout -k 30 "${OCT_TIMEOUT:-2400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.rss" octave-cli -q --eval \
+    19	  "addpath('$PWD/tests/octave/pilot'); stitch_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 || fail octave
+    20	[ -f "$W/dump/meta.txt" ] || fail octave-output
+    21	t2=$(now)
+    22	# injection runs: kr_search also reports each injection's expected (whitened) and measured MES (injmes lines)
+    23	INJF=""; [ -s "$W/table.txt.inject" ] && INJF="$W/table.txt.inject"
+    24	KR_INJ_FILE="$INJF" timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" ${KR_THRESH:+"$KR_THRESH"} \
+    25	  > "$W/fold.txt" 2> "$W/fold.err" || fail search
+    26	[ -s "$W/table.txt.inject" ] && cat "$W/table.txt.inject" >> "$W/fold.txt"   # injection tests: "inj kic P t0 depth dur"
+    27	t3=$(now)
+    28	st=$(awk -v k="$KIC" '$1 == "star" && $2 == k { print $3 }' "$W/fold.txt")
+    29	grep 'gapfill-check\|astro-check\|fill_short_gaps.mex\|identify_astrophysical_events.mex' "$W/octave.log" > "$W/check.txt"
+    30	nchk=$(grep -c 'gapfill-check' "$W/octave.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/octave.log")
+    31	secs=$(grep '^seconds' "$W/dump/meta.txt" | cut -d' ' -f2-)
+    32	res=ok; [ "$st" = ok ] || { res="fallback ${st:-no-star-line}"; cp "$W/fold.err" "$OUT/fail/$KIC.search.err" 2>/dev/null; }
+    33	finish "$(printf '%s download %.1f stitch %.1f search %.1f | %s | gapfill calls %s bad %s | files %s rss_mb octave %s search %s' \
+    34	  "$res" "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$t3 - $t2" | bc)" "$secs" "$nchk" "$nbad" \
+    35	  "$NFILES" "$(rss_mb "$W/octave.rss")" "$(rss_mb "$W/search.rss")")"
+
+
+===== FILE: scripts/star_common.sh (69 lines) =====
+     1	# Shared by scripts/search_star.sh (pipeline v2) and scripts/pilot_star.sh (v1); source it with
+     2	# KIC and OUT set. Every star ends in exactly one result file, $OUT/stars/KIC.txt, written in
+     3	# $OUT/tmp and renamed into place, so a file that exists is complete:
+     4	#   status KIC ok|fail|fallback ...     (first line)
+     5	#   fold / peak / tce / best / star     (the search's output; kept for fallback, dropped for fail)
+     6	#   check ...                           (gap-filling check lines from the Octave log)
+     7	# Exit 99 (no file) = not started because STOP_NEW has passed.
+     8	set -o pipefail
+     9	case "$KIC" in ''|*[!0-9]*) echo "bad KIC '$KIC'" >&2; exit 2;; esac
+    10	KIC=$((10#$KIC))
+    11	[ "${STOP_NEW:-0}" -gt 0 ] && [ "$(date +%s)" -ge "$STOP_NEW" ] && exit 99
+    12	KICP=$(printf '%09d' "$KIC")
+    13	mkdir -p "$OUT/stars" "$OUT/tmp" "$OUT/fail" "$OUT/locks"
+    14	# One run per KIC at a time (two runs would share the work folder and result names): hold a lock for the
+    15	# whole script; a second run of the same KIC exits 3 without touching anything.
+    16	exec 9>"$OUT/locks/$KIC.lock"
+    17	flock -n 9 || { echo "$KIC: already running in another process" >&2; exit 3; }
+    18	# A finished ok/partial result is kept: a rerun (diagnostics) must set FORCE=1 to replace it.
+    19	if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$KIC.txt" ] && head -1 "$OUT/stars/$KIC.txt" | grep -qE '^status [0-9]+ (ok|partial)'; then
+    20	  echo "$KIC: result exists (FORCE=1 to rerun)" >&2; exit 0
+    21	fi
+    22	W=${WORK_ROOT:-/root/work}/$KIC
+    23	rm -rf "$W"; mkdir -p "$W/fits"
+    24	now() { date +%s.%N; }
+    25	finish() {   # finish "STATUS ...": write the result file whole, then clean up
+    26	  { echo "status $KIC $1"; [ -s "$W/fold.txt" ] && cat "$W/fold.txt"
+    27	    [ -s "$W/check.txt" ] && sed 's/^/check /' "$W/check.txt"; true; } > "$OUT/tmp/$KIC.txt" \
+    28	    && mv -f "$OUT/tmp/$KIC.txt" "$OUT/stars/$KIC.txt" || { echo "$KIC: cannot write the result file" >&2; exit 1; }
+    29	  rm -rf "$W"
+    30	}
+    31	fail() {     # fail STAGE: keep a log, record the failure, no search output
+    32	  { echo "== $KIC failed at $1 (pid $$, $(date -u +%FT%TZ))"; tail -n 60 "$W/octave.log" 2>/dev/null; cat "$W/fold.err" "$W/export.log" 2>/dev/null; } > "$OUT/fail/$KIC.log"
+    33	  rm -f "$W/fold.txt" "$W/check.txt"
+    34	  finish "fail $1"; exit 1
+    35	}
+    36	download() { # long-cadence light curves of $KIC into $W/fits; sets NFILES and DLSRC
+    37	  # Primary: STScI's public AWS mirror of MAST (s3://stpubdata, same files, built for bulk access);
+    38	  # fallback: MAST's web archive. The file list is all kplr<KIC>-<stamp>_llc.fits of the star.
+    39	  local s3=https://stpubdata.s3.amazonaws.com mast=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+    40	  local pre=kepler/public/lightcurves/${KICP:0:4}/$KICP/ files="" f base
+    41	  DLSRC=s3
+    42	  if curl -fsSL --retry 4 --retry-delay 3 --max-time 60 -o "$W/listing.xml" "$s3/?list-type=2&prefix=$pre" \
+    43	     && grep -q '<IsTruncated>false</IsTruncated>' "$W/listing.xml"; then
+    44	    files=$(grep -o "<Key>${pre}kplr${KICP}-[0-9]*_llc.fits</Key>" "$W/listing.xml" | sed -E 's#</?Key>##g; s#.*/##' | sort -u)
+    45	  fi
+    46	  if [ -z "$files" ]; then
+    47	    DLSRC=mast
+    48	    curl -fsSL --retry 5 --retry-delay 5 --max-time 120 -o "$W/listing.html" "$mast" || fail download-list
+    49	    grep -qi '</html>' "$W/listing.html" || fail download-list-truncated
+    50	    files=$(grep -o "kplr${KICP}-[0-9]*_llc.fits" "$W/listing.html" | sort -u)
+    51	  fi
+    52	  [ -n "$files" ] || fail download-list-empty
+    53	  NFILES=0; local tdl=$(date +%s)
+    54	  for f in $files; do
+    55	    if [ "$DLSRC" = s3 ]; then
+    56	      curl -fsSL --retry 5 --retry-delay 3 --max-time 300 -o "$W/fits/$f" "$s3/$pre$f" \
+    57	        || curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    58	    else
+    59	      curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    60	    fi
+    61	    NFILES=$((NFILES + 1))
+    62	    [ $(( $(date +%s) - tdl )) -lt "${DL_TIMEOUT:-1800}" ] || fail download-slow
+    63	  done
+    64	}
+    65	rss_mb() { [ -s "$1" ] && awk '/^rss_kb/ { printf "%.0f", $2 / 1024 }' "$1" || echo "?"; }
+    66	# Other light-curve sources (opt-in): KR_DOWNLOAD_HOOK names a file that redefines download() with the same
+    67	# contract (quarter files shaped like Kepler llc files in $W/fits; sets NFILES and DLSRC), e.g.
+    68	# scripts/kbonus_download.sh for KBonus background sources. Unset: MAST Kepler light curves as above.
+    69	if [ -n "${KR_DOWNLOAD_HOOK:-}" ]; then source "$KR_DOWNLOAD_HOOK" || fail download-hook; fi
+
+
+===== FILE: scripts/kbonus_star.sh (6 lines) =====
+     1	#!/bin/bash
+     2	# One KBonus background source through the unchanged v2 search (scripts/search_star.sh), with
+     3	# scripts/kbonus_download.sh as its download step. Stretch goal: docs/background_stars.md.
+     4	# Usage: scripts/kbonus_star.sh PID OUTDIR   env: KB_LIST, KB_FLUX, KB_CACHE, plus search_star.sh's.
+     5	export KR_DOWNLOAD_HOOK="$(cd "$(dirname "$0")" && pwd)/kbonus_download.sh"
+     6	exec bash "$(dirname "$0")/search_star.sh" "$@"
+
+
+===== FILE: scripts/kbonus_download.sh (42 lines) =====
+     1	# download() for KBonus background sources (sourced by scripts/star_common.sh via KR_DOWNLOAD_HOOK; see
+     2	# scripts/kbonus_star.sh). One KBonus file (~8 MB) -> per-quarter files shaped like Kepler llc files.
+     3	# env: KB_LIST (lines "pid gaia_source_id mast_path ..."), KB_FLUX psf|sap|auto, KB_MIN_PSFFRAC (0.5: quarter gate),
+     4	# KB_MIN_QUARTERS (2: fewer good quarters -> status fail kb-few-good-quarters, no stitch or search),
+     5	# KB_FULL_QUARTERS / KB_SHORT_PMAX (99 / 30: every source capped at 30 d unless it has >= KB_FULL_QUARTERS
+     6	# good quarters), KB_CACHE (converted
+     7	# quarters kept per source for the vetter; KB_CACHE=none keeps nothing).
+     8	download() {
+     9	  local list=${KB_LIST:-data/lists/kbonus_pilot.txt} path c
+    10	  path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
+    11	  [ -n "$path" ] || fail kb-not-in-list
+    12	  curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$W/kb.fits" \
+    13	      "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
+    14	    || curl -fsSL --retry 3 --retry-delay 5 --max-time 600 -o "$W/kb.fits" "https://archive.stsci.edu/hlsps/kbonus-bkg/$path" \
+    15	    || fail download
+    16	  local crc=0
+    17	  python3 tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-psf}" \
+    18	    --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" --min-quarters "${KB_MIN_QUARTERS:-2}" > "$W/convert.log" 2>&1 || crc=$?
+    19	  [ "$crc" = 3 ] && { rm -f "$W/kb.fits"; fail kb-few-good-quarters; }   # nothing worth searching: skipped cheaply
+    20	  [ "$crc" = 0 ] || { cat "$W/convert.log" >> "$W/export.log"; fail convert; }
+    21	  # Period cap by coverage: with < KB_FULL_QUARTERS good quarters a background source has about one season
+    22	  # per year (one quarter every ~372 d), so residuals at quarter edges repeat yearly and TPS reports them at
+    23	  # P > 100 d on almost every source (kbv2: 87 % of detections, 6 passes each). Cap at KB_SHORT_PMAX days
+    24	  # (45: >= 2 transits inside every quarter of data); near-continuous sources keep DR25's full range.
+    25	  local gq; gq=$(awk '/^good quarters/ { print $3 }' "$W/convert.log")
+    26	  # kbv4: full-coverage sources gave the same long-period excess (73 % of all detections at P > 45 d), as Kepler
+    27	  # targets do without NASA's vetoes (flipped light curves, main run: 48 % of stars any period, 1.7 % at P < 30 d);
+    28	  # a background star's long-period candidate could not be confirmed anyway. So every source is capped by
+    29	  # default (KB_FULL_QUARTERS=99); the cap also makes each fold pass 37 % faster (40 % fewer trial periods).
+    30	  # kbv5 (45-d cap): 'new' detections were flat at ~20 per 5-d bin below 30 d, then 99 / 179 / 353 in 30-35 /
+    31	  # 35-40 / 40-45 d (half-quarter roll systematics, ~46 d), 31 % repeating on >= 3 unrelated sources: cap 30 d.
+    32	  if [ -z "${KR_MAX_PERIOD:-}" ] && [ "${gq:-0}" -lt "${KB_FULL_QUARTERS:-99}" ]; then export KR_MAX_PERIOD=${KB_SHORT_PMAX:-30}; fi
+    33	  # kbv6: 85 of 365 searched sources used all 6 passes, nearly all on systematics; background multi-planet systems
+    34	  # past a third detection are negligible. KBonus default 3 passes (~29 % less GPU); KR_PASSES overrides.
+    35	  [ -n "${KR_PASSES:-}" ] || export KR_PASSES=${KB_PASSES:-3}
+    36	  KB_GOODQ=${gq:-0}
+    37	  rm -f "$W/kb.fits"
+    38	  c=${KB_CACHE:-/root/kbcache}
+    39	  if [ "$c" != none ]; then mkdir -p "$c/$KICP" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$c/$KICP/"; fi
+    40	  rm -f "$W/fits/MANIFEST"
+    41	  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus
+    42	}
+
+
+===== FILE: scripts/pilot_pod_run.sh (109 lines) =====
+     1	#!/bin/bash
+     2	# Runs on a rented GPU pod (started by .github/workflows/runpod-pilot.yml): sets up Octave + NASA's
+     3	# code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
+     4	# stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
+     5	# (cgroup quota).
+     6	# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
+     7	#   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
+     8	#   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
+     9	#   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
+    10	#   can be collected before the pod's stopAt. Stars not started get no result file: the collector
+    11	#   lists them as missing (the retry list).
+    12	# Markers: /root/started at once; /root/done plus /root/exit_status whenever this script ends, with
+    13	# success or not (the pod's main process then releases the pod after a grace period).
+    14	# Results: one file per star, /root/out/stars/KIC.txt, written whole (rename), first line
+    15	# "status KIC ok|fail|fallback ...". scripts/pod_batch.sh packs them for the collector.
+    16	set -o pipefail
+    17	trap 'rc=$?; echo "$rc" > /root/exit_status; echo "exit $rc $(date -u)"; touch /root/done' EXIT
+    18	touch /root/started
+    19	cd /root/kepler || exit 1
+    20	LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; VCPU=${5:-0}; OUT=/root/out
+    21	# pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
+    22	[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
+    23	mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
+    24	export DEBIAN_FRONTEND=noninteractive
+    25	echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
+    26	nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+    27	apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc time \
+    28	  ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
+    29	  libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
+    30	octave-cli --version | head -1
+    31	update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep 'link currently'
+    32	scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
+    33	FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+    34	grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+    35	make mex gapfill-mex prefold-shims build/whiten.o > /root/build.log 2>&1 || { echo "build failed"; tail -20 /root/build.log; exit 1; }
+    36	ls build/mex build/mex_fast build/mex_gapfill
+    37	gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o || { echo "kfold build failed"; exit 1; }
+    38	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_star.cu src/kfold_cuda.cu build/kfold.o -o build/fold_star -lgomp \
+    39	  || { echo "fold_star build failed"; exit 1; }
+    40	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
+    41	  || { echo "kr_search build failed"; exit 1; }
+    42	nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke && ./build/cuda_smoke || { echo "CUDA does not work on this pod"; exit 3; }
+    43	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp \
+    44	  && OMP_NUM_THREADS=4 ./build/fold_gpu_check || { echo "GPU fold differs from the CPU reference on this pod"; exit 3; }
+    45	if [ "$PIPE" = nasa ]; then   # NASA's full TPS with the GPU fold and the fast shims (scripts/nasa_star.sh)
+    46	  make mex-gpu >> /root/build.log 2>&1 || { echo "mex-gpu build failed"; tail -20 /root/build.log; exit 1; }
+    47	  ln -sfn "$PWD/third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private" \
+    48	    tests/octave/fast_shims/@waveletClass/private
+    49	  ls build/mex_gpu
+    50	fi
+    51	# gate: the C port must match the m-files bit for bit on this machine's BLAS / FFTW
+    52	OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" > /root/unit.log 2>&1
+    53	urc=$?
+    54	grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
+    55	echo "unit check exit $urc"
+    56	[ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
+    57	# one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
+    58	Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
+    59	[ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+    60	[ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
+    61	# pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
+    62	if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
+    63	NJOBS=${NJOBS:-$Q}
+    64	# canonical decimal KICs, each once
+    65	grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /root/stars_canon.txt
+    66	echo "CPU allowance $Q (cgroup $(cat /sys/fs/cgroup/cpu.max 2>/dev/null), pod vCPU $VCPU, nproc $(nproc)) -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
+    67	free -g | head -2
+    68	export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    69	# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context); 1:
+    70	# two folds at once ran 3.8x slower each on an A4000 (its 4 MB L2 holds one star's arrays, not two)
+    71	export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
+    72	export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+    73	[ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+    74	if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+    75	  STAR=scripts/kbonus_star.sh
+    76	  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+    77	  export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+    78	  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+    79	  echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+    80	  KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+    81	  if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
+    82	fi
+    83	[ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
+    84	one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
+    85	  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
+    86	  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
+    87	  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
+    88	                                  rm -rf "/root/work/$1"; }
+    89	  return 0
+    90	}
+    91	export -f one
+    92	xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+    93	echo "xargs exit $?"
+    94	echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+    95	if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
+    96	  echo "vetting start $(date -u)"
+    97	  mkdir -p "$OUT/vetres"
+    98	  # star results stay usable whatever happens here, so the pod still exits 0; a failed vet leaves vetres/VET_FAILED
+    99	  rm -f "$OUT/vetres/VET_FAILED"
+   100	  if python3 tools/kbonus/pilot_summary.py "${KB_LIST:-data/lists/kbonus_pilot.txt}" "$OUT" --out "$OUT/vetres/cands.csv" > "$OUT/vetres/summary.txt" 2>&1; then
+   101	    cat "$OUT/vetres/summary.txt"
+   102	    if VET_JOBS=$NJOBS KB_LIST=${KB_LIST:-data/lists/kbonus_pilot.txt} bash tools/kbonus/vet_pilot.sh "$OUT/vetres/cands.csv" "$OUT/vetres" \
+   103	         $([ "${KR_INVERT:-0}" = 1 ] && echo invert) > "$OUT/vetres/driver.log" 2>&1; then
+   104	      echo "vetting end $(date -u): $(grep -c ' PASS$' "$OUT/vetres/vet.log") pass of $(($(wc -l < "$OUT/vetres/tovet.csv") - 1)), $(wc -l < "$OUT/vetres/fetch_failed.txt") sources not fetched"
+   105	    else echo "vet_pilot failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED $(date -u)"; tail -20 "$OUT/vetres/driver.log"; fi
+   106	  else echo "pilot_summary failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED (summary) $(date -u)"; tail -20 "$OUT/vetres/summary.txt"; fi
+   107	fi
+   108	echo "end $(date -u)"
+   109	exit 0
+
+
+===== FILE: scripts/kbonus_vast_machine.sh (94 lines) =====
+     1	#!/bin/bash
+     2	# KBonus fleet member (copy of scripts/vast_bench.sh with periodic result pulls; docs/background_stars.md).
+     3	# Lesson from the main run: rented GPUs die mid-run. Results are pulled every PULL_MIN minutes (default 10)
+     4	# into res/results/$STAGE/<label>-<id>/live/, so a lost machine loses at most PULL_MIN of work; stars
+     5	# without a result are listed by the workflow as the retry list.
+     6	# NUM_GPUS (default 1): rent an N-GPU machine; MAX_RATE is then the whole machine's $/h. The pod spreads
+     7	# folds over all its GPUs (KR_NGPUS, scripts/pilot_pod_run.sh pipeline kbonus).
+     8	# One Vast.ai machine end to end, for benchmarks and small stages (GitHub Actions; vastai CLI set up
+     9	# with the API key; an SSH key registered; run from the repo root with branch pilot-results in ./res):
+    10	#   rent the cheapest offer of GPU type $1 (Vast query syntax, e.g. RTX_3090) that has >= MIN_CPU
+    11	#   effective CPUs, costs <= MAX_RATE $/h and declares CUDA >= 12.6; upload the code and the star list
+    12	#   $2 over SSH; run scripts/pilot_pod_run.sh (same gates as on Runpod) for at most RUN_MIN minutes of
+    13	#   searching; copy the results back (pod_batch.sh batches, run log) into res/results/$STAGE/<label>-<id>/
+    14	#   and destroy the machine. Guards: the machine destroys itself after HOURS (onstart, with its own
+    15	#   container key), and this script destroys it on every exit path (trap).
+    16	# Usage: vast_bench.sh GPU STARLIST [RANK]    env: STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV
+    17	set -u -o pipefail
+    18	GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+    19	V() { vastai "$@"; }
+    20	log() { echo "[$LABEL] $*"; }
+    21	q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+    22	# hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+    23	SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+    24	offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+    25	  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+    26	# Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+    27	# by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+    28	# most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+    29	[ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
+    30	oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+    31	log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
+    32	# The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
+    33	# or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
+    34	st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
+    35	need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 ))
+    36	if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
+    37	  log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
+    38	  HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
+    39	fi
+    40	guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+    41	r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
+    42	iid=$(echo "$r" | jq -r '.new_contract // empty')
+    43	[ -n "$iid" ] || { log "create failed: $r"; exit 2; }
+    44	trap 'log "destroying $iid"; V destroy instance "$iid" -y >/dev/null 2>&1 || V destroy instance "$iid" >/dev/null 2>&1' EXIT
+    45	echo "$(date -u +%FT%TZ),$STAGE,$LABEL,$iid,$GPU,$rate,${HOURS:-2},$(echo "$rate * ${HOURS:-2}" | bc -l | xargs printf %.3f),${BUDGET_TAG:-main},${GITHUB_SHA:-unknown},vast" >> res/ledger.csv
+    46	log "instance $iid; waiting for SSH"
+    47	S=""
+    48	for i in $(seq 90); do
+    49	  st=$(V show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+    50	  if [ "$st" = running ]; then
+    51	    [ "${attached:-}" ] || { V attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+    52	    url=$(V ssh-url "$iid" 2>/dev/null | tail -1)          # ssh://root@HOST:PORT
+    53	    h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+    54	    if [ -n "$h" ] && ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null; then S="$h"; P=$p; break; fi
+    55	  fi
+    56	  sleep 10
+    57	done
+    58	[ -n "$S" ] || { log "never reachable (status ${st:-?}; $(V ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
+    59	SSH() { ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }
+    60	log "up at $S:$P after $((i * 10)) s"
+    61	git archive --format=tar -o /tmp/$LABEL.tar HEAD && cp "$LIST" /tmp/$LABEL.stars && tar rf /tmp/$LABEL.tar --transform 's,.*,stars.txt,' /tmp/$LABEL.stars
+    62	printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > /tmp/pod.env && tar rf /tmp/$LABEL.tar -C /tmp pod.env && gzip -nf /tmp/$LABEL.tar
+    63	SSH 'mkdir -p /root/kepler' && scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tar.gz "$S:/root/src.tgz" && SSH 'cd /root/kepler && tar xzf /root/src.tgz' \
+    64	  || { log "upload failed"; exit 3; }
+    65	stop_new=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-30} * 60 ))   # ~15 min of setup, then RUN_MIN of searching
+    66	SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c} ${PIPELINE:-v2} $stop_new $cpus > /root/run.log 2>&1 &); sleep 3; test -f /root/started" \
+    67	  || { log "runner did not start"; exit 3; }
+    68	t0=$(date +%s)
+    69	d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
+    70	lastpull=0; fails=0
+    71	pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
+    72	  if SSH 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+    73	    tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
+    74	    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
+    75	  else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
+    76	}
+    77	while ! SSH 'test -f /root/done' 2>/dev/null; do
+    78	  [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
+    79	  if [ $(( $(date +%s) - lastpull )) -ge $(( ${PULL_MIN:-10} * 60 )) ]; then pull; lastpull=$(date +%s); fi
+    80	  [ "$fails" -ge 6 ] && { log "machine unreachable for 6 pulls: giving up on it (results so far kept)"; break; }
+    81	  sleep 60
+    82	done
+    83	pull
+    84	SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
+    85	mkdir -p "$d/batches"
+    86	SSH 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
+    87	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+    88	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/run.log" "$d/run.log" || true
+    89	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+    90	while read -r b size sha n; do                                   # verify every copied batch
+    91	  [ -n "$b" ] || continue
+    92	  [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
+    93	done < "$d/batches.txt"
+    94	log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min"
+
+
+===== FILE: scripts/vast_bench.sh (77 lines) =====
+     1	#!/bin/bash
+     2	# One Vast.ai machine end to end, for benchmarks and small stages (GitHub Actions; vastai CLI set up
+     3	# with the API key; an SSH key registered; run from the repo root with branch pilot-results in ./res):
+     4	#   rent the cheapest offer of GPU type $1 (Vast query syntax, e.g. RTX_3090) that has >= MIN_CPU
+     5	#   effective CPUs, costs <= MAX_RATE $/h and declares CUDA >= 12.6; upload the code and the star list
+     6	#   $2 over SSH; run scripts/pilot_pod_run.sh (same gates as on Runpod) for at most RUN_MIN minutes of
+     7	#   searching; copy the results back (pod_batch.sh batches, run log) into res/results/$STAGE/<label>-<id>/
+     8	#   and destroy the machine. Guards: the machine destroys itself after HOURS (onstart, with its own
+     9	#   container key), and this script destroys it on every exit path (trap).
+    10	# Usage: vast_bench.sh GPU STARLIST [RANK]    env: STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV
+    11	set -u -o pipefail
+    12	GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+    13	V() { vastai "$@"; }
+    14	log() { echo "[$LABEL] $*"; }
+    15	q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+    16	# hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+    17	SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+    18	offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+    19	  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+    20	# Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+    21	# by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+    22	# most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+    23	[ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
+    24	oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+    25	log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
+    26	# The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
+    27	# or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
+    28	st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
+    29	need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 ))
+    30	if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
+    31	  log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
+    32	  HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
+    33	fi
+    34	guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+    35	r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
+    36	iid=$(echo "$r" | jq -r '.new_contract // empty')
+    37	[ -n "$iid" ] || { log "create failed: $r"; exit 2; }
+    38	trap 'log "destroying $iid"; V destroy instance "$iid" -y >/dev/null 2>&1 || V destroy instance "$iid" >/dev/null 2>&1' EXIT
+    39	echo "$(date -u +%FT%TZ),$STAGE,$LABEL,$iid,$GPU,$rate,${HOURS:-2},$(echo "$rate * ${HOURS:-2}" | bc -l | xargs printf %.3f),${BUDGET_TAG:-main},${GITHUB_SHA:-unknown},vast" >> res/ledger.csv
+    40	log "instance $iid; waiting for SSH"
+    41	S=""
+    42	for i in $(seq 90); do
+    43	  st=$(V show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+    44	  if [ "$st" = running ]; then
+    45	    [ "${attached:-}" ] || { V attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+    46	    url=$(V ssh-url "$iid" 2>/dev/null | tail -1)          # ssh://root@HOST:PORT
+    47	    h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+    48	    if [ -n "$h" ] && ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null; then S="$h"; P=$p; break; fi
+    49	  fi
+    50	  sleep 10
+    51	done
+    52	[ -n "$S" ] || { log "never reachable (status ${st:-?}; $(V ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
+    53	SSH() { ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }
+    54	log "up at $S:$P after $((i * 10)) s"
+    55	git archive --format=tar -o /tmp/$LABEL.tar HEAD && cp "$LIST" /tmp/$LABEL.stars && tar rf /tmp/$LABEL.tar --transform 's,.*,stars.txt,' /tmp/$LABEL.stars
+    56	printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > /tmp/pod.env && tar rf /tmp/$LABEL.tar -C /tmp pod.env && gzip -nf /tmp/$LABEL.tar
+    57	SSH 'mkdir -p /root/kepler' && scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tar.gz "$S:/root/src.tgz" && SSH 'cd /root/kepler && tar xzf /root/src.tgz' \
+    58	  || { log "upload failed"; exit 3; }
+    59	stop_new=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-30} * 60 ))   # ~15 min of setup, then RUN_MIN of searching
+    60	SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c} ${PIPELINE:-v2} $stop_new $cpus > /root/run.log 2>&1 &); sleep 3; test -f /root/started" \
+    61	  || { log "runner did not start"; exit 3; }
+    62	t0=$(date +%s)
+    63	while ! SSH 'test -f /root/done' 2>/dev/null; do
+    64	  [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
+    65	  sleep 60
+    66	done
+    67	SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
+    68	d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/batches"
+    69	SSH 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
+    70	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+    71	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/run.log" "$d/run.log" || true
+    72	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+    73	while read -r b size sha n; do                                   # verify every copied batch
+    74	  [ -n "$b" ] || continue
+    75	  [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
+    76	done < "$d/batches.txt"
+    77	log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min"
+
+
+===== FILE: tools/export_tps.py (201 lines) =====
+     1	"""Kepler long-cadence FITS -> flat table for building a NASA tpsInputStruct (gate 3b).
+     2	Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, quarter, quality.
+     3	Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
+     4	Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
+     5	KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search); refused
+     6	together with KR_INJECT / KR_INJECT_RANDOM=1 (see below). KR_SCRAMBLE=1: season-preserving year scramble
+     7	(tools/season_scramble.py), the second DR25-style false-alarm run; refused with KR_INVERT or injection. Injection depth for a target MES: tools/inj_depth.py."""
+     8	import glob, os, sys, numpy as np
+     9	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    10	from inj_depth import (target_depth_ppm, search_valid, transit_shape, check_params, parse_range,  # noqa: E402
+    11	                       ANOMALY_BITS)
+    12	from astropy.io import fits
+    13	
+    14	
+    15	def clip_single(flux, cadgap, K):
+    16	    """KR_CLIP_SINGLE: cadences that deviate from their neighbourhood by more than K robust sigma while
+    17	    BOTH neighbours do not (> 2 sigma): one-cadence spikes and dips (cosmic rays, pointing jitter, some
+    18	    quality-flagged points) that NASA's outlier step lets through and that dominate the false single
+    19	    events. A real transit lasts >= 2 cadences (>= ~1 h); only sub-hour single-cadence transits would be
+    20	    lost. Returns the boolean mask of cadences to gap (flux itself is not changed)."""
+    21	    bad = np.zeros(flux.size, bool)
+    22	    ok = np.flatnonzero(np.isfinite(flux) & ~cadgap)
+    23	    x = flux[ok]
+    24	    if x.size > 20:
+    25	        from numpy.lib.stride_tricks import sliding_window_view as swv
+    26	        win = swv(np.pad(x, 4, mode='edge'), 9)
+    27	        med = np.median(np.delete(win, 4, axis=1), axis=1)   # 8 neighbours, centre excluded
+    28	        res = x - med                                          # residual from the local median
+    29	        # robust sigma of the residuals over a ~2-day running window (8 neighbours alone are too few)
+    30	        w = 97
+    31	        sg = 1.4826 * np.median(swv(np.pad(np.abs(res), w // 2, mode='edge'), w), axis=1)
+    32	        sg = np.where(sg > 0, sg, np.inf)
+    33	        dev = np.abs(res) / sg
+    34	        left = np.r_[np.inf, dev[:-1]]; right = np.r_[dev[1:], np.inf]
+    35	        bad[ok[(dev > K) & (left < 2) & (right < 2)]] = True
+    36	    return bad
+    37	
+    38	
+    39	d, out = sys.argv[1], sys.argv[2]
+    40	c_start, c_end = int(sys.argv[3]), int(sys.argv[4])
+    41	kic = int(sys.argv[5]) if len(sys.argv) > 5 else None
+    42	n = c_end - c_start + 1
+    43	mid = np.full(n, np.nan); flux = np.full(n, np.nan); sig = np.full(n, np.nan)
+    44	qtr = np.full(n, -1); qual = np.zeros(n, np.int64); present = np.zeros(n, bool)
+    45	for f in sorted(glob.glob(f'{d}/*_llc.fits')):
+    46	    h = fits.open(f); t = h[1].data; q = h[0].header['QUARTER']
+    47	    assert kic is None or int(h[0].header['KEPLERID']) == kic, f'{f}: KEPLERID {h[0].header["KEPLERID"]} is not {kic}'
+    48	    cad = t['CADENCENO'].astype(np.int64); k = cad - c_start; m = (k >= 0) & (k < n)
+    49	    k = k[m]
+    50	    assert not present[k].any() and not (qtr[k] >= 0).any(), f'{f}: cadences already filled by another file'
+    51	    tt = t['TIME'][m]; okt_ = np.isfinite(tt)
+    52	    mid[k[okt_]] = tt[okt_]; flux[k] = t['PDCSAP_FLUX'][m]; sig[k] = t['PDCSAP_FLUX_ERR'][m]
+    53	    qtr[k] = q; qual[k] = t['SAP_QUALITY'][m]; present[k[okt_]] = True   # no valid TIME -> cadence gap
+    54	idx = np.arange(n); okt = np.isfinite(mid)
+    55	# fill missing timestamps: interpolate inside, extrapolate at the long-cadence spacing outside
+    56	step = 29.4243814 / 1440
+    57	fill = np.interp(idx, idx[okt], mid[okt])
+    58	lo, hi = idx[okt][0], idx[okt][-1]
+    59	fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
+    60	fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
+    61	mid = fill
+    62	# KR_SCRAMBLE=1: season-preserving year scramble for false-alarm runs (tools/season_scramble.py). Slots keep
+    63	# their own timestamps and quarter labels; only the data move. Refused with KR_INVERT=1 or any injection:
+    64	# each false-alarm run is one transformation of the real data.
+    65	if os.environ.get('KR_SCRAMBLE') == '1':
+    66	    if (os.environ.get('KR_INVERT') == '1' or os.environ.get('KR_INJECT')
+    67	            or os.environ.get('KR_INJECT_RANDOM') == '1'):
+    68	        sys.exit('export_tps.py: KR_SCRAMBLE=1 cannot be combined with KR_INVERT=1 or KR_INJECT / KR_INJECT_RANDOM=1')
+    69	    from season_scramble import scramble_cols
+    70	    _sc = scramble_cols(qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present},
+    71	                        {'flux': np.nan, 'sig': np.nan, 'qual': 0, 'present': False})
+    72	    flux, sig, qual, present = _sc['flux'], _sc['sig'], _sc['qual'], _sc['present']
+    73	    # a slot whose source quarter has no data at all becomes an inter-quarter gap (quarter -1), as for a
+    74	    # quarter the star was never observed in, so stitching never sees a quarter without valid cadences
+    75	    for _q in range(1, 17):
+    76	        _slot = qtr == _q
+    77	        if _slot.any() and not present[_slot].any():
+    78	            qtr[_slot] = -1
+    79	    print('season scramble: Q1-Q16 data moved by year (1<->4, 2<->3), seasons kept')
+    80	half = 29.4243814 / 1440 / 2
+    81	bkjd2mjd = 2454833.0 - 2400000.5
+    82	cadgap = ~present
+    83	# Cadences in no file keep quarter -1: NASA's stitching treats quarters < 0 as inter-quarter gaps
+    84	# (it relabels intra-quarter gaps itself, get_segments_and_gap_fill_info.m).
+    85	qf = qtr.copy()
+    86	# KR_INJECT="P_days,t0_mjd,depth_ppm,dur_h[;...]": injection tests (stretch goal 4). Each signal is a
+    87	# trapezoid transit (ingress/egress 10% of the duration each) multiplied into the valid flux before
+    88	# anything else (clipping, gap fill), so the search sees it exactly as it would a real one. Planet
+    89	# recovery = the search reporting a detection at that period/epoch.
+    90	import os as _os
+    91	_specs = list(filter(None, (_os.environ.get('KR_INJECT') or '').split(';')))
+    92	# Injection and KR_INVERT=1 are refused together: inverting after injecting turns the injected dip into a
+    93	# brightening, and injecting into an inverted light curve tests nothing the false-alarm run needs.
+    94	# Injected and inverted copies of the same stars are separate runs.
+    95	if _os.environ.get('KR_INVERT') == '1' and (_specs or _os.environ.get('KR_INJECT_RANDOM') == '1'):
+    96	    sys.exit('export_tps.py: KR_INJECT / KR_INJECT_RANDOM=1 cannot be combined with KR_INVERT=1 '
+    97	             '(the injected dip would be inverted); run injected and inverted copies separately')
+    98	# KR_INJECT_RANDOM=1: one random signal per star, seeded by the KIC (reproducible): period log-uniform in
+    99	# [KR_INJ_PMIN, KR_INJ_PMAX] days (default 0.2-1.0), depth log-uniform 100-3000 ppm, duration = a
+   100	# circular-orbit Sun-like duration (13 h x (P/365 d)^(1/3)) times U(0.3, 1) (random impact parameter),
+   101	# epoch uniform in one period from the start.
+   102	if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
+   103	    _r = np.random.default_rng(kic)
+   104	    _pmin = float(_os.environ.get('KR_INJ_PMIN', '0.2')); _pmax = float(_os.environ.get('KR_INJ_PMAX', '1.0'))
+   105	    try:   # validation only: the draws below are unchanged
+   106	        parse_range(f'{_pmin!r},{_pmax!r}', 'KR_INJ_PMIN,KR_INJ_PMAX')
+   107	        _mesr = _os.environ.get('KR_INJ_MES')
+   108	        _mesrange = parse_range(_mesr, 'KR_INJ_MES') if _mesr else None
+   109	    except ValueError as e:
+   110	        sys.exit(f'export_tps.py: {e}')
+   111	    _P = float(np.exp(_r.uniform(np.log(_pmin), np.log(_pmax))))
+   112	    _dh = float(13.0 * (_P / 365.25) ** (1 / 3) * _r.uniform(0.3, 1.0))
+   113	    _dep = float(np.exp(_r.uniform(np.log(100), np.log(3000))))
+   114	    _t0 = float(np.nanmin(mid) + bkjd2mjd + _r.uniform(0, _P))
+   115	    if _mesrange:   # KR_INJ_MES="lo,hi": depth set for a target MES drawn uniform in [lo, hi] (host-stage tests)
+   116	        _lo, _hi = _mesrange
+   117	        _mes = float(_r.uniform(_lo, _hi))
+   118	        # The depth comes from the very numbers written to the spec and injected (rounded as serialised),
+   119	        # on the cadences the search sees (inj_depth.search_valid), for the trapezoid actually injected.
+   120	        _P, _t0, _dh = float(f'{_P:.6f}'), float(f'{_t0:.6f}'), float(f'{_dh:.4f}')
+   121	        _valid = search_valid(present, flux, mid, sig, qual)
+   122	        _Kc = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+   123	        if _Kc > 0:   # cadences the clipping below would remove from this (still noise-only) flux
+   124	            _valid &= ~clip_single(flux, cadgap, _Kc)
+   125	        try:
+   126	            _dep = target_depth_ppm(flux, qtr, mid + bkjd2mjd, _P, _t0, _dh, _mes, valid=_valid)
+   127	        except ValueError as e:
+   128	            sys.exit(f'export_tps.py: KR_INJ_MES for KIC {kic}: {e}')
+   129	        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.6f},{_dh:.4f},{_mes:.3f}')
+   130	    else:
+   131	        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f}')
+   132	# every spec is checked before anything is written or any flux is touched
+   133	for _spec in _specs:
+   134	    try:
+   135	        _v = [float(x) for x in _spec.split(',')]
+   136	        if len(_v) < 4:
+   137	            raise ValueError(f'needs P,t0,depth,dur, got {_spec!r}')
+   138	        check_params(_v[0], _v[1], _v[3])
+   139	        if not (np.isfinite(_v[2]) and 0 < _v[2] < 1e6):
+   140	            raise ValueError(f'depth must be finite and between 0 and 1e6 ppm (a dip), got {_v[2]!r}')
+   141	    except ValueError as e:
+   142	        sys.exit(f'export_tps.py: bad injection spec {_spec!r}: {e}')
+   143	if _specs:
+   144	    with open(out + '.inject', 'w') as _f:
+   145	        _f.write(''.join(f'inj {kic} ' + s_.replace(',', ' ') + '\n' for s_ in _specs))
+   146	_injsig = []
+   147	for _spec in _specs:
+   148	    _P, _t0, _dep, _dh = (float(x) for x in _spec.split(',')[:4])
+   149	    _shape = transit_shape(mid + bkjd2mjd, _P, _t0, _dh)   # trapezoid, ingress/egress 10% each
+   150	    _injsig.append(-_dep * 1e-6 * _shape)
+   151	    _ok = np.isfinite(flux)
+   152	    flux[_ok] = flux[_ok] * (1.0 - _dep * 1e-6 * _shape[_ok])
+   153	    print(f'injected P={_P} d t0={_t0} depth={_dep} ppm dur={_dh} h: {int((_shape > 0).sum())} cadences')
+   154	# KR_CLIP_SINGLE=K (e.g. 6): improvement over DR25 for single-event work (clip_single above). Applied after
+   155	# any injection, as to a real transit. Off by default.
+   156	_K = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+   157	if _K > 0:
+   158	    _bad = clip_single(flux, cadgap, _K)
+   159	    flux[_bad] = np.nan
+   160	    print(f'clipped {int(_bad.sum())} single-cadence outliers (> {_K:g} sigma)')
+   161	tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
+   162	# Injection runs: each injected signal as a fraction of the flux (what quarter stitching's flux / median - 1
+   163	# carries), 0 on the cadences the search does not see as data, one float64 file per inj line:
+   164	# OUT.inject.sig<j>.f64. kr_search (KR_INJ_FILE=OUT.inject) whitens it with the star's own noise.
+   165	for _j, _sg in enumerate(_injsig):
+   166	    _sg = np.where(tgtgap | ((qual & ANOMALY_BITS) != 0), 0.0, _sg)
+   167	    _sg.astype('<f8').tofile(f'{out}.inject.sig{_j}.f64')
+   168	# KR_INVERT=1: inverted light curve (as DR25's false-alarm runs). Real transits become brightenings and
+   169	# drop out; what the search then finds is false alarms, or genuine brightenings (self-lensing binaries: a
+   170	# white dwarf magnifying its companion once per orbit).
+   171	# The reflection point is the median NASA itself takes: quarter stitching (median_correct_time_series.m)
+   172	# subtracts and divides by the median of each data segment. A segment is a quarter's cadences from its
+   173	# first to its last valid one (gaps touching an inter-quarter gap become part of it,
+   174	# get_segments_and_gap_fill_info.m); gaps inside a segment have been filled by linear interpolation
+   175	# between valid cadences (fill_optional_field_values.m) when the median is taken. Linear interpolation
+   176	# commutes with the reflection, so reflecting the valid cadences about that median m gives a segment
+   177	# whose NASA median is again m: NASA's normalized inverted series is then exactly the negative of the
+   178	# normal one, with the same scale. Gaps, uncertainties and quality flags are unchanged.
+   179	# Not mirrored: TPS fills positive whitened outliers only, so after inversion ordinary dips (now upward)
+   180	# are trimmed and brightenings are not. That is NASA's DR25 inverted-run behaviour too, so the false-alarm
+   181	# rate of this run compares with NASA's published inverted TCEs, not with the normal run's.
+   182	import os
+   183	INVERT = os.environ.get('KR_INVERT') == '1'
+   184	if INVERT:
+   185	    for q in np.unique(qtr[qtr >= 0]):
+   186	        cad = np.flatnonzero(qtr == q)
+   187	        good = cad[~tgtgap[cad]]
+   188	        if good.size == 0:
+   189	            continue
+   190	        seg = np.arange(good.min(), good.max() + 1)
+   191	        vals = np.interp(seg, good, flux[good])          # NASA's linear fill of intra-segment gaps
+   192	        med = np.median(vals)
+   193	        flux[good] = 2 * med - flux[good]
+   194	flux[tgtgap] = 0; sig[tgtgap] = 0
+   195	tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
+   196	                       flux, sig, tgtgap, cadgap, qf, qual])
+   197	# inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
+   198	ffmt = '%.17g' if INVERT else '%.6f'
+   199	np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
+   200	assert okt.sum() >= 2, 'need at least two valid timestamps'
+   201	print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')
