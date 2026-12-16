@@ -142,8 +142,8 @@ since kbv6) the GPU time drops ~29 % more.
 | G < 18, PSF >= 4 quarters | 168,071 | ~$17 | **~$55** |
 | all background | 406,548 | ~$40 | ~$130 |
 
-(The earlier estimate, $390 / $950, used the main run's $0.72 per 1,000.) Spent on this work so far: ~$2.20
-(six Vast benchmarks ~$1.20, GPT-6.3 $0.51, plus small runs); free LLM reviews $0.
+(The earlier estimate, $390 / $950, used the main run's $0.72 per 1,000.) Spent on this work so far: ~$1.40
+(six Vast benchmarks ~$0.90, GPT-6.3 $0.51); free LLM reviews $0.
 
 Robustness for the full run (lessons from the main run's lost GPUs): many machines, one shard each; results
 pulled every 10 min (`scripts/kbonus_vast_machine.sh`), so a dead machine loses at most 10 min; stars without a
