@@ -19,7 +19,8 @@ def load(path=KNOWN):
             p = float(r['period_d'])
         except ValueError:
             p = float('nan')
-        k[r['kic']].append((r['source'], f"{r['label']} {r['disposition']}".strip(), p))
+        # Kirk+2016 rows carry zero-padded KIC numbers ('07037405'); without int() they never matched.
+        k[str(int(r['kic']))].append((r['source'], f"{r['label']} {r['disposition']}".strip(), p))
     return k
 
 
