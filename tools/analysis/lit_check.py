@@ -98,15 +98,19 @@ def verdict(P, entries, papers, ok, tried, tol):
 
 # ---------------------------------------------------------------- network with cache
 class Net:
-    def __init__(self, cache, delay=0.4):
-        self.cache, self.delay = cache, delay
+    def __init__(self, cache, delay=0.4, max_fail=8):
+        self.cache, self.delay, self.max_fail = cache, delay, max_fail
+        self.fails = {}  # host -> consecutive failures; a host that keeps failing is skipped (circuit breaker)
         os.makedirs(cache, exist_ok=True)
 
-    def get(self, url, data=None, headers=None, key=None, tries=4):
+    def get(self, url, data=None, headers=None, key=None, tries=3):
         key = key or re.sub(r'[^A-Za-z0-9]+', '_', url + (urllib.parse.urlencode(data) if data else ''))[-180:]
         path = os.path.join(self.cache, key)
         if os.path.exists(path):
             return open(path, encoding='utf-8', errors='replace').read()
+        host = urllib.parse.urlparse(url).netloc
+        if self.fails.get(host, 0) >= self.max_fail:
+            raise RuntimeError(f'{host}: skipped after {self.max_fail} failures in a row')
         body = urllib.parse.urlencode(data).encode() if data else None
         last = None
         for i in range(tries):
@@ -115,16 +119,18 @@ class Net:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     txt = r.read().decode('utf-8', errors='replace')
                 open(path, 'w', encoding='utf-8').write(txt)
+                self.fails[host] = 0
                 time.sleep(self.delay)
                 return txt
             except urllib.error.HTTPError as e:
                 last = f'HTTP {e.code}'
                 if e.code in (400, 401, 403, 404):
                     break
-                time.sleep(5 * (i + 1) * (3 if e.code == 429 else 1))
+                time.sleep(3 * (i + 1) * (4 if e.code == 429 else 1))
             except Exception as e:  # noqa: BLE001
                 last = str(e)[:80]
-                time.sleep(5 * (i + 1))
+                time.sleep(3 * (i + 1))
+        self.fails[host] = self.fails.get(host, 0) + 1
         raise RuntimeError(f'{url.split("?")[0]}: {last}')
 
 
@@ -300,7 +306,7 @@ def src_s2(net, kics, log):
     for k in kics:
         try:
             j = json.loads(net.get('https://api.semanticscholar.org/graph/v1/snippet/search?' + urllib.parse.urlencode(
-                {'query': f'"KIC {k}"', 'limit': 20}), headers=hdr, key=f's2_{k}', tries=6))
+                {'query': f'"KIC {k}"', 'limit': 20}), headers=hdr, key=f's2_{k}', tries=4))
             for d in j.get('data') or []:
                 txt = (d.get('snippet') or {}).get('text') or ''
                 if str(k) not in txt.replace(' ', ''):
