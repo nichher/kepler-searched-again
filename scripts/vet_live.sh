@@ -130,10 +130,32 @@ EOF
 }
 
 # --- main loop -------------------------------------------------------------------------------------
+# Local mode (VL_LOCAL_OUT=DIR, e.g. on a rented Vast CPU machine that holds no GitHub token): branch vet-live is
+# only read (to skip batches already vetted); claims and results go to DIR/claims and DIR/out, shared by the
+# workers on this machine under a lock; scripts/vet_push_local.sh (run where pushing is allowed) publishes DIR/out.
+if [ -n "${VL_LOCAL_OUT:-}" ]; then
+  mkdir -p "$VL_LOCAL_OUT/out" "$VL_LOCAL_OUT/claims"
+  fetch_live() { git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null || git rev-parse -q --verify refs/vl/live >/dev/null || return 0; }
+  live_commit() { local msg=$1; shift; ( flock 9; cd "$VL_LOCAL_OUT" && "$@" ) 9> "$VL_LOCAL_OUT/.lock"; }
+  do_result() { [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }; rm -f "claims/$1"; }
+  do_release() { [ -e "claims/$1" ] && [ "$(awk '{print $1}' "claims/$1")" = "$WORKER" ] || return 3; rm -f "claims/$1"; }
+  live_done() { { git rev-parse -q --verify refs/vl/live >/dev/null && git ls-tree -r --name-only refs/vl/live -- out/
+                  ( cd "$VL_LOCAL_OUT" && find out -name '*.csv' ); } | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
+                ( cd "$VL_LOCAL_OUT" && find claims -type f ) | while read -r p; do
+                  t=$(awk '{print $2}' "$VL_LOCAL_OUT/$p"); [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done; }
+else
+  live_done() { git ls-tree -r --name-only refs/vl/live -- out/ | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
+                git ls-tree -r refs/vl/live -- claims/ | while read -r _ _ sha p; do
+                  t=$(git cat-file blob "$sha" | awk '{print $2}')
+                  [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done; }
+fi
+
 fetch_results && fetch_live || { log "cannot fetch pilot-results / vet-live"; exit 1; }
 # a fresh worktree each start (a self-hosted runner may keep a stale one from an earlier job)
-git worktree remove -f "$LIVE" 2>/dev/null; rm -rf "$LIVE"; git worktree prune
-git worktree add -q --detach "$LIVE" refs/vl/live || exit 1
+if [ -z "${VL_LOCAL_OUT:-}" ]; then
+  git worktree remove -f "$LIVE" 2>/dev/null; rm -rf "$LIVE"; git worktree prune
+  git worktree add -q --detach "$LIVE" refs/vl/live || exit 1
+fi
 git fetch -q --filter=blob:none --depth=1 origin +data:refs/vl/data &&
   git cat-file blob refs/vl/data:data/dr25_tce.csv > "$VL_STATE/tce.csv" &&
   git cat-file blob refs/vl/data:data/dr25_koi.csv > "$VL_STATE/koi.csv" || { log "cannot read DR25 lists from branch data"; exit 1; }
@@ -145,10 +167,7 @@ while [ "$(date +%s)" -lt "$STOP" ]; do
   waiting=$(
     { for s in $VL_STAGES; do git ls-tree -r --name-only refs/vl/res -- "results/$s/"; done |
         sed -nE 's#^results/(.+)/batches/(b[0-9]+)\.tgz$#\1/\2 all#p'
-      git ls-tree -r --name-only refs/vl/live -- out/ | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
-      git ls-tree -r refs/vl/live -- claims/ | while read -r _ _ sha p; do
-        t=$(git cat-file blob "$sha" | awk '{print $2}')
-        [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done
+      live_done
     } | awk '{ s[$1] = s[$1] " " $2 } END { for (k in s) if (s[k] == " all") print k }')
   for k in "${!failed[@]}"; do waiting=$(grep -vxF "$k" <<< "$waiting"); done
   if [ -z "$waiting" ]; then log "nothing waiting; sleep $VL_IDLE_S s"; sleep "$VL_IDLE_S"; continue; fi
