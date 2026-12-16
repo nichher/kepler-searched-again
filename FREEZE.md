@@ -698,3 +698,13 @@ with their date and reason; results are reported against the plan below, not a p
   5.608 d) is published (Faigler et al. 2012, BEER RV-confirmed binary, ~90 MJup). Still new: 7287677 24.25 d,
   11259686 18.52 d, 12166755 22.91 d, 10284655 single, 5868059 Q16 single (star has a DR24 TCE at 532.5 d), glow
   3851707, 6057776, 5120062, 10164866.
+
+## 2026-12-16 07:10 UTC: main08 and main09 on Vast; Vast launcher saves as it goes
+- Nick (06:51 UTC): run main08 and main09 on Vast.ai, alongside main06 (then main07) on RunPod. Search settings
+  unchanged (KR_PASSES=6, KR_SES_PEAKS=30, RUN_MIN 170, MAX_RATE $0.30/h); code as on branch vast-run.
+- scripts/vast_bench.sh (vast-run 33e7171) now copies finished stars off each machine every 15 min
+  (COLLECT_MIN), checks each batch's sha256 and pushes to pilot-results; one final collection before the
+  machine is destroyed; stars without a saved result go to missing.txt (the retry list); the wait ends 20 min
+  before the 360-min job limit. Before this it copied only at the end, the failure that lost main06 on RunPod.
+- main08: 20,000 stars on 12 machines (run 49739077718). main09: 9,938 stars on 6 machines (run 49739605352).
+  Vast credit $44.12 after the last Vast run (Dec 15 21:53 UTC); expected cost about $16.
