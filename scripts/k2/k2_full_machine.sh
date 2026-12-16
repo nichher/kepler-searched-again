@@ -52,11 +52,26 @@ for try in 1 2 3; do
   break
 done
 [ -n "$iid" ] || { log "gave up"; exit 3; }
-fetch() { $SCP "$S:/root/k2out/*.done" "$S:/root/k2out/*.txt.gz" "$OUT/" 2>/dev/null; $SSHQ "cat /root/machine.log" > "$OUT/machine.log" 2>/dev/null; }
+# fetch: copy the chunks finished on the machine and not yet here, results first and .done last, checking each
+# gzip, so a .done here always has its results (run 49835645746 lost 32 chunks to one scp of everything that
+# failed halfway). Prints how many finished chunks are still not here.
+fetch() {
+  local want get n=0 c
+  want=$($SSHQ "cd /root/k2out 2>/dev/null && for f in *.done; do [ -f \${f%.done}.txt.gz ] && echo \${f%.done}; done" 2>/dev/null) || { echo 999; return; }
+  get=""; for c in $want; do [ -f "$OUT/$c.done" ] || get="$get $c.txt.gz $c.done"; done
+  if [ -n "$get" ]; then mkdir -p "$OUT/.in"
+    $SSHQ "cd /root/k2out && tar cf - $get" 2>/dev/null | tar xf - -C "$OUT/.in" 2>/dev/null
+    for c in $want; do [ -f "$OUT/$c.done" ] && continue
+      if [ -f "$OUT/.in/$c.done" ] && gzip -t "$OUT/.in/$c.txt.gz" 2>/dev/null; then mv "$OUT/.in/$c.txt.gz" "$OUT/"; mv "$OUT/.in/$c.done" "$OUT/"; fi; done; fi
+  $SSHQ "cat /root/machine.log" > "$OUT/machine.log" 2>/dev/null
+  for c in $want; do [ -f "$OUT/$c.done" ] || n=$((n + 1)); done; echo $n
+}
 miss=0
 while :; do
   sleep 120
-  if $SSHQ "test -f /root/k2.done" 2>/dev/null; then fetch; fetch; log "finished: $(cat $OUT/*.done 2>/dev/null | awk '{j+=$3; o+=$5} END {print j " jobs, " o " searched ok"}')"; break; fi
-  if $SSHQ true 2>/dev/null; then miss=0; fetch; log "$(ls $OUT/*.done 2>/dev/null | wc -l) chunks done; $(tail -1 $OUT/machine.log 2>/dev/null)"
+  if $SSHQ "test -f /root/k2.done" 2>/dev/null; then
+    for t in 1 2 3 4 5 6 7 8 9 10; do left=$(fetch); [ "$left" = 0 ] && break; log "fetch: $left finished chunks not copied yet (try $t)"; sleep 30; done
+    log "finished: $(cat $OUT/*.done 2>/dev/null | awk '{j+=$3; o+=$5} END {print j " jobs, " o " searched ok"}')"; break; fi
+  if $SSHQ true 2>/dev/null; then miss=0; fetch > /dev/null; log "$(ls $OUT/*.done 2>/dev/null | wc -l) chunks done; $(tail -1 $OUT/machine.log 2>/dev/null)"
   else miss=$((miss + 1)); log "unreachable ($miss)"; [ $miss -ge 10 ] && { log "lost the machine"; break; }; fi
 done
