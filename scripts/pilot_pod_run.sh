@@ -24,9 +24,17 @@ mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
 echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc time \
-  ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
-  libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
+# apt: a mirror mid-sync ("File has unexpected size") made apt-get update fail and killed a whole machine (kbprof,
+# 2026-12-16). Retry update; then try the install whatever update said (a partial index is usually enough), and fail
+# only if the install itself fails twice.
+for a in 1 2 3 4; do apt-get update -q >/tmp/apt_update.log 2>&1 && break; echo "apt-get update attempt $a failed: $(grep -m1 '^E:' /tmp/apt_update.log)"; sleep $((20 * a)); done
+for a in 1 2; do
+  apt-get install -y -q --no-install-recommends build-essential git curl bc time \
+    ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
+    libfftw3-dev libopenblas0-pthread >/tmp/apt_install.log 2>&1 && break
+  [ $a = 2 ] && { echo "apt failed"; tail -5 /tmp/apt_install.log; exit 1; }
+  echo "apt install attempt $a failed; retrying after update"; sleep 30; apt-get update -q >/dev/null 2>&1
+done
 octave-cli --version | head -1
 update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep 'link currently'
 scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
