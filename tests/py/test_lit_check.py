@@ -10,6 +10,7 @@ nan = float('nan')
 assert L.period_match(24.2479, 24.2479, 0.005) == '='
 assert L.period_match(36.7444, 18.3722, 0.005) == 'x2'
 assert L.period_match(24.2479, 18.3722, 0.005) is None          # 4:3 is not an alias
+assert L.period_match(8.94103628, 2.235186, 0.005) == 'x4'   # KIC 7592165 against ARPS KACT 55
 assert L.period_match(None, 18.3, 0.005) is None
 assert L.period_match(10.0, nan, 0.005) is None
 assert L.period_in_text(24.2479, 'a second signal at P = 24.25 d')
@@ -46,12 +47,14 @@ assert L.period_related(24.2479, 18.3722) is None
 d = tempfile.mkdtemp()
 inp, out, md = (os.path.join(d, x) for x in ('in.csv', 'out.csv', 'out.md'))
 with open(inp, 'w') as f:
-    f.write('kic,period_d\n10797460,9.48803557\n10797460,13.1\n10284655,\n7037405,207.115\n')
+    f.write('kic,period_d\n10797460,9.48803557\n10797460,13.1\n10284655,\n7037405,207.115\n8867434,5.06966239\n')
 subprocess.run([sys.executable, os.path.join(TOOL, 'lit_check.py'), '--offline', inp, '--out', out, '--md', md,
                 '--cache', os.path.join(d, 'c')], check=True, capture_output=True)
 r = list(csv.DictReader(open(out)))
 # 7037405: Kirk+2016 EB stored as '07037405' in the catalogue; must still match
-assert [x['lit_status'] for x in r] == ['KNOWN', 'NEW', 'NEW', 'KNOWN'], [x['lit_status'] for x in r]
+# 8867434: in the ARPS (Caceres+2019) candidate table, data/known/independent_searches.csv
+assert [x['lit_status'] for x in r] == ['KNOWN', 'NEW', 'NEW', 'KNOWN', 'KNOWN'], [x['lit_status'] for x in r]
+assert 'ARPS' in r[4]['lit_matches'], r[4]['lit_matches']
 assert 'K00752.01' in r[0]['lit_matches'] and 'K00752.01' in r[1]['lit_other_signals']
 assert '| 10284655 | single |' in open(md).read()
 print('lit_check: all tests passed')

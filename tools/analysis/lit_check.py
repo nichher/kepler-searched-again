@@ -5,8 +5,9 @@ Runs after the vetter (vet_periodic.py passes, single-event passes, glow survivo
 called a new find. It does not edit vet_periodic.py; it reads any CSV with columns kic and period_d (period_d
 may be empty for a single transit) and writes the same rows back with four extra columns:
 
-    lit_status   KNOWN      a catalogue entry on this star at this period (or x2, /2, x3, /3): KOI, TCE,
-                            confirmed planet, TOI/CTOI, or eclipsing-binary catalogue
+    lit_status   KNOWN      a catalogue entry on this star at this period (or x2, /2, x3, /3, x4, /4): KOI,
+                            TCE, confirmed planet, TOI/CTOI, eclipsing-binary catalogue, or a candidate
+                            table from an independent search (data/known/independent_searches.csv)
                  EB_STAR    the star is a catalogued eclipsing binary (any period) or SIMBAD calls it one
                  IN_PAPERS  no period match, but papers mention the star: someone has to read them
                  NEW        nothing found in any source that answered
@@ -16,7 +17,10 @@ may be empty for a single transit) and writes the same rows back with four extra
     lit_sources  sources that answered for this star
 
 Sources (all public, read-only, no account needed except ADS):
-  local     data/known/all_known_signals.csv (all KOI deliveries, Q1-Q16/DR24/DR25 TCEs, Kirk+2016 EBs)
+  local     data/known/all_known_signals.csv (all KOI deliveries, Q1-Q16/DR24/DR25 TCEs, Kirk+2016 EBs),
+            data/known/independent_searches.csv (candidate tables of searches outside the Kepler pipeline,
+            e.g. ARPS, Caceres+2019; non-transiting hot Jupiters, Millholland & Laughlin 2017) and
+            data/known/known_longperiod_kics.csv (stars only: published long-period/single-transit lists)
   archive   NASA Exoplanet Archive TAP: cumulative KOI, DR25 KOI, DR25/DR24/Q1-Q16 TCE tables, and a
             15-arcsec cone on the TOI and confirmed-planet (ps) tables around the DR25 position
   exofop    ExoFOP target page by KIC id (TIC id, TOIs, CTOIs, count of follow-up files)
@@ -45,7 +49,7 @@ ARCHIVE = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
 # The CDS host answers GitHub's runners with a 'Page unavailable' page, so the Harvard mirror goes first.
 SIMBAD = ['https://simbad.harvard.edu/simbad/sim-tap/sync', 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync']
 ALL_SOURCES = ['local', 'archive', 'exofop', 'simbad', 'ads', 's2', 'arxiv', 'openalex']
-MULTS = ((1, '='), (2, 'x2'), (0.5, '/2'), (3, 'x3'), (1 / 3, '/3'))
+MULTS = ((1, '='), (2, 'x2'), (0.5, '/2'), (3, 'x3'), (1 / 3, '/3'), (4, 'x4'), (0.25, '/4'))
 EB_TYPES = {'EB*', 'EB', 'EB?', 'EB*?', 'Al*', 'bL*', 'WU*', 'El*', 'SB*'}
 
 
@@ -62,7 +66,7 @@ def period_match(P, p, tol):
 
 def period_related(P, p, tol=1e-4, nmax=10):
     """'n/d' when our period P is a small-integer fraction of a catalogue period p (p/P = n/d, n,d <= nmax,
-    not 1, 2, 3, 1/2, 1/3, which period_match already covers), to within tol. A hint, not a verdict: with many
+    not 1, 2, 3, 4, 1/2, 1/3, 1/4, which period_match already covers), to within tol. A hint, not a verdict: with many
     signals per star some ratios land near a fraction by chance (about 1 in 300 pairs at tol 1e-4)."""
     if not (P and p) or P != P or p != p or period_match(P, p, 0.005):
         return None
@@ -191,13 +195,44 @@ def fnum(x):
 
 
 # ---------------------------------------------------------------- sources
+KNOWN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'data', 'known')
+# Searches outside the Kepler pipeline whose candidate tables are not in data/known/independent_searches.csv
+# (their catalogues sit on VizieR, which GitHub's runners cannot reach). A star they mention gets a note so
+# someone compares periods by hand.
+UNLOADED_SEARCHES = {
+    '2020AJ....159..124K': 'Kunimoto+2020 search of all Kepler data',
+    '2012ApJS..199...24T': 'Tenenbaum+2012 Q1-Q3 TCE list',
+    '2012ApJ...754..129S': 'Planet Hunters short-period search (Schwamb+2012)',
+    '2013ApJ...776...10W': 'Planet Hunters (Wang+2013)',
+    '2015ApJ...815..127W': 'Planet Hunters long-period (Wang+2015)',
+}
+
+
 def src_local(kics, tol):
     known = xmatch_known.load()
     out = {k: [] for k in kics}
     for k in kics:
         for src, lab, p in known.get(k, []):
             out[k].append((f'local:{src}', lab, p, src.startswith('EB')))
+    path = os.path.join(KNOWN_DIR, 'independent_searches.csv')
+    if os.path.exists(path):
+        for r in csv.DictReader(open(path)):
+            k = str(int(r['kic']))
+            if k in out:
+                out[k].append((f"local:{r['source']}", f"{r['source']} {r['label']}", float(r['period_d']), False))
     return out
+
+
+def local_star_notes(kics):
+    """Notes for stars on published long-period/single-transit lists (stars only, no periods)."""
+    notes = {k: [] for k in kics}
+    path = os.path.join(KNOWN_DIR, 'known_longperiod_kics.csv')
+    if os.path.exists(path):
+        for r in csv.DictReader(open(path)):
+            k = str(int(r['kepid']))
+            if k in notes:
+                notes[k].append(f"on a published long-period/single-transit candidate list (arXiv {r['sources']})")
+    return notes
 
 
 def src_archive(net, kics, log):
@@ -439,6 +474,8 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
 
     if 'local' in sources:
         tried.append('local'); add('local', e=src_local(kics, tol))
+        for k, v in local_star_notes(kics).items():
+            notes[k] += v
     if 'ads' in sources and not os.environ.get('ADS_TOKEN'):
         log('ads: skipped (no ADS_TOKEN)'); sources = [x for x in sources if x != 'ads']
     if 's2' in sources and not os.environ.get('S2_API_KEY'):
@@ -486,6 +523,10 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
         ebp = [t for _, _, t in papers[k] if re.search(r'eclipsing|binar', t or '', re.I)]
         if ebp:
             notes[k].append(f'{len(ebp)} linked paper(s) about binaries or eclipsing binaries mention the star')
+        srch = sorted({UNLOADED_SEARCHES[b] for _, b, _ in papers[k] if b in UNLOADED_SEARCHES})
+        if srch:
+            notes[k].append('listed by an independent search whose periods are not loaded here, compare by hand: '
+                            + ', '.join(srch))
     out = []
     for r in rows:
         k, P = r['kic'], fnum(r.get('period_d'))
