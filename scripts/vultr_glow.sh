@@ -80,7 +80,7 @@ cmd_fetch() {   # results back as $RUNNER_TEMP/out/<STAGE>/ (artifact vultr-glow
   echo "== VM log (tail)"; tail -n 25 "$O/vultr_vm.log"
   [ -f "$O/status.txt" ] || { echo "ERROR: no status.txt: the run did not reach the search" >&2; exit 1; }
   echo "== stars by status"; awk '{ s = $2; sub(/:.*/, "", s); n[s]++ } END { for (k in n) print n[k], k }' "$O/status.txt"
-  echo "== candidate rows: $(( $(wc -l < "$O/candidates.csv") - 1 )), passing: $(awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "pass") c = i; next } $c == 1' "$O/candidates.csv" | wc -l)"
+  echo "== candidate rows: $(( $(wc -l < "$O/candidates.csv") - 1 )), passing: $(tr -d '\r' < "$O/candidates.csv" | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "pass") c = i; next } $c == 1' | wc -l)"
   cat "$O/batch_summary.json" 2> /dev/null; echo
   gzip -f "$O/candidates.csv"
 }
