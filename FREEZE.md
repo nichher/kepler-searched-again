@@ -754,3 +754,29 @@ with their date and reason; results are reported against the plan below, not a p
   and are masked in vetting. Second-pass MES 7.75, just above 7.1: best guess for why DR25 has no second TCE.
 - Season scramble for TPS false-alarm runs (KR_SCRAMBLE=1, tools/season_scramble.py, branch fa-scramble): years
   Q1-Q16 reversed in yearly blocks, seasons kept, Q0/Q17 untouched. Not DR25's exact block order.
+
+## 2026-12-16 14:00 UTC — false-alarm runs, Vast CPU machines, main merge, grid note
+- False-alarm runs on 10,000 random main stars (vast-run): fainv10k (light curves inverted, ca89fc2, run
+  49806460032) and fascr10k (season-scrambled, KR_SCRAMBLE=1, becbf76, run 49806979966), 8x RTX 3090 each,
+  about $11 each. Batches land in pilot-results results/<stage>/; vetting on a Vast CPU machine (ACTION=cpu
+  KIND=vet, run 49810084753) writes to vet-live out/<stage>. tools/analysis/false_alarm.py --vet (branch
+  fa-analysis) counts robust detections and vet passes per star and gives the survey-wide expectation.
+- CPU work moves off slow machines (Nick, 13:31 UTC): scripts/vast_cpu.sh rents the many-core Vast CPU offer with
+  the most cores per dollar (reliability > 0.97, verified), runs glow_batch.py (KIND=glow) or vet_live.sh in
+  local mode (KIND=vet, VL_LOCAL_OUT; tested on main0607r1, same rows as Oracle), and the Actions job pushes
+  results every COLLECT_MIN minutes; the machine never holds a GitHub token. glowv2d runs there (run
+  49809887784); glowv2c runs on 10 GitHub-hosted jobs (glow-hosted.yml, run 49810953783); glowv2b on Vultr.
+- GPT-6.3 speed review of glow and vet (llm-out llm/out/speed_glowvet.md, $0.99): suggestions recorded, none
+  applied yet; each needs a regression test against the current outputs first.
+- PR 8 (C whitening port) and PR 4 were stacked on the old main; the same whiten.c is on nasa-gpu and is linked
+  into kr_search with KR_FAST_MEX=1, so every search stage used it. nasa-gpu merged into main on Nick's go;
+  main's warp-shuffle fold kernel (#7) gives way to nasa-gpu's kernel, which every stage ran.
+- Note only, not built: a lattice-placed period/duration grid. Today the period grid is spaced for a fixed MES
+  loss and every period is searched at every pulse duration. Placing (period, duration) templates on a 2-D
+  hexagonal lattice in coordinates where the mismatch is close to isotropic (log P and log D, scaled by the
+  local mismatch metric), and limiting durations at each period to the range allowed by main-sequence stellar
+  densities (D roughly proportional to P^(1/3)), would cover the same worst-case MES loss with fewer templates
+  (the hexagonal lattice alone needs about 13% fewer points than a square one in 2-D; the duration limit saves
+  more at long periods). Cost: it departs from NASA's TPS grid, so the false-alarm runs, injection recovery and
+  the DR25 comparison would all have to be redone. Worth considering only for a new survey (the K2 run), not
+  for this rerun.
