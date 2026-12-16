@@ -144,13 +144,19 @@ def test_v24_centroid_warnings():
         assert 'centroid-check' in o['warn'] and o['pass'] == 1, o
     o = verdict(snr=20.0, snr_clip=20.0, cen_sig=4.9, cen_offset_pix=0.8); assert 'centroid-check' not in o['warn'], o
     # centroid-disagree compares two shift significances, and only on a determinate per-quarter result
-    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig=0.7, cen_sig_det=9.0, cen_indeterminate=0)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig_raw=0.7, cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' in o['warn'] and o['pass'] == 1, o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=3.5, cen_sig_det=9.0, cen_indeterminate=0)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig_raw=3.5, cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' not in o['warn'], o
+    # raw vs raw: a calibrated value below 3 with a raw value above 3 does not trigger it
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=1.0, cen_shift_sig_raw=4.0, cen_sig_det=9.0, cen_indeterminate=0)
+    assert 'centroid-disagree' not in o['warn'], o
+    # an indeterminate OFFSET (no quarter with an expected depth snr >= 2) also warns (review of 9b012f1, item 0.2)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_indeterminate=0, cen_offset_indeterminate=1)
+    assert 'centroid-indeterminate' in o['warn'] and o['pass'] == 1, o
     o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=1)
     assert 'centroid-disagree' not in o['warn'] and 'centroid-indeterminate' in o['warn'], o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig_raw=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' not in o['warn'], o
 
 
@@ -188,42 +194,32 @@ def test_v24_load_lc_reads_real_aperture_wcs():
 
 
 def test_v24_windows_do_not_cross_gaps():
-    # a 50 mpix centroid step across each quarter's 2-day gap (25x the per-cadence noise). One window bridging the gap
-    # would add ~0.05^2 / n_windows to the window variance (~5x the noise level here); split runs add nothing
+    # every n-cadence window lies inside one contiguous run: no window spans a gap (review of 9b012f1, item 0.6)
     lc = kepler_lc(41, depth=1500e-6, rho=0.0)
     t, qt = lc['t'], lc['qt']
-    sel = qt == 0; t0 = t[sel][0] + 40
-    lc['cx'][sel & (t > t0)] += 0.05
-    nin = 6
-    C = vp.window_cov((lc['cx'] - np.where(t > t0, 0.05, 0.0), lc['cy']), sel, nin, t)     # no step at all
-    Cs = vp.window_cov((lc['cx'], lc['cy']), sel, nin, t)                                  # step across the gap
-    # the step changes the two runs' means, which np.cov over all windows does see (a between-run term), so compare
-    # with the variance after removing each run's own mean: it must equal the no-step value (no bridged window)
-    idx = np.flatnonzero(sel); br = np.flatnonzero(np.diff(t[idx]) > 1.5 * vp.CAD) + 1
-    assert len(br) >= 1
-    x = lc['cx'].copy()
-    for run_ in np.split(idx, br):
-        x[run_] -= x[run_].mean()
-    y = lc['cx'] - np.where(t > t0, 0.05, 0.0)
-    for run_ in np.split(idx, br):
-        y[run_] -= y[run_].mean()
-    Cr = vp.window_cov((x, lc['cy']), sel, nin, t); Cn = vp.window_cov((y, lc['cy']), sel, nin, t)
-    assert C is not None and Cs is not None and Cr is not None
-    assert abs(Cr[0, 0] / Cn[0, 0] - 1) < 1e-6, (Cr[0, 0], Cn[0, 0])     # identical windows: none crosses the gap
-    expect = (2e-3) ** 2 / nin
-    assert Cr[0, 0] < 2.0 * expect, (Cr[0, 0], expect)
+    sel = qt == 0
+    wins = vp.window_cov((lc['cx'], lc['cy']), sel, 6, t, return_windows=True)
+    assert len(wins) > 30
+    runs = set()
+    for r, w in wins:
+        assert np.all(np.diff(t[w]) < 1.5 * vp.CAD), (r, t[w])          # consecutive cadences only
+        runs.add(r)
+    assert len(runs) >= 2                                               # the 2-day gap splits the quarter
+    # a window that bridged the gap would hold cadences on both sides of it
+    tg = t[sel][0] + 40
+    assert not any((t[w] < tg).any() and (t[w] > tg + 2).any() for r, w in wins)
 
 
 def test_v24_offset_coverage_over_seeds():
     # ~95 % of 2-D 2-sigma regions (chi2_2 < 5.99) should contain the true offset; a mis-sized covariance fails this
-    true = np.array([4.0, -2.0]); hits = 0; n = 16
+    true = np.array([4.0, -2.0]); hits = 0; n = 24
     for sd in range(100, 100 + n):
         o = run(kepler_lc(sd, depth=1500e-6, offset_arcsec=tuple(true)))
         d = np.array([o['cen_offset_ra_arcsec'], o['cen_offset_dec_arcsec']]) - true
         sr, sd_, c = o['cen_offset_ra_err_arcsec'], o['cen_offset_dec_err_arcsec'], o['cen_offset_corr']
         C = np.array([[sr * sr, c * sr * sd_], [c * sr * sd_, sd_ * sd_]])
         hits += float(d @ np.linalg.solve(C, d)) < 5.99
-    assert hits >= 12, hits                               # >= 75 % of 16 (binomial slack around 95 %)
+    assert hits >= 19, hits                               # >= ~80 % of 24 (binomial slack around 95 %)
 
 
 if __name__ == '__main__':
