@@ -7,7 +7,9 @@
 # GitHub refuses files over 100 MB. Pushes with fetch + rebase retries: other jobs push to pilot-results too.
 set -uo pipefail
 SRC=$1 REPO=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
 cd "$REPO" || exit 1
+if [ -n "$(git diff --name-only --diff-filter=U)" ]; then echo "ERROR: $REPO has unmerged files; not committing" >&2; git status --short | head >&2; exit 1; fi
 git config user.name "github-actions[bot]"; git config user.email "41898+github-actions[bot]@users.noreply.github.com"
 n=0
 for d in "$SRC"/*/; do
@@ -29,10 +31,18 @@ for d in "$SRC"/*/; do
 done
 [ "$n" -gt 0 ] || { echo "no stage directories in $SRC"; exit 1; }
 git add results/glow
+# tracked CSV logs changed in this checkout (ledger.csv in a vast run's res/) ride along in the commit, so the
+# rebase below needs no --autostash: an autostash pop conflict on ledger.csv left unmerged files that silently
+# blocked every later commit and pushed conflict markers into ledger.csv
+git ls-files -m -- '*.csv' | xargs -r git add --
 git diff --cached --quiet && { echo "nothing new"; exit 0; }
-git commit -qm "glow results $(ls "$SRC" | tr '\n' ' ')$(date -u +%FT%TZ)"
+git commit -qm "glow results $(ls "$SRC" | tr '\n' ' ')$(date -u +%FT%TZ)" || { echo "ERROR: commit failed" >&2; git status --short | head >&2; exit 1; }
+source "$HERE/res_git.sh"   # res_resolve: union of append-only CSV rows on a rebase conflict
 for i in 1 2 3 4 5 6; do
   git push -q origin HEAD:pilot-results && { echo "pushed to pilot-results"; exit 0; }
-  sleep $(( i * 5 )); git pull -q --rebase --autostash origin pilot-results || { git rebase --abort 2>/dev/null; exit 1; }
+  sleep $(( i * 5 )); git fetch -q origin pilot-results || continue
+  if ! git rebase -q origin/pilot-results; then
+    res_resolve || { git status --short | head >&2; git rebase --abort; echo "ERROR: rebase conflict" >&2; exit 1; }
+  fi
 done
 echo "ERROR: could not push to pilot-results" >&2; exit 1

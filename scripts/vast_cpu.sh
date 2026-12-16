@@ -91,7 +91,9 @@ scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.run "$S:/root/run.sh" && 
 t0=$(date +%s); last=$t0
 collect() {   # copy /root/out back and push it; $1 = periodic | final
   rm -rf /tmp/$LABEL-out; mkdir -p /tmp/$LABEL-out
-  SSH 'cd /root/out && tar czf - .' 2>/dev/null | tar xzf - -C /tmp/$LABEL-out || { log "copy failed ($1)"; return 1; }
+  # copy a snapshot: tar of files still being written exits 1 ("file changed as we read it"), which under
+  # pipefail made every copy fail once the shard's files grew (glowv2d lost its last 9,000 stars this way)
+  SSH 'rm -rf /root/snap && cp -a /root/out /root/snap && cd /root/snap && tar czf - .' 2>/dev/null | tar xzf - -C /tmp/$LABEL-out || { log "copy failed ($1)"; return 1; }
   if [ "$KIND" = glow ]; then
     [ -f /tmp/$LABEL-out/$STAGE/status.txt ] || { log "no status.txt yet"; return 0; }
     log "$1: $(wc -l < /tmp/$LABEL-out/$STAGE/status.txt) stars done"
