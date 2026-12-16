@@ -33,7 +33,8 @@ About **2,000x faster** at the transit fold (the expensive step), 20-100x at the
 bit for bit (gap filling, including its random numbers) or to 1 part in 10^12 (noise whitening); on
 110 test stars the best detection of every star matches NASA's code exactly, and every known
 planet in them is found. The 10,000-star pilot (judged by rules fixed in advance, [FREEZE.md](FREEZE.md))
-is running now. Along the way, 11 bugs in NASA's code were found (table below).
+finished on 2026-12-14 and the main run has since searched almost all of the remaining stars (see
+"Current status" below). Along the way, 11 bugs in NASA's code were found (table below).
 
 How the numbers were measured: per-step times on Kepler-7 on one core (this README's results);
 NASA's full search from 10 stars run on a 96-core pod on 2026-12-13 (none finished in 6 hours;
@@ -54,6 +55,27 @@ whitening, pixel-dropout check, de-emphasis weights, and GPU fold, with fold inp
 matching NASA's on Kepler-7. Stage 2 recovered 15 of the 31 DR25 TCEs on its stars,
 including every known planet's primary. What the 10,000-star pilot runs, and how it will be judged,
 is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
+
+## Current status (2026-12-16)
+
+- **Pilot (finished 2026-12-14):** 8,803 of 10,000 stars searched; 161 of 162 confirmed planets on
+  them recovered, and 43% of all DR25 TCEs by the frozen rule (most misses are later TCEs of
+  multi-planet systems and signals NASA's own vetoes would reject; see [FREEZE.md](FREEZE.md)).
+- **Main run (main01–main09, ~170,000 stars):** done on rented RTX 3090/4090/A4000 machines on
+  RunPod and Vast.ai, saving results to GitHub as they go. For main06–09, 69,292 of 69,938 stars
+  are saved and the last few hundred are being rerun. Every result batch is vetted as it lands
+  (`vet-live` workflow) on free GitHub runners and the project's own machines.
+- **Candidates:** a short list of signals that are in no NASA list and pass every check so far is kept in
+  [candidates/README.md](candidates/README.md), with what would confirm or kill each one. **None is a
+  planet candidate yet.** The strongest are a 24.25-day, about Earth-sized signal on KIC 7287677 (a star
+  with one known candidate) and a single 15-hour transit on KIC 10284655 (a kind of signal NASA's search
+  was not built to find: it needs 3 transits).
+- **Checks still to do before any claim:** false-alarm rate on flipped and season-scrambled light curves
+  across the whole run, a survey-wide threshold for ~170,000 stars, and the TESS and literature checks
+  (`tools/analysis/tess_check.py`) on every candidate.
+- **Other searches:** a phase-curve ("glow") search for reflected light and beaming, which NASA's
+  pipeline never ran, is being rerun on CPU machines (`tools/analysis/glow_search.py`); a self-lensing
+  search on the pilot found no candidate.
 
 ## What's here
 
@@ -262,7 +284,7 @@ all-ones discontinuity vector is now applied also without discontinuities; react
 zero-crossing de-weighting (off in DR25) is refused rather than ignored; return codes of the
 dropout statistics are checked.
 
-Next: the 10,000-star pilot ([FREEZE.md](FREEZE.md)), then the full ~200,000-star run within a $200 budget.
+The pilot and the main run have since been done; see "Current status" above and [FREEZE.md](FREEZE.md).
 
 ## License
 
