@@ -19,6 +19,8 @@ function stitch_dump(table_txt, kic, out_dir)
   addpath(fullfile(octdir, 'gate3b', 'shims'), '-begin');
   addpath(fullfile(root, 'build', 'prefold_shims'), '-begin');   % compute_trial_transit_durations_orig
   addpath(fullfile(here, 'shims'), '-begin');                      % compute_trial_transit_durations
+  kx = getenv('KR_EXTRA_PATH');   % opt-in speed shims ahead of everything (KBonus: build/mex_kbonus, tests/octave/kbonus_shims)
+  if ~isempty(kx), addpath(kx, '-begin'); end
   pkg load statistics
   pkg load signal
   if ~exist(out_dir, 'dir'), mkdir(out_dir); end
