@@ -78,13 +78,30 @@ def period_related(P, p, tol=1e-4, nmax=10):
     return None
 
 
+NEIGHBOUR_ARCSEC = 2.0  # a cone hit farther than this from the DR25 position is another star
+
+
+def sep_arcsec(ra1, de1, ra2, de2):
+    """Small-angle separation in arcsec (nan if a position is missing)."""
+    if any(v != v for v in (ra1, de1, ra2, de2)):
+        return float('nan')
+    dra = (ra2 - ra1) * math.cos(math.radians((de1 + de2) / 2))
+    return math.hypot(dra, de2 - de1) * 3600
+
+
 def period_in_text(P, text):
-    """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24')."""
+    """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24') AND reads as a
+    period: followed by d/day(s) or preceded within 25 characters by 'P', 'period' or 'orbit'.
+    A bare '1.00' or '0.77' in a snippet is too common to mark a signal as known."""
     if not P or not text:
         return False
     for s in {f'{P:.2f}', f'{int(P * 100) / 100:.2f}'}:
-        if re.search(r'(?<![\d.])' + re.escape(s), text):
-            return True
+        for m in re.finditer(r'(?<![\d.])' + re.escape(s) + r'\d*', text):
+            after = text[m.end():m.end() + 8]
+            before = text[max(0, m.start() - 25):m.start()]
+            if re.match(r'\s*(?:\\,|~)?\s*(?:d\b|days?\b)', after) or \
+                    re.search(r'(?:\bP\b|period|orbit)', before, re.I):
+                return True
     return False
 
 
@@ -250,17 +267,21 @@ def src_archive(net, kics, log):
         ('Q1Q16_TCE', "select kepid,tce_plnt_num,tce_period from q1_q16_tce where kepid in ({})",
          lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
     ]
-    ok = set()
+    tab_ok = {}  # kic -> number of tables that answered for its chunk
     for i in range(0, len(kics), 200):
-        chunk = ','.join(kics[i:i + 200])
+        part = kics[i:i + 200]
+        chunk = ','.join(part)
+        n_ok = 0
         for name, q, f in tables:
             try:
                 for r in tap_rows(net, ARCHIVE, q.format(chunk)):
                     lab, p = f(r)
                     out[r['kepid']].append((f'archive:{name}', lab.strip(), fnum(p), False))
-                ok.add(name)
+                n_ok += 1
             except Exception as e:  # noqa: BLE001
                 log(f'archive {name}: {e}')
+        for k in part:
+            tab_ok[k] = n_ok
         try:
             for r in tap_rows(net, ARCHIVE, "select kepid,ra,dec from keplerstellar where "
                               f"st_delivname='q1_q17_dr25_stellar' and kepid in ({chunk})"):
@@ -278,19 +299,24 @@ def src_archive(net, kics, log):
         circ = f"ra between {ra - dra} and {ra + dra} and dec between {de - d} and {de + d}"
         good = True
         for name, q, f in (
-                ('TOI', f"select toi,tid,tfopwg_disp,pl_orbper from toi where {circ}",
+                ('TOI', f"select toi,tid,tfopwg_disp,pl_orbper,ra,dec from toi where {circ}",
                  lambda r: (f"TOI-{r['toi']} TIC {r['tid']} {r['tfopwg_disp']}", r['pl_orbper'])),
-                ('planet', f"select pl_name,pl_orbper,disc_facility from pscomppars where {circ}",
+                ('planet', f"select pl_name,pl_orbper,disc_facility,ra,dec from pscomppars where {circ}",
                  lambda r: (f"{r['pl_name']} ({r['disc_facility']})", r['pl_orbper']))):
             try:
                 for r in tap_rows(net, ARCHIVE, q):
                     lab, p = f(r)
+                    sep = sep_arcsec(ra, de, fnum(r.get('ra')), fnum(r.get('dec')))
+                    if sep == sep and sep > NEIGHBOUR_ARCSEC:
+                        # another star in the box: if its period matches, our signal is probably light
+                        # from that neighbour (a blend), which is still an already known signal.
+                        lab = f'{lab} on a NEIGHBOUR {sep:.1f}" away (our signal may be its light)'
                     out[k].append((f'archive:{name}', lab, fnum(p), False))
             except Exception as e:  # noqa: BLE001
                 good = False
                 log(f'archive {name} cone KIC {k}: {e}')
         cone_ok[k] = good
-    ok_by = {k: len(ok) == len(tables) and cone_ok.get(k, False) for k in kics}
+    ok_by = {k: tab_ok.get(k, 0) == len(tables) and cone_ok.get(k, False) for k in kics}
     return out, ok_by, pos
 
 
@@ -445,7 +471,8 @@ def read_inputs(paths):
         for r in csv.DictReader(open(path)):
             k = str(int(float(r['kic'])))
             P = fnum(r.get('period_d'))
-            key = (k, round(P, 3) if P == P else None)
+            # rows without a period (single transits) are never merged: two events on one star are two rows
+            key = (k, round(P, 3)) if P == P else (k, None, os.path.basename(path), len(rows))
             if key in seen:
                 continue
             seen.add(key)
@@ -503,9 +530,9 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
             except Exception as e:  # noqa: BLE001
                 log(f'{n}: crashed: {e}')
     for n in names:
+        tried.append(n)  # a source that crashed is still 'tried', so its stars get '?'
         if n not in res:
             continue
-        tried.append(n)
         r = res[n]
         if n == 'archive':
             add(n, e=r[0], okmap=r[1])
