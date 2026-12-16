@@ -58,10 +58,12 @@ def leak_match(d, kics):
         for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
             if not pmatch(d['P'], P): continue
             tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
-            ph = ((d['E'] - E) / P) % 1.0
-            dt = min(ph, 1 - ph) * P
-            # harmonic matches: accept the period match alone (epoch of a 2x/0.5x alias is ambiguous)
-            if dt < tol or abs(d['P'] / P - 1) >= 0.003:
+            # epochs must agree modulo the SHORTER of the two periods: for an alias (2x, 0.5x, 3x, ...) every event of
+            # the longer-period signal falls on an event of the shorter one (review 2026-12-16: harmonics used to be
+            # accepted on period alone, so any signal at 2x a neighbour KOI's period was called leakage unvetted)
+            base = min(d['P'], P)
+            ph = ((d['E'] - E) / base) % 1.0
+            if min(ph, 1 - ph) * base < tol:
                 return f'{lab}:{srcn}:{disp}:kic{k}'
     return ''
 
@@ -92,7 +94,10 @@ for pid, ds in det.items():
         if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
             for r0 in rows:
                 if r0['pid'] == pid and r0['cls'] == 'leak' and pmatch(d['P'], r0['period_d']):
-                    lk = 'repeat:' + r0['leak']; break
+                    base = min(d['P'], r0['period_d']); ph = ((d['E'] - r0['epoch_mjd']) / base) % 1.0
+                    tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
+                    if min(ph, 1 - ph) * base < tol:   # same events as the earlier leak, not just a period alias
+                        lk = 'repeat:' + r0['leak']; break
         cls = 'leak' if lk else ('betka' if bk else 'new')
         rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
@@ -103,7 +108,7 @@ def _same(a, b):
     dd = (a['epoch_mjd'] - b['epoch_mjd']) % a['period_d']
     return min(dd, a['period_d'] - dd) < 0.5
 for r in rows:
-    r['coinc'] = sum(1 for o in rows if o['pid'] != r['pid'] and _same(r, o))
+    r['coinc'] = len({o['pid'] for o in rows if o['pid'] != r['pid'] and _same(r, o)})   # distinct other sources
     if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
 rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
