@@ -99,6 +99,10 @@ def transform_lc(lc, how):
         raise ValueError(f'VET_TRANSFORM must be invert or scramble, got {how!r}')
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
     from season_scramble import dest_quarter
+    # the search (export_tps.py, cadences 1105-72531) never sees Q0: drop it here too, so the vetted light curve is the
+    # searched one whatever files the cache holds (fascr10k re-vets differed with and without Q0, 2026-12-16)
+    keep = lc['qt'] != 0
+    lc = {k: v[keep] for k, v in lc.items()}
     qt = lc['qt']
     parts = {k: [] for k in lc}
     for q in np.unique(qt):
