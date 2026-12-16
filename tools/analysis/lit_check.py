@@ -34,7 +34,7 @@ Usage:
 Rows are de-duplicated by (kic, period rounded to 0.001 d). Raw answers are cached in --cache (default
 lit_cache/) so a rerun does not ask the services again.
 """
-import argparse, csv, json, math, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, csv, hashlib, json, math, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -99,16 +99,19 @@ def verdict(P, entries, papers, ok, tried, tol):
 
 # ---------------------------------------------------------------- network with cache
 class Net:
-    def __init__(self, cache, delay=0.4, max_fail=8):
+    def __init__(self, cache, delay=0.4, max_fail=8, max_age_days=30):
         self.cache, self.delay, self.max_fail = cache, delay, max_fail
+        self.max_age = max_age_days * 86400  # older answers are asked again (new papers appear)
         self.fails = {}  # host -> consecutive failures; a host that keeps failing is skipped (circuit breaker)
-        self.max_fail_host = {'api.semanticscholar.org': 40, 'api.openalex.org': 12}
+        self.max_fail_host = {'api.semanticscholar.org': 40, 'api.openalex.org': 12, 'simbad.harvard.edu': 30}
         os.makedirs(cache, exist_ok=True)
 
     def get(self, url, data=None, headers=None, key=None, tries=3):
-        key = key or re.sub(r'[^A-Za-z0-9]+', '_', url + (urllib.parse.urlencode(data) if data else ''))[-180:]
+        full = url + (urllib.parse.urlencode(data) if data else '')
+        # Name the cache file by a hash of the whole request: a long query cut to its tail collided across tables.
+        key = (key or urllib.parse.urlparse(url).netloc) + '_' + hashlib.sha1(full.encode()).hexdigest()[:20]
         path = os.path.join(self.cache, key)
-        if os.path.exists(path):
+        if os.path.exists(path) and time.time() - os.path.getmtime(path) < self.max_age:
             return open(path, encoding='utf-8', errors='replace').read()
         host = urllib.parse.urlparse(url).netloc
         mf = self.max_fail_host.get(host, self.max_fail)
@@ -269,33 +272,31 @@ def src_exofop(net, kics, log):
 
 
 def src_simbad(net, kics, log):
+    """One star per query: the Harvard mirror answers 503/504 to batched joins."""
     out, papers, ok = {k: [] for k in kics}, {k: [] for k in kics}, {}
-    for i in range(0, len(kics), 20):
+    for k in kics:
         if over('simbad'):
             break
-        chunk = kics[i:i + 20]
-        ids = ','.join(f"'KIC {k}'" for k in chunk)
-        q_types = ("select i.id, b.main_id, o.otype from ident as i join basic as b on b.oid = i.oidref "
-                   f"left join otypes as o on o.oidref = i.oidref where i.id in ({ids})")
-        q_refs = ("select i.id, r.bibcode, r.year, r.title from ident as i join has_ref as h on h.oidref = i.oidref "
-                  f"join ref as r on r.oidbib = h.oidbibref where i.id in ({ids})")
+        q_types = ("select b.main_id, o.otype from ident as i join basic as b on b.oid = i.oidref "
+                   f"left join otypes as o on o.oidref = i.oidref where i.id = 'KIC {k}'")
+        q_refs = ("select r.bibcode, r.title from ident as i join has_ref as h on h.oidref = i.oidref "
+                  f"join ref as r on r.oidbib = h.oidbibref where i.id = 'KIC {k}'")
         done = False
         for url in SIMBAD:
             try:
-                for r in tap_rows(net, url, q_types, extra=True):
-                    k = r['id'].replace('KIC', '').strip()
+                rows_t = tap_rows(net, url, q_types, extra=True)
+                rows_r = tap_rows(net, url, q_refs, extra=True)
+                for r in rows_t:
                     ot = (r.get('otype') or '').strip()
                     if ot in EB_TYPES:
                         out[k].append(('simbad', f"{r['main_id']} otype {ot}", float('nan'), True))
-                for r in tap_rows(net, url, q_refs, extra=True):
-                    k = r['id'].replace('KIC', '').strip()
+                for r in rows_r:
                     papers[k].append(('simbad', r['bibcode'], r.get('title') or ''))
                 done = True
                 break
             except Exception as e:  # noqa: BLE001
-                log(f'simbad {url}: {e}')
-        for k in chunk:
-            ok[k] = done
+                log(f'simbad {k} {url.split("/")[2]}: {str(e)[:160]}')
+        ok[k] = done
     return out, papers, ok
 
 
