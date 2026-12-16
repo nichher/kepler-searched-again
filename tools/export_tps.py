@@ -70,6 +70,12 @@ if os.environ.get('KR_SCRAMBLE') == '1':
     _sc = scramble_cols(qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present},
                         {'flux': np.nan, 'sig': np.nan, 'qual': 0, 'present': False})
     flux, sig, qual, present = _sc['flux'], _sc['sig'], _sc['qual'], _sc['present']
+    # a slot whose source quarter has no data at all becomes an inter-quarter gap (quarter -1), as for a
+    # quarter the star was never observed in, so stitching never sees a quarter without valid cadences
+    for _q in range(1, 17):
+        _slot = qtr == _q
+        if _slot.any() and not present[_slot].any():
+            qtr[_slot] = -1
     print('season scramble: Q1-Q16 data moved by year (1<->4, 2<->3), seasons kept')
 half = 29.4243814 / 1440 / 2
 bkjd2mjd = 2454833.0 - 2400000.5
