@@ -38,6 +38,7 @@ double on_median(const double *x, int n);              /* shadow9 median; NaN if
 double on_mad1(const double *x, int n);                /* shadow9 mad(x, 1)                    */
 double on_norm2(const double *x, int n);               /* norm(x), Octave's scaled accumulator */
 double on_pow2(double x);                              /* scalar x^2 (Octave: std::pow(x, 2))  */
+double on_select(double *x, int n, int k);            /* k-th smallest (0-based), in place, no NaN */
 void   on_sort(double *x, int n);                      /* ascending, NaN last                  */
 void   on_sort_descend(double *x, int n);              /* descending, NaN first                */
 

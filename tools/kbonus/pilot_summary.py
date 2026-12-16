@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Summarise a KBonus pilot run (docs/background_stars.md).
+
+Usage: pilot_summary.py LIST RESULTS_DIR [--invert DIR] [--known data/known/all_known_signals.csv]
+                        [--betka compact-signals.csv.gz] [--out candidates.csv] [--min-mes 7.1]
+
+RESULTS_DIR (and --invert) hold stars/<pid>.txt from scripts/kbonus_star.sh.
+For every detection the search acted on (det 1) with MES >= --min-mes:
+  leak     the period (or 1/2, 2x, 1/3, 3x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
+           stamp's own target or of the KOI host the source neighbours, AND the epochs agree within
+           max(2 durations, 0.1 d) after folding: the target's signal leaking into the background source
+  betka    the source has a Betka v1 signal at the same period (0.3 %, harmonics as above)
+  new      neither
+Inverted runs give the false-alarm count at the same threshold (the control).
+"""
+import argparse, collections, csv, glob, gzip, math, os
+
+BKJD_TO_MJD = 54832.5
+HARM = (1, 2, 0.5, 3, 1 / 3)
+
+ap = argparse.ArgumentParser()
+ap.add_argument('list'); ap.add_argument('res')
+ap.add_argument('--invert'); ap.add_argument('--known', default='data/known/all_known_signals.csv')
+ap.add_argument('--betka'); ap.add_argument('--out', default='kbonus_pilot_candidates.csv')
+ap.add_argument('--min-mes', type=float, default=7.1)
+a = ap.parse_args()
+
+src = {}
+for line in open(a.list):
+    if line.startswith('#'): continue
+    f = line.split()
+    src[int(f[0])] = dict(pid=int(f[0]), gaia=f[1], G=float(f[3]), role=f[4], tpf=int(f[5]), nn=int(f[6]),
+                          nn_dist=float(f[7]), psffrac=float(f[8]))
+
+known = collections.defaultdict(list)
+for r in csv.DictReader(open(a.known)):
+    try:
+        known[int(r['kic'])].append((float(r['period_d']), float(r['epoch_bkjd']) + BKJD_TO_MJD,
+                                     float(r['duration_h'] or 'nan'), r['label'], r['source'], r['disposition']))
+    except ValueError:
+        pass
+
+betka = collections.defaultdict(list)
+if a.betka:
+    op = gzip.open if a.betka.endswith('.gz') else open
+    with op(a.betka, 'rt') as fh:
+        for r in csv.DictReader(fh):
+            try: betka[r['source_id']].append((float(r['period_days']), r['disposition'], r['signal_id']))
+            except ValueError: pass
+
+
+def pmatch(p, q):
+    return any(abs(p * h / q - 1) < 0.003 for h in HARM)
+
+
+def leak_match(d, kics):
+    for k in kics:
+        for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
+            if not pmatch(d['P'], P): continue
+            tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
+            ph = ((d['E'] - E) / P) % 1.0
+            dt = min(ph, 1 - ph) * P
+            # harmonic matches: accept the period match alone (epoch of a 2x/0.5x alias is ambiguous)
+            if dt < tol or abs(d['P'] / P - 1) >= 0.003:
+                return f'{lab}:{srcn}:{disp}:kic{k}'
+    return ''
+
+
+def read(d):
+    st, det = {}, collections.defaultdict(list)
+    for fn in glob.glob(f'{d}/stars/*.txt'):
+        pid = int(os.path.basename(fn)[:-4])
+        for line in open(fn):
+            f = line.split()
+            if not f: continue
+            if f[0] == 'status': st[pid] = f[2]
+            elif f[0] == 'tce':
+                kv = {f[j]: f[j + 1] for j in range(10, len(f) - 1, 2)}
+                if kv.get('det') == '1' and float(f[4]) >= a.min_mes:
+                    det[pid].append(dict(ps=int(f[2]), dur=float(f[3]), mes=float(f[4]), P=float(f[5]), E=float(f[6]),
+                                         nev=int(f[7])))
+    return st, det
+
+
+st, det = read(a.res)
+rows = []
+for pid, ds in det.items():
+    s = src[pid]
+    for d in sorted(ds, key=lambda d: d['ps']):
+        lk = leak_match(d, [s['tpf']] + ([s['nn']] if s['nn'] else []))
+        bk = [x for x in betka.get(s['gaia'], ()) if pmatch(d['P'], x[0])]
+        if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
+            for r0 in rows:
+                if r0['pid'] == pid and r0['cls'] == 'leak' and pmatch(d['P'], r0['period_d']):
+                    lk = 'repeat:' + r0['leak']; break
+        cls = 'leak' if lk else ('betka' if bk else 'new')
+        rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
+                         pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
+                         cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
+# systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
+def _same(a, b):
+    if abs(a['period_d'] / b['period_d'] - 1) > 0.005: return False
+    dd = (a['epoch_mjd'] - b['epoch_mjd']) % a['period_d']
+    return min(dd, a['period_d'] - dd) < 0.5
+for r in rows:
+    r['coinc'] = sum(1 for o in rows if o['pid'] != r['pid'] and _same(r, o))
+    if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
+rows.sort(key=lambda r: (r['cls'], -r['mes']))
+with open(a.out, 'w', newline='') as fh:
+    w = csv.writer(fh)
+    w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
+                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources'])
+    for r in rows:
+        w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
+                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc']])
+
+ok = collections.Counter(v for v in st.values())
+print(f'status: {dict(ok)}  (of {len(src)} listed)')
+for role in ('nn', 'field'):
+    n_ok = sum(1 for p, v in st.items() if v == 'ok' and src[p]['role'] == role)
+    c = collections.Counter(r['cls'] for r in rows if r['role'] == role)
+    stars = len({r['pid'] for r in rows if r['role'] == role})
+    print(f'{role:5s}: searched ok {n_ok}, stars with a detection >= {a.min_mes} {stars}, detections {dict(c)}')
+if a.invert:
+    sti, deti = read(a.invert)
+    n_ok = sum(1 for v in sti.values() if v == 'ok')
+    print(f'inverted control: searched ok {n_ok}, stars with a detection >= {a.min_mes} {len(deti)}, '
+          f'detections {sum(len(v) for v in deti.values())}')
+print(f'-> {a.out}')

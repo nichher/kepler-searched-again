@@ -9,7 +9,7 @@ B := build
 PATCHED := compute_trial_transit_durations locate_strongest_statistics \
            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
 
-.PHONY: all test quick clean fixed mex mex-gpu check-nasa
+.PHONY: all test quick clean fixed mex mex-gpu check-nasa kbonus-mex
 all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
 
 check-nasa:
@@ -44,8 +44,14 @@ $(B)/asan_overflow_demo: tests/asan/asan_overflow_demo.c | $(B)
 # Whitening port (needs FFTW3). No FMA contraction, so rounding stays close to Octave's.
 WHITEN_CFLAGS := $(CFLAGS) -ffp-contract=off
 FFTW_LIBS ?= -lfftw3
-.PHONY: whiten
+.PHONY: whiten kr_search_cpu
 whiten: $(B)/whiten_units $(B)/whiten_golden
+
+# kr_search with the CPU reference fold instead of CUDA (tests: tests/py/test_inj_mes_e2e.py; not for production)
+CXX ?= g++
+kr_search_cpu: $(B)/kr_search_cpu
+$(B)/kr_search_cpu: tools/kr_search.cu src/kfold.h src/whiten.h $(B)/kfold.o $(B)/whiten.o
+	$(CXX) -O2 -fopenmp -DFOLD_CPU -x c++ $< -x none $(B)/kfold.o $(B)/whiten.o -o $@ $(FFTW_LIBS) -lm
 
 $(B)/whiten.o: src/whiten.c src/whiten.h | $(B)
 	$(CC) $(WHITEN_CFLAGS) -c $< -o $@
@@ -104,6 +110,17 @@ gapfill-mex: | $(B)
 	cd $(B)/mex_gapfill && for m in fill_short_gaps gapfill_unit identify_astrophysical_events; do \
 	  CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o $$m.mex $(abspath src/mex/$$m.c) \
 	    $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas || exit 1; done
+
+# KBonus stretch goal (docs/background_stars.md): piecewise_robustfit_timeseries on the C port, in its own
+# directory, put on the path only by KR_EXTRA_PATH (tests/octave/pilot/stitch_dump.m). Same modes as gapfill-mex.
+kbonus-mex: | $(B)
+	@mkdir -p $(B)/mex_kbonus
+	sed 's/^\(\s*\)piecewise_robustfit_timeseries(timeSeries/\1piecewise_robustfit_timeseries_orig(timeSeries/' \
+	  $(KEPLER_PIPELINE)/source-code/matlab/common/mfiles/stat_dsp/piecewise_robustfit_timeseries.m \
+	  > $(B)/mex_kbonus/piecewise_robustfit_timeseries_orig.m
+	grep -q '^\s*piecewise_robustfit_timeseries_orig(timeSeries' $(B)/mex_kbonus/piecewise_robustfit_timeseries_orig.m
+	cd $(B)/mex_kbonus && CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o piecewise_robustfit_timeseries.mex \
+	  $(abspath src/mex/piecewise_robustfit_timeseries.c) $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas
 
 # stitch_dump.m: NASA's list of trial durations under a new name, wrapped by
 # tests/octave/pilot/shims/compute_trial_transit_durations.m (first duration only on request)

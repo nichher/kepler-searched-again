@@ -20,3 +20,12 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
 - `hosts3069.txt` (2026-12-15): the 3,069 stars hosting a DR25 KOI with koi_pdisposition CANDIDATE, sorted by KIC (planet-host sub-threshold stage, FREEZE 16:47 and 17:47 entries).
 - main05_retry1.txt: the 10,020 main05 stars without a result after run 49572943218 (reports/main05/retry.txt).
 - main03_retry2.txt: the 2,175 main03 stars still without a result after main03 + main03r1 (reports/main03+main03r1/retry.txt).
+- `nasa_cmp150.txt` (2026-12-15): 150 KIC IDs drawn from main01.txt by
+  `random.Random(20261215).sample(ids, 150)` (ids in main01's file order), sorted by number. Stage nasacmp1
+  runs NASA's own TPS on them (.github/workflows/vultr.yml, ACTION=nasa, docs/vultr_nasa.md) to compare
+  the GPU rewrite star by star on a larger sample than nasa_test20.
+- `glow_quiet340.txt` (2026-12-15): 340 "quiet" stars for the glow (BEER phase-curve) search pilot
+  (docs/glow_pilot.md): from the first 3,500 IDs of pilot10k.txt, those whose Q9 long-cadence header gives KIC
+  logg >= 4.1, 4,800 <= Teff <= 6,500 K, Kp <= 14.5, CROWDSAP >= 0.95 and CDPP6_0 <= 62.36 ppm (the median of the
+  dwarfs so selected among the first 2,000 IDs). First 2,000 IDs: a random 187 of 187 (seed 20261215, all kept);
+  IDs 2,001-3,500: all 153. Sorted within each block.

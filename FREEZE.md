@@ -605,3 +605,152 @@ with their date and reason; results are reported against the plan below, not a p
   into a star-by-star comparison with our main01 results (report COMPARE_STAGE).
 - main06 settings are ready on vast-run (12 machines, no A4000, main settings). Launch waits until main0102r1
   and main04 finish, because the Vast balance is about $52 and the host stage is also running on it.
+
+## 2026-12-15 20:35 UTC: vetter v2.2 completeness on injections; K07968.01 is an EB secondary (Oracle)
+
+- Vetter completeness (vet-oracle runs 49636342060, 49636967029; docs/vetter_completeness_inj.md on
+  vet-oracle-run): v2.2 with vo3's VET_ARGS on the recovered injections, injection re-applied to the light
+  curve (tools/analysis/vet_inject.py), detected ephemeris: injB3 168/254 pass (66 %), injC3 157/253 (62 %).
+  By period 0.2-0.3 d 33 %, 0.7-1 d 91 %. Failures: inconsistent-depths (durations < 0.75 h, 1-2 cadences)
+  and secondary (duty cycle > 0.12: the phase 0.1-0.9 window overlaps the transit). Transits >= 1 h with duty
+  < 0.12 pass 64/70 (91 %). True ephemeris does not help (116/254). Fix both tests before any USP stage;
+  the main run's P >= 0.5 d grid is mostly outside these limits.
+- K07968.01 (run 49637329394, docs/k07968_events.md): 3 events of 3.6-4.1 ppt, SNR 31-43, in PDC and SAP, on
+  two CCD modules, no rolling-band bits, 30 same-channel neighbours flat at each. Not a systematic. But the star
+  has 9 % deep, 21 h eclipses at BKJD 764.95 and 1189.58 (Kirk 2016 EB, P 424.615 d); K07968.01 is at phase
+  0.71: the secondary eclipse of an eccentric EB. Off the research list.
+
+## 2026-12-15 20:20 UTC: machine replacement; RunPod main06; no GPU on Vultr or Oracle
+- Vast (vast-run d6225e9): scripts/vast_machine.sh replaces a machine that never starts (no offer, create failed,
+  no SSH, upload failed, runner not started): same GPU, then the next offers, then RTX 4080 / 4070 Ti / 3090,
+  up to 3 tries. main05 lost 4 of 12 shares to machines that never answered. Retries running: main05r1
+  (10,020 stars, 8 GPUs) and main03r2 (2,175 stars, 2 GPUs).
+- RunPod main06 (pilot-launch 4336ac6): the first launch failed because the pod upload had grown to 5.6 MB
+  (data, plots, candidates); launch.sh now ships only src, scripts and tests/{c,octave} (0.41 MB gz).
+  MAX_RATE 0.50 so secure 3090s qualify (~$0.72 per 1,000 stars); community stock was nearly empty.
+- Vultr GPU: plans in stock (A16 $0.47/h, A40 $1.71/h, A100 $2.40/h; no L40S), but every create is refused with
+  "maximum monthly fee limit"; the running CPU VM counts $960/month against it. Oracle: no API key in the repo;
+  an A10 lists at $2/GPU-h, ~12x Vast per star, and trial GPU limits are usually 0.
+- Decision (Nick, 20:01 UTC): keep the current spend setup (Vast and RunPod for the GPU search), stop
+  optimising it; Oracle and Vultr do CPU work only (vetting, NASA-path comparison, analysis).
+
+## 2026-12-15 20:45 UTC: vetter v2.3 (review of v2.2); re-vet of the 20 new passes unchanged
+- MAI-2 review of v2.2 (7 findings, relayed by Nick), each checked against the code. Fixed in v2.3 (merge f77d2b4,
+  CI tests 49641861700, cuda-build 49641861697): half/season checks on the clipped transits; season from each
+  transit's own quarter; phase-0.5 box clipped and failing only with >= 3 windows, none holding half the signal
+  (else warn ph05-sparse); unavailable checks named in warn; zero/non-finite noise = no-data; cutoffs as CLI
+  options (defaults unchanged, vet_cfg column); kr_search / search_star.sh / --min-snr reject bad thresholds.
+  Not taken: fixed calendar mission-midpoint split (median split kept). Seen in tests: odd-even (v2.1) is also
+  unclipped and fails on one flared transit; not changed (calibrated rule, not in the review).
+- Re-vet (vet-oracle run 49642733869, vo5): v2.3 and frozen v2.2 side by side on the 20 new v2.2 passes
+  (KIC 7287677 and 11259686 included, search ephemerides): 20/20 pass in both, no verdict changes; 9970558 gets
+  warn no-season; half_z / season_p / ph05 values move on the 6 rows with a clipped event, none near a cutoff.
+
+## 2026-12-15 22:30 UTC: RunPod launcher redesign; review fixes on branches; glow search pilot
+- RunPod startups failed because the launcher set up one pod at a time and sent the code through ~145 exec calls per pod (3+ min each, failing on some hosts). pilot-launch 46c61e1/3e283f3/605b8b9: each pod fetches the commit from codeload and cuts its own shard; all pods created at once; a pod counts once pilot_pod_run.sh writes /root/searching (after the CUDA, fold and bit-exact gates); failed / silent (20 min) / not searching (45 min) pods are replaced, unused reservation given back in the ledger; resume keeps started pods. New pods reach searching in ~3 min. RTX 4090 offers dropped: kfold_cuda_screen.cu failed to build for sm_89 on every 4090 pod (checking in CI on branch cuda-sm89).
+- main06: 8 of 12 shards searching at 21:30; shards 5, 9, 10, 11 had no stock under MAX_RATE 0.50 for an hour; resumed with 605b8b9.
+- Review fixes, not merged yet: inj-mes-fix 98ad131 (all 8 MAI-2 findings hold; old KR_INJ_MES injections were ~0.87x their label, so read hostJ completeness at label X as ~0.87X; injection + KR_INVERT now refused; no running arm combined them). kitty-t19-fix 304d586 (7 findings; Kepler-512 centroid still on target: away-from-neighbour shift -0.072 +- 0.058 mas vs +0.142 predicted for the neighbour, z -2.7 to -3.7).
+- Glow search (research budget, branch research/glow-search 31594a9): BEER phase-curve search; recovers Kepler-76, HAT-P-7, KOI-13; 340 quiet stars give 1 real signal at z>=100 (KIC 3851707, ~42 MJ companion, not a planet). Production cut z>=100. vet_periodic v2.3 does not fail the HAT-P-7 / KOI-13 / Kepler-76 secondaries (all under the 3% cut).
+
+## 2026-12-15 — new research direction: glow (BEER phase-curve) search
+- tools/analysis/glow_search.py: non-transiting companions from reflection, beaming and ellipsoidal modulation
+  (P 0.5-10 d) in PDCSAP, with coherence, harmonic, mass, reflection and rotation tests against starspots.
+  Plan: docs/glow_search_plan.md; pilot: docs/glow_pilot.md (Kepler-76, HAT-P-7, KOI-13 recovered; 4 of 340 quiet
+  stars pass at z >= 30, 1 at z >= 100: a coherent non-planetary binary signal). Synthetic test in CI.
+- Vetter check: vet_periodic v2.3 keeps the HAT-P-7, KOI-13 and Kepler-76 occultations (secondary/transit
+  0.9-2.0 % against the 3 % cut); it would fail hot Jupiters with a/R* below ~4-5 and high albedo or strong
+  thermal emission. No vetter change made.
+
+## 2026-12-16 — glow search: review fixes (MAI-2 review of 31594a9)
+- glow_search.py: BEER errors from the full 4x4 covariance plus the blind phase zero's uncertainty (beaming error
+  ~1.4x larger at the median z >= 100 row); Lambert-corrected ellipsoidal error; grid ends count as maxima;
+  4 top + 4 separated raw maxima; family/sidelobe merge only when the weaker member does not survive subtraction
+  of the stronger one's harmonics; amplitudes and covariance from a joint trend+harmonic fit; conditioning check on
+  every least-squares solve; coherence and half-mission tests on both harmonics; rotation stand-in binned at 0.1 d
+  (6-h bins aliased 0.25-0.5 d periods); companion labels are minimum masses; docstring no longer claims z >= 30
+  is ~1e-3 false alarms per star.
+- New: glow_fap.py (z -> per-star FAP from null light curves, `--fap-table`), glow_vet.py (CROWDSAP, SAP vs PDC,
+  centroid, pre-subtraction spot gates; no planet claim without vet_pass). Synthetic tests for each fix in CI.
+- Known systems unchanged in substance: Kepler-76, HAT-P-7, KOI-13 and KIC 3851707 recovered at the same periods,
+  all pass; glow_vet passes Kepler-76, KOI-13, 3851707, HAT-P-7 centroid-inconclusive.
+- The 151,734-star run (research/glow-run, code 31594a9) needs a rerun with this code, not only a rescoring
+  (finding 1 can be rescored from saved rows: 336 -> ~394 passes at z >= 100; fixes 5, 6, 7, 10 and the rotation
+  alias need the light curves: 14 of 48 re-run stars got a new z >= 30 row, 9 a new top row).
+
+## 2026-12-16 07:00 UTC: main06 lost and rerun; launcher/collector fix; review-fix merges
+- main06 (first try) results lost: no collect ran while its pods were alive (the scheduled collector runs about once
+  a day, not every 30 min), and the 02:55 UTC collect deleted 7 exited pods without copying them. ~$15 spent for
+  nothing; all 20,000 main06 stars rerun.
+- Fix (pilot-launch 1766edb, same collect.sh/runpod_lib.sh/res_git.sh on pilot-collect): the launch job collects
+  its own stage every 10 min until no pod is left, then dispatches the scheduled collector; pods stay up until
+  collected; an exited pod is deleted only after its saved batches are compared with its shard and the rest is
+  written to missing.txt; old-format or unreadable pods are never deleted; rp_pods fails closed.
+- RunPod account limit is 8 concurrent GPUs: stages now run as 8 shards (PODS=8, HOURS=4.5). A5000 ($0.27/h) is
+  first in the GPU order: ~480 stars/h ($0.56 per 1,000) vs a $0.50 3090 at ~730 stars/h ($0.68 per 1,000) and a
+  $0.22 community 3090 (~$0.30 per 1,000). A 2,500-star A5000 shard ends ~300 stars short at 4.5 h; the shortfall
+  goes to missing.txt and an r1 rerun.
+- Merged into nasa-gpu after CI: kitty-t19-fix 7c0d704 (second review: null bookkeeping, null geometry, singular
+  covariance, CLI checks; Kepler-512, 12166755 and 7287677 centroid numbers unchanged), inj-mes-fix 2a94f58
+  (KR_INJ_MES labels from the star's own whitening, per-quarter noise, quality bits as NASA drops them; kr_search
+  prints injmes lines only with KR_INJ_FILE, main search unchanged; hostJ injections were labelled ~15% high in
+  MES, relabel on CPU before any completeness number is quoted), research/glow-search 9cd7752.
+- Literature check of candidates (catalogues + papers; SIMBAD/VizieR down at the time): only KIC 8016222 (glow,
+  5.608 d) is published (Faigler et al. 2012, BEER RV-confirmed binary, ~90 MJup). Still new: 7287677 24.25 d,
+  11259686 18.52 d, 12166755 22.91 d, 10284655 single, 5868059 Q16 single (star has a DR24 TCE at 532.5 d), glow
+  3851707, 6057776, 5120062, 10164866.
+
+## 2026-12-16 07:10 UTC: main08 and main09 on Vast; Vast launcher saves as it goes
+- Nick (06:51 UTC): run main08 and main09 on Vast.ai, alongside main06 (then main07) on RunPod. Search settings
+  unchanged (KR_PASSES=6, KR_SES_PEAKS=30, RUN_MIN 170, MAX_RATE $0.30/h); code as on branch vast-run.
+- scripts/vast_bench.sh (vast-run 33e7171) now copies finished stars off each machine every 15 min
+  (COLLECT_MIN), checks each batch's sha256 and pushes to pilot-results; one final collection before the
+  machine is destroyed; stars without a saved result go to missing.txt (the retry list); the wait ends 20 min
+  before the 360-min job limit. Before this it copied only at the end, the failure that lost main06 on RunPod.
+- main08: 20,000 stars on 12 machines (run 49739077718). main09: 9,938 stars on 6 machines (run 49739605352).
+  Vast credit $44.12 after the last Vast run (Dec 15 21:53 UTC); expected cost about $16.
+- 07:20 UTC: two main08 machines (hosts in China) could not reach GitHub/apt and searched nothing; their 3,334
+  stars run as main08r1 (data/lists/main08_retry1.txt on vast-run, 2 machines). vast_bench.sh now skips hosts
+  in China and exits 3 when setup fails, so vast_machine.sh replaces the machine. Nick (07:05-07:10 UTC):
+  finish fast, small savings don't matter, consider 8-GPU machines. Not taken: the search uses one GPU per
+  machine and those offers have 12 CPUs per GPU (runs use 24), so 8 single-GPU machines are faster. Instead
+  main07 moves from RunPod to Vast now (12 machines, MAX_RATE $0.45/h, run 49741530847); main06 stays on
+  RunPod (saving every 10 min).
+- 08:12 UTC: main0809r2 (vast-run 1daaed6, data/lists/main0809_retry2.txt, 6,644 stars): main08 shares 10-11 and
+  main09 shares 4-5, whose 4080/4070 Ti machines never started, on 5 RTX 3090s at up to $0.45/h.
+- Live vetting (Nick, 07:15 UTC: vet each batch as it lands): branch vet-live-code, workflow vet-live.yml (push
+  vet-live-run, run 49749536263): 10 hosted jobs + Oracle, RockPro64 and laptop runners claim batches of
+  pilot-results through branch vet-live and run vet_periodic.py (v2.3, --min-events 3 --known
+  data/known/dr25_koi_ephem.csv) on the robust candidates (rows identical to pilot_report.py's, checked on 10
+  batches and in tests.yml). Results: vet-live out/<stage>/<pod>/bNNNN.csv; summary tools/analysis/vet_live_summary.py.
+- 08:20-08:30 UTC (Vast balance $81 per Nick, $78.42 read at 08:24): main0809r2 cancelled after minutes (a
+  cancelled run skips its Clean up step: its one live machine was destroyed by the new ACTION=destroy, vast-run
+  d7cd5e7) and rerun as main0809r3 on 10 RTX 3090s (RUN_MIN 120). main06v: the last 500-1,000 stars of RunPod
+  main06 shards 0, 2, 4, 5, 6 (data/lists/main06_tail1.txt, 3,300 stars; those pods would not reach them before
+  their stop) on 5 Vast machines; stars searched twice are counted once. Live vetting cut to 4 hosted jobs
+  (run 49752646885) because the Vast controller runs queued for hosted job slots.
+
+## 2026-12-16 11:35 UTC — main06–09 status, retry staged (refresh)
+- Saved to pilot-results: main06–09 69,292 of 69,938 stars. Missing 646: 354 main06 (the main06v share whose machine never reported), 292 main07 (rtx-4080-0 ran out of time).
+- Retry list data/lists/main0607_retry1.txt (vast-run f53ebcd), stage main0607r1 on 2× RTX 3090, ACTION=offers until launched.
+- Live vetting: all 426 batches vetted, 65 passing rows; 15 match older KOI/DR24/Q1Q16 signals not in the DR25 match tables (e.g. KIC 8474892 = K05520.01 FP, 9147029 = K05626.01, 10743597 = K00989). Final report must cross-match against data/known/all_known_signals.csv, not DR25 only.
+- Vast credit 59.02 at 11:25 UTC; one instance left (main06v-rtx-3090-1, 0.251/h) is removed by its run's cleanup. RunPod 26.77, no pods.
+
+## 2026-12-16 13:20 UTC — main06–09 complete, TESS check, archive lookup
+- main0607r1 (vast-run 22e7c75, run 49796610812): both RTX 3090 machines saved 250 of 250 stars (machine 1 never
+  reported; its share ran on replacement -7). main06–09 now 69,938 of 69,938 stars saved. vet-live picks up the
+  retry batches (VL_STAGES main06v main0607r1).
+- TESS cross-check (tools/analysis/tess_check.py, merged 5dfe572) on the 48 main06–09 vet passes not in any older
+  catalogue (stage main0609b): 46 TESS-silent (too faint, too shallow or too long-period; all the top signals),
+  KIC 9291618 (1.906 d) TESS-contradicts (expected SNR 10.3, nothing at the predicted phase), KIC 7258889 (44.84 d,
+  3.5% deep) TESS-unclear: a 10-sigma dip away from the predicted phase, most likely an eclipsing binary with a
+  drifted ephemeris.
+- Archive lookup (archive-lookup.yml, read-only, GitHub runners; this session cannot reach the archive):
+  K04815.01 on KIC 7287677 is a DR25 and cumulative CANDIDATE, score 0.848, no FP flags, 1.12 Earth radii.
+  DR25 stellar: 7287677 5937 K, logg 4.56, 0.83 Rsun, 0.91 Msun, [Fe/H] -0.42. KIC 7031027 is a red giant
+  (logg 1.36, 46.9 Rsun): its 250.9 d, 1,019 ppm signal would need a star-sized companion, so it is dropped.
+  8056914 is a subgiant (2.25 Rsun, logg 3.69): ~5 Earth radii if real.
+- 7287677 24.25 d vs K04815.01 18.37 d: ratio 1.3198 (1.0% from 4:3, super-period 598 d), not an alias; 3 of 61
+  predicted transits fall within 2.5 h of a K04815.01 transit, and those carry zero weight in the pass-2 search
+  and are masked in vetting. Second-pass MES 7.75, just above 7.1: best guess for why DR25 has no second TCE.
+- Season scramble for TPS false-alarm runs (KR_SCRAMBLE=1, tools/season_scramble.py, branch fa-scramble): years
+  Q1-Q16 reversed in yearly blocks, seasons kept, Q0/Q17 untouched. Not DR25's exact block order.

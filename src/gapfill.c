@@ -80,10 +80,17 @@ static double bisq(double u) { double v = 1 - u * u; return (fabs(u) < 1 ? 1.0 :
 
 /* madsigma: rs = sort(abs(r)); median(rs(max(1,p):end)) / 0.6745 */
 static double madsigma(const double *r, int n, int p, double *work) {
-  for (int i = 0; i < n; i++) work[i] = fabs(r[i]);
-  on_sort(work, n);
-  int s0 = (p > 1 ? p : 1) - 1;
-  return on_median(work + s0, n - s0) / 0.6745;
+  int s0 = (p > 1 ? p : 1) - 1, L = n - s0, nan = 0;
+  for (int i = 0; i < n; i++) { work[i] = fabs(r[i]); nan = nan || isnan(work[i]); }
+  /* speed: the median of the sorted suffix rs(s0+1:end) is the order statistic(s) s0+k (and s0+k+1) of |r|:
+     selection gives the same values with no sort (|r| has no -0). NaN sorts last, so it is always in the
+     suffix and the old path returned NaN: same here. */
+  if (L <= 0 || nan) return NAN / 0.6745;
+  if (L == 1) return on_select(work, n, n - 1) / 0.6745;
+  int k = (L + 1) / 2;
+  double m = on_select(work, n, s0 + k - 1);
+  if (L % 2 == 0) { double h = work[s0 + k]; for (int i = s0 + k + 1; i < n; i++) if (work[i] < h) h = work[i]; m += (h - m) / 2; }
+  return m / 0.6745;
 }
 
 /* b(perm(1:r)) = R(1:r,1:r) \ (Q(:,1:r)' * y) with tol = |R(1)| * maxdim * eps; returns rank */
