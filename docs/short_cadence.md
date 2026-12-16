@@ -22,3 +22,17 @@ long cadence smears. Research stage, separate from the frozen main run; nothing 
 ## Checks so far
 - Kepler-42 (KIC 8561063), one month on the CPU fold: 0.45327 d MES 26.7 (Kepler-42 c), 1.21376 d MES 18.0
   (Kepler-42 b), 1.86526 d MES 6.5 (Kepler-42 d, below threshold in one month). 10 s on 4 CPU cores.
+
+## GPU tests (2026-12-16, one RTX 3090 on Vast, 20 stars: 13 with known short planets, 7 random)
+
+Scored with `tools/sc/sc_report.py` (matches known signals at the period, simple aliases, and P/n for n up to 40,
+because a longer planet folds into the 0.06-2 d range as a subharmonic).
+
+| test | blocks | GPU fold | known short planets found | unexplained detections |
+|---|---|---|---|---|
+| sctest1: 200-day blocks, P 0.1-2 d | 55 | 45 s | 9 of 13 | 0 |
+| sctest2: whole mission per star, P 0.06-2 d | 20 | 1,519 s | 11 of 13 | 0 |
+
+sctest2 adds Kepler-32 f (K00952.05, 0.743 d) and K01202.01 (0.928 d), which are too faint within 200 days. Still
+missed: K00191.03 (0.709 d) and K00787.03 (0.589 d). Fold time grows as span^2.76; fit over all 5,297 stars: about
+60 RTX 3090 GPU-hours, 80% of it in the ~400 stars observed for more than 1,000 days.
