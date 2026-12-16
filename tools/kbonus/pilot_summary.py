@@ -6,7 +6,7 @@ Usage: pilot_summary.py LIST RESULTS_DIR [--invert DIR] [--known data/known/all_
 
 RESULTS_DIR (and --invert) hold stars/<pid>.txt from scripts/kbonus_star.sh.
 For every detection the search acted on (det 1) with MES >= --min-mes:
-  leak     the period (or 1/2, 2x, 1/3, 3x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
+  leak     the period (or 1/2, 2x, 1/3, 3x, 1/4, 4x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
            source itself (when its KBonus file is named by a KIC ID: leak_match then reads 'self'), of the
            stamp's own target or of the KOI host the source neighbours, AND the epochs agree within
            max(2 durations, 0.1 d) after folding: a known signal, or the target's signal leaking into the source
@@ -18,7 +18,7 @@ Inverted runs give the false-alarm count at the same threshold (the control).
 import argparse, collections, csv, glob, gzip, math, os, re
 
 BKJD_TO_MJD = 54832.5
-HARM = (1, 2, 0.5, 3, 1 / 3)
+HARM = (1, 2, 0.5, 3, 1 / 3, 4, 0.25)   # 4P and P/4 too (KOI-5513 found at P/4, KOI-2475 at 4P; 2026-12-16)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('list'); ap.add_argument('res')
