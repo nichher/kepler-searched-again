@@ -62,28 +62,39 @@ def centroids(fl):
 
 
 def diff_images(t, fl, P, t0, dur_d):
+    """per transit event: every pixel is modelled on nearby out-of-transit cadences (within 1.5 d) as a smooth
+    function of time and of the stamp light centre (K2 roll drift), the model is predicted at the in-transit
+    cadences, and the difference image is model - data, averaged over the in-transit cadences of that event"""
     dt = ((t - t0) / P + 0.5) % 1.0 * P - 0.5 * P
     ep = np.round((t - t0) / P).astype(int)
     inn = np.abs(dt) < 0.35 * dur_d
     out = np.abs(dt) > 1.0 * dur_d
     cx, cy = centroids(fl)
-    sx, sy = np.std(cx[out]) + 1e-6, np.std(cy[out]) + 1e-6
-    D, E = [], []
-    oi = np.where(out)[0]
-    for i in np.where(inn)[0]:
-        c = oi[np.abs(t[oi] - t[i]) < 1.5]
-        if len(c) < 8:
+    ny, nx = fl.shape[1:]
+    per_ev, n_in = [], 0
+    for e in np.unique(ep[inn]):
+        ii = np.where(inn & (ep == e))[0]
+        tc = t[ii].mean()
+        oo = np.where(out & (np.abs(t - tc) < 1.5))[0]
+        if len(oo) < 30 or len(ii) < 1:
             continue
-        dd = ((cx[c] - cx[i]) / sx) ** 2 + ((cy[c] - cy[i]) / sy) ** 2
-        ref = np.median(fl[c[np.argsort(dd)[:8]]], 0)
-        D.append(ref - fl[i]); E.append(ep[i])
-    if not D:
+        def X(k):
+            u, v, w = cx[k] - cx[oo].mean(), cy[k] - cy[oo].mean(), t[k] - tc
+            return np.column_stack([np.ones(len(k)), w, w * w, u, v, u * u, v * v, u * v])
+        Xo, Xi = X(oo), X(ii)
+        Y = fl[oo].reshape(len(oo), -1)
+        c = np.linalg.lstsq(Xo, Y, rcond=None)[0]
+        # one round of 4-sigma clipping of outlier cadences
+        r = Y - Xo @ c
+        bad = np.abs(r).max(1) > 4 * np.std(r, 0).max() if False else (np.abs(r) > 4 * r.std(0)).any(1)
+        if (~bad).sum() > 25:
+            c = np.linalg.lstsq(Xo[~bad], Y[~bad], rcond=None)[0]
+        D = (Xi @ c - fl[ii].reshape(len(ii), -1)).mean(0).reshape(ny, nx)
+        per_ev.append(D); n_in += len(ii)
+    if not per_ev:
         return None, None, None
-    D = np.array(D); E = np.array(E)
-    evs = np.unique(E)
-    per_ev = np.array([D[E == e].mean(0) for e in evs])
     O = np.median(fl[out], 0)
-    return per_ev, O, len(D)
+    return np.array(per_ev), O, n_in
 
 
 def fit_single(img, s0):
@@ -210,29 +221,51 @@ def main():
             o["nearest_to_dip"] = "target" if near["tgt"] else f'{near["id"]} ({math.hypot(near["xr"] - tg["xr"], near["yr"] - tg["yr"]) * PIX:.1f}" away)'
             o["n_sources"] = len(srcs)
             o["kepmag"] = KP[0]
-            o["saturated"] = int(KP[0] is not None and KP[0] < 11.5)
+            capable = [S for S in srcs if not S["tgt"] and S["flux"] >= depth * tg["flux"]]
+            # saturation: K2 pixels fill near ~1.5e5 e-/s in long cadence; charge then bleeds along the column
+            jy, jx = np.unravel_index(np.argmax(O), O.shape)
+            o["peak_e_s"] = int(O.max())
+            o["saturated"] = int(O.max() > 1.5e5 or np.sum(O[:, jx] > 0.8 * O.max()) >= 3)
+            # local dip signal at each star: difference flux within 1.5 px of it, with bootstrap SNR (a real
+            # eclipse gives a positive sum; leftover pointing drift at a bright star gives a +/- pair that cancels)
+            yy, xx = np.mgrid[:ny, :nx]
+            ped = np.median(Dm); pedb = np.median(boot.reshape(len(boot), -1), 1)  # remove the stamp-wide offset
+            def local(S):
+                m = (xx - S["xr"]) ** 2 + (yy - S["yr"]) ** 2 <= 1.5 ** 2
+                if not m.any():
+                    return 0.0, 0.0
+                v = (Dm[m] - ped).sum(); e_ = (boot[:, m] - pedb[:, None]).sum(1).std() + 1e-12
+                return v / e_, v / max(O[m].sum(), 1e-9)
+            o["target_local_snr"], _ = (round(z, 1) for z in local(tg))
+            loc = sorted(((local(S)[0], S) for S in capable), key=lambda z: -z[0])
+            o["best_nb_local_snr"] = round(loc[0][0], 1) if loc else ""
+            o["best_nb_local"] = f'{loc[0][1]["id"]} {math.hypot(loc[0][1]["xr"] - tg["xr"], loc[0][1]["yr"] - tg["yr"]) * PIX:.1f}" G={loc[0][1]["G"]:.1f}' if loc else ""
             # verdict: the dip position versus the registered positions of the target and of every neighbour bright
             # enough to make the dip (a 100% eclipse of it, diluted by the stamp light, reaches the measured depth)
             REG = 0.3  # px, allowance for the registration
             st = math.hypot(err, REG)
             dt = math.hypot(fit[1] - tg["xr"], fit[2] - tg["yr"])
-            capable = [S for S in srcs if not S["tgt"] and S["flux"] >= depth * tg["flux"]]
             dn = min(((math.hypot(fit[1] - S["xr"], fit[2] - S["yr"]), S) for S in capable), key=lambda z: z[0], default=(np.inf, None))
             o["dip_to_target_arcsec"] = round(dt * PIX, 2)
             o["dip_to_capable_nb_arcsec"] = round(dn[0] * PIX, 2) if dn[1] else ""
             o["capable_nb"] = f'{dn[1]["id"]} G={dn[1]["G"]:.1f}' if dn[1] else ""
             t_ok = dt < 3 * st or dt * PIX < 2.0
             n_ok = dn[1] is not None and (dn[0] < 3 * st or dn[0] * PIX < 2.0)
-            if o["diff_snr"] < 5:
+            # local dip signal decides first (robust to leftover pointing drift at bright stars), the dip position second
+            lt = o["target_local_snr"]; ln = loc[0][0] if loc else -np.inf
+            nb_sep_px = math.hypot(loc[0][1]["xr"] - tg["xr"], loc[0][1]["yr"] - tg["yr"]) if loc else np.inf
+            if o["saturated"]:
+                v = "saturated"  # bleed columns move the dip along the column; position cannot be trusted
+            elif ln >= 5 and (lt < 1.5 or ((lt < 3 or ln > 4 * lt) and nb_sep_px >= 3)):
+                v = "off_target"  # within 3 px the two stars' local regions overlap, so only a clear case counts
+            elif max(lt, ln, o["diff_snr"]) < 5:
                 v = "weak"
-            elif o["saturated"]:
-                v = "saturated"  # bleed columns move the dip along the column; a Gaussian fit cannot place it
-            elif t_ok and not n_ok:
+            elif lt >= 5 and ln < 3:
                 v = "on_target"
-            elif n_ok and not t_ok:
-                v = "off_target"
-            elif t_ok and n_ok:
-                v = "blended"  # target and a capable neighbour both fit the dip position
+            elif lt >= 3 and ln >= 3:
+                v = "on_target" if (t_ok and not n_ok and lt > 2 * ln) else ("off_target" if (n_ok and not t_ok and ln > 2 * lt) else "blended")
+            elif t_ok and not n_ok and lt >= 3:
+                v = "on_target"
             else:
                 v = "unclear"
             o["verdict"] = v
@@ -255,7 +288,7 @@ def main():
         print(o, flush=True)
         res_rows.append(o)
     cols = ["group", "epic", "P", "depth_ppm", "tpf_depth_ppm", "diff_snr", "n_events", "dip_offset_arcsec", "dip_offset_err_arcsec",
-            "dip_offset_sigma", "wcs_vs_light_arcsec", "dip_to_target_arcsec", "dip_to_capable_nb_arcsec", "capable_nb", "kepmag", "saturated", "target_share_snr", "nearest_to_dip", "best_nb", "n_sources", "reg_shift_px", "reg_chi2_ratio", "psf_sigma_px", "verdict", "error"]
+            "dip_offset_sigma", "wcs_vs_light_arcsec", "dip_to_target_arcsec", "dip_to_capable_nb_arcsec", "capable_nb", "target_local_snr", "best_nb_local_snr", "best_nb_local", "peak_e_s", "kepmag", "saturated", "target_share_snr", "nearest_to_dip", "best_nb", "n_sources", "reg_shift_px", "reg_chi2_ratio", "psf_sigma_px", "verdict", "error"]
     with open(out + "/pixcheck.tsv", "w") as f:
         f.write("\t".join(cols) + "\n")
         for o in res_rows:
