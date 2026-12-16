@@ -497,7 +497,9 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
     else:
         out['cen_offset_pix'] = np.nan
-    # v2.4: the mission average above is in detector coordinates, and the field rotates by 90 deg each season,
+    # v2.4: the mission average above is in detector coordinates. Whether a star's pixel axes keep their sky
+    # orientation between seasons is read from each quarter's APERTURE WCS, never assumed: most stars keep one
+    # matrix, stars on module 13 swap (mirror) their axes in alternate seasons (CD survey, 2026-12-16),
     # which partly cancels a real sky offset where a star's pixel axes change orientation between seasons (module 13). Measure the shift per quarter, rotate it onto
     # the sky with that quarter's WCS and combine there (inverse covariance). The detector-frame values stay
     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.

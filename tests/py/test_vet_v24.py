@@ -98,7 +98,7 @@ def test_v24_real_wcs_offset_recovered_and_null_calibrated():
     assert o['cen_n_quarters'] == 4 and o['cen_indeterminate'] == 0, o
     assert o['cen_sig'] > 5, o
     for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
-        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], o
     null = [run(kepler_lc(s, depth=1500e-6))['cen_sig'] for s in range(30, 42)]
     # 2-D significance of pure noise: median sqrt(chi2_2 median) ~ 1.18; a diagonal covariance with rho = 0.7
     # noise would misplace it
@@ -110,7 +110,7 @@ def test_v24_quarter_dilution_does_not_bias_offset():
     o = run(kepler_lc(23, depth=2000e-6, offset_arcsec=true, dilution=(1.0, 0.5, 1.0, 0.5)))
     assert o['cen_sig'] > 5, o
     for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
-        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], o
 
 
 def test_v24_rotated_matrices_algebra():
@@ -121,7 +121,7 @@ def test_v24_rotated_matrices_algebra():
         cds.append(s * np.array([[c, -si], [si, c]]))
     true = (4.0, 0.0)
     o = run(kepler_lc(25, depth=1500e-6, offset_arcsec=true, cds=cds))
-    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'], o
 
 
 def test_v24_centroid_null_calibration():
@@ -134,8 +134,40 @@ def test_v24_centroid_null_calibration():
     assert float(np.median(raw)) > float(np.median(cal)), (raw, cal)
     assert 0.5 < float(np.median(cal)) < 2.2, (cal, raw, scale)
     o = run(kepler_lc(60, depth=3000e-6, offset_arcsec=(6.0, 0.0), cen_red=4e-3))   # a real offset survives it
-    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'], o
     assert o['cen_null_n'] >= 3 and o['cen_sig'] <= o['cen_sig_raw'], o
+
+
+# real per-season aperture CD matrices (deg / pixel) from the CD survey of the main06-09 passes (2026-12-16)
+REAL_CD = {
+    '7619120': [[5.440843e-04, 9.496941e-04, -9.590008e-04, 5.490742e-04], [5.455649e-04, 9.486994e-04, -9.578114e-04, 5.505182e-04],
+                [5.451751e-04, 9.490262e-04, -9.584200e-04, 5.501254e-04], [5.456684e-04, 9.499594e-04, -9.581922e-04, 5.500727e-04]],
+    '7604328': [[-5.972369e-04, 9.208704e-04, 9.258159e-04, 6.006584e-04], [9.209089e-04, -5.973458e-04, 6.007471e-04, 9.260635e-04],
+                [-5.975325e-04, 9.207619e-04, 9.260302e-04, 6.008672e-04], [9.208038e-04, -5.975222e-04, 6.007526e-04, 9.259634e-04]],
+    '9463288': [[6.033913e-04, -9.412023e-04, -9.292176e-04, -5.952043e-04], [-9.408640e-04, 6.034366e-04, -5.948276e-04, -9.286075e-04],
+                [6.034319e-04, -9.411481e-04, -9.288528e-04, -5.948106e-04], [-9.416336e-04, 6.035183e-04, -5.947333e-04, -9.290336e-04]],
+}
+
+
+def test_v24_real_season_matrices_ordinary_and_module13():
+    # review of 9b012f1, finding 3: real four-season WCS. An ordinary star (one matrix in all seasons): the per-quarter
+    # detector-frame and sky-frame shift significances agree. The two module-13 stars swap their pixel axes in
+    # alternate seasons: a sky-fixed offset chosen to cancel in detector coordinates is still found on the sky.
+    for kic, cds in REAL_CD.items():
+        M = [np.array(c).reshape(2, 2) for c in cds]
+        if kic == '7619120':
+            off = (5.0, -3.0)
+        else:                                              # season-0 pixel shift (1, -1) -> season-1 shift (-1, 1)
+            v = M[0] @ np.array([1.0, -1.0]); off = tuple(v / np.hypot(*v) * 6.0 * 3600)
+        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=off, cds=M))
+        assert o['cen_shift_sig'] > 5 and o['cen_sig'] > 5, (kic, o)
+        for got, want in ((o['cen_offset_ra_arcsec'], off[0]), (o['cen_offset_dec_arcsec'], off[1])):
+            assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], (kic, got, want, o)
+        r = o['cen_sig_det_coherent'] / o['cen_shift_sig_raw']
+        if kic == '7619120':
+            assert 0.8 < r < 1.25, (kic, r, o)            # same frame up to a fixed rotation
+        else:
+            assert r < 0.5, (kic, r, o)                    # mirrored seasons cancel in detector coordinates
 
 
 def test_v24_centroid_warnings():
@@ -212,14 +244,15 @@ def test_v24_windows_do_not_cross_gaps():
 
 def test_v24_offset_coverage_over_seeds():
     # ~95 % of 2-D 2-sigma regions (chi2_2 < 5.99) should contain the true offset; a mis-sized covariance fails this
-    true = np.array([4.0, -2.0]); hits = 0; n = 24
+    true = np.array([4.0, -2.0]); hits = 0; n = 60
     for sd in range(100, 100 + n):
         o = run(kepler_lc(sd, depth=1500e-6, offset_arcsec=tuple(true)))
         d = np.array([o['cen_offset_ra_arcsec'], o['cen_offset_dec_arcsec']]) - true
         sr, sd_, c = o['cen_offset_ra_err_arcsec'], o['cen_offset_dec_err_arcsec'], o['cen_offset_corr']
         C = np.array([[sr * sr, c * sr * sd_], [c * sr * sd_, sd_ * sd_]])
         hits += float(d @ np.linalg.solve(C, d)) < 5.99
-    assert hits >= 19, hits                               # >= ~80 % of 24 (binomial slack around 95 %)
+    # nominal 95 %: P(hits < 52 | n = 60, p = 0.95) ~ 0.3 %, so >= 52 (87 %) is a meaningful lower bound
+    assert hits >= 52, hits
 
 
 if __name__ == '__main__':
