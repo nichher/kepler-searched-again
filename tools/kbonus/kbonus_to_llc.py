@@ -6,6 +6,8 @@ tools/export_tps.py (search input) and tools/analysis/vet_periodic.py (via its l
 Usage: kbonus_to_llc.py KBONUS.fits OUTDIR PID [--flux psf|sap|auto]
 
 Column mapping, per quarter (KBonus LIGHTCURVE_Q<n> extensions):
+  --flux flat: PDCSAP_FLUX(_ERR) <- PSF_FLAT_FLUX(_ERR) of LIGHTCURVE_STITCHED (KBonus's flattened PSF flux),
+                matched by CADENCENO, same PSFFRAC gate.
   PDCSAP_FLUX(_ERR)  <- FLUX(_ERR): KBonus corrected PSF photometry (velocity-aberration/perturbation
                         corrected; NOT flattened, so TPS does its own detrending as it does on PDC).
                         --flux auto (default): a quarter with < 50 % finite PSF flux uses SAP_FLUX instead.
@@ -24,7 +26,7 @@ from astropy.io import fits
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src'); ap.add_argument('outdir'); ap.add_argument('pid', type=int)
-    ap.add_argument('--flux', choices=('psf', 'sap', 'auto'), default='auto')
+    ap.add_argument('--flux', choices=('psf', 'sap', 'auto', 'flat'), default='auto')
     ap.add_argument('--min-psffrac', type=float, default=0.0,
                     help='quarters whose header PSFFRAC (share of the PSF on the stamp) is below this are written as '
                          'gaps: off-stamp seasons have 3-9x the scatter and 10%% drifts that TPS detects at every '
@@ -42,6 +44,11 @@ def main():
         if 'KBONUS' not in str(hid).upper():
             sys.exit(f'{a.src}: not a KBonus file (HLSPID={hid!r})')
         obj = h[0].header.get('OBJECT', '')
+        flatmap = {}
+        if a.flux == 'flat':   # KBonus PSF_FLAT_FLUX (their detrended PSF flux) from the stitched extension, by cadence
+            st = h['LIGHTCURVE_STITCHED'].data
+            for c, f, e in zip(np.asarray(st['CADENCENO']), np.asarray(st['PSF_FLAT_FLUX'], float), np.asarray(st['PSF_FLAT_FLUX_ERR'], float)):
+                flatmap[int(c)] = (f, e)
         for ext in h:
             if not ext.name.startswith('LIGHTCURVE_Q'):
                 continue
@@ -54,7 +61,12 @@ def main():
             sap = np.asarray(d['SAP_FLUX'], float); sape = np.asarray(d['SAP_FLUX_ERR'], float)
             fpsf = np.isfinite(psf).mean()
             use = a.flux if a.flux != 'auto' else ('psf' if fpsf >= 0.5 else 'sap')
-            flux, ferr = (psf, psfe) if use == 'psf' else (sap, sape)
+            if use == 'flat':
+                cad = np.asarray(d['CADENCENO'], int)
+                flux = np.array([flatmap.get(int(c), (np.nan, np.nan))[0] for c in cad], float)
+                ferr = np.array([flatmap.get(int(c), (np.nan, np.nan))[1] for c in cad], float)
+            else:
+                flux, ferr = (psf, psfe) if use == 'psf' else (sap, sape)
             pff = float(ext.header.get('PSFFRAC', np.nan))
             gate = not (pff >= a.min_psffrac) and a.min_psffrac > 0
             if gate:
