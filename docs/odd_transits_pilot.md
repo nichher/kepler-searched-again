@@ -13,8 +13,8 @@ long-cadence PDCSAP light curves from MAST's public S3 bucket, on one 4-core mac
 
 | Kind | Known examples tested | Search | Found the known cases? | False alarms on controls | Full-run cost |
 |---|---|---|---|---|---|
-| **Timing wobbles** (a second planet tugs the transits early and late) | Kepler-9, KOI-142, Kepler-30, KOI-1474 and 7 other wobblers | QATS (a search that lets each gap between transits vary) and a wobble-tolerant fold (each transit may slide by up to one transit length) | Strong wobblers: yes, much more signal than a strict fold (KOI-142 MES 55 → 233, Kepler-30 b 23 → 159, Kepler-9 b 158 → 294). Planted planets: at MES 14–20 with wobbles of 1–2 transit lengths, the tolerant fold found 40 of 60 and the plain fold 27 of 60; at MES 8–10 the plain fold is better and wobbling ones are mostly missed | Wide QATS on quiet stars: max z 12.2 (a spotted star at 16 d); 0 of 131 controls above z 12.5. Planted-test thresholds set on 117 blank runs | Python: ~4 CPU-minutes per star per pass, ~14,000 CPU-hours for 200,000 stars, too much. As a pre-step in front of the existing GPU fold it would cost about one more main-search pass (tens of dollars up to ~$170); needs a GPU test |
-| **Two-star (circumbinary) planets** (transits whose times and depths change from one crossing to the next) | Kepler-38, -47, -64, -413, -453, -1647, -1661 (published transit times); Kepler-16, -34, -35 (no time tables found) | Remove the binary's eclipses, then list the deepest single dips | 5 of 8 systems with data have a real crossing among their 10 deepest dips (Kepler-453 top dip SES 46, Kepler-1661 3 of 3, Kepler-64 4 of 16, Kepler-38 2 of 5, Kepler-413 3 of 8); Kepler-47's transits are too shallow (0 of 32); Kepler-1647's fall in eclipse gaps | 40 ordinary eclipsing binaries: 12 have a leftover dip at SES ≥10 and 4 at ≥20 (flipped: 9 and 2). Leftover eclipses swamp a single-dip list; an orbit-consistency step is needed before this is a search | ~2,900 Kepler eclipsing binaries at a few seconds each: free |
+| **Timing wobbles** (a second planet tugs the transits early and late) | Kepler-9, KOI-142, Kepler-30, KOI-1474 and 7 other wobblers | QATS (a search that lets each gap between transits vary) and a wobble-tolerant fold (each transit may slide by up to one transit length) | Strong wobblers: yes, QATS gives much more signal than a strict fold (KOI-142 MES 55 → 233, Kepler-30 b 23 → 159, Kepler-9 b 158 → 294; the tolerant fold gives KOI-142 218). Planted planets: at MES 14–20 with wobbles of 1–2 transit lengths, the tolerant fold found 40 of 60 and the plain fold 27 of 60; at MES 8–10 the plain fold is better and wobbling ones are mostly missed | Wide QATS on quiet stars: max z 12.2 (a spotted star at 16 d); 0 of 131 controls above z 12.5. Planted-test thresholds set on 117 blank runs | Python: ~4 CPU-minutes per star per pass, ~14,000 CPU-hours for 200,000 stars, too much. As a pre-step in front of the existing GPU fold it would cost about one more main-search pass (tens of dollars up to ~$170); needs a GPU test |
+| **Two-star (circumbinary) planets** (transits whose times and depths change from one crossing to the next) | Kepler-38, -47, -64, -413, -453, -1647, -1661 (published transit times); Kepler-16, -34, -35 (no time tables found) | Remove the binary's eclipses, then list the deepest single dips | 5 of 8 systems with data have a real crossing among the first 10 of their 15 listed dips (deepest first) (Kepler-453 top dip SES 46, Kepler-1661 3 of 3, Kepler-64 4 of 16, Kepler-38 2 of 5, Kepler-413 3 of 8); Kepler-47's transits are too shallow (0 of 32); Kepler-1647's fall in eclipse gaps | 40 ordinary eclipsing binaries: 12 have a leftover dip at SES ≥10 and 4 at ≥20 (flipped: 6 and 0). Leftover eclipses swamp a single-dip list; an orbit-consistency step is needed before this is a search | ~2,900 Kepler eclipsing binaries at a few seconds each: free |
 | **Lopsided or changing dips** (comet tails, dust from a disintegrating planet) | KIC 3542116 and KIC 11084727 (exocomets), KIC 12557548 and KOI-2700 (disintegrating) | Comet-shaped template (sharp start, slow tail) against its mirror image; depth scatter and post-transit dimming for the dust planets | All 6 published comet dips of KIC 3542116 are in its top 7 (SES 27, 21, 15, 9, 6, 6); KIC 11084727's top dip falls in its published window. Post-transit dimming: KIC 12557548 6.0σ, KOI-2700 2.5σ, ordinary planets ≤1.8σ | 60 quiet stars: lopsided dips with SES ≥15 in 3 (flipped: 1), ≥20 in 1 (flipped: 1). Depth scatter alone also flags multi-planet and wobbling systems, so only the post-transit dimming is specific | ~1 CPU-second per star, ~60–100 CPU-hours for 200,000 stars: free on GitHub runners or Oracle/Vultr credits |
 
 ## Details
@@ -29,7 +29,7 @@ long-cadence PDCSAP light curves from MAST's public S3 bucket, on one 4-core mac
   letting every gap move adds more noise than it gains. QATS only pays off when single transits are already
   visible.
 - **Second planted test (360 runs: 240 planted, 120 blank, half of the blank ones flipped)** on 60 quiet stars,
-  periods 6–90 d, transit lengths 2.5–7 h, wobble amplitude 0, 1, 2 or 4 transit lengths. Each method's
+  periods 6–90 d, transit lengths 2.5 or 5 h, wobble amplitude 0, 1, 2 or 4 transit lengths. Each method's
   threshold is the second-highest z in the blank runs (about 1 % false alarms); one control star with a real
   6-day stellar signal (KIC 8739797) was dropped from the blanks and plants.
 
@@ -44,6 +44,10 @@ long-cadence PDCSAP light curves from MAST's public S3 bucket, on one 4-core mac
   wobbling ones. Wobbles of 4 transit lengths are mostly missed by everything.
 - **Caveat:** these thresholds come from a narrow period window around each plant. A search over all periods
   makes many more tries and needs a higher threshold, so a full-period blank test comes before any full run.
+- **Known limit of the QATS code:** it picks the transit sequence with the largest summed signal and only then
+  divides by the square root of the number of transits. Carter & Agol's version weighs that count inside the
+  search, so ours leans toward sequences with more, weaker transits. It did not stop the known wobblers being
+  found, but a full run should use the proper objective.
 - The background-stars work (PR #12) is building a wobble-aware *vetter* test; this pilot is only the
   *search* side.
 
@@ -63,6 +67,11 @@ dimming that continues after the transit (dust trailing the planet) separates th
 planets; depth scatter from transit to transit does not, because timing wobbles and multi-planet blending also
 cause it.
 
+Only comet tails of 0.1 and 0.25 days are searched. Longer tails (0.5 and 1 day) were silently skipped in the
+first version because of a bug the review found; once fixed, they picked up starspot wobbles (22 of 60 quiet
+stars gave a lopsided dip at SES ≥15), so they were left out. The known exocomet dips are all found with the
+short tails.
+
 ## What a full run would need
 
 1. A full-period blank test for the wobble-tolerant fold, to set its real threshold.
@@ -70,6 +79,16 @@ cause it.
    thousand stars before any spend.
 3. For two-star planets, an orbit-consistency check on the single-dip lists.
 4. The lopsided-dip search can run now, free, over all stars; its top list would still need vetting by eye.
+
+## Review (Dec 16)
+
+A second model (DeepSeek via OpenRouter; the run fell back to Tencent's hy4-flash) reviewed the code and this
+write-up. Two code bugs were fixed: long comet templates got no noise estimate and were silently skipped, and
+the flipped controls did not remove flares the way the real curves remove outliers (a flare turns into a dip
+when flipped). With the fix the flipped controls changed a little (wobble search on flipped quiet stars: max z
+10.4 → 7.8; flipped eclipsing-binary leftovers at SES ≥20: 2 → 0 of 40) and the comet results did not change.
+Three labels in this write-up were also corrected (QATS vs tolerant fold, transit lengths, the two-star dip
+count).
 
 ## Sources for the answer key
 
