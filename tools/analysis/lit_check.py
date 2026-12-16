@@ -144,6 +144,13 @@ def tap_rows(net, url, query, extra=None):
     return list(csv.DictReader(txt.splitlines()))
 
 
+DEADLINE = {}  # source name -> time.time() after which it stops asking (set in run())
+
+
+def over(name):
+    return time.time() > DEADLINE.get(name, float('inf'))
+
+
 def fnum(x):
     try:
         return float(x)
@@ -195,7 +202,7 @@ def src_archive(net, kics, log):
             log(f'archive keplerstellar: {e}')
     cone_ok = {}
     for k in kics:
-        if k not in pos:
+        if k not in pos or over('archive'):
             continue
         ra, de = pos[k]
         circ = f"contains(point('icrs',ra,dec),circle('icrs',{ra},{de},0.0042))=1"
@@ -221,6 +228,8 @@ def src_exofop(net, kics, log):
     """ExoFOP-Kepler page (KOI names, follow-up note count) and ExoFOP-TESS (TIC id, TOIs, CTOIs)."""
     out, ok, info = {k: [] for k in kics}, {}, {}
     for k in kics:
+        if over('exofop'):
+            break
         good, notes = True, []
         try:
             html = net.get(f'https://exofop.ipac.caltech.edu/kepler/edit_target.php?id={k}')
@@ -255,6 +264,8 @@ def src_exofop(net, kics, log):
 def src_simbad(net, kics, log):
     out, papers, ok = {k: [] for k in kics}, {k: [] for k in kics}, {}
     for i in range(0, len(kics), 50):
+        if over('simbad'):
+            break
         chunk = kics[i:i + 50]
         ids = ','.join(f"'KIC {k}'" for k in chunk)
         q_types = ("select i.id, b.main_id, o.otype from ident as i join basic as b on b.oid = i.oidref "
@@ -287,6 +298,8 @@ def src_ads(net, kics, log):
         return None, None
     papers, ok = {k: [] for k in kics}, {}
     for k in kics:
+        if over('ads'):
+            break
         q = f'full:"KIC {k}" OR full:"KIC{k}" OR full:"KIC-{k}"'
         try:
             j = json.loads(net.get('https://api.adsabs.harvard.edu/v1/search/query?' + urllib.parse.urlencode(
@@ -304,6 +317,8 @@ def src_s2(net, kics, log):
     papers, ok = {k: [] for k in kics}, {}
     hdr = {'x-api-key': os.environ['S2_API_KEY']} if os.environ.get('S2_API_KEY') else {}
     for k in kics:
+        if over('s2'):
+            break
         try:
             j = json.loads(net.get('https://api.semanticscholar.org/graph/v1/snippet/search?' + urllib.parse.urlencode(
                 {'query': f'"KIC {k}"', 'limit': 20}), headers=hdr, key=f's2_{k}', tries=4))
@@ -323,6 +338,8 @@ def src_s2(net, kics, log):
 def src_arxiv(net, kics, log):
     papers, ok = {k: [] for k in kics}, {}
     for k in kics:
+        if over('arxiv'):
+            break
         try:
             x = net.get('https://export.arxiv.org/api/query?' + urllib.parse.urlencode(
                 {'search_query': f'all:"KIC {k}"', 'max_results': 20}), key=f'arxiv_{k}')
@@ -343,6 +360,8 @@ def src_arxiv(net, kics, log):
 def src_openalex(net, kics, log):
     papers, ok = {k: [] for k in kics}, {}
     for k in kics:
+        if over('openalex'):
+            break
         try:
             j = json.loads(net.get('https://api.openalex.org/works?' + urllib.parse.urlencode(
                 {'filter': f'fulltext.search:"KIC {k}"', 'per-page': 25, 'select': 'id,doi,display_name'}),
@@ -371,7 +390,7 @@ def read_inputs(paths):
     return rows
 
 
-def run(rows, sources, tol, cache, log=lambda s: print(s, file=sys.stderr)):
+def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.stderr, flush=True)):
     kics = sorted({r['kic'] for r in rows}, key=int)
     net = Net(cache)
     entries = {k: [] for k in kics}
@@ -391,24 +410,47 @@ def run(rows, sources, tol, cache, log=lambda s: print(s, file=sys.stderr)):
 
     if 'local' in sources:
         tried.append('local'); add('local', e=src_local(kics, tol))
-    if 'archive' in sources:
-        tried.append('archive'); e, okm, _ = src_archive(net, kics, log); add('archive', e=e, okmap=okm)
-    if 'exofop' in sources:
-        tried.append('exofop'); e, okm, info = src_exofop(net, kics, log); add('exofop', e=e, okmap=okm)
-        for k in kics:
-            notes[k] += info.get(k, [])
-    if 'simbad' in sources:
-        tried.append('simbad'); e, p, okm = src_simbad(net, kics, log); add('simbad', e=e, p=p, okmap=okm)
-    if 'ads' in sources:
-        p, okm = src_ads(net, kics, log)
-        if p is None:
-            log('ads: skipped (no ADS_TOKEN)')
+    if 'ads' in sources and not os.environ.get('ADS_TOKEN'):
+        log('ads: skipped (no ADS_TOKEN)'); sources = [x for x in sources if x != 'ads']
+    jobs = {
+        'archive': lambda: src_archive(net, kics, log),
+        'exofop': lambda: src_exofop(net, kics, log),
+        'simbad': lambda: src_simbad(net, kics, log),
+        'ads': lambda: src_ads(net, kics, log),
+        's2': lambda: src_s2(net, kics, log),
+        'arxiv': lambda: src_arxiv(net, kics, log),
+        'openalex': lambda: src_openalex(net, kics, log),
+    }
+    names = [n for n in jobs if n in sources]
+    t0 = time.time()
+    for n in names:
+        DEADLINE[n] = t0 + budget
+    import concurrent.futures as cf
+    with cf.ThreadPoolExecutor(max_workers=max(1, len(names))) as ex:
+        futs = {n: ex.submit(jobs[n]) for n in names}
+        res = {}
+        for n in names:
+            try:
+                res[n] = futs[n].result()
+            except Exception as e:  # noqa: BLE001
+                log(f'{n}: crashed: {e}')
+    for n in names:
+        if n not in res:
+            continue
+        tried.append(n)
+        r = res[n]
+        if n == 'archive':
+            add(n, e=r[0], okmap=r[1])
+        elif n == 'exofop':
+            add(n, e=r[0], okmap=r[1])
+            for k in kics:
+                notes[k] += r[2].get(k, [])
+        elif n == 'simbad':
+            add(n, e=r[0], p=r[1], okmap=r[2])
         else:
-            tried.append('ads'); add('ads', p=p, okmap=okm)
-    for name, fn in (('s2', src_s2), ('arxiv', src_arxiv), ('openalex', src_openalex)):
-        if name in sources:
-            tried.append(name); p, okm = fn(net, kics, log); add(name, p=p, okmap=okm)
-
+            add(n, p=r[0], okmap=r[1])
+        nok = sum(1 for k in kics if n in ok[k])
+        log(f'{n}: answered for {nok} of {len(kics)} stars ({time.time() - t0:.0f} s)')
     out = []
     for r in rows:
         k, P = r['kic'], fnum(r.get('period_d'))
@@ -456,10 +498,11 @@ def main():
     ap.add_argument('--offline', action='store_true', help='local catalogue only')
     ap.add_argument('--tol', type=float, default=0.005)
     ap.add_argument('--cache', default='lit_cache')
+    ap.add_argument('--budget', type=float, default=900, help='seconds per source; stars not reached get "?"')
     a = ap.parse_args()
     sources = ['local'] if a.offline else a.sources.split(',')
     rows = read_inputs(a.inputs)
-    out, tried = run(rows, sources, a.tol, a.cache)
+    out, tried = run(rows, sources, a.tol, a.cache, a.budget)
     cols = list(dict.fromkeys(k for r in out for k in r if k != '_src')) + ['input_file']
     with open(a.out, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
