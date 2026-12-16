@@ -62,9 +62,17 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
-# one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
+# one star per CPU the pod may really use: the cgroup quota (v2 cpu.max, else v1 cfs quota), else RunPod's
+# RUNPOD_CPU_COUNT, else the pod's vCPU count, else nproc. RunPod pods are cgroup v1 and launch.sh passed VCPU=0,
+# so a 32-vCPU pod fell through to nproc = the host's 256 and ran 256 stars at once (load 64; main06, 2026-12-16).
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
-[ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+if ! [ "${Q:-0}" -ge 1 ] 2>/dev/null; then
+  cq=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us 2>/dev/null | head -1)
+  cp=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us 2>/dev/null | head -1)
+  Q=0; [ "${cq:-0}" -gt 0 ] 2>/dev/null && [ "${cp:-0}" -gt 0 ] 2>/dev/null && Q=$((cq / cp))
+fi
+[ "${Q:-0}" -ge 1 ] 2>/dev/null || { [ "${RUNPOD_CPU_COUNT:-0}" -ge 1 ] 2>/dev/null && Q=$RUNPOD_CPU_COUNT; }
+[ "${Q:-0}" -ge 1 ] 2>/dev/null || Q=$(OMP_NUM_THREADS= nproc)
 [ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
 # pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
 if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
