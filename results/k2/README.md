@@ -15,3 +15,16 @@ Funnel:
 
 Not done: Gaia DR3 neighbour/RUWE check (ESA archive timed out from GitHub runners), community K2 candidate
 catalogs beyond SIMBAD (e.g. Kruse et al. 2019, Zink et al. 2021), pixel-level centroid checks.
+
+## Deep check of the 38 (Dec 16, 2026, GitHub Actions runs 49883402476, 49886106333, 49896902753; free)
+
+- **Published lists.** Kruse et al. 2019: none of the 38. Zink et al. 2021 (Scaling K2 IV, VizieR J/AJ/162/259 table1): 6 of the 38 at the same periods
+  (245955351 7.98 d, 249217698 5.09 d, 249401470 8.91 d, 249928278 4.19 d, 211686289 4.33 d, and 250143219 12.10 d which Zink marks as a false positive).
+  NASA's K2 candidates table (k2pandc) has none of the 38, but it does not hold all of Zink 2021's candidates, so it alone is not enough.
+  Christiansen et al. 2022 (arXiv 2203.02087) discusses 245955351: two Zink candidates, a faint companion about 3" away in AO imaging.
+- **Gaia DR3 neighbours** (GAVO gaia.dr3lite, 30" radius; ESA's archive aborted). A neighbour "could make the dip" if a 50% eclipse of it, diluted by its brightness, reaches the measured depth.
+  Of the 32 not in Zink: 13 have such a neighbour within 12" (about 3 K2 pixels), 16 only between 12" and 30", 3 none.
+  RUWE above 1.4 (a hint of an unresolved companion) on 249833762, 223200332, 246071434 among the 19 without a close neighbour.
+- **Literature.** SIMBAD: 31 not in SIMBAD at all, 2 plain stars, 5 lookups failed (all 5 are Zink stars). OpenAlex full text: only 245955351 (Christiansen 2022) and 249780293 (a 2018 work, "Searching for Exoplanets in K2 Data", not read). arXiv: none. Semantic Scholar rate-limited; ExoFOP K2 pages unreachable (HTTP 521/404).
+- **Result:** 32 of the 38 are in none of the lists checked; 19 of those have no neighbour within 12" that could make the dip.
+  Not done: pixel-level centroid tests, which are what would settle the 13 with close neighbours and the 16 with farther ones.
