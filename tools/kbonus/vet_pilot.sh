@@ -23,7 +23,9 @@ print(len(r), 'candidates on', len({x['kic'] for x in r}), 'sources', file=sys.s
 PY
 
 fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
-  local p=$1 path d; d=$O/cache/$(printf %09d "$p"); [ -s "$d/MANIFEST" ] && return 0
+  local p=$1 path d mode=${INV:+invert}; mode=${mode:-normal}; d=$O/cache/$(printf %09d "$p")
+  [ -s "$d/MANIFEST" ] && [ "$(cat "$d/KBMODE" 2>/dev/null)" = "$mode" ] && return 0   # never reuse the other mode
+  rm -rf "$d"
   path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
   [ -n "$path" ] || { echo "fetch $p: not in list" >&2; return 1; }
   curl -fsSL --retry 4 --max-time 300 -o "$O/cache/$p.fits" "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
@@ -31,6 +33,7 @@ fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
   python3 tools/kbonus/kbonus_to_llc.py "$O/cache/$p.fits" "$d" "$p" --flux flat --min-psffrac 0.5 --min-quarters 2 ${INV:+--invert} > /dev/null \
     || { echo "fetch $p: convert failed" >&2; rm -f "$O/cache/$p.fits"; rm -rf "$d"; return 1; }
   rm -f "$O/cache/$p.fits"
+  echo "$mode" > "$d/KBMODE"
 }
 export -f fetch; export O INV
 tail -n +2 "$O/tovet_all.csv" | cut -d, -f1 | sort -u > "$O/sources.txt"

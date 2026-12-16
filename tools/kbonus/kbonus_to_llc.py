@@ -23,6 +23,19 @@ import numpy as np
 from astropy.io import fits
 
 
+def reflect_quarter(f):
+    """2*m - f on the finite values, m = median of the first..last finite span with gaps linearly filled
+    (tools/export_tps.py KR_INVERT, NASA's segment median); non-finite values stay non-finite."""
+    f = np.asarray(f, float).copy()
+    good = np.flatnonzero(np.isfinite(f))
+    if good.size == 0:
+        return f
+    seg = np.arange(good[0], good[-1] + 1)
+    m = np.median(np.interp(seg, good, f[good]))
+    f[good] = 2 * m - f[good]
+    return f
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src'); ap.add_argument('outdir'); ap.add_argument('pid', type=int)
@@ -79,6 +92,13 @@ def main():
             # non-positive PSF fluxes (a fit that went to zero) are not usable as a normalised light curve
             bad = ~(np.isfinite(flux) & (flux > 0))
             flux = np.where(bad, np.nan, flux); ferr = np.where(bad, np.nan, ferr)
+            if a.invert:
+                # Reflect BEFORE writing (review 2026-12-16: the old code inverted after writeto, so --invert never
+                # reached the files and the flipped control was vetted on the real light curves). Same reflection
+                # point as tools/export_tps.py KR_INVERT: the median of the quarter's segment (first to last valid
+                # cadence) with interior gaps linearly filled, i.e. what the search saw.
+                flux = reflect_quarter(flux)
+                sap = reflect_quarter(np.where(np.isfinite(sap) & (sap > 0), sap, np.nan))
             cols = [
                 fits.Column('TIME', 'D', array=np.asarray(d['TIME'], float)),
                 fits.Column('CADENCENO', 'J', array=np.asarray(d['CADENCENO'], np.int32)),
@@ -100,9 +120,6 @@ def main():
             names.append(name)
             # good quarter (MAI-2): Q1-Q17 only (export_tps.py drops Q0), and >= 50 % of cadences with finite
             # positive flux AND finite positive uncertainty (cadences export_tps.py actually keeps)
-            if a.invert and np.isfinite(flux).any():
-                med = np.nanmedian(flux)
-                flux = 2 * med - flux
             usable = np.isfinite(flux) & (flux > 0) & np.isfinite(ferr) & (ferr > 0)
             if use != 'gated' and 1 <= q <= 17 and usable.mean() >= 0.5:
                 good += 1
