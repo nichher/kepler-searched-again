@@ -33,7 +33,7 @@ The same check on the other 24 new short-period passes (27 rows; 9291618 has no 
 
 This is KBonus photometry only. It does not replace Kitty's per-star triage (Task 25).
 
-- **On target in KBonus (11):** 4489997, 6853172, 9597357, 7604328, 7619120, 8538964, 11393248, 8766360, 5703010, 9508620, 7108883, 3120726. Their KBonus depths agree with the main-run depths.
+- **On target in KBonus (12):** 4489997, 6853172, 9597357, 7604328, 7619120, 8538964, 11393248, 8766360, 5703010, 9508620, 7108883, 3120726. Their KBonus depths agree with the main-run depths.
 - **Neighbours excluded as the source:** at least one near each of 4489997, 9597357, 7604328, 7188178, 11673668, 7592165, 7619120, 7449151, 8766360, 7108883, 3120726.
 - **KBonus can't separate the neighbour:** 9412623 (G 18.6 at 5.5"), 7449151 (G 18.4 at 8.1"), 3120726 (KIC 3238799 at 10.4").
 - **Too shallow for KBonus:** 9412623, 10121344, 8867434, 11673668, 7592165, 3357002, 8801761, 12060513 and 7117330 (all at or below ~60 ppm, or noisy). KBonus gives no verdict on these.
