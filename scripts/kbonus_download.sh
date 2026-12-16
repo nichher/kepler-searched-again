@@ -30,6 +30,9 @@ download() {
   # kbv5 (45-d cap): 'new' detections were flat at ~20 per 5-d bin below 30 d, then 99 / 179 / 353 in 30-35 /
   # 35-40 / 40-45 d (half-quarter roll systematics, ~46 d), 31 % repeating on >= 3 unrelated sources: cap 30 d.
   if [ -z "${KR_MAX_PERIOD:-}" ] && [ "${gq:-0}" -lt "${KB_FULL_QUARTERS:-99}" ]; then export KR_MAX_PERIOD=${KB_SHORT_PMAX:-30}; fi
+  # kbv6: 85 of 365 searched sources used all 6 passes, nearly all on systematics; background multi-planet systems
+  # past a third detection are negligible. KBonus default 3 passes (~29 % less GPU); KR_PASSES overrides.
+  [ -n "${KR_PASSES:-}" ] || export KR_PASSES=${KB_PASSES:-3}
   KB_GOODQ=${gq:-0}
   rm -f "$W/kb.fits"
   c=${KB_CACHE:-/root/kbcache}

@@ -13,7 +13,7 @@ head -1 $OUT/stars/$P.txt | cut -c1-300
 D=$(ls -d /root/profwork/$P/dump 2>/dev/null || true)
 if [ -z "$D" ]; then   # the star script removes its work dir: redo the front end by hand
   W=/root/profwork/p$P; mkdir -p $W
-  ( export KIC=$P FORCE=1 OUT=/root/prof2; source scripts/star_common.sh; W=/root/profwork/p$P; mkdir -p $W/fits; download
+  ( export KIC=$P FORCE=1 OUT=/root/prof2 KR_DOWNLOAD_HOOK=$PWD/scripts/kbonus_download.sh; source scripts/star_common.sh; W=/root/profwork/p$P; mkdir -p $W/fits; download
     python3 tools/export_tps.py $W/fits $W/table.txt 1105 72531 $P > /dev/null
     octave-cli -q --eval "addpath('$PWD/tests/octave/pilot'); stitch_dump('$W/table.txt', $P, '$W/dump');" > /dev/null 2>&1 ) || true
   D=$W/dump
