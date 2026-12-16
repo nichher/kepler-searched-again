@@ -60,25 +60,30 @@ NROWS=$(($(wc -l < "$O/tovet.csv") - 1)); RC=0
 if [ "$NROWS" -gt 0 ]; then
   pids=()
   for j in $(seq 0 $((J - 1))); do      # each worker gets its own outdir: vet_periodic.py writes one metrics.csv per outdir
-    python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet$j" --cache "$O/cache" --kbonus > "$O/vet$j.log" 2>&1 &
+    python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet$j" --cache "$O/cache" --kbonus --top 1000000000 > "$O/vet$j.log" 2>&1 &
     pids+=($!)
   done
   for j in "${!pids[@]}"; do wait "${pids[$j]}" || { echo "vet_pilot: worker $j failed (see vet$j.log)" >&2; RC=1; }; done
   cat "$O"/vet[0-9]*.log > "$O/vet.log"
   NERR=$(grep -c ' error: ' "$O/vet.log" || true)   # vet_periodic.py catches per-candidate exceptions and still exits 0
   [ "$NERR" = 0 ] || { echo "vet_pilot: $NERR candidates ended in an error (e.g. a missing module); see vet.log" >&2; RC=1; }
-  python3 - "$O" "$J" <<'PY' || { echo "vet_pilot: metrics merge failed" >&2; RC=1; }
+  python3 - "$O" "$J" "$NROWS" <<'PY' || { echo "vet_pilot: metrics merge failed" >&2; RC=1; }
 import csv, os, sys, glob, shutil
-o, n = sys.argv[1], int(sys.argv[2]); rows, fn = [], None
+o, n, want = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); rows, fn = [], []
 for j in range(n):
     d = f'{o}/vet{j}'; m = f'{d}/metrics.csv'
     if not os.path.isdir(d): continue
     if os.path.exists(m):
-        rd = csv.DictReader(open(m)); fn = fn or rd.fieldnames; rows += list(rd)
+        with open(m, newline='') as f:
+            rd = csv.DictReader(f)
+            fn += [k for k in (rd.fieldnames or []) if k not in fn]   # union: workers' columns can differ
+            rows += list(rd)
     for p in glob.glob(f'{d}/*.png'): shutil.move(p, f'{o}/vet/{os.path.basename(p)}')
 if fn:
-    w = csv.DictWriter(open(f'{o}/vet/metrics.csv', 'w', newline=''), fieldnames=fn); w.writeheader(); w.writerows(rows)
-print(len(rows), 'metric rows merged', file=sys.stderr)
+    with open(f'{o}/vet/metrics.csv', 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=fn, restval=''); w.writeheader(); w.writerows(rows)
+print(len(rows), 'metric rows merged of', want, file=sys.stderr)
+sys.exit(0 if len(rows) == want else 1)                # every vetted row must come back exactly once
 PY
   [ "$RC" = 0 ] && rm -rf "$O"/vet[0-9]* || true   # keep per-worker dirs and logs if anything failed
 else
