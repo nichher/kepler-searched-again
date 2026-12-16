@@ -36,3 +36,32 @@ because a longer planet folds into the 0.06-2 d range as a subharmonic).
 sctest2 adds Kepler-32 f (K00952.05, 0.743 d) and K01202.01 (0.928 d), which are too faint within 200 days. Still
 missed: K00191.03 (0.709 d) and K00787.03 (0.589 d). Fold time grows as span^2.76; fit over all 5,297 stars: about
 60 RTX 3090 GPU-hours, 80% of it in the ~400 stars observed for more than 1,000 days.
+
+## Full run (2026-12-16, Vast, RTX 3090s, stages scall + screst + screst2)
+
+- All 5,297 stars with 1-minute data, 24,254 star-months, each star's whole mission searched at once,
+  P 0.06-2 d, durations 0.25-2 h. GPU fold 56,823 s (15.8 GPU-hours, about a quarter of the sctest2 fit).
+- scall used 20 machines; 17 finished their share in about 50 minutes. One never started (no DNS during
+  setup) and two had GPUs about 6x slower than the rest (fold 9.1 s per file against 1.6 s), so screst
+  (8 machines) and screst2 (4 machines) searched the 768 and then 182 stars left. scall and screst were then
+  cancelled, and ACTION=destroy runs confirmed none of their machines were left.
+- Cost: about $7 by rate x time from ledger.csv and run.log (scall about $5.9, screst about $0.9, screst2
+  about $0.3); Vast's own bill has the exact figure.
+- 3,448 detections (det 1), 1,754 matched to known signals (period, simple aliases, P/n up to 40).
+- Known confirmed or candidate KOIs with 0.1-2 d periods on these stars: 46 found at their period, 18 missed
+  (5 of the 18 below threshold at MES 5.9-6.9; the rest have no detection at that period, including K00191.03
+  and K00787.03 as in the tests).
+- Vetting (`tools/sc/sc_vet_batch.py`, `tools/sc/sc_vet.py`): 1,333 unexplained detections on 879 stars.
+  Flags, most common first: wave out of transit, weak (SNR < 7), other dips, secondary eclipse, one event,
+  V shape, sinusoid. Most are pulsating stars and eclipsing binaries, which short cadence targets often are.
+- Two passed every automatic check, and both are explained:
+  - KIC 5988566, 0.0636 d: one month of data, and 205 unexplained detections pile up at 0.060-0.066 d, the
+    lower edge of the period grid. A search artefact.
+  - KIC 100004030 and KIC 100003910, 0.28150 d, 36 ppm, coherent over Q12, Q13 and Q17: two custom apertures
+    of about 9,000 pixels at RA 294.16, Dec +50.24 (the position of theta Cygni, V 4.5). The column centroid
+    moves during the dips in both quarters (2.6 and 3.5 sigma, about -0.001 to -0.003 px), placing the source
+    tens of pixels away, and a 0.45 h dip is far too short for a transit at 0.28 d around a 1.5 R_sun star
+    (expected 1.5-2 h). A faint eclipsing binary in the aperture.
+- Result: no signal of interest from the 1-minute data.
+- The pile-up at the lower period edge suggests KR_MIN_PERIOD=0.06 sits inside a noise region; a rerun should
+  start at 0.07 d or treat the first 10% of the grid separately.
