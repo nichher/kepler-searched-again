@@ -666,9 +666,39 @@ void refine_dense_kernel(
 // Host utilities.
 // ------------------------------------------------------------
 
+// Reuse across calls (kfg_screen_reuse(1), used by kr_search --k2-batch): the device buffers and
+// the timing events of run() are kept and only grown, instead of cudaMalloc/cudaFree and event
+// creation on every fold. One slot per buffer kind; single-threaded callers only.
+struct ReuseWorkspace {
+    void *p[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t cap[6] = {0, 0, 0, 0, 0, 0};
+    cudaEvent_t a = nullptr, b = nullptr;
+};
+static ReuseWorkspace *g_reuse = nullptr;
+
 template<typename T>
 struct DeviceBuffer {
     T *p = nullptr;
+    bool borrowed = false;
+
+    // From the reuse workspace when it is on (grow-only), else a fresh allocation.
+    cudaError_t take(int slot, size_t n)
+    {
+        if (!g_reuse)
+            return allocate(n);
+        size_t bytes = (n ? n : 1) * sizeof(T);
+        if (g_reuse->cap[slot] < bytes) {
+            if (g_reuse->p[slot]) cudaFree(g_reuse->p[slot]);
+            g_reuse->p[slot] = nullptr;
+            g_reuse->cap[slot] = 0;
+            cudaError_t e = cudaMalloc(&g_reuse->p[slot], bytes);
+            if (e != cudaSuccess) { g_reuse->p[slot] = nullptr; return e; }
+            g_reuse->cap[slot] = bytes;
+        }
+        p = static_cast<T *>(g_reuse->p[slot]);
+        borrowed = true;
+        return cudaSuccess;
+    }
 
     DeviceBuffer() = default;
 
@@ -677,7 +707,7 @@ struct DeviceBuffer {
 
     ~DeviceBuffer()
     {
-        if (p)
+        if (p && !borrowed)
             cudaFree(p);
     }
 
@@ -692,9 +722,11 @@ struct DeviceBuffer {
 struct EventPair {
     cudaEvent_t a = nullptr;
     cudaEvent_t b = nullptr;
+    bool borrowed = false;
 
     ~EventPair()
     {
+        if (borrowed) return;
         if (a) cudaEventDestroy(a);
         if (b) cudaEventDestroy(b);
     }
@@ -899,12 +931,12 @@ static int run(
 
     int capacity = std::min((int)n_periods, BATCH);
 
-    CF_CUDA(df.allocate((size_t)n));
-    CF_CUDA(dh.allocate((size_t)n));
-    CF_CUDA(dp.allocate((size_t)n_periods));
-    CF_CUDA(dout.allocate((size_t)n_periods));
-    CF_CUDA(dc.allocate((size_t)capacity));
-    CF_CUDA(dense.allocate((size_t)capacity * 256));
+    CF_CUDA(df.take(0, (size_t)n));
+    CF_CUDA(dh.take(1, (size_t)n));
+    CF_CUDA(dp.take(2, (size_t)n_periods));
+    CF_CUDA(dout.take(3, (size_t)n_periods));
+    CF_CUDA(dc.take(4, (size_t)capacity));
+    CF_CUDA(dense.take(5, (size_t)capacity * 256));
 
     CF_CUDA(cudaMemcpy(
         df.p, hf.data(), (size_t)n * sizeof(float2),
@@ -920,8 +952,16 @@ static int run(
 
     EventPair events;
 
-    CF_CUDA(cudaEventCreate(&events.a));
-    CF_CUDA(cudaEventCreate(&events.b));
+    if (g_reuse) {
+        if (!g_reuse->a) CF_CUDA(cudaEventCreate(&g_reuse->a));
+        if (!g_reuse->b) CF_CUDA(cudaEventCreate(&g_reuse->b));
+        events.a = g_reuse->a;
+        events.b = g_reuse->b;
+        events.borrowed = true;
+    } else {
+        CF_CUDA(cudaEventCreate(&events.a));
+        CF_CUDA(cudaEventCreate(&events.b));
+    }
 
     CF_CUDA(cudaEventRecord(events.a));
 
@@ -985,6 +1025,23 @@ static int run(
 #undef CF_CUDA
 
 } // namespace certified_fold
+
+// kfg_screen_reuse(1): keep kfg_fold_periods_screen's device buffers and events between calls;
+// kfg_screen_reuse(0): free them and go back to per-call allocation.
+extern "C" void kfg_screen_reuse(int on)
+{
+    using certified_fold::g_reuse;
+    if (on) {
+        if (!g_reuse) g_reuse = new certified_fold::ReuseWorkspace();
+        return;
+    }
+    if (!g_reuse) return;
+    for (int i = 0; i < 6; ++i) if (g_reuse->p[i]) cudaFree(g_reuse->p[i]);
+    if (g_reuse->a) cudaEventDestroy(g_reuse->a);
+    if (g_reuse->b) cudaEventDestroy(g_reuse->b);
+    delete g_reuse;
+    g_reuse = nullptr;
+}
 
 extern "C"
 int kfg_fold_periods_screen(

@@ -13,6 +13,8 @@ int kfg_fold_periods(const float *corr, const float *norm2, int32_t n,
                      const kf_hist_spec *hs, double *hist, double *kernel_ms);
 /* Same contract for max/min MES and lags (diagnostic outputs: CPU reference), certified FP16
    screening + exact FP64 refinement: src/kfold_cuda_screen.cu */
+/* Keep kfg_fold_periods_screen's device buffers and events between calls (1), or free them (0). */
+void kfg_screen_reuse(int on);
 int kfg_fold_periods_screen(const float *corr, const float *norm2, int32_t n,
                             const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
                             float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,

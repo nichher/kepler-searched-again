@@ -376,7 +376,21 @@ static double mes_at(const float *c, const float *nn, long nsr, double cpd, int 
   return isfinite(best) ? best : NAN;
 }
 
-int main(int argc, char **argv) {
+/* --k2-batch: one process searches many dump directories (K2: ~4k cadences per star, where creating
+   the CUDA context, the FFTW plans and the device buffers once per process cost more than the search).
+   The whitening context depends only on the padded length F, so it is kept per F. */
+static int g_batch = 0;
+static wh_ctx *k2_ctx(int F) {
+  enum { NC = 8 };
+  static int fs[NC]; static wh_ctx *cs[NC]; static int nc = 0;
+  for (int i = 0; i < nc; i++) if (fs[i] == F) return cs[i];
+  wh_ctx *c = wh_ctx_new(F, wh_daub12, WH_FILTER_LEN);
+  if (!c) return NULL;
+  if (nc < NC) { fs[nc] = F; cs[nc] = c; nc++; }
+  else { static wh_ctx *spill; if (spill) wh_ctx_free(spill); spill = c; }   /* rare: keep the newest one alive */
+  return c;
+}
+static int search_one(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
   const char *dir = argv[1];
   /* threshold: a finite number > 0 with nothing after it ("garbage" read as 0 by atof would accept every
@@ -448,7 +462,7 @@ int main(int argc, char **argv) {
   double tw0 = now_s();
   wh_layout lay;
   if (wh_layout_init(&lay, lab, (int)n)) { fprintf(stderr, "%ld: layout failed\n", kic); return 1; }
-  wh_ctx *ctx = wh_ctx_new(lay.F, wh_daub12, WH_FILTER_LEN);
+  wh_ctx *ctx = g_batch ? k2_ctx(lay.F) : wh_ctx_new(lay.F, wh_daub12, WH_FILTER_LEN);
   wh_star st;
   if (!ctx || wh_star_init(&st, ctx, flux, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: whitening init failed\n", kic); return 1; }
   int nb = wh_ctx_nbands(ctx), nq = lay.nq, F = lay.F;
@@ -766,8 +780,49 @@ int main(int argc, char **argv) {
   const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations" : grid_fail ? "grid-cap"
                      : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : no_fold ? "no-fold" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
+  if (g_batch) {   /* a batch process searches many stars: give this one's memory back */
+    free(flux); free(qlab); free(oind); free(ofill); free(pos); free(gap); free(fill); free(outl); free(disc);
+    free(dp0); free(durs); free(lab); free(out); free(dp); free(wsr_d); free(w); free(ch); free(nh);
+    free(c1); free(n1); free(pulse); free(cf); free(nf2); free(dh_pc); free(dh_lag); free(dh_d); free(dh_k);
+    free(fluxm); free(repl); free(rbuf);
+    wh_star_free(&st); wh_layout_free(&lay);
+  }
   printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
          " nonfinite_stats %d gpu_wait_s %.1f\n", kic, status, now_s() - tw0 - fold_s - gpu_wait, fold_s, maxdrop, maxflare,
          n_invalid, n_stat_nonfinite, gpu_wait);
   return 0;
+}
+
+#ifndef FOLD_CPU
+extern "C" void kfg_screen_reuse(int on);
+#endif
+/* kr_search dumpdir [threshold]                    one star (unchanged)
+   kr_search --k2-batch threshold dir1 dir2 ...      many stars in one process, in order; after each one
+   prints "k2done <i> <rc>" (i from 0), so a driver can tell which outputs belong together. Options that
+   write per-star side files or read per-star inputs from the environment are refused. */
+int main(int argc, char **argv) {
+  if (argc >= 2 && !strcmp(argv[1], "--k2-batch")) {
+    if (argc < 3) { fprintf(stderr, "usage: %s --k2-batch threshold dir...\n", argv[0]); return 2; }
+    if ((getenv("KR_DUMP_FOLD") && *getenv("KR_DUMP_FOLD")) || (getenv("KR_INJ_FILE") && *getenv("KR_INJ_FILE"))) {
+      fprintf(stderr, "kr_search: --k2-batch does not take KR_DUMP_FOLD or KR_INJ_FILE\n"); return 2;
+    }
+    g_batch = 1;
+    setenv("KR_GPU_LOCK_DIR", "none", 1);   /* the driver sets how many batch processes share the GPU */
+#ifndef FOLD_CPU
+    if (!(getenv("KR_K2_REUSE") && !atoi(getenv("KR_K2_REUSE")))) kfg_screen_reuse(1);
+#endif
+    int bad = 0;
+    for (int i = 3; i < argc; i++) {
+      char *av[3] = { argv[0], argv[i], argv[2] };
+      int rc = search_one(3, av);
+      printf("k2done %d %d\n", i - 3, rc);
+      fflush(stdout);
+      bad |= rc != 0;
+    }
+#ifndef FOLD_CPU
+    kfg_screen_reuse(0);
+#endif
+    return bad ? 1 : 0;
+  }
+  return search_one(argc, argv);
 }
