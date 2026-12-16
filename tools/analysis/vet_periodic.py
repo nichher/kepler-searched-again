@@ -79,7 +79,50 @@ def load_lc(files):
             for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
                 cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
             cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
-    return {k: np.concatenate(v) for k, v in cols.items()}
+    return transform_lc({k: np.concatenate(v) for k, v in cols.items()}, os.environ.get('VET_TRANSFORM', ''))
+
+
+def transform_lc(lc, how):
+    """False-alarm stages vet the light curve the search saw (VET_TRANSFORM, set by vet_live.sh per stage):
+    'invert': flux reflected about each quarter's median (export_tps.py KR_INVERT=1; flux is already divided by
+    the quarter median, so x -> 2 - x); 'scramble': quarters Q1-Q16 moved by year into the slot of the
+    same-season quarter (tools/season_scramble.py, as export_tps.py KR_SCRAMBLE=1): each slot keeps its own
+    times, takes the source quarter's other columns in order, truncated or padded (padding flagged bad)."""
+    if not how:
+        return lc
+    if how == 'invert':
+        out = dict(lc)
+        for k in ('pdc', 'sap'):
+            out[k] = 2.0 - lc[k]
+        return out
+    if how != 'scramble':
+        raise ValueError(f'VET_TRANSFORM must be invert or scramble, got {how!r}')
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+    from season_scramble import dest_quarter
+    qt = lc['qt']
+    parts = {k: [] for k in lc}
+    for q in np.unique(qt):
+        slot = np.flatnonzero(qt == q)
+        if not 1 <= q <= 16:
+            for k in lc:
+                parts[k].append(lc[k][slot])
+            continue
+        src = np.flatnonzero(qt == dest_quarter(q))
+        if src.size == 0:
+            continue
+        n = slot.size
+        for k in lc:
+            if k in ('t', 'qt'):
+                parts[k].append(lc[k][slot])
+                continue
+            v = lc[k][src][:n]
+            if v.size < n:
+                pad = np.full(n - v.size, 1 if k == 'q' else np.nan, dtype=v.dtype if k == 'q' else float)
+                v = np.concatenate([v.astype(pad.dtype) if k != 'q' else v, pad])
+            parts[k].append(v)
+    out = {k: np.concatenate(v) for k, v in parts.items()}
+    o = np.argsort(out['t'], kind='stable')
+    return {k: v[o] for k, v in out.items()}
 
 
 def detrend(t, x, qt, intr, win_d):

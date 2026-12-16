@@ -101,6 +101,8 @@ vet_batch() {
     $c == 1 { f = d "/in" (n % p) ".csv"; if (!(f in seen)) { print h > f; seen[f] = 1 }; print >> f; n++ }
     END { print n + 0 > d "/n" }' "$w/cands.csv"
   n=$(cat "$w/vet/n")
+  # false-alarm stages: vet the light curve the search saw (vet_periodic.py VET_TRANSFORM; FREEZE 2026-12-16)
+  case "$stage" in fainv*) export VET_TRANSFORM=invert ;; fascr*) export VET_TRANSFORM=scramble ;; *) unset VET_TRANSFORM ;; esac
   if [ "$n" -gt 0 ]; then
     ls "$w"/vet/in*.csv | sed 's/.*in\([0-9]*\)\.csv/\1/' | nice -n "$VL_NICE" xargs -P "$PROCS" -I{} sh -c \
       "$PY tools/analysis/vet_periodic.py '$w/vet/in{}.csv' --outdir '$w/vet/o{}' --cache '$VL_CACHE' $VET_ARGS > '$w/vet/log{}' 2>&1 || tail -3 '$w/vet/log{}'"
