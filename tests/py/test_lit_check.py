@@ -17,6 +17,19 @@ assert L.period_in_text(24.2479, 'a second signal at P = 24.25 d')
 assert L.period_in_text(24.2479, 'P=24.24 days')
 assert not L.period_in_text(24.2479, 'KIC 7287677 has 124.25 something')
 assert not L.period_in_text(None, 'anything')
+# a bare two-decimal number is not enough: it must read as a period (DeepSeek review, Dec 16)
+assert not L.period_in_text(0.998855, 'KIC 10029231 has V = 1.00 mag brighter')
+assert L.period_in_text(0.772303, 'an orbital period of 0.772 d')
+assert L.period_in_text(24.2479, 'transits every 24.25\\,d')
+# separation of a cone hit (5 arcsec east at dec 40)
+assert abs(L.sep_arcsec(290, 40, 290 + 5 / 3600 / 0.76604, 40) - 5.0) < 0.01
+assert L.sep_arcsec(290, 40, nan, 40) != L.sep_arcsec(290, 40, nan, 40)
+# two single transits on one star stay two rows; a repeated periodic signal is merged
+with tempfile.TemporaryDirectory() as td:
+    f = os.path.join(td, 'in.csv')
+    open(f, 'w').write('kic,period_d\n5868059,\n5868059,\n7287677,24.2479\n7287677,24.2479\n')
+    rr = L.read_inputs([f])
+    assert [r['kic'] for r in rr] == ['5868059', '5868059', '7287677'], rr
 
 ok, tried = ['local', 'archive'], ['local', 'archive']
 # known at our period
@@ -57,4 +70,14 @@ assert [x['lit_status'] for x in r] == ['KNOWN', 'NEW', 'NEW', 'KNOWN', 'KNOWN']
 assert 'ARPS' in r[4]['lit_matches'], r[4]['lit_matches']
 assert 'K00752.01' in r[0]['lit_matches'] and 'K00752.01' in r[1]['lit_other_signals']
 assert '| 10284655 | single |' in open(md).read()
+# a source that crashes outright still marks its stars '?' (DeepSeek review, Dec 16)
+def _boom(*a, **k):
+    raise RuntimeError('test crash')
+_orig = L.src_arxiv
+L.src_arxiv = _boom
+with tempfile.TemporaryDirectory() as td:
+    res, tr = L.run([{'kic': '7287677', 'period_d': '24.2479'}], ['local', 'arxiv'], 0.005, td, log=lambda s: None)
+    assert 'arxiv' in tr and res[0]['lit_status'].endswith('?'), (tr, res[0]['lit_status'])
+L.src_arxiv = _orig
+
 print('lit_check: all tests passed')

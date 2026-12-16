@@ -6,16 +6,22 @@ and `.md`.
 
 ## Short answer
 
-**All five leading signals are still new.** No catalogue, archive table or paper that we could reach reports a
-signal at their periods (or at 2x, 1/2, 3x, 1/3, 4x or 1/4 of them):
+**None of the five leading signals has been reported before, as far as we could reach.** No catalogue, archive
+table or paper reports a signal at their periods (or at 2x, 1/2, 3x, 1/3, 4x or 1/4 of them). The script labels
+them IN_PAPERS, not NEW, because papers do mention the stars; we read those papers' titles (not
+their full text), and none is about a transit at our period:
 
 | Star | Our signal | What is already known on the star | Verdict |
 |---|---|---|---|
-| KIC 7287677 | 24.2479 d, ~1.1 Earth radii | NASA candidate K04815.01 at 18.3722 d (and its TCE); nothing at 24.25 d. Its 22 SIMBAD-linked papers are all surveys or KOI-sample catalogues. | still new |
-| KIC 11259686 (Kepler-512) | 18.5238 d | Kepler-512 b at 34.4359 d; 18.52 d is not an alias of it. 56 linked papers, all KOI, CKS or TTV catalogues (one is Tenenbaum+2012's Q1-Q3 TCE list, which would hold the 34.4 d planet). | still new |
-| KIC 12166755 | 22.9120 d | no KOI or TCE; 7 papers, all rotation or flare catalogues. | still new |
-| KIC 11822200 | 41.0522 d | no KOI or TCE; 1 paper (an occurrence-rate sample). | still new |
-| KIC 10284655 | single 15-hour transit | no KOI or TCE; 3 rotation and activity catalogues; not on any published long-period or single-transit list we hold. | still new |
+| KIC 7287677 | 24.2479 d, ~1.1 Earth radii | NASA candidate K04815.01 at 18.3722 d (and its TCE); nothing at 24.25 d. Its 22 SIMBAD-linked papers are all surveys or KOI-sample catalogues. | no earlier report |
+| KIC 11259686 (Kepler-512) | 18.5238 d | Kepler-512 b at 34.4359 d; 18.52 d is not an alias of it. 56 linked papers, all KOI, CKS or TTV catalogues (one is Tenenbaum+2012's Q1-Q3 TCE list, which would hold the 34.4 d planet). | no earlier report |
+| KIC 12166755 | 22.9120 d | no KOI or TCE; 7 papers, all rotation or flare catalogues. | no earlier report |
+| KIC 11822200 | 41.0522 d | no KOI or TCE; 1 paper (an occurrence-rate sample). | no earlier report |
+| KIC 10284655 | single 15-hour transit | no KOI or TCE; 3 rotation and activity catalogues; not on any published long-period or single-transit list we hold. | no earlier report |
+
+Two weaker single-transit events on the lead list are in the same position: KIC 5868059 (a single event in
+quarter 16; 4 survey or catalogue papers) and KIC 7541738 (marginal single; 4 survey or catalogue papers). A third,
+KIC 7694531 (marginal single), has no paper at all.
 
 The two downgraded long-period signals (KIC 8056914 at 495.5 d, KIC 4356441 at 472.6 d) are not in any catalogue
 either. KIC 8056914 has six DR25 TCEs between 184 and 492 d, none at our periods.
@@ -38,11 +44,11 @@ The 25 on stars nobody has written about: KIC 10029231 (3 glow signals near 0.77
 
 | Star | Our signal | Already reported as |
 |---|---|---|
-| KIC 7037405 | 207.11 d (passed main06-09 vetting) | a known red-giant eclipsing binary at 207.15 d (Kirk et al. 2016 catalogue; Gaulme et al. 2016; Brogaard et al. 2018). Our old cross-match missed it because of the catalogue bug below. |
+| KIC 7037405 | 207.11 d (passed main06-09 vetting) | a known red-giant eclipsing binary at 207.15 d (Kirk et al. 2016 catalogue; also studied by Gaulme et al. 2016 and Brogaard et al. 2018, which we found among its SIMBAD-linked papers). Our old cross-match missed it because of the catalogue bug below. |
 | KIC 8867434 | 5.0697 d (main06-09 pass) | ARPS candidate KACT 73 at 5.069553 d (Caceres et al. 2019, AJ 158, 58). |
 | KIC 7592165 | 8.9410 d (main06-09 pass) | 4x ARPS candidate KACT 55 at 2.235186 d (Caceres et al. 2019): likely the same signal, found by us at four times the period. |
 | KIC 5566612 | 2.7104 d (glow survivor) | non-transiting hot Jupiter candidate at 2.7099 +/- 0.002 d from its phase curve (Millholland & Laughlin 2017, AJ 154, 83). |
-| KIC 8016222 | 5.608 d (glow survivor) | already published binary star (known before this check). |
+| KIC 8016222 | 5.608 d (glow survivor) | SIMBAD lists it as a spectroscopic binary (SB*); the Kepler thread had already found it published as a binary on Dec 15, before this check. |
 
 ## Eclipsing binaries on the star (signal at another period)
 
@@ -59,14 +65,14 @@ false-positive KOI-3499 at 12.428 d, an eclipsing binary that also contaminates 
 With many signals per star, some of these will be chance.
 
 KIC 12307455 (5.5976 d) was one of the targets of Kunimoto et al. 2020's search of all Kepler data, imaged with
-adaptive optics and then dropped as not a planet candidate; the paper gives no period for it, and its VizieR
+adaptive optics and then dropped as not a planet candidate (we read this in the paper itself; it is not in the CSV); the paper gives no period for it, and its VizieR
 table cannot be reached from here. Treat it as previously looked at.
 
 ## The catalogue bug this check found
 
 `tools/analysis/xmatch_known.py` read Kepler eclipsing-binary catalogue rows (Kirk et al. 2016) with zero-padded
-KIC numbers ("07037405") and never matched them: 2,494 of the catalogue's 3,206 rows were invisible. Fixed on
-this branch (it now compares `int(kic)`). Anything that used `xmatch_known` before this fix (vet outputs,
+KIC numbers ("07037405") and never matched them: 2,494 of the catalogue's 3,206 rows were invisible. Fixed in
+PR 15 (it now compares `int(kic)`). Anything that used `xmatch_known` before this fix (vet outputs,
 `tess_inputs.py`, `pilot_summary.py`, the false-alarm summary on branch `fa-analysis`) may have missed a known
 eclipsing binary and should be rerun. `glow_summarize.py` converts KICs itself and was not affected.
 
@@ -85,6 +91,27 @@ eclipsing binary and should be rerun. `glow_summarize.py` converts KICs itself a
 
 "IN_PAPERS" is the most common label because SIMBAD links almost every Kepler star to survey catalogues. For
 the leads above, every linked paper title was read; none reports a transit at our period.
+
+## Known limits of the check
+
+These came out of a DeepSeek review of the check (Dec 16, under 1 cent); the first four are fixed in the script.
+
+- A source that crashed outright used to leave its stars without the "?" mark. Fixed: it now counts as tried.
+- If one NASA archive table failed for one batch of 200 stars but answered for another, the first batch did not
+  get "?". Fixed: success is now tracked per batch.
+- A paper snippet that merely contained our period to two decimals (a bare "1.00" or "0.77") could make a
+  signal KNOWN. Fixed: the number must read as a period ("P", "period", "orbit" before it, or "d"/"days" after).
+  This only matters for ADS and Semantic Scholar, which did not run.
+- The archive's TOI and planet search uses a 15" box, so it can return a neighbouring star. Fixed: a hit more
+  than 2" away is now labelled as a neighbour ("our signal may be its light"). None of the five KNOWN signals came
+  from this search.
+- Two single transits on the same star used to merge into one row. Fixed.
+- arXiv, OpenAlex, ADS and Semantic Scholar are searched by KIC number only, so a paper that names only
+  "KOI-4815" or "Kepler-512" can be missed there. SIMBAD links papers under all of a star's names, which covers
+  most of this, but not every paper.
+- SIMBAD is read for each star's main object type only (asking for all types timed out), so a star whose
+  secondary type is eclipsing binary is not labelled EB_STAR.
+- For the leads, paper titles were read, not the papers' full text.
 
 ## Still open
 
