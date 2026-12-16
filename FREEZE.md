@@ -654,3 +654,8 @@ with their date and reason; results are reported against the plan below, not a p
 - Vetter check: vet_periodic v2.3 keeps the HAT-P-7, KOI-13 and Kepler-76 occultations (secondary/transit
   0.9-2.0 % against the 3 % cut); it would fail hot Jupiters with a/R* below ~4-5 and high albedo or strong
   thermal emission. No vetter change made.
+
+## 2026-12-16 — glow full run (one Vultr VM), stopped at 151,734 of 200,038 stars
+- ACTION=glow (research/glow-run): 151,734 stars searched on one 32-vCPU Vultr VM at ~32,000 stars/h, 0 errors,
+  ~$4.9 of VM time; every VM destroyed. 336 rows pass every test at z >= 100; the top ones are binaries,
+  pulsators and evolved stars (four cuts proposed, not applied). Details and resume settings: docs/glow_full_run.md.
