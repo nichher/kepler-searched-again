@@ -206,6 +206,30 @@ installed and checked up front, and `vet_pilot.sh` fails on any per-candidate er
 period alone over 83k signals gives a chance hit for almost every candidate. Require the epoch, and either sky
 proximity or a tight (2e-4) period match.
 
+## 5d. KBonus vetter cuts v1 (2026-12-16, `vet_periodic.py --kbonus` only)
+
+With `--kbonus`, three more failures (main-run verdicts are unchanged: `tests/py/test_vet_kbonus_cuts.py`
+re-scores 1,000 saved main06-09 vet rows, and all 13,865 were checked when the cuts went in):
+`kb-snr-clipped` (clipped snr < 10), `kb-seasonal` (shallowest season < 0.5 of the mean depth), `kb-secondary`
+(secondary at >= 4 sigma on calibrated errors and > 3 % of the depth; the shared cut is 5 sigma).
+
+| Vetted set (passes before -> after) | Before | After |
+|---|---:|---:|
+| 250 confirmed DR25 planets, P < 30 d, KBonus PSF light curves (247 vetted) | 193 | **170 (88 % of before, 69 % of all)** |
+| Stage-1 flipped (tuned on these) | 23 | **0** |
+| Pilot flipped, held out (570 candidates) | 3 | **0** |
+| Stage-1 real | 28 | 9 |
+| Stage-1 real, background sources only (not DR25 targets, no known signal) | 18 | **3** |
+
+The 3 background survivors: 900239328 (P 9.124 d, 4,800 ppm, deep: likely an eclipsing binary), 900401412 (3.039 d)
+and 900444223 (1.691 d, matches a DR25 TCE on KIC 11722906 far away: contamination). So **stage 1 leaves at most one
+or two unexplained background signals per 4,800 searched sources, and 0 flipped false alarms per ~10,600 flipped
+candidates vetted.** The held-out check is weak (only 3 held-out passes to remove), and the confirmed set is bright
+targets, not faint background sources, so completeness on real background planets is lower than 88 %.
+
+Next stage lists drop DR25 targets except KOI hosts (`make_stage_list.py --targets`): the rest of the G < 18 sample
+is 141,784 sources (16,823 DR25 targets dropped; pilot and stage 1 excluded).
+
 ## 6. Cost of a full run (measured, 2026-12-16)
 
 GPU benchmarks on Vast (`.github/workflows/kbonus-vast.yml`, research budget, ~$0.15-0.30 each), all 512 pilot
