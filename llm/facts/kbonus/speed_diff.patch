@@ -1,0 +1,314 @@
+diff --git a/Makefile b/Makefile
+index c55227e..50de891 100644
+--- a/Makefile
++++ b/Makefile
+@@ -9,7 +9,7 @@ B := build
+ PATCHED := compute_trial_transit_durations locate_strongest_statistics \
+            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
+ 
+-.PHONY: all test quick clean fixed mex mex-gpu check-nasa
++.PHONY: all test quick clean fixed mex mex-gpu check-nasa kbonus-mex
+ all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
+ 
+ check-nasa:
+@@ -105,6 +105,17 @@ gapfill-mex: | $(B)
+ 	  CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o $$m.mex $(abspath src/mex/$$m.c) \
+ 	    $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas || exit 1; done
+ 
++# KBonus stretch goal (docs/background_stars.md): piecewise_robustfit_timeseries on the C port, in its own
++# directory, put on the path only by KR_EXTRA_PATH (tests/octave/pilot/stitch_dump.m). Same modes as gapfill-mex.
++kbonus-mex: | $(B)
++	@mkdir -p $(B)/mex_kbonus
++	sed 's/^\(\s*\)piecewise_robustfit_timeseries(timeSeries/\1piecewise_robustfit_timeseries_orig(timeSeries/' \
++	  $(KEPLER_PIPELINE)/source-code/matlab/common/mfiles/stat_dsp/piecewise_robustfit_timeseries.m \
++	  > $(B)/mex_kbonus/piecewise_robustfit_timeseries_orig.m
++	grep -q '^\s*piecewise_robustfit_timeseries_orig(timeSeries' $(B)/mex_kbonus/piecewise_robustfit_timeseries_orig.m
++	cd $(B)/mex_kbonus && CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o piecewise_robustfit_timeseries.mex \
++	  $(abspath src/mex/piecewise_robustfit_timeseries.c) $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas
++
+ # stitch_dump.m: NASA's list of trial durations under a new name, wrapped by
+ # tests/octave/pilot/shims/compute_trial_transit_durations.m (first duration only on request)
+ prefold-shims: | $(B)
+diff --git a/scripts/kbonus_download.sh b/scripts/kbonus_download.sh
+new file mode 100644
+index 0000000..0b61404
+--- /dev/null
++++ b/scripts/kbonus_download.sh
+@@ -0,0 +1,24 @@
++# download() for KBonus background sources (sourced by scripts/star_common.sh via KR_DOWNLOAD_HOOK; see
++# scripts/kbonus_star.sh). One KBonus file (~8 MB) -> per-quarter files shaped like Kepler llc files.
++# env: KB_LIST (lines "pid gaia_source_id mast_path ..."), KB_FLUX psf|sap|auto, KB_MIN_PSFFRAC (0.5: quarter gate),
++# KB_MIN_QUARTERS (2: fewer good quarters -> status fail kb-few-good-quarters, no stitch or search), KB_CACHE (converted
++# quarters kept per source for the vetter; KB_CACHE=none keeps nothing).
++download() {
++  local list=${KB_LIST:-data/lists/kbonus_pilot.txt} path c
++  path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
++  [ -n "$path" ] || fail kb-not-in-list
++  curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$W/kb.fits" \
++      "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
++    || curl -fsSL --retry 3 --retry-delay 5 --max-time 600 -o "$W/kb.fits" "https://archive.stsci.edu/hlsps/kbonus-bkg/$path" \
++    || fail download
++  local crc=0
++  python3 tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-psf}" \
++    --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" --min-quarters "${KB_MIN_QUARTERS:-2}" > "$W/convert.log" 2>&1 || crc=$?
++  [ "$crc" = 3 ] && { rm -f "$W/kb.fits"; fail kb-few-good-quarters; }   # nothing worth searching: skipped cheaply
++  [ "$crc" = 0 ] || { cat "$W/convert.log" >> "$W/export.log"; fail convert; }
++  rm -f "$W/kb.fits"
++  c=${KB_CACHE:-/root/kbcache}
++  if [ "$c" != none ]; then mkdir -p "$c/$KICP" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$c/$KICP/"; fi
++  rm -f "$W/fits/MANIFEST"
++  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus
++}
+diff --git a/scripts/kbonus_star.sh b/scripts/kbonus_star.sh
+new file mode 100755
+index 0000000..2528ca7
+--- /dev/null
++++ b/scripts/kbonus_star.sh
+@@ -0,0 +1,6 @@
++#!/bin/bash
++# One KBonus background source through the unchanged v2 search (scripts/search_star.sh), with
++# scripts/kbonus_download.sh as its download step. Stretch goal: docs/background_stars.md.
++# Usage: scripts/kbonus_star.sh PID OUTDIR   env: KB_LIST, KB_FLUX, KB_CACHE, plus search_star.sh's.
++export KR_DOWNLOAD_HOOK="$(cd "$(dirname "$0")" && pwd)/kbonus_download.sh"
++exec bash "$(dirname "$0")/search_star.sh" "$@"
+diff --git a/scripts/pilot_pod_run.sh b/scripts/pilot_pod_run.sh
+index 080904f..6e19291 100755
+--- a/scripts/pilot_pod_run.sh
++++ b/scripts/pilot_pod_run.sh
+@@ -3,7 +3,7 @@
+ # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
+ # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
+ # (cgroup quota).
+-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa] [STOP_NEW] [VCPU]
++# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
+ #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
+ #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
+ #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
+@@ -71,6 +71,11 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
+ export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
+ export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+ [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
++if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
++  STAR=scripts/kbonus_star.sh
++  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
++  export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
++fi
+ [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
+ one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
+   timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
+diff --git a/scripts/star_common.sh b/scripts/star_common.sh
+index e90efdb..18c5200 100644
+--- a/scripts/star_common.sh
++++ b/scripts/star_common.sh
+@@ -63,3 +63,7 @@ download() { # long-cadence light curves of $KIC into $W/fits; sets NFILES and D
+   done
+ }
+ rss_mb() { [ -s "$1" ] && awk '/^rss_kb/ { printf "%.0f", $2 / 1024 }' "$1" || echo "?"; }
++# Other light-curve sources (opt-in): KR_DOWNLOAD_HOOK names a file that redefines download() with the same
++# contract (quarter files shaped like Kepler llc files in $W/fits; sets NFILES and DLSRC), e.g.
++# scripts/kbonus_download.sh for KBonus background sources. Unset: MAST Kepler light curves as above.
++if [ -n "${KR_DOWNLOAD_HOOK:-}" ]; then source "$KR_DOWNLOAD_HOOK" || fail download-hook; fi
+diff --git a/src/gapfill.c b/src/gapfill.c
+index 6429030..3403069 100644
+--- a/src/gapfill.c
++++ b/src/gapfill.c
+@@ -80,10 +80,17 @@ static double bisq(double u) { double v = 1 - u * u; return (fabs(u) < 1 ? 1.0 :
+ 
+ /* madsigma: rs = sort(abs(r)); median(rs(max(1,p):end)) / 0.6745 */
+ static double madsigma(const double *r, int n, int p, double *work) {
+-  for (int i = 0; i < n; i++) work[i] = fabs(r[i]);
+-  on_sort(work, n);
+-  int s0 = (p > 1 ? p : 1) - 1;
+-  return on_median(work + s0, n - s0) / 0.6745;
++  int s0 = (p > 1 ? p : 1) - 1, L = n - s0, nan = 0;
++  for (int i = 0; i < n; i++) { work[i] = fabs(r[i]); nan = nan || isnan(work[i]); }
++  /* speed: the median of the sorted suffix rs(s0+1:end) is the order statistic(s) s0+k (and s0+k+1) of |r|:
++     selection gives the same values with no sort (|r| has no -0). NaN sorts last, so it is always in the
++     suffix and the old path returned NaN: same here. */
++  if (L <= 0 || nan) return NAN / 0.6745;
++  if (L == 1) return on_select(work, n, n - 1) / 0.6745;
++  int k = (L + 1) / 2;
++  double m = on_select(work, n, s0 + k - 1);
++  if (L % 2 == 0) { double h = work[s0 + k]; for (int i = s0 + k + 1; i < n; i++) if (work[i] < h) h = work[i]; m += (h - m) / 2; }
++  return m / 0.6745;
+ }
+ 
+ /* b(perm(1:r)) = R(1:r,1:r) \ (Q(:,1:r)' * y) with tol = |R(1)| * maxdim * eps; returns rank */
+diff --git a/src/mex/piecewise_robustfit_timeseries.c b/src/mex/piecewise_robustfit_timeseries.c
+new file mode 100644
+index 0000000..2216bf5
+--- /dev/null
++++ b/src/mex/piecewise_robustfit_timeseries.c
+@@ -0,0 +1,82 @@
++/* piecewise_robustfit_timeseries.mex - drop-in for NASA's common/mfiles/stat_dsp/piecewise_robustfit_timeseries.m,
++ * running gf_piecewise_robustfit (src/gapfill.c: the same port fill_short_gaps.mex uses inside, checked bit for
++ * bit there). Why: fill_gaps_in_time_series.m calls the m-file once per long gap chunk; for KBonus background
++ * sources (whole quarters off the stamp) that was ~5 s of each star's ~23 s stitch (robustfit, wfit, madsigma,
++ * tcdf, qr). Deterministic (no random numbers).
++ * A renamed copy of the m-file, piecewise_robustfit_timeseries_orig.m, must sit next to it: calls the port does
++ * not cover (shapes, classes, nargin, chunk < 1) and failures go there, so results never silently change.
++ * KR_GAPFILL_MODE: unset / "c" = C port (m-file fallback); "m" = always the m-file; "check" = run both, report
++ * every difference on stderr ("robustfit-check ... identical|MISMATCH") and return the m-file's output. */
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "gf_common.h"
++
++static int mode_get(void) {
++  const char *m = getenv("KR_GAPFILL_MODE");
++  if (!m || !*m || !strcmp(m, "c")) return 0;
++  if (!strcmp(m, "m")) return 1;
++  if (!strcmp(m, "check")) return 2;
++  return 0;
++}
++
++static int run_c(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
++  if (nrhs != 5 || nlhs > 1) return -1;
++  const mxArray *ats = prhs[0], *agp = prhs[4];
++  if (!mxIsDouble(ats) || mxIsComplex(ats) || mxIsSparse(ats) || mxGetNumberOfDimensions(ats) != 2 || mxGetN(ats) != 1) return -2;
++  int n = (int)mxGetM(ats);
++  if (n < 1) return -2;
++  for (int k = 1; k <= 3; k++)
++    if (!(mxIsDouble(prhs[k]) && !mxIsComplex(prhs[k]) && mxGetNumberOfElements(prhs[k]) == 1)) return -3;
++  double chunk = mxGetScalar(prhs[1]), madX = mxGetScalar(prhs[2]), maxOrder = mxGetScalar(prhs[3]);
++  if (!(round(chunk) >= 1 && round(chunk) < 1e9) || !isfinite(madX) || !isfinite(maxOrder)) return -4;
++  if ((int)mxGetNumberOfElements(agp) != n || mxIsSparse(agp) || !(mxIsLogical(agp) || (mxIsDouble(agp) && !mxIsComplex(agp)))) return -5;
++  unsigned char *gaps = malloc((size_t)n);
++  double *out = malloc((size_t)n * sizeof(double));
++  if (!gaps || !out) { free(gaps); free(out); return -6; }
++  if (mxIsLogical(agp)) { const mxLogical *l = mxGetLogicals(agp); for (int i = 0; i < n; i++) gaps[i] = l[i] != 0; }
++  else { const double *d = mxGetPr(agp); for (int i = 0; i < n; i++) gaps[i] = d[i] != 0; }
++  int rc = gf_piecewise_robustfit(mxGetPr(ats), n, chunk, madX, maxOrder, gaps, out);
++  if (rc == 0) { plhs[0] = mxCreateDoubleMatrix(n, 1, mxREAL); memcpy(mxGetPr(plhs[0]), out, (size_t)n * sizeof(double)); }
++  free(gaps); free(out);
++  return rc ? rc * 100 : 0;
++}
++
++static void call_orig(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
++  mexCallMATLAB(nlhs, plhs, nrhs, (mxArray **)prhs, "piecewise_robustfit_timeseries_orig");
++}
++
++static long ncalls = 0;
++
++void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
++  int mode = mode_get(), want = nlhs < 1 ? 1 : nlhs;
++  ncalls++;
++  if (mode == 1) { call_orig(want, plhs, nrhs, prhs); return; }
++  if (mode == 0) {
++    int rc = run_c(want, plhs, nrhs, prhs);
++    if (rc) {
++      fprintf(stderr, "piecewise_robustfit_timeseries.mex: C port declined (code %d), using the m-file\n", rc);
++      call_orig(want, plhs, nrhs, prhs);
++    }
++    return;
++  }
++  mxArray *outc[1] = {0};
++  int rc = run_c(want, outc, nrhs, prhs);
++  call_orig(want, plhs, nrhs, prhs);
++  int n = nrhs > 0 ? (int)mxGetNumberOfElements(prhs[0]) : 0;
++  if (rc) { fprintf(stderr, "robustfit-check call %ld n %d: C declined (code %d)\n", ncalls, n, rc); return; }
++  const mxArray *a = outc[0], *b = plhs[0];
++  long nd = 0; double md = 0;
++  int shape = mxGetClassID(a) != mxGetClassID(b) || mxGetM(a) != mxGetM(b) || mxGetN(a) != mxGetN(b) || mxIsComplex(b);
++  if (!shape)
++    for (size_t i = 0; i < mxGetNumberOfElements(a); i++) {
++      double x = mxGetPr(a)[i], y = mxGetPr(b)[i];
++      if (memcmp(&x, &y, sizeof x) && !(isnan(x) && isnan(y))) { nd++; if (fabs(x - y) > md || isnan(fabs(x - y))) md = fabs(x - y); }
++    }
++  fprintf(stderr, "robustfit-check call %ld n %d: %s", ncalls, n, (shape || nd) ? "MISMATCH" : "identical");
++  if (shape) fprintf(stderr, " shape %dx%d vs %dx%d", (int)mxGetM(a), (int)mxGetN(a), (int)mxGetM(b), (int)mxGetN(b));
++  if (nd) fprintf(stderr, " %ld values, max |diff| %.3g", nd, md);
++  fprintf(stderr, "\n");
++  mxDestroyArray(outc[0]);
++}
+diff --git a/src/octnum.c b/src/octnum.c
+index 015b600..0f60a40 100644
+--- a/src/octnum.c
++++ b/src/octnum.c
+@@ -90,6 +90,27 @@ double on_std(const double *x, int n) { return sqrt(on_var(x, n)); }
+ 
+ double on_pow2(double x) { return pow(x, 2.0); }
+ 
++/* k-th smallest (0-based) of x[0..n-1] in place (Hoare partition; x reordered). No NaNs. Returns the value;
++ * afterwards x[0..k-1] <= x[k] <= x[k+1..n-1]. Used where only order statistics are needed: the value is the
++ * same number a full sort puts at position k (equal values are interchangeable bitwise, except +0/-0, which
++ * callers that care handle). */
++double on_select(double *x, int n, int k) {
++  int lo = 0, hi = n - 1;
++  while (lo < hi) {
++    double pv = x[lo + (hi - lo) / 2];
++    int i = lo, j = hi;
++    while (i <= j) {
++      while (x[i] < pv) i++;
++      while (x[j] > pv) j--;
++      if (i <= j) { double t = x[i]; x[i] = x[j]; x[j] = t; i++; j--; }
++    }
++    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
++  }
++  return x[k];
++}
++
++static double min_of(const double *x, int n) { double m = x[0]; for (int i = 1; i < n; i++) if (x[i] < m) m = x[i]; return m; }
++
+ double on_median(const double *x, int n) {
+   if (n <= 0) return NAN;
+   if (n == 1) return x[0];
+@@ -99,10 +120,19 @@ double on_median(const double *x, int n) {
+     if (isnan(x[i])) { free(s); return NAN; }
+     s[i] = x[i];
+   }
+-  on_sort(s, n);
+   int k = (n + 1) / 2;                  /* 1-based */
+-  double m = s[k - 1];
+-  if (n % 2 == 0) m += (s[k] - m) / 2;
++  /* speed: selection instead of a full sort gives the same order statistics; only a zero there could be
++     +0 or -0 depending on the stable sort's order of ties, so zeros take the original full-sort path */
++  double lo = on_select(s, n, k - 1), hi = 0;
++  int sortpath = lo == 0;
++  if (!sortpath && n % 2 == 0) { hi = min_of(s + k, n - k); sortpath = hi == 0; }
++  if (sortpath) {
++    for (int i = 0; i < n; i++) s[i] = x[i];
++    on_sort(s, n);
++    lo = s[k - 1]; hi = n % 2 == 0 ? s[k] : 0;
++  }
++  double m = lo;
++  if (n % 2 == 0) m += (hi - m) / 2;
+   free(s);
+   return m;
+ }
+@@ -695,8 +725,7 @@ int on_burg(const double *x, int n, int p, double *a, double *E, double *k) {
+     k[m - 1] = km;
+     for (int i = 0; i < L; i++) t1[i] = efp[i] + km * ebp[i];   /* ef = efp + k*ebp  */
+     for (int i = 0; i < L; i++) t2[i] = ebp[i] + km * efp[i];   /* eb = ebp + k'*efp */
+-    memcpy(ef, t1, (size_t)L * sizeof(double));
+-    memcpy(eb, t2, (size_t)L * sizeof(double));
++    { double *u = ef; ef = t1; t1 = u; u = eb; eb = t2; t2 = u; }   /* speed: swap, not copy (same values) */
+     len = L;
+     memcpy(ao, a, (size_t)m * sizeof(double));           /* a = [a;0] + k*[0;flipud(a)] */
+     a[0] = ao[0] + km * 0.0;
+diff --git a/src/octnum.h b/src/octnum.h
+index bb38bbf..63e4a9c 100644
+--- a/src/octnum.h
++++ b/src/octnum.h
+@@ -38,6 +38,7 @@ double on_median(const double *x, int n);              /* shadow9 median; NaN if
+ double on_mad1(const double *x, int n);                /* shadow9 mad(x, 1)                    */
+ double on_norm2(const double *x, int n);               /* norm(x), Octave's scaled accumulator */
+ double on_pow2(double x);                              /* scalar x^2 (Octave: std::pow(x, 2))  */
++double on_select(double *x, int n, int k);            /* k-th smallest (0-based), in place, no NaN */
+ void   on_sort(double *x, int n);                      /* ascending, NaN last                  */
+ void   on_sort_descend(double *x, int n);              /* descending, NaN first                */
+ 
+diff --git a/tests/octave/pilot/stitch_dump.m b/tests/octave/pilot/stitch_dump.m
+index 7581f14..21210ec 100644
+--- a/tests/octave/pilot/stitch_dump.m
++++ b/tests/octave/pilot/stitch_dump.m
+@@ -19,6 +19,8 @@ function stitch_dump(table_txt, kic, out_dir)
+   addpath(fullfile(octdir, 'gate3b', 'shims'), '-begin');
+   addpath(fullfile(root, 'build', 'prefold_shims'), '-begin');   % compute_trial_transit_durations_orig
+   addpath(fullfile(here, 'shims'), '-begin');                      % compute_trial_transit_durations
++  kx = getenv('KR_EXTRA_PATH');   % opt-in speed shims ahead of everything (KBonus: build/mex_kbonus, tests/octave/kbonus_shims)
++  if ~isempty(kx), addpath(kx, '-begin'); end
+   pkg load statistics
+   pkg load signal
+   if ~exist(out_dir, 'dir'), mkdir(out_dir); end
