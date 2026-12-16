@@ -1,0 +1,73 @@
+name: KBonus GPU benchmark on Runpod (spends money, ~$0.3-0.8)
+# Rents ONE GPU pod, clones this commit, runs scripts/kbonus_pod_bench.sh (KBonus background sources through
+# the main run's pod setup, pipeline kbonus) and prints per-stage timings; the pod is deleted in an always()
+# step. Guards: stopAt = now + 55 min, restarts NEVER, job timeout 65 min. Settings: kbonus-bench.conf.
+on:
+  push:
+    branches: [kbonus-bench]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      KEY: ${{ secrets.RUNPOD_API_KEY }}
+      API: https://api.runpod.io/v2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create a pod whose GPU passes a CUDA health check (tries several GPU types)
+        run: |
+          exp() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$1/exec; }
+          del() { curl -s -o /dev/null -w "deleted $1: HTTP %{http_code}\n" -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$1; }
+          printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > hc.cu
+          HC=$(base64 -w0 hc.cu)
+          # (cloud|cuda filter|gpu): compatible-driver hosts first; then any host (the health check below
+          # deletes a pod within ~1 minute if its driver breaks the container); secure cloud last.
+          for spec in "COMMUNITY|old|NVIDIA GeForce RTX 4090" "COMMUNITY|old|NVIDIA GeForce RTX 3090" "COMMUNITY|any|NVIDIA GeForce RTX 4090" \
+                      "COMMUNITY|any|NVIDIA GeForce RTX 4090" "COMMUNITY|any|NVIDIA GeForce RTX 3090" "SECURE|old|NVIDIA GeForce RTX 4090" \
+                      "SECURE|any|NVIDIA GeForce RTX 4090" "SECURE|any|NVIDIA L4"; do
+            IFS='|' read -r cloud cudaf gpu <<< "$spec"
+            stop=$(date -u -d '+55 min' +%Y-%m-%dT%H:%M:%SZ)
+            body=$(jq -n --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg cf "$cudaf" '{name:"kepler-kbonus-bench", cloud:$cl,
+                   gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
+                   image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 3300\"]}",
+                   disk:30, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+            code=$(curl -s -o pod.json -w '%{http_code}' -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
+            echo "$cloud $cudaf $gpu -> HTTP $code $(jq -c '{id,cost,cudaVersion,detail,title}' pod.json 2>/dev/null)"
+            [ "$code" -lt 300 ] && jq -e .id pod.json >/dev/null || continue
+            id=$(jq -r .id pod.json); echo "POD_ID=$id" >> $GITHUB_ENV        # so the always() step deletes it
+            ok=0
+            for i in $(seq 60); do r=$(exp $id true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && { ok=1; break; }; sleep 10; done
+            [ $ok = 1 ] || { echo "container never came up"; del $id; continue; }
+            r=$(exp $id "echo $HC | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && nproc"); exp $id "nvidia-smi | head -4; ls /usr/local/cuda/compat 2>/dev/null | head -3" | jq -r .stdout
+            echo "$r" | jq -r '.stdout, .stderr'
+            if echo "$r" | jq -e '.exitCode == 0' >/dev/null; then echo "GPU=$gpu ($cloud)" >> $GITHUB_ENV; exit 0; fi
+            echo "GPU health check failed on $id -> deleting and trying again"; del $id
+          done
+          echo "no healthy GPU found"; exit 1
+      - name: Start the bench on the pod (detached, polled)
+        run: |
+          source kbonus-bench.conf
+          ex() { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(jq -n --arg c "$1" '{command:["sh","-c",$c], timeoutSeconds:25}')" $API/pods/$POD_ID/exec; }
+          boot="export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null && apt-get install -y -q git ca-certificates >/dev/null \
+            && git clone -q --depth 50 -b kbonus-bench https://github.com/${{ github.repository }} /root/kepler && cd /root/kepler && git checkout -q ${{ github.sha }} \
+            && KB_LIST=$KB_LIST KB_FLUX=$KB_FLUX POD_EXTRA_ENV='$POD_EXTRA_ENV' bash scripts/kbonus_pod_bench.sh $N $BENCH_MIN"
+          ex "nohup sh -c \"$boot\" > /root/run.log 2>&1 &" | jq -c '{exitCode}'
+          for i in $(seq 200); do
+            sleep 15
+            ex 'test -f /root/bench_done' | jq -e '.exitCode == 0' >/dev/null && break
+            if [ $i -gt 8 ] && ex 'pgrep -f kbonus_pod_bench.sh >/dev/null' | jq -e '.exitCode == 1' >/dev/null; then echo "bench script ended without finishing"; break; fi
+            [ $((i % 4)) = 0 ] && echo "$i: $(ex 'tail -n 1 /root/pod_run.log 2>/dev/null; ls /root/out/stars 2>/dev/null | wc -l' | jq -r .stdout | tr '\n' ' ')"
+          done
+          echo "================ RESULTS ($GPU)"; ex 'cat /root/run.log' | jq -r .stdout
+          echo "================ pod_run.log (head)"; ex 'head -40 /root/pod_run.log' | jq -r .stdout
+          echo "================ a stitch log"; ex 'f=$(ls -d /root/work/*/octave.log 2>/dev/null | head -1); [ -n "$f" ] && grep -i "done with\|seconds" $f | head -30' | jq -r .stdout
+      - name: Delete pod (always)
+        if: always()
+        run: |
+          [ -n "${POD_ID:-}" ] || exit 0
+          curl -s -o /dev/null -w 'delete HTTP %{http_code}\n' -X DELETE -H "Authorization: Bearer $KEY" $API/pods/$POD_ID
+          sleep 5; curl -s -H "Authorization: Bearer $KEY" $API/pods/$POD_ID | jq -c '{status}' || true

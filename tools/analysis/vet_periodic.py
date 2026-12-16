@@ -232,6 +232,11 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     c2, dk = chi2_wm(d[keep], w[keep])
     out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
     s2 = (w * d * np.abs(d))[keep]; out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
+    # snr on the same clipped events (unfloored errors, as 'snr'): 'snr' counts a clipped 17,000 ppm one-cadence
+    # glitch, chi2_p_clip and max_frac do not, so a glitch could carry snr past the floor while the rest passed
+    # (KBonus pilot: 900133920, 900119344). Used by --kbonus only, so main-run verdicts are unchanged.
+    wr = 1 / e_raw[keep] ** 2
+    out['snr_clip'] = round(float(np.sum(wr * d[keep]) / np.sum(wr) * math.sqrt(np.sum(wr))), 2)
     if _sub:
         # phase-0.5 box for the parent: the same clip as the transit, the snr on the unfloored errors (as
         # 'snr'), and the largest single event's share of the box's own sign (a brightening counts too)
@@ -374,7 +379,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'): f.append('secondary')
     if not g('chi2_p_clip') > 1e-3: f.append('inconsistent-depths')
     if not g('max_frac') < 0.5: f.append('one-event')
-    if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+    if cu.get('kbonus'):
+        # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
+        # tests the neighbour, not this source; and the snr must hold without the clipped events
+        if not g('snr_clip') >= min_snr: f.append('snr-clipped')
+    elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
@@ -448,12 +457,15 @@ def main():
     ap.add_argument('--half-min-z', type=pos_float, default=V22_CUTS['half_z'], help='half-mission z (4)')
     ap.add_argument('--season-max-p', type=pos_float, default=V22_CUTS['season_p'], help='season chi2 p below this ... (1e-3)')
     ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
+    ap.add_argument('--kbonus', action='store_true', help='KBonus background sources: no SAP/PDC test, snr on clipped events')
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
     if a.min_events < 1:
         ap.error('--min-events must be >= 1')
     cuts = dict(ph05_frac=a.phase05_min_frac, ph05_sigma=a.phase05_min_sigma, half_z=a.half_min_z,
                 season_p=a.season_max_p, season_frac=a.season_min_frac)
+    if a.kbonus:
+        cuts['kbonus'] = 1
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
     print('vet_periodic', cfg, file=sys.stderr)
     known = {}

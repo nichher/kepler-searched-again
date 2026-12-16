@@ -264,7 +264,33 @@ static long remove_transits(double *flux, unsigned char *repl, const int *lab, l
 
 /* GPU slots: with KR_GPU_LOCK_DIR set, hold one of KR_GPU_SLOTS (default 2) lock files while folding,
    so that only that many processes use the GPU (and hold a CUDA context) at a time. Returns the
-   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting. */
+   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting.
+   Several GPUs (KR_NGPUS = G > 1, default 1): G x KR_GPU_SLOTS slots, and the process holding slot i folds on
+   GPU i mod G (CUDA_VISIBLE_DEVICES set before the first CUDA call; an existing CUDA_VISIBLE_DEVICES list is
+   indexed into). With KR_NGPUS unset the slots and the device are exactly as before. */
+/* KR_NGPUS: unset -> 1; otherwise must be a whole positive integer (a typo must not silently mean one GPU) */
+static int kr_ngpus(void) {
+  const char *e = getenv("KR_NGPUS"); if (!e || !*e) return 1;
+  char *end; errno = 0; long v = strtol(e, &end, 10);
+  if (errno || *end || v < 1 || v > 64) { fprintf(stderr, "KR_NGPUS='%s' is not an integer in 1..64\n", e); exit(2); }
+  return (int)v;
+}
+static void gpu_pick_device(int slot) {
+  int g = kr_ngpus();
+  if (g <= 1) return;
+  int k = slot % g;
+  const char *vis = getenv("CUDA_VISIBLE_DEVICES");
+  char buf[64];
+  if (vis && *vis) {                                   /* pick the k-th entry of the existing list */
+    const char *q = vis;
+    for (int j = 0; j < k && q; j++) { q = strchr(q, ','); if (q) q++; }
+    if (!q) { fprintf(stderr, "KR_NGPUS=%d but CUDA_VISIBLE_DEVICES=%s has fewer entries\n", g, vis); exit(2); }
+    size_t len = strcspn(q, ","); if (len >= sizeof buf) len = sizeof buf - 1;
+    memcpy(buf, q, len); buf[len] = 0;
+  } else snprintf(buf, sizeof buf, "%d", k);
+  setenv("CUDA_VISIBLE_DEVICES", buf, 1);
+}
+
 static int gpu_slot_acquire(double *wait_s) {
   const char *dir = getenv("KR_GPU_LOCK_DIR");
   *wait_s = 0;
@@ -280,9 +306,11 @@ static int gpu_slot_acquire(double *wait_s) {
     }
     dir = defdir;
   }
-  if (!strcmp(dir, "none")) return -1;
+  if (!strcmp(dir, "none")) { gpu_pick_device(0); return -1; }
   int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
   if (n < 1) n = 1;
+  int ng = kr_ngpus();
+  if (ng > 1) n *= ng;
   double t0 = now_s();
   char p[1024];
   for (;;) {
@@ -290,7 +318,7 @@ static int gpu_slot_acquire(double *wait_s) {
       snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
       int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
       if (fd < 0) { perror(p); exit(2); }                      /* missing or unwritable lock directory */
-      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; gpu_pick_device(i); return fd; }
       int e = errno; close(fd);
       if (e != EWOULDBLOCK && e != EAGAIN) { errno = e; perror(p); exit(2); }
     }
