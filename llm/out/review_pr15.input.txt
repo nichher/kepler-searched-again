@@ -1,0 +1,1283 @@
+You are an independent reviewer for a scientific project: a rerun of NASA's Kepler transit search that has
+produced candidate signals. PR 15 adds a "literature check" stage, tools/analysis/lit_check.py, that labels each
+candidate signal KNOWN / EB_STAR / IN_PAPERS / NEW by asking the NASA Exoplanet Archive, ExoFOP, SIMBAD, arXiv,
+OpenAlex and local catalogues whether the star, or a signal at the same period (or x2, /2, x3, /3, x4, /4 within
+0.5%), is already known. It also fixes a bug in xmatch_known.py (zero-padded KIC numbers in the Kirk+2016 EB
+catalogue never matched), and adds candidate tables from two independent searches transcribed from arXiv PDFs.
+
+Find real problems; do not pad the list. For each: severity (critical/high/medium/low), file and place, what goes
+wrong (a concrete input), and the smallest fix. Say "verified correct" briefly for parts you checked and found right.
+
+Answer in particular:
+1. Can a candidate that was already reported come out as NEW or IN_PAPERS? (matching logic, tolerances, aliases,
+   KIC parsing, sources that silently fail, cache keys, the "?" incomplete marker)
+2. Can a candidate come out KNOWN wrongly?
+3. Do the verdicts in literature_check.md follow from lit_check_results.csv? Flag any claim the data do not support.
+4. Are the transcribed independent-search periods plausible (look for obvious transcription errors)?
+5. Anything a referee would say is missing from such a check (catalogues or searches a Kepler candidate should be
+   compared against).
+Keep it under 900 words.
+
+
+===== FILE: llm/facts/pr15/pr15_code.patch (752 lines) =====
+diff --git a/.github/workflows/lit-check.yml b/.github/workflows/lit-check.yml
+new file mode 100644
+index 00000000..7401da04
+--- /dev/null
++++ b/.github/workflows/lit-check.yml
+@@ -0,0 +1,63 @@
++name: Literature check of candidates (is the star or this period already known?)
++# Push to branch lit-check-run: runs tools/analysis/lit_check.py on the CSVs named in lit.conf against the NASA
++# Exoplanet Archive, ExoFOP, SIMBAD, ADS (if ADS_TOKEN is set), Semantic Scholar, arXiv and OpenAlex.
++# Read-only on those services. Writes lit_check.csv / lit_check.md to branch lit-check-out (folder LIT_NAME/)
++# and prints both to the job log. Other workflows can call it after a vet run with `uses:` + `inputs`.
++on:
++  push:
++    branches: [lit-check-run, 'claude/project-thread-koaesm']
++    paths: [lit.conf, tools/analysis/lit_check.py, .github/workflows/lit-check.yml, data/lists/lit_check_candidates.csv]
++  workflow_call:
++    inputs:
++      inputs: {type: string, required: true, description: 'space-separated candidate CSVs in the repo'}
++      name: {type: string, default: 'vet'}
++  workflow_dispatch:
++    inputs:
++      inputs: {type: string, required: false, description: 'space-separated candidate CSVs (default: lit.conf)'}
++      name: {type: string, required: false, description: 'output folder name (default: lit.conf)'}
++      sources: {type: string, required: false, description: 'comma-separated sources (default: lit.conf)'}
++permissions:
++  contents: write
++jobs:
++  check:
++    runs-on: ubuntu-24.04
++    timeout-minutes: 90
++    steps:
++      - uses: actions/checkout@v4
++      - name: Restore saved answers (lets OpenAlex's 100-a-day free limit add up across runs)
++        run: |
++          mkdir -p /tmp/out/cache
++          if git fetch -q --depth 1 origin lit-check-out; then
++            git archive FETCH_HEAD cache 2>/dev/null | tar -x -C /tmp/out 2>/dev/null || true
++          fi
++          ls /tmp/out/cache | wc -l
++      - name: Check
++        env:
++          ADS_TOKEN: ${{ secrets.ADS_TOKEN }}
++          S2_API_KEY: ${{ secrets.S2_API_KEY }}
++          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
++          CALL_INPUTS: ${{ inputs.inputs }}
++          CALL_NAME: ${{ inputs.name }}
++          CALL_SOURCES: ${{ inputs.sources }}
++        run: |
++          set -u
++          . ./lit.conf
++          IN=${CALL_INPUTS:-$LIT_INPUTS}; NAME=${CALL_NAME:-$LIT_NAME}; SRC=${CALL_SOURCES:-$LIT_SOURCES}
++          mkdir -p /tmp/out
++          python3 -I tools/analysis/lit_check.py $IN --sources "$SRC" \
++            --budget 1500 --out /tmp/out/lit_check.csv --md /tmp/out/lit_check.md --cache /tmp/out/cache 2> /tmp/out/lit_check.log | tail -400
++          echo "==== LOG"; cat /tmp/out/lit_check.log
++          echo "==== MD"; cat /tmp/out/lit_check.md
++          echo "$NAME" > /tmp/out/NAME
++      - name: Save to branch lit-check-out
++        if: always()
++        run: |
++          NAME=$(cat /tmp/out/NAME); D=$NAME/$(date -u +%Y%m%dT%H%M%SZ)
++          git config user.name "lit-check"; git config user.email "actions@users.noreply.github.com"
++          if git fetch -q origin lit-check-out; then git checkout -q -B lit-check-out FETCH_HEAD
++          else git checkout -q --orphan lit-check-out && git rm -rqf . >/dev/null; fi
++          mkdir -p "$D" "$NAME/latest"
++          cp /tmp/out/lit_check.csv /tmp/out/lit_check.md /tmp/out/lit_check.log "$D/"
++          cp /tmp/out/lit_check.csv /tmp/out/lit_check.md "$NAME/latest/"
++          mkdir -p cache && cp -r /tmp/out/cache/. cache/ 2>/dev/null || true
++          git add "$NAME" cache && git commit -qm "lit check $D" && git push -q origin HEAD:lit-check-out || echo "nothing new"
+diff --git a/tests/py/test_lit_check.py b/tests/py/test_lit_check.py
+new file mode 100644
+index 00000000..00d6883f
+--- /dev/null
++++ b/tests/py/test_lit_check.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Offline tests of tools/analysis/lit_check.py (no network): period matching, verdicts, local catalogue run."""
++import csv, os, subprocess, sys, tempfile
++HERE = os.path.dirname(os.path.abspath(__file__))
++TOOL = os.path.join(HERE, '..', '..', 'tools', 'analysis')
++sys.path.insert(0, TOOL)
++import lit_check as L  # noqa: E402
++
++nan = float('nan')
++assert L.period_match(24.2479, 24.2479, 0.005) == '='
++assert L.period_match(36.7444, 18.3722, 0.005) == 'x2'
++assert L.period_match(24.2479, 18.3722, 0.005) is None          # 4:3 is not an alias
++assert L.period_match(8.94103628, 2.235186, 0.005) == 'x4'   # KIC 7592165 against ARPS KACT 55
++assert L.period_match(None, 18.3, 0.005) is None
++assert L.period_match(10.0, nan, 0.005) is None
++assert L.period_in_text(24.2479, 'a second signal at P = 24.25 d')
++assert L.period_in_text(24.2479, 'P=24.24 days')
++assert not L.period_in_text(24.2479, 'KIC 7287677 has 124.25 something')
++assert not L.period_in_text(None, 'anything')
++
++ok, tried = ['local', 'archive'], ['local', 'archive']
++# known at our period
++st, m, _ = L.verdict(18.3722, [('archive:cumulative', 'K04815.01 CANDIDATE', 18.3721835, False)], [], ok, tried, 0.005)
++assert st == 'KNOWN' and m, (st, m)
++# another signal on the star does not make ours known
++st, _, _ = L.verdict(24.2479, [('archive:cumulative', 'K04815.01 CANDIDATE', 18.3721835, False)], [], ok, tried, 0.005)
++assert st == 'NEW', st
++# EB star at another period
++st, _, _ = L.verdict(5.0, [('local:EB_Kirk2016', 'morph 0.6', 2.7, True)], [], ok, tried, 0.005)
++assert st == 'EB_STAR', st
++# papers mention the star, period not in the text
++st, _, pl = L.verdict(24.2479, [], [('simbad', '2018ApJS..235...38T', 'Kepler DR25 catalog')], ok, tried, 0.005)
++assert st == 'IN_PAPERS' and pl == ['2018ApJS..235...38T'], (st, pl)
++# a snippet with our period makes it known
++st, _, _ = L.verdict(24.2479, [], [('s2', 'Some paper', 'we find a 24.25 d signal in KIC 7287677')], ok, tried, 0.005)
++assert st == 'KNOWN', st
++# a failed source marks the answer incomplete
++st, _, _ = L.verdict(24.2479, [], [], ['local'], tried, 0.005)
++assert st == 'NEW?', st
++
++# fraction hint: KIC 12105744 6.788643 d against its TCE at 33.9433 d is 5/1; 2x is left to period_match
++assert L.period_related(6.788643, 33.9433) == '5/1'
++assert L.period_related(10.0, 20.0) is None
++assert L.period_related(24.2479, 18.3722) is None
++
++# end to end, offline (local catalogue only)
++d = tempfile.mkdtemp()
++inp, out, md = (os.path.join(d, x) for x in ('in.csv', 'out.csv', 'out.md'))
++with open(inp, 'w') as f:
++    f.write('kic,period_d\n10797460,9.48803557\n10797460,13.1\n10284655,\n7037405,207.115\n8867434,5.06966239\n')
++subprocess.run([sys.executable, os.path.join(TOOL, 'lit_check.py'), '--offline', inp, '--out', out, '--md', md,
++                '--cache', os.path.join(d, 'c')], check=True, capture_output=True)
++r = list(csv.DictReader(open(out)))
++# 7037405: Kirk+2016 EB stored as '07037405' in the catalogue; must still match
++# 8867434: in the ARPS (Caceres+2019) candidate table, data/known/independent_searches.csv
++assert [x['lit_status'] for x in r] == ['KNOWN', 'NEW', 'NEW', 'KNOWN', 'KNOWN'], [x['lit_status'] for x in r]
++assert 'ARPS' in r[4]['lit_matches'], r[4]['lit_matches']
++assert 'K00752.01' in r[0]['lit_matches'] and 'K00752.01' in r[1]['lit_other_signals']
++assert '| 10284655 | single |' in open(md).read()
++print('lit_check: all tests passed')
+diff --git a/tools/analysis/lit_check.py b/tools/analysis/lit_check.py
+new file mode 100644
+index 00000000..f5200d82
+--- /dev/null
++++ b/tools/analysis/lit_check.py
+@@ -0,0 +1,597 @@
++#!/usr/bin/env python3
++"""Literature and archive check of candidate signals: is the star, or this exact period, already known?
++
++Runs after the vetter (vet_periodic.py passes, single-event passes, glow survivors) and before anything is
++called a new find. It does not edit vet_periodic.py; it reads any CSV with columns kic and period_d (period_d
++may be empty for a single transit) and writes the same rows back with four extra columns:
++
++    lit_status   KNOWN      a catalogue entry on this star at this period (or x2, /2, x3, /3, x4, /4): KOI,
++                            TCE, confirmed planet, TOI/CTOI, eclipsing-binary catalogue, or a candidate
++                            table from an independent search (data/known/independent_searches.csv)
++                 EB_STAR    the star is a catalogued eclipsing binary (any period) or SIMBAD calls it one
++                 IN_PAPERS  no period match, but papers mention the star: someone has to read them
++                 NEW        nothing found in any source that answered
++                 (a trailing "?" means at least one source failed for this star, so the answer is incomplete)
++    lit_matches  what matched, ";"-separated
++    lit_papers   papers that mention the star (bibcode or title), ";"-separated, at most 8
++    lit_sources  sources that answered for this star
++
++Sources (all public, read-only, no account needed except ADS):
++  local     data/known/all_known_signals.csv (all KOI deliveries, Q1-Q16/DR24/DR25 TCEs, Kirk+2016 EBs),
++            data/known/independent_searches.csv (candidate tables of searches outside the Kepler pipeline,
++            e.g. ARPS, Caceres+2019; non-transiting hot Jupiters, Millholland & Laughlin 2017) and
++            data/known/known_longperiod_kics.csv (stars only: published long-period/single-transit lists)
++  archive   NASA Exoplanet Archive TAP: cumulative KOI, DR25 KOI, DR25/DR24/Q1-Q16 TCE tables, and a
++            15-arcsec cone on the TOI and confirmed-planet (ps) tables around the DR25 position
++  exofop    ExoFOP target page by KIC id (TIC id, TOIs, CTOIs, count of follow-up files)
++  simbad    SIMBAD TAP: main id, object types, and every paper SIMBAD links to the star (ADS bibcodes;
++            SIMBAD also indexes stars that appear only in a paper's tables)
++  ads       ADS full-text search for "KIC N" (only when ADS_TOKEN is set; free token from ADS)
++  s2        Semantic Scholar full-text snippet search for "KIC N"; a snippet that also contains our
++            period to 2 decimals is reported as a period match
++  arxiv     arXiv search (title, abstract, comments) for "KIC N"
++  openalex  OpenAlex full-text search for "KIC N"
++
++Usage:
++  lit_check.py IN.csv [IN2.csv ...] --out OUT.csv --md OUT.md [--sources local,archive,...] [--tol 0.005]
++  lit_check.py --offline IN.csv --out OUT.csv     (local catalogue only: no network)
++Rows are de-duplicated by (kic, period rounded to 0.001 d). Raw answers are cached in --cache (default
++lit_cache/) so a rerun does not ask the services again.
++"""
++import argparse, csv, hashlib, json, math, os, re, sys, time, urllib.error, urllib.parse, urllib.request
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++import xmatch_known  # noqa: E402
++
++UA = 'kepler-tps-rewrite lit_check (github.com/nichher/kepler-tps-rewrite)'
++ARCHIVE = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
++# The CDS host answers GitHub's runners with a 'Page unavailable' page, so the Harvard mirror goes first.
++SIMBAD = ['https://simbad.harvard.edu/simbad/sim-tap/sync', 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync']
++ALL_SOURCES = ['local', 'archive', 'exofop', 'simbad', 'ads', 's2', 'arxiv', 'openalex']
++MULTS = ((1, '='), (2, 'x2'), (0.5, '/2'), (3, 'x3'), (1 / 3, '/3'), (4, 'x4'), (0.25, '/4'))
++EB_TYPES = {'EB*', 'EB', 'EB?', 'EB*?', 'Al*', 'bL*', 'WU*', 'El*', 'SB*'}
++
++
++# ---------------------------------------------------------------- matching (pure, tested offline)
++def period_match(P, p, tol):
++    """Name of the relation between our period P and a catalogue period p ('=', 'x2', ...) or None."""
++    if not (P and p) or P != P or p != p:
++        return None
++    for m, name in MULTS:
++        if abs(P / (p * m) - 1) < tol:
++            return name
++    return None
++
++
++def period_related(P, p, tol=1e-4, nmax=10):
++    """'n/d' when our period P is a small-integer fraction of a catalogue period p (p/P = n/d, n,d <= nmax,
++    not 1, 2, 3, 4, 1/2, 1/3, 1/4, which period_match already covers), to within tol. A hint, not a verdict: with many
++    signals per star some ratios land near a fraction by chance (about 1 in 300 pairs at tol 1e-4)."""
++    if not (P and p) or P != P or p != p or period_match(P, p, 0.005):
++        return None
++    x = p / P
++    for d in range(1, nmax + 1):
++        for n in range(1, nmax + 1):
++            if math.gcd(n, d) == 1 and abs(x / (n / d) - 1) < tol:
++                return f'{n}/{d}'
++    return None
++
++
++def period_in_text(P, text):
++    """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24')."""
++    if not P or not text:
++        return False
++    for s in {f'{P:.2f}', f'{int(P * 100) / 100:.2f}'}:
++        if re.search(r'(?<![\d.])' + re.escape(s), text):
++            return True
++    return False
++
++
++def verdict(P, entries, papers, ok, tried, tol):
++    """entries: [(source, label, period, is_eb)]; papers: [(where, ref, snippet)].
++    Returns (status, matches, papers_list)."""
++    matches, eb, known = [], False, False
++    for src, lab, p, is_eb in entries:
++        rel = period_match(P, p, tol)
++        if rel:
++            matches.append(f'{src} {lab} {rel}')
++            known = True
++        if is_eb:
++            eb = True
++            if not rel:
++                matches.append(f'{src} {lab} (EB, P={p:.4f})' if p == p else f'{src} {lab} (EB)')
++    for where, ref, snip in papers:
++        if period_in_text(P, snip):
++            matches.append(f'{where} paper with our period: {ref}')
++            known = True
++    status = 'KNOWN' if known else 'EB_STAR' if eb else 'IN_PAPERS' if papers else 'NEW'
++    if set(tried) - set(ok):
++        status += '?'
++    seen, plist = set(), []
++    for _, ref, _ in papers:
++        if ref not in seen:
++            seen.add(ref); plist.append(ref)
++    return status, sorted(set(matches)), plist
++
++
++# ---------------------------------------------------------------- network with cache
++class Net:
++    def __init__(self, cache, delay=0.4, max_fail=8, max_age_days=30):
++        self.cache, self.delay, self.max_fail = cache, delay, max_fail
++        self.timeout = {'simbad.harvard.edu': 150}
++        self.max_age = max_age_days * 86400  # older answers are asked again (new papers appear)
++        self.fails = {}  # host -> consecutive failures; a host that keeps failing is skipped (circuit breaker)
++        self.max_fail_host = {'api.semanticscholar.org': 40, 'api.openalex.org': 12, 'simbad.harvard.edu': 30}
++        os.makedirs(cache, exist_ok=True)
++
++    def get(self, url, data=None, headers=None, key=None, tries=3):
++        full = url + (urllib.parse.urlencode(data) if data else '')
++        # Name the cache file by a hash of the whole request: a long query cut to its tail collided across tables.
++        key = (key or urllib.parse.urlparse(url).netloc) + '_' + hashlib.sha1(full.encode()).hexdigest()[:20]
++        path = os.path.join(self.cache, key)
++        if os.path.exists(path) and time.time() - os.path.getmtime(path) < self.max_age:
++            return open(path, encoding='utf-8', errors='replace').read()
++        host = urllib.parse.urlparse(url).netloc
++        mf = self.max_fail_host.get(host, self.max_fail)
++        if self.fails.get(host, 0) >= mf:
++            raise RuntimeError(f'{host}: skipped after {mf} failures in a row')
++        body = urllib.parse.urlencode(data).encode() if data else None
++        last = None
++        for i in range(tries):
++            try:
++                req = urllib.request.Request(url, data=body, headers={'User-Agent': UA, **(headers or {})})
++                with urllib.request.urlopen(req, timeout=self.timeout.get(host, 60)) as r:
++                    txt = r.read().decode('utf-8', errors='replace')
++                open(path, 'w', encoding='utf-8').write(txt)
++                self.fails[host] = 0
++                time.sleep(self.delay)
++                return txt
++            except urllib.error.HTTPError as e:
++                try:
++                    last = f'HTTP {e.code}: {e.read()[:200]!r}'
++                except Exception:  # noqa: BLE001
++                    last = f'HTTP {e.code}'
++                if e.code in (400, 401, 403, 404):
++                    break
++                # SIMBAD's mirror answers 503 "TAP service too busy" now and then; it clears in tens of seconds.
++                time.sleep(3 * (i + 1) * (4 if e.code == 429 else 5 if e.code == 503 and 'simbad' in host else 1))
++            except Exception as e:  # noqa: BLE001
++                last = str(e)[:80]
++                time.sleep(3 * (i + 1))
++        self.fails[host] = self.fails.get(host, 0) + 1
++        raise RuntimeError(f'{url.split("?")[0]}: {last}')
++
++
++def tap_rows(net, url, query, extra=None, tries=3):
++    data = {'query': query, 'format': 'csv'}
++    if extra:
++        data = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query}
++    txt = net.get(url, data=data, tries=tries)
++    if txt.lstrip().startswith('<'):
++        raise RuntimeError(f'{url}: not CSV: {txt[:300]!r}')
++    rows = list(csv.DictReader(txt.splitlines()))
++    m = re.search(r'select\s+(.*?)\s+from', query, re.I | re.S)
++    if m:
++        need = [c.strip().split('.')[-1].split(' as ')[-1] for c in m.group(1).split(',')]
++        head = txt.splitlines()[0] if txt else ''
++        if not all(c in head.split(',') for c in need):
++            raise RuntimeError(f'unexpected answer for {need}: {txt[:300]!r}')
++    return rows
++
++
++DEADLINE = {}  # source name -> time.time() after which it stops asking (set in run())
++
++
++def over(name):
++    return time.time() > DEADLINE.get(name, float('inf'))
++
++
++def fnum(x):
++    try:
++        return float(x)
++    except (TypeError, ValueError):
++        return float('nan')
++
++
++# ---------------------------------------------------------------- sources
++KNOWN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'data', 'known')
++# Searches outside the Kepler pipeline whose candidate tables are not in data/known/independent_searches.csv
++# (their catalogues sit on VizieR, which GitHub's runners cannot reach). A star they mention gets a note so
++# someone compares periods by hand.
++UNLOADED_SEARCHES = {
++    '2020AJ....159..124K': 'Kunimoto+2020 search of all Kepler data',
++    '2012ApJS..199...24T': 'Tenenbaum+2012 Q1-Q3 TCE list',
++    '2012ApJ...754..129S': 'Planet Hunters short-period search (Schwamb+2012)',
++    '2013ApJ...776...10W': 'Planet Hunters (Wang+2013)',
++    '2015ApJ...815..127W': 'Planet Hunters long-period (Wang+2015)',
++}
++
++
++def src_local(kics, tol):
++    known = xmatch_known.load()
++    out = {k: [] for k in kics}
++    for k in kics:
++        for src, lab, p in known.get(k, []):
++            out[k].append((f'local:{src}', lab, p, src.startswith('EB')))
++    path = os.path.join(KNOWN_DIR, 'independent_searches.csv')
++    if os.path.exists(path):
++        for r in csv.DictReader(open(path)):
++            k = str(int(r['kic']))
++            if k in out:
++                out[k].append((f"local:{r['source']}", f"{r['source']} {r['label']}", float(r['period_d']), False))
++    return out
++
++
++def local_star_notes(kics):
++    """Notes for stars on published long-period/single-transit lists (stars only, no periods)."""
++    notes = {k: [] for k in kics}
++    path = os.path.join(KNOWN_DIR, 'known_longperiod_kics.csv')
++    if os.path.exists(path):
++        for r in csv.DictReader(open(path)):
++            k = str(int(r['kepid']))
++            if k in notes:
++                notes[k].append(f"on a published long-period/single-transit candidate list (arXiv {r['sources']})")
++    return notes
++
++
++def src_archive(net, kics, log):
++    out = {k: [] for k in kics}
++    pos = {}
++    tables = [
++        ('cumulative', "select kepid,kepoi_name,kepler_name,koi_disposition,koi_period from cumulative where kepid in ({})",
++         lambda r: (f"{r['kepoi_name']} {r.get('kepler_name') or ''} {r['koi_disposition']}".replace('  ', ' '), r['koi_period'])),
++        ('DR25_KOI', "select kepid,kepoi_name,koi_disposition,koi_period from q1_q17_dr25_koi where kepid in ({})",
++         lambda r: (f"{r['kepoi_name']} {r['koi_disposition']}", r['koi_period'])),
++        ('DR25_TCE', "select kepid,tce_plnt_num,tce_period from q1_q17_dr25_tce where kepid in ({})",
++         lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
++        ('DR24_TCE', "select kepid,tce_plnt_num,tce_period from q1_q17_dr24_tce where kepid in ({})",
++         lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
++        ('Q1Q16_TCE', "select kepid,tce_plnt_num,tce_period from q1_q16_tce where kepid in ({})",
++         lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
++    ]
++    ok = set()
++    for i in range(0, len(kics), 200):
++        chunk = ','.join(kics[i:i + 200])
++        for name, q, f in tables:
++            try:
++                for r in tap_rows(net, ARCHIVE, q.format(chunk)):
++                    lab, p = f(r)
++                    out[r['kepid']].append((f'archive:{name}', lab.strip(), fnum(p), False))
++                ok.add(name)
++            except Exception as e:  # noqa: BLE001
++                log(f'archive {name}: {e}')
++        try:
++            for r in tap_rows(net, ARCHIVE, "select kepid,ra,dec from keplerstellar where "
++                              f"st_delivname='q1_q17_dr25_stellar' and kepid in ({chunk})"):
++                pos[r['kepid']] = (fnum(r['ra']), fnum(r['dec']))
++        except Exception as e:  # noqa: BLE001
++            log(f'archive keplerstellar: {e}')
++    cone_ok = {}
++    for k in kics:
++        if k not in pos or over('archive'):
++            continue
++        ra, de = pos[k]
++        # The toi table has no ADQL geometry index (ORA-00904 HTM20), so both tables use a 15" box.
++        d = 0.0042
++        dra = d / max(math.cos(math.radians(de)), 0.05)
++        circ = f"ra between {ra - dra} and {ra + dra} and dec between {de - d} and {de + d}"
++        good = True
++        for name, q, f in (
++                ('TOI', f"select toi,tid,tfopwg_disp,pl_orbper from toi where {circ}",
++                 lambda r: (f"TOI-{r['toi']} TIC {r['tid']} {r['tfopwg_disp']}", r['pl_orbper'])),
++                ('planet', f"select pl_name,pl_orbper,disc_facility from pscomppars where {circ}",
++                 lambda r: (f"{r['pl_name']} ({r['disc_facility']})", r['pl_orbper']))):
++            try:
++                for r in tap_rows(net, ARCHIVE, q):
++                    lab, p = f(r)
++                    out[k].append((f'archive:{name}', lab, fnum(p), False))
++            except Exception as e:  # noqa: BLE001
++                good = False
++                log(f'archive {name} cone KIC {k}: {e}')
++        cone_ok[k] = good
++    ok_by = {k: len(ok) == len(tables) and cone_ok.get(k, False) for k in kics}
++    return out, ok_by, pos
++
++
++def src_exofop(net, kics, log):
++    """ExoFOP (the old ExoFOP-Kepler pages now 404; ExoFOP-TESS resolves KIC ids): TIC id, TOIs, CTOIs, follow-up files."""
++    out, ok, info = {k: [] for k in kics}, {}, {}
++    for k in kics:
++        if over('exofop'):
++            break
++        good, notes = True, []
++        try:
++            t = net.get('https://exofop.ipac.caltech.edu/tess/target.php?' + urllib.parse.urlencode(
++                {'id': f'KIC {k}', 'json': ''}))
++            j = json.loads(t)
++            tic = (j.get('basic_info') or {}).get('tic_id') or ''
++            for toi in j.get('tois') or []:
++                out[k].append(('exofop:TOI', f"TOI-{toi.get('toi')} {toi.get('tfopwg_disp') or ''}".strip(),
++                               fnum(toi.get('period')), False))
++            for c in j.get('ctois') or []:
++                out[k].append(('exofop:CTOI', f"CTOI {c.get('ctoi')}", fnum(c.get('period')), False))
++            nfu = sum(len(j.get(s) or []) for s in ('imaging', 'spectroscopy', 'photometry'))
++            if tic:
++                notes.append(f'TIC {tic}')
++            if nfu:
++                notes.append(f'ExoFOP-TESS follow-up files {nfu}')
++        except Exception as e:  # noqa: BLE001
++            good = False; log(f'exofop tess {k}: {e}')
++        ok[k], info[k] = good, notes
++    return out, ok, info
++
++
++def src_simbad(net, kics, log):
++    """One star per query: the Harvard mirror answers 503/504 to batched joins."""
++    out, papers, ok = {k: [] for k in kics}, {k: [] for k in kics}, {}
++    for k in kics:
++        if over('simbad'):
++            break
++        # basic.otype is the main type only; the otypes table join times out on the mirror.
++        q_types = f"select b.main_id, b.otype from ident as i join basic as b on b.oid = i.oidref where i.id = 'KIC {k}'"
++        q_refs = ("select r.bibcode, r.title from ident as i join has_ref as h on h.oidref = i.oidref "
++                  f"join ref as r on r.oidbib = h.oidbibref where i.id = 'KIC {k}'")
++        done = False
++        for url in SIMBAD:
++            try:
++                rows_t = tap_rows(net, url, q_types, extra=True, tries=5)
++                rows_r = tap_rows(net, url, q_refs, extra=True, tries=5)
++                for r in rows_t:
++                    ot = (r.get('otype') or '').strip()
++                    if ot in EB_TYPES:
++                        out[k].append(('simbad', f"{r['main_id']} otype {ot}", float('nan'), True))
++                for r in rows_r:
++                    papers[k].append(('simbad', r['bibcode'], r.get('title') or ''))
++                done = True
++                break
++            except Exception as e:  # noqa: BLE001
++                log(f'simbad {k} {url.split("/")[2]}: {str(e)[:160]}')
++        ok[k] = done
++    return out, papers, ok
++
++
++def src_ads(net, kics, log):
++    tok = os.environ.get('ADS_TOKEN')
++    if not tok:
++        return None, None
++    papers, ok = {k: [] for k in kics}, {}
++    for k in kics:
++        if over('ads'):
++            break
++        q = f'full:"KIC {k}" OR full:"KIC{k}" OR full:"KIC-{k}"'
++        try:
++            j = json.loads(net.get('https://api.adsabs.harvard.edu/v1/search/query?' + urllib.parse.urlencode(
++                {'q': q, 'fl': 'bibcode,title', 'rows': 50}), headers={'Authorization': f'Bearer {tok}'},
++                key=f'ads_{k}'))
++            for d in j['response']['docs']:
++                papers[k].append(('ads', d['bibcode'], ' '.join(d.get('title') or [])))
++            ok[k] = True
++        except Exception as e:  # noqa: BLE001
++            ok[k] = False; log(f'ads {k}: {e}')
++    return papers, ok
++
++
++def src_s2(net, kics, log):
++    if not os.environ.get('S2_API_KEY'):
++        return None, None  # without a key the snippet search answers 429 to everything (seen on GitHub runners)
++    papers, ok = {k: [] for k in kics}, {}
++    hdr = {'x-api-key': os.environ['S2_API_KEY']}
++    for k in kics:
++        if over('s2'):
++            break
++        try:
++            j = json.loads(net.get('https://api.semanticscholar.org/graph/v1/snippet/search?' + urllib.parse.urlencode(
++                {'query': f'"KIC {k}"', 'limit': 20}), headers=hdr, key=f's2_{k}', tries=4))
++            for d in j.get('data') or []:
++                txt = (d.get('snippet') or {}).get('text') or ''
++                if str(k) not in txt.replace(' ', ''):
++                    continue  # fuzzy hit on another number
++                title = (d.get('paper') or {}).get('title') or '?'
++                papers[k].append(('s2', title, txt))
++            ok[k] = True
++        except Exception as e:  # noqa: BLE001
++            ok[k] = False; log(f's2 {k}: {e}')
++        time.sleep(3)
++    return papers, ok
++
++
++def src_arxiv(net, kics, log):
++    papers, ok = {k: [] for k in kics}, {}
++    for k in kics:
++        if over('arxiv'):
++            break
++        try:
++            x = net.get('https://export.arxiv.org/api/query?' + urllib.parse.urlencode(
++                {'search_query': f'all:"KIC {k}"', 'max_results': 20}), key=f'arxiv_{k}')
++            for ent in re.findall(r'<entry>(.*?)</entry>', x, re.S):
++                t = re.search(r'<title>(.*?)</title>', ent, re.S)
++                s = re.search(r'<summary>(.*?)</summary>', ent, re.S)
++                aid = re.search(r'<id>(.*?)</id>', ent)
++                text = (t.group(1) if t else '') + ' ' + (s.group(1) if s else '')
++                if str(k) in text:
++                    papers[k].append(('arxiv', aid.group(1).strip() if aid else '?', text))
++            ok[k] = True
++        except Exception as e:  # noqa: BLE001
++            ok[k] = False; log(f'arxiv {k}: {e}')
++        time.sleep(3)
++    return papers, ok
++
++
++def src_openalex(net, kics, log):
++    papers, ok = {k: [] for k in kics}, {}
++    for k in kics:
++        if over('openalex'):
++            break
++        try:
++            q = {'filter': f'fulltext.search:"KIC {k}"', 'per-page': 25, 'select': 'id,doi,display_name'}
++            if os.environ.get('OPENALEX_API_KEY'):
++                q['api_key'] = os.environ['OPENALEX_API_KEY']
++            j = json.loads(net.get('https://api.openalex.org/works?' + urllib.parse.urlencode(q),
++                                   key=f'openalex_{k}'))
++            time.sleep(1.5)  # the free tier answers 429 after about 100 quick requests
++            for d in j.get('results') or []:
++                papers[k].append(('openalex', d.get('doi') or d.get('id'), d.get('display_name') or ''))
++            ok[k] = True
++        except Exception as e:  # noqa: BLE001
++            ok[k] = False; log(f'openalex {k}: {e}')
++    return papers, ok
++
++
++# ---------------------------------------------------------------- main
++def read_inputs(paths):
++    rows, seen = [], set()
++    for path in paths:
++        for r in csv.DictReader(open(path)):
++            k = str(int(float(r['kic'])))
++            P = fnum(r.get('period_d'))
++            key = (k, round(P, 3) if P == P else None)
++            if key in seen:
++                continue
++            seen.add(key)
++            r = dict(r); r['kic'] = k; r['_src'] = os.path.basename(path)
++            rows.append(r)
++    return rows
++
++
++def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.stderr, flush=True)):
++    kics = sorted({r['kic'] for r in rows}, key=int)
++    net = Net(cache)
++    entries = {k: [] for k in kics}
++    papers = {k: [] for k in kics}
++    ok = {k: [] for k in kics}
++    tried = []
++    notes = {k: [] for k in kics}
++
++    def add(src, e=None, p=None, okmap=None):
++        for k in kics:
++            if e:
++                entries[k] += e.get(k, [])
++            if p:
++                papers[k] += p.get(k, [])
++            if okmap is None or okmap.get(k):
++                ok[k].append(src)
++
++    if 'local' in sources:
++        tried.append('local'); add('local', e=src_local(kics, tol))
++        for k, v in local_star_notes(kics).items():
++            notes[k] += v
++    if 'ads' in sources and not os.environ.get('ADS_TOKEN'):
++        log('ads: skipped (no ADS_TOKEN)'); sources = [x for x in sources if x != 'ads']
++    if 's2' in sources and not os.environ.get('S2_API_KEY'):
++        log('s2: skipped (no S2_API_KEY)'); sources = [x for x in sources if x != 's2']
++    jobs = {
++        'archive': lambda: src_archive(net, kics, log),
++        'exofop': lambda: src_exofop(net, kics, log),
++        'simbad': lambda: src_simbad(net, kics, log),
++        'ads': lambda: src_ads(net, kics, log),
++        's2': lambda: src_s2(net, kics, log),
++        'arxiv': lambda: src_arxiv(net, kics, log),
++        'openalex': lambda: src_openalex(net, kics, log),
++    }
++    names = [n for n in jobs if n in sources]
++    t0 = time.time()
++    for n in names:
++        DEADLINE[n] = t0 + budget
++    import concurrent.futures as cf
++    with cf.ThreadPoolExecutor(max_workers=max(1, len(names))) as ex:
++        futs = {n: ex.submit(jobs[n]) for n in names}
++        res = {}
++        for n in names:
++            try:
++                res[n] = futs[n].result()
++            except Exception as e:  # noqa: BLE001
++                log(f'{n}: crashed: {e}')
++    for n in names:
++        if n not in res:
++            continue
++        tried.append(n)
++        r = res[n]
++        if n == 'archive':
++            add(n, e=r[0], okmap=r[1])
++        elif n == 'exofop':
++            add(n, e=r[0], okmap=r[1])
++            for k in kics:
++                notes[k] += r[2].get(k, [])
++        elif n == 'simbad':
++            add(n, e=r[0], p=r[1], okmap=r[2])
++        else:
++            add(n, p=r[0], okmap=r[1])
++        nok = sum(1 for k in kics if n in ok[k])
++        log(f'{n}: answered for {nok} of {len(kics)} stars ({time.time() - t0:.0f} s)')
++    for k in kics:
++        ebp = [t for _, _, t in papers[k] if re.search(r'eclipsing|binar', t or '', re.I)]
++        if ebp:
++            notes[k].append(f'{len(ebp)} linked paper(s) about binaries or eclipsing binaries mention the star')
++        srch = sorted({UNLOADED_SEARCHES[b] for _, b, _ in papers[k] if b in UNLOADED_SEARCHES})
++        if srch:
++            notes[k].append('listed by an independent search whose periods are not loaded here, compare by hand: '
++                            + ', '.join(srch))
++    out = []
++    for r in rows:
++        k, P = r['kic'], fnum(r.get('period_d'))
++        st, m, pl = verdict(P if P == P else None, entries[k], papers[k], ok[k], tried, tol)
++        others = sorted({f'{lab} P={p:.4f}' for s, lab, p, _ in entries[k] if p == p and not period_match(P, p, tol)})
++        rel = sorted({f'{lab} P={p:.4f} is {period_related(P, p)} of ours' for s, lab, p, _ in entries[k]
++                      if period_related(P, p)})
++        r = dict(r)
++        r.update(lit_related='; '.join(rel[:4]), lit_status=st, lit_matches='; '.join(m), lit_papers='; '.join(pl[:8]) + (f' (+{len(pl) - 8})' if len(pl) > 8 else ''),
++                 lit_n_papers=len(pl), lit_other_signals='; '.join(others[:6]), lit_notes='; '.join(notes[k]),
++                 lit_sources=','.join(ok[k]))
++        out.append(r)
++    return out, tried
++
++
++def links(k):
++    return (f'[archive](https://exoplanetarchive.ipac.caltech.edu/overview/KIC%20{k}) · '
++            f'[ExoFOP](https://exofop.ipac.caltech.edu/tess/target.php?id=KIC%20{k}) · '
++            f'[SIMBAD](https://simbad.cds.unistra.fr/simbad/sim-id?Ident=KIC+{k}) · '
++            f'[ADS](https://ui.adsabs.harvard.edu/search/q=full%3A%22KIC%20{k}%22)')
++
++
++def write_md(out, tried, path):
++    order = {'KNOWN': 0, 'EB_STAR': 1, 'IN_PAPERS': 2, 'NEW': 3}
++    rows = sorted(out, key=lambda r: (order.get(r['lit_status'].rstrip('?'), 9), int(r['kic'])))
++    cnt = {}
++    for r in out:
++        cnt[r['lit_status']] = cnt.get(r['lit_status'], 0) + 1
++    with open(path, 'w') as f:
++        f.write(f"Sources that ran: {', '.join(tried)}. Counts: "
++                + ', '.join(f'{k} {v}' for k, v in sorted(cnt.items())) + '\n\n')
++        f.write('| KIC | period (d) | from | status | matches | papers mentioning the star | other signals on the star | period a simple fraction of a known one (hint) | links |\n'
++                '|---|---|---|---|---|---|---|---|---|\n')
++        for r in rows:
++            P = fnum(r.get('period_d'))
++            f.write(f"| {r['kic']} | {P:.4f} | {r['_src']} | {r['lit_status']} | {r['lit_matches'] or '-'} | "
++                    f"{r['lit_n_papers']}: {r['lit_papers'] or '-'} | {r['lit_other_signals'] or '-'} | {r.get('lit_related') or '-'} | {links(r['kic'])} |\n"
++                    .replace('nan', 'single'))
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument('inputs', nargs='+')
++    ap.add_argument('--out', required=True)
++    ap.add_argument('--md')
++    ap.add_argument('--sources', default=','.join(ALL_SOURCES))
++    ap.add_argument('--offline', action='store_true', help='local catalogue only')
++    ap.add_argument('--tol', type=float, default=0.005)
++    ap.add_argument('--cache', default='lit_cache')
++    ap.add_argument('--budget', type=float, default=900, help='seconds per source; stars not reached get "?"')
++    a = ap.parse_args()
++    sources = ['local'] if a.offline else a.sources.split(',')
++    rows = read_inputs(a.inputs)
++    out, tried = run(rows, sources, a.tol, a.cache, a.budget)
++    cols = list(dict.fromkeys(k for r in out for k in r if k != '_src')) + ['input_file']
++    with open(a.out, 'w', newline='') as f:
++        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
++        w.writeheader()
++        for r in out:
++            w.writerow({**r, 'input_file': r['_src']})
++    if a.md:
++        write_md(out, tried, a.md)
++    for r in out:
++        print(r['kic'], r.get('period_d', ''), r['lit_status'], r['lit_matches'] or '-', f"papers {r['lit_n_papers']}")
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/analysis/xmatch_known.py b/tools/analysis/xmatch_known.py
+index 591f4168..d4cae204 100644
+--- a/tools/analysis/xmatch_known.py
++++ b/tools/analysis/xmatch_known.py
+@@ -19,7 +19,8 @@ def load(path=KNOWN):
+             p = float(r['period_d'])
+         except ValueError:
+             p = float('nan')
+-        k[r['kic']].append((r['source'], f"{r['label']} {r['disposition']}".strip(), p))
++        # Kirk+2016 rows carry zero-padded KIC numbers ('07037405'); without int() they never matched.
++        k[str(int(r['kic']))].append((r['source'], f"{r['label']} {r['disposition']}".strip(), p))
+     return k
+ 
+ 
+
+
+===== FILE: llm/facts/pr15/literature_check.md (96 lines) =====
+# Literature and archive check of our candidates
+
+Checked 16 Dec 2026, by `tools/analysis/lit_check.py` (its own stage after the vetter; see the README's
+"Literature check" section). Full per-signal output: branch `lit-check-out`, `candidates/latest/lit_check.csv`
+and `.md`.
+
+## Short answer
+
+**All five leading signals are still new.** No catalogue, archive table or paper that we could reach reports a
+signal at their periods (or at 2x, 1/2, 3x, 1/3, 4x or 1/4 of them):
+
+| Star | Our signal | What is already known on the star | Verdict |
+|---|---|---|---|
+| KIC 7287677 | 24.2479 d, ~1.1 Earth radii | NASA candidate K04815.01 at 18.3722 d (and its TCE); nothing at 24.25 d. Its 22 SIMBAD-linked papers are all surveys or KOI-sample catalogues. | still new |
+| KIC 11259686 (Kepler-512) | 18.5238 d | Kepler-512 b at 34.4359 d; 18.52 d is not an alias of it. 56 linked papers, all KOI, CKS or TTV catalogues (one is Tenenbaum+2012's Q1-Q3 TCE list, which would hold the 34.4 d planet). | still new |
+| KIC 12166755 | 22.9120 d | no KOI or TCE; 7 papers, all rotation or flare catalogues. | still new |
+| KIC 11822200 | 41.0522 d | no KOI or TCE; 1 paper (an occurrence-rate sample). | still new |
+| KIC 10284655 | single 15-hour transit | no KOI or TCE; 3 rotation and activity catalogues; not on any published long-period or single-transit list we hold. | still new |
+
+The two downgraded long-period signals (KIC 8056914 at 495.5 d, KIC 4356441 at 472.6 d) are not in any catalogue
+either. KIC 8056914 has six DR25 TCEs between 184 and 492 d, none at our periods.
+
+## Everything else (245 signals on 236 stars)
+
+| Label | Signals | Meaning |
+|---|---|---|
+| KNOWN | 5 | someone already reported this signal (table below) |
+| EB_STAR | 7 | the star is a known eclipsing or spectroscopic binary at another period |
+| IN_PAPERS | 208 | papers mention the star, but no catalogue or paper we reached has our period; nearly all are survey catalogues (4 of these had a source fail) |
+| NEW | 25 | no catalogue entry and no paper at all (2 of these had a source fail) |
+
+The 25 on stars nobody has written about: KIC 10029231 (3 glow signals near 0.77 d), 10412054, 10465268
+(370.8 d, main run, over 50 days so likely noise), 11673668 (4.619 d, main run), 12216495, 2580645, 4953626,
+5568100, 5824126, 6585606, 6630226, 6954041, 6954606, 7694531, 8044433, 8175049, 8196963, 8264198, 8289770,
+8331180, 8396299, 9593536 and 9654946 (glow survivors unless marked).
+
+## Already known: drop or relabel these
+
+| Star | Our signal | Already reported as |
+|---|---|---|
+| KIC 7037405 | 207.11 d (passed main06-09 vetting) | a known red-giant eclipsing binary at 207.15 d (Kirk et al. 2016 catalogue; Gaulme et al. 2016; Brogaard et al. 2018). Our old cross-match missed it because of the catalogue bug below. |
+| KIC 8867434 | 5.0697 d (main06-09 pass) | ARPS candidate KACT 73 at 5.069553 d (Caceres et al. 2019, AJ 158, 58). |
+| KIC 7592165 | 8.9410 d (main06-09 pass) | 4x ARPS candidate KACT 55 at 2.235186 d (Caceres et al. 2019): likely the same signal, found by us at four times the period. |
+| KIC 5566612 | 2.7104 d (glow survivor) | non-transiting hot Jupiter candidate at 2.7099 +/- 0.002 d from its phase curve (Millholland & Laughlin 2017, AJ 154, 83). |
+| KIC 8016222 | 5.608 d (glow survivor) | already published binary star (known before this check). |
+
+## Eclipsing binaries on the star (signal at another period)
+
+KIC 9029486 (KOI-7126, EB at 6.2772 d), 7258889 (EB at 0.9039 d; TESS also flags it), 7257373 (KOI-6034, EB at
+10.4669 d), 10026458 (KOI-6076, EB), 8016222, 7974841 (HD 187139) and 6344983 (spectroscopic binaries). Our
+signals on these stars need an extra blend and binary check before anyone calls them planets.
+
+## Hints worth a look (not verdicts)
+
+Some of our periods are simple fractions of a known signal on the same star, which can mean we picked up a
+harmonic: KIC 12105744 (6.7886 d is 1/5 of its TCE at 33.9433 d, to 3 parts in a million), 6277594 (2/9 of
+false-positive KOI-5255 at 3.6612 d), 7541746 (3/7 of false-positive KOI-6886 at 4.1747 d), 5471688 (1/9 of
+false-positive KOI-3499 at 12.428 d, an eclipsing binary that also contaminates neighbours 5385575 and 5385773).
+With many signals per star, some of these will be chance.
+
+KIC 12307455 (5.5976 d) was one of the targets of Kunimoto et al. 2020's search of all Kepler data, imaged with
+adaptive optics and then dropped as not a planet candidate; the paper gives no period for it, and its VizieR
+table cannot be reached from here. Treat it as previously looked at.
+
+## The catalogue bug this check found
+
+`tools/analysis/xmatch_known.py` read Kepler eclipsing-binary catalogue rows (Kirk et al. 2016) with zero-padded
+KIC numbers ("07037405") and never matched them: 2,494 of the catalogue's 3,206 rows were invisible. Fixed on
+this branch (it now compares `int(kic)`). Anything that used `xmatch_known` before this fix (vet outputs,
+`tess_inputs.py`, `pilot_summary.py`, the false-alarm summary on branch `fa-analysis`) may have missed a known
+eclipsing binary and should be rerun. `glow_summarize.py` converts KICs itself and was not affected.
+
+## What each source gave (236 stars, 245 signals)
+
+| Source | Answered for | Notes |
+|---|---|---|
+| Local catalogues | 236 | all KOI deliveries, Q1-Q16/DR24/DR25 TCEs, Kirk+2016 EBs, plus candidate tables from ARPS (Caceres+2019) and Millholland & Laughlin 2017, and published long-period lists |
+| NASA Exoplanet Archive | 236 | KOI, TCE, TOI and planet tables; no candidate at a known period apart from those above |
+| ExoFOP (TESS) | 230 | the Kepler ExoFOP site is retired; TESS ExoFOP finds no TOI or CTOI at our periods |
+| SIMBAD | 236 | via the Harvard mirror (the CDS host turns GitHub's runners away); gives object types and every linked paper |
+| arXiv | 236 | papers that name the star are listed with the others |
+| OpenAlex | 236 | free tier is about 100 searches a day, so answers are saved between runs |
+| ADS full text | not run | needs a free ADS token saved as repository secret `ADS_TOKEN` |
+| Semantic Scholar | not run | answers 429 without a key; needs secret `S2_API_KEY` |
+
+"IN_PAPERS" is the most common label because SIMBAD links almost every Kepler star to survey catalogues. For
+the leads above, every linked paper title was read; none reports a transit at our period.
+
+## Still open
+
+- ADS full-text search would catch papers that mention a star only in a table that SIMBAD did not index. It
+  needs a free ADS account and the token saved as the repository secret `ADS_TOKEN`.
+- Independent searches whose candidate tables we have not loaded (Kunimoto+2020, Tenenbaum+2012's Q1-Q3 TCE
+  list, Planet Hunters papers) are flagged in `lit_notes` for a by-hand comparison.
+- For KIC 7287677, "Characterization of Low-mass Companions to KOIs observed with APOGEE-N" (2023ApJS..265...50C)
+  includes KOI-4815; worth reading for any sign of a stellar companion.
+
+
+===== FILE: llm/facts/pr15/independent_searches.csv (158 lines) =====
+source,kic,label,period_d,ref
+ARPS_Caceres2019,1701672,KACT 1,5.583244,2019AJ....158...58C
+ARPS_Caceres2019,2283362,KACT 2,0.336574,2019AJ....158...58C
+ARPS_Caceres2019,2718252,KACT 3,8.313029,2019AJ....158...58C
+ARPS_Caceres2019,3217913,KACT 4,1.577616,2019AJ....158...58C
+ARPS_Caceres2019,3218587,KACT 5,0.508939,2019AJ....158...58C
+ARPS_Caceres2019,3534897,KACT 6,5.634363,2019AJ....158...58C
+ARPS_Caceres2019,3626225,KACT 7,7.159311,2019AJ....158...58C
+ARPS_Caceres2019,3643155,KACT 8,6.210501,2019AJ....158...58C
+ARPS_Caceres2019,3644851,KACT 9,0.523603,2019AJ....158...58C
+ARPS_Caceres2019,4049278,KACT 10,1.428861,2019AJ....158...58C
+ARPS_Caceres2019,4165903,KACT 11,2.465054,2019AJ....158...58C
+ARPS_Caceres2019,4349469,KACT 12,1.674499,2019AJ....158...58C
+ARPS_Caceres2019,4556565,KACT 13,2.772800,2019AJ....158...58C
+ARPS_Caceres2019,4832514,KACT 14,4.382513,2019AJ....158...58C
+ARPS_Caceres2019,4851138,KACT 15,4.401514,2019AJ....158...58C
+ARPS_Caceres2019,4862360,KACT 16,2.763421,2019AJ....158...58C
+ARPS_Caceres2019,4920605,KACT 17,1.178837,2019AJ....158...58C
+ARPS_Caceres2019,4999297,KACT 18,5.245797,2019AJ....158...58C
+ARPS_Caceres2019,5024556,KACT 19,0.212586,2019AJ....158...58C
+ARPS_Caceres2019,5096682,KACT 20,0.799434,2019AJ....158...58C
+ARPS_Caceres2019,5130068,KACT 21,0.353229,2019AJ....158...58C
+ARPS_Caceres2019,5212569,KACT 22,1.528524,2019AJ....158...58C
+ARPS_Caceres2019,5269353,KACT 23,0.479425,2019AJ....158...58C
+ARPS_Caceres2019,5386271,KACT 24,2.770627,2019AJ....158...58C
+ARPS_Caceres2019,5523854,KACT 25,1.473060,2019AJ....158...58C
+ARPS_Caceres2019,5536715,KACT 26,0.233779,2019AJ....158...58C
+ARPS_Caceres2019,5559584,KACT 27,0.620728,2019AJ....158...58C
+ARPS_Caceres2019,5600858,KACT 28,7.460664,2019AJ....158...58C
+ARPS_Caceres2019,5738241,KACT 29,1.872716,2019AJ....158...58C
+ARPS_Caceres2019,5820733,KACT 30,5.724369,2019AJ....158...58C
+ARPS_Caceres2019,5880084,KACT 31,0.596665,2019AJ....158...58C
+ARPS_Caceres2019,6067645,KACT 32,0.415225,2019AJ....158...58C
+ARPS_Caceres2019,6104095,KACT 33,1.954359,2019AJ....158...58C
+ARPS_Caceres2019,6128769,KACT 34,5.223006,2019AJ....158...58C
+ARPS_Caceres2019,6143647,KACT 35,7.196896,2019AJ....158...58C
+ARPS_Caceres2019,6382044,KACT 36,2.169515,2019AJ....158...58C
+ARPS_Caceres2019,6544888,KACT 37,0.479849,2019AJ....158...58C
+ARPS_Caceres2019,6549164,KACT 38,1.251266,2019AJ....158...58C
+ARPS_Caceres2019,6592335,KACT 39,0.412000,2019AJ....158...58C
+ARPS_Caceres2019,6620719,KACT 40,4.583959,2019AJ....158...58C
+ARPS_Caceres2019,6636020,KACT 41,18.359587,2019AJ....158...58C
+ARPS_Caceres2019,6775237,KACT 42,2.589323,2019AJ....158...58C
+ARPS_Caceres2019,6837899,KACT 43,13.025497,2019AJ....158...58C
+ARPS_Caceres2019,6860282,KACT 44,7.936698,2019AJ....158...58C
+ARPS_Caceres2019,6880508,KACT 45,2.274646,2019AJ....158...58C
+ARPS_Caceres2019,6963092,KACT 46,5.822575,2019AJ....158...58C
+ARPS_Caceres2019,7014746,KACT 47,0.733749,2019AJ....158...58C
+ARPS_Caceres2019,7041653,KACT 48,1.040079,2019AJ....158...58C
+ARPS_Caceres2019,7121174,KACT 49,1.105513,2019AJ....158...58C
+ARPS_Caceres2019,7215687,KACT 50,8.767878,2019AJ....158...58C
+ARPS_Caceres2019,7282326,KACT 51,4.900259,2019AJ....158...58C
+ARPS_Caceres2019,7284574,KACT 52,0.355377,2019AJ....158...58C
+ARPS_Caceres2019,7386987,KACT 53,0.402281,2019AJ....158...58C
+ARPS_Caceres2019,7439239,KACT 54,1.017482,2019AJ....158...58C
+ARPS_Caceres2019,7592165,KACT 55,2.235186,2019AJ....158...58C
+ARPS_Caceres2019,7597152,KACT 56,3.674392,2019AJ....158...58C
+ARPS_Caceres2019,7668817,KACT 57,1.768222,2019AJ....158...58C
+ARPS_Caceres2019,7801669,KACT 58,3.824449,2019AJ....158...58C
+ARPS_Caceres2019,7870796,KACT 59,7.618463,2019AJ....158...58C
+ARPS_Caceres2019,7882046,KACT 60,1.241807,2019AJ....158...58C
+ARPS_Caceres2019,7917961,KACT 61,0.291074,2019AJ....158...58C
+ARPS_Caceres2019,7984390,KACT 62,0.782909,2019AJ....158...58C
+ARPS_Caceres2019,8128829,KACT 63,0.580214,2019AJ....158...58C
+ARPS_Caceres2019,8178616,KACT 64,1.018836,2019AJ....158...58C
+ARPS_Caceres2019,8330286,KACT 65,0.956963,2019AJ....158...58C
+ARPS_Caceres2019,8355584,KACT 66,6.253340,2019AJ....158...58C
+ARPS_Caceres2019,8364074,KACT 67,14.788068,2019AJ....158...58C
+ARPS_Caceres2019,8489101,KACT 68,1.606165,2019AJ....158...58C
+ARPS_Caceres2019,8573332,KACT 69,15.779058,2019AJ....158...58C
+ARPS_Caceres2019,8574794,KACT 70,1.223977,2019AJ....158...58C
+ARPS_Caceres2019,8579863,KACT 71,0.661055,2019AJ....158...58C
+ARPS_Caceres2019,8783707,KACT 72,1.951024,2019AJ....158...58C
+ARPS_Caceres2019,8867434,KACT 73,5.069553,2019AJ....158...58C
+ARPS_Caceres2019,8903917,KACT 74,0.876418,2019AJ....158...58C
+ARPS_Caceres2019,8956706,KACT 75,8.373183,2019AJ....158...58C
+ARPS_Caceres2019,8984572,KACT 76,3.615910,2019AJ....158...58C
+ARPS_Caceres2019,9041683,KACT 77,1.321763,2019AJ....158...58C
+ARPS_Caceres2019,9049660,KACT 78,4.770293,2019AJ....158...58C
+ARPS_Caceres2019,9076673,KACT 79,0.480528,2019AJ....158...58C
+ARPS_Caceres2019,9097652,KACT 80,9.840559,2019AJ....158...58C
+ARPS_Caceres2019,9267794,KACT 81,3.274686,2019AJ....158...58C
+ARPS_Caceres2019,9274173,KACT 82,4.430385,2019AJ....158...58C
+ARPS_Caceres2019,9396760,KACT 83,1.089045,2019AJ....158...58C
+ARPS_Caceres2019,9715928,KACT 84,0.370103,2019AJ....158...58C
+ARPS_Caceres2019,9791622,KACT 85,0.943949,2019AJ....158...58C
+ARPS_Caceres2019,10395972,KACT 86,1.255952,2019AJ....158...58C
+ARPS_Caceres2019,10552809,KACT 87,3.584709,2019AJ....158...58C
+ARPS_Caceres2019,10800534,KACT 88,3.416350,2019AJ....158...58C
+ARPS_Caceres2019,11187332,KACT 89,0.305984,2019AJ....158...58C
+ARPS_Caceres2019,11496490,KACT 90,0.207054,2019AJ....158...58C
+ARPS_Caceres2019,11512815,KACT 91,1.631571,2019AJ....158...58C
+ARPS_Caceres2019,11610352,KACT 92,4.377485,2019AJ....158...58C
+ARPS_Caceres2019,11653065,KACT 93,0.284970,2019AJ....158...58C
+ARPS_Caceres2019,11867853,KACT 94,0.642235,2019AJ....158...58C
+ARPS_Caceres2019,12061096,KACT 95,15.049562,2019AJ....158...58C
+ARPS_Caceres2019,12069878,KACT 96,42.03793,2019AJ....158...58C
+ARPS_Caceres2019,12070798,KACT 97,1.802793,2019AJ....158...58C
+Millholland2017_nontransitingHJ,2706947,phase-curve hot Jupiter candidate,2.5762,2017AJ....154...83M
+Millholland2017_nontransitingHJ,2708787,phase-curve hot Jupiter candidate,1.8296,2017AJ....154...83M
+Millholland2017_nontransitingHJ,3217078,phase-curve hot Jupiter candidate,1.853,2017AJ....154...83M
+Millholland2017_nontransitingHJ,3347307,phase-curve hot Jupiter candidate,1.8329,2017AJ....154...83M
+Millholland2017_nontransitingHJ,3539728,phase-curve hot Jupiter candidate,1.6002,2017AJ....154...83M
+Millholland2017_nontransitingHJ,3964318,phase-curve hot Jupiter candidate,1.7412,2017AJ....154...83M
+Millholland2017_nontransitingHJ,4753174,phase-curve hot Jupiter candidate,1.685,2017AJ....154...83M
+Millholland2017_nontransitingHJ,4914087,phase-curve hot Jupiter candidate,2.2909,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5001685,phase-curve hot Jupiter candidate,2.2906,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5354490,phase-curve hot Jupiter candidate,2.6102,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5435675,phase-curve hot Jupiter candidate,1.5229,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5479689,phase-curve hot Jupiter candidate,1.7012,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5566612,phase-curve hot Jupiter candidate,2.7099,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5597644,phase-curve hot Jupiter candidate,1.6228,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5716330,phase-curve hot Jupiter candidate,1.5689,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5781247,phase-curve hot Jupiter candidate,1.6547,2017AJ....154...83M
+Millholland2017_nontransitingHJ,5878307,phase-curve hot Jupiter candidate,2.0466,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6047853,phase-curve hot Jupiter candidate,3.4193,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6065597,phase-curve hot Jupiter candidate,3.9872,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6388466,phase-curve hot Jupiter candidate,1.269,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6603087,phase-curve hot Jupiter candidate,1.3457,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6613542,phase-curve hot Jupiter candidate,4.4023,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6675953,phase-curve hot Jupiter candidate,2.9651,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6783562,phase-curve hot Jupiter candidate,2.0883,2017AJ....154...83M
+Millholland2017_nontransitingHJ,6976754,phase-curve hot Jupiter candidate,1.4196,2017AJ....154...83M
+Millholland2017_nontransitingHJ,7045031,phase-curve hot Jupiter candidate,1.2886,2017AJ....154...83M
+Millholland2017_nontransitingHJ,7512130,phase-curve hot Jupiter candidate,1.8712,2017AJ....154...83M
+Millholland2017_nontransitingHJ,7596734,phase-curve hot Jupiter candidate,2.5893,2017AJ....154...83M
+Millholland2017_nontransitingHJ,7735171,phase-curve hot Jupiter candidate,1.8334,2017AJ....154...83M
+Millholland2017_nontransitingHJ,7938689,phase-curve hot Jupiter candidate,1.841,2017AJ....154...83M
+Millholland2017_nontransitingHJ,7978458,phase-curve hot Jupiter candidate,1.4349,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8026887,phase-curve hot Jupiter candidate,1.9232,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8042004,phase-curve hot Jupiter candidate,1.9498,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8098079,phase-curve hot Jupiter candidate,1.2873,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8122501,phase-curve hot Jupiter candidate,1.029,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8121913,phase-curve hot Jupiter candidate,3.2943,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8358253,phase-curve hot Jupiter candidate,1.5602,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8364428,phase-curve hot Jupiter candidate,1.5737,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8389838,phase-curve hot Jupiter candidate,2.0092,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8410490,phase-curve hot Jupiter candidate,1.3621,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8499974,phase-curve hot Jupiter candidate,1.4916,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8559208,phase-curve hot Jupiter candidate,2.1802,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8752590,phase-curve hot Jupiter candidate,1.088,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8832613,phase-curve hot Jupiter candidate,1.5788,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8847921,phase-curve hot Jupiter candidate,1.7975,2017AJ....154...83M
+Millholland2017_nontransitingHJ,8885337,phase-curve hot Jupiter candidate,2.2199,2017AJ....154...83M
+Millholland2017_nontransitingHJ,9040864,phase-curve hot Jupiter candidate,2.1063,2017AJ....154...83M
+Millholland2017_nontransitingHJ,9287646,phase-curve hot Jupiter candidate,2.5591,2017AJ....154...83M
+Millholland2017_nontransitingHJ,9475045,phase-curve hot Jupiter candidate,1.173,2017AJ....154...83M
+Millholland2017_nontransitingHJ,9570402,phase-curve hot Jupiter candidate,1.683,2017AJ....154...83M
+Millholland2017_nontransitingHJ,9724972,phase-curve hot Jupiter candidate,2.0872,2017AJ....154...83M
+Millholland2017_nontransitingHJ,10068024,phase-curve hot Jupiter candidate,2.0735,2017AJ....154...83M
+Millholland2017_nontransitingHJ,10091175,phase-curve hot Jupiter candidate,1.8757,2017AJ....154...83M
+Millholland2017_nontransitingHJ,10619862,phase-curve hot Jupiter candidate,3.0538,2017AJ....154...83M
+Millholland2017_nontransitingHJ,10931452,phase-curve hot Jupiter candidate,2.7001,2017AJ....154...83M
+Millholland2017_nontransitingHJ,11152428,phase-curve hot Jupiter candidate,1.1726,2017AJ....154...83M
+Millholland2017_nontransitingHJ,11235536,phase-curve hot Jupiter candidate,1.4585,2017AJ....154...83M
+Millholland2017_nontransitingHJ,11362225,phase-curve hot Jupiter candidate,2.7513,2017AJ....154...83M
+Millholland2017_nontransitingHJ,12207153,phase-curve hot Jupiter candidate,1.4225,2017AJ....154...83M
+Millholland2017_nontransitingHJ,12357100,phase-curve hot Jupiter candidate,2.6613,2017AJ....154...83M
+
+
+===== FILE: llm/facts/pr15/lit_check_results.csv (246 lines) =====
+kic,period_d,list,note,lit_related,lit_status,lit_matches,lit_papers,lit_n_papers,lit_other_signals,lit_notes,lit_sources,input_file
+7287677,24.2479,lead,lead: new signal beside K04815.01,,IN_PAPERS,,2019AJ....157..143B; 2020AJ....160..108B; 2020ApJ...890...23L; 2020AJ....160..120J; 2021ApJ...909..115C; 2023ApJS..265...50C; 2022AJ....163..128W; 2019ApJ...879...69T (+14),22,K04815.01 CANDIDATE P=18.3722; TCE1 P=18.3722,TIC 270611164; ExoFOP-TESS follow-up files 2,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11259686,18.52384,lead,lead: Kepler-512 18.5 d,,IN_PAPERS,,2019ApJ...875...29M; 2018ApJS..237...38B; 2021AJ....161...68L; 2023NatAs...7..900C; 2020AJ....160..108B; 2020ApJ...890...23L; 2021ApJ...909..115C; 2021AJ....162...98B (+48),56,K00294.01 CONFIRMED P=34.4359; K00294.01 Kepler-512 b CONFIRMED P=34.4359; Kepler-512 b (Kepler) P=34.4359; TCE1 P=34.4359,"TIC 28448711; ExoFOP-TESS follow-up files 11; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12166755,22.91204,lead,"lead: weak, rotation-locked",,IN_PAPERS,,2019ApJS..241...29Y; 2013A&A...560A...4R; 2014ApJS..211...24M; 2015ApJ...809....8B; 2015A&A...583A..65R; 2023ApJ...952..131M; 2019ApJS..244...21S,7,,TIC 27454700,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11822200,41.05222534,lead,lead: short-period pass,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 27640989,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10284655,,lead,lead: single 15 h transit,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,,TIC 272077930,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5868059,,lead,single (Q16 event),,IN_PAPERS,,2021ApJS..255...17S; 2016A&A...594A..39F; 2024MNRAS.533.1290S; 2023ApJ...952..131M,4,TCE1 P=532.5290,TIC 121942995,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7541738,,lead,"single, marginal",,IN_PAPERS,,2019MNRAS.485.2380M; 2021ApJS..255...17S; 2024MNRAS.533.1290S; 2023ApJ...952..131M,4,,TIC 271762609,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7694531,,lead,"single, marginal",,NEW,,,0,,TIC 271763970,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8056914,495.50798886,lead,downgraded: consistent with noise,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..120J; 2021ApJS..255...17S; 2022ApJS..259...35A; 2022AJ....163..152S; 2013A&A...557L..10N; 2013A&A...560A...4R; 2016A&A...594A..39F (+2),10,TCE1 P=184.3580; TCE2 P=324.4960; TCE3 P=334.6980; TCE4 P=491.9770; TCE5 P=454.0000; TCE6 P=481.8310,TIC 269263588,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4356441,472.60873446,lead,downgraded: consistent with noise,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 121940027,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8056914,214.8,lead,downgraded: alias,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..120J; 2021ApJS..255...17S; 2022ApJS..259...35A; 2022AJ....163..152S; 2013A&A...557L..10N; 2013A&A...560A...4R; 2016A&A...594A..39F (+2),10,TCE1 P=184.3580; TCE2 P=324.4960; TCE3 P=334.6980; TCE4 P=491.9770; TCE5 P=454.0000; TCE6 P=481.8310,TIC 269263588,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8056914,303.2,lead,downgraded: alias,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..120J; 2021ApJS..255...17S; 2022ApJS..259...35A; 2022AJ....163..152S; 2013A&A...557L..10N; 2013A&A...560A...4R; 2016A&A...594A..39F (+2),10,TCE1 P=184.3580; TCE2 P=324.4960; TCE3 P=334.6980; TCE4 P=491.9770; TCE5 P=454.0000; TCE6 P=481.8310,TIC 269263588,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7037405,207.11496962,main06-09 vet pass,,,KNOWN,local:EB_Kirk2016 morph 0.16 =,2019MNRAS.487.2455O; 2017ApJ...838...25G; 2018ApJS..235....5Q; 2019A&A...630A.106G; 2022A&A...667A..31B; 2019ApJS..244...43Z; 2020ApJ...888...34S; 2022ApJ...927..167L (+50),58,,TIC 240184807; 33 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7037405,207.09453602,main06-09 vet pass,,,KNOWN,local:EB_Kirk2016 morph 0.16 =,2019MNRAS.487.2455O; 2017ApJ...838...25G; 2018ApJS..235....5Q; 2019A&A...630A.106G; 2022A&A...667A..31B; 2019ApJS..244...43Z; 2020ApJ...888...34S; 2022ApJ...927..167L (+50),58,,TIC 240184807; 33 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10465268,370.79491684,main06-09 vet pass,,,NEW,,,0,,TIC 159172983,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6435321,370.84940644,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 121944543,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5288534,495.09250566,main06-09 vet pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..253L; 2018MNRAS.476.1224A; 2023A&A...673A..22A; 2011AJ....141...50W; 2013A&A...557L..10N; 2013A&A...560A...4R; 2015ApJ...807...45D (+5),13,TCE1 P=254.7040; TCE2 P=253.4490; TCE3 P=191.0260; TCE4 P=258.0080; TCE5 P=261.0940; TCE6 P=448.1280,TIC 184009812,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12060513,4.80683411,main06-09 vet pass,,,IN_PAPERS,,2016A&A...594A..39F,1,,TIC 417656578,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7449151,9.90789167,main06-09 vet pass,,,IN_PAPERS?,,2021AJ....161..170S; 2017MNRAS.469.4578H; 2020AJ....160..120J; 2018MNRAS.476.3233H; 2022ApJS..259...35A; 2022ApJ...927..167L; 2022ApJ...929...33H; 2023A&A...678A.158A (+2),10,,,"local,archive,simbad,arxiv,openalex",lit_check_candidates.csv
+4644594,367.78436644,main06-09 vet pass,,,IN_PAPERS,,2021AJ....161..170S; 2019ApJ...872..137S; 2019AJ....158..147H; 2020ApJ...901..109H; 2020ApJ...900....4S; 2020MNRAS.493.1388Y; 2019ApJ...879...69T; 2022ApJ...929...33H (+5),13,,TIC 121734112,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8737443,421.60646885,main06-09 vet pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..253L; 2013A&A...560A...4R; 2014ApJS..211...24M; 2015A&A...583A..65R; 2017ApJ...849...36Y; 2019ApJS..244...37G; 2016MNRAS.457.2877G (+1),9,TCE1 P=396.0040; TCE1 P=572.6350; TCE2 P=604.4940; TCE2 P=663.6670; TCE3 P=478.2520; TCE3 P=505.4190,TIC 164670879,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7031027,250.92460803,main06-09 vet pass,,,IN_PAPERS,,2021AJ....161..170S; 2020AJ....160..120J; 2020ApJ...901..109H; 2020MNRAS.493.1388Y; 2022A&A...664A..78F; 2022ApJS..259...35A; 2022ApJ...929...33H; 2022AJ....163..152S (+2),10,,TIC 159575477,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8766360,10.59438229,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 272368333,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3357002,1.41683884,main06-09 vet pass,,,IN_PAPERS,,2012ApJS..199...24T; 2015ApJ...809....8B,2,,"TIC 138888199; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7604328,41.07816934,main06-09 vet pass,,,IN_PAPERS,,2023NatAs...7..900C; 2020AJ....160..108B; 2020ApJ...890...23L; 2021ApJS..255...17S; 2024A&A...689A.250C; 2012ApJS..199...24T; 2013ApJS..204...24B; 2013MNRAS.429.2001H (+20),28,K02458.01 CONFIRMED P=4.3541; K02458.01 Kepler-1245 b CONFIRMED P=4.3541; K02458.02 CONFIRMED P=2.9366; K02458.02 Kepler-1245 c CONFIRMED P=2.9366; Kepler-1245 b (Kepler) P=4.3541; Kepler-1245 c (Kepler) P=2.9366,"TIC 159449041; ExoFOP-TESS follow-up files 1; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9029486,204.52998855,main06-09 vet pass,,,EB_STAR,"local:EB_Kirk2016 morph 0.20 (EB, P=6.2772); simbad KOI-7126 otype EB* (EB)",2024A&A...685A..62I; 2017AJ....154..250L; 2011AJ....141...83P; 2011AJ....141...78C; 2011A&A...529A..89D; 2012ApJS..199...24T; 2011AJ....142..160S; 2014MNRAS.437.3473A (+5),13,K07126.01 FALSE POSITIVE P=3.1386; TCE1 P=3.1386; morph 0.20 P=6.2772,"TIC 271043446; 8 linked paper(s) about binaries or eclipsing binaries mention the star; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5703010,7.88410449,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 122708098,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7117330,0.56678813,main06-09 vet pass,,,IN_PAPERS,,2020A&A...642A.225A; 2020AJ....160...90A; 2021AJ....161..189L; 2019MNRAS.488.3274D; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2013A&A...560A...4R; 2014ApJS..211...24M (+4),12,,TIC 63004507,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8895062,4.46159747,main06-09 vet pass,,,IN_PAPERS,,2020AJ....160...90A; 2020AJ....160..253L; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2014ApJS..211...24M; 2015ApJ...807...45D; 2019ApJS..244...37G; 2023ApJ...952..131M (+1),9,,TIC 271427935,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8218654,18.09534897,main06-09 vet pass,,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,,TIC 164889478,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7108883,0.8950781,main06-09 vet pass,,,IN_PAPERS,,2018MNRAS.479..183B; 2012AJ....143..101M; 2016A&A...594A..39F; 2020MNRAS.493.5382M; https://doi.org/10.1093/mnras/staa562; https://openalex.org/W7132999836,6,,TIC 158926885; 2 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3858164,230.62723203,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B; 2023ApJ...952..131M; 2019ApJS..244...21S,3,,TIC 138213280,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11673668,4.61851313,main06-09 vet pass,,,NEW,,,0,,TIC 28159036,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7582602,444.80541605,main06-09 vet pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2021ApJ...906...40G; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2011A&A...529A..89D; 2013A&A...560A...4R; 2014ApJS..211...24M (+5),13,TCE1 P=0.5290; TCE1 P=692.9140; TCE2 P=646.1990; TCE3 P=584.0130; TCE4 P=379.6100,TIC 123231097,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7258889,44.83805908,main06-09 vet pass,,,EB_STAR,"local:EB_Kirk2016 morph 0.59 (EB, P=0.9039); simbad ATO J282.7762+42.8110 otype EB* (EB)",2018AJ....156..241H; 2019MNRAS.489.1644W; 2020ApJS..249...18C; 2023A&A...674A..16M; 2024A&A...685A..62I; 2023A&A...672A.176P; 2017AJ....154..250L; 2011AJ....141...83P (+12),20,TCE1 P=0.9039; morph 0.59 P=0.9039,TIC 164411305; 12 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9412623,11.15910778,main06-09 vet pass,,,IN_PAPERS,,2019ApJ...875...29M; 2018ApJS..237...38B; 2021AJ....161...68L; 2020AJ....160..108B; 2020ApJ...890...23L; 2020AJ....160..120J; 2021ApJ...909..115C; 2022ApJS..261...26S (+32),40,K04640.01 CONFIRMED P=6.1083; K04640.01 Kepler-1618 b CONFIRMED P=6.1083; Kepler-1618 b (Kepler) P=6.1083; TCE1 P=6.1082; TCE1 P=6.1083,TIC 271546110; ExoFOP-TESS follow-up files 2,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5738153,280.89388803,main06-09 vet pass,,,IN_PAPERS,,2020AJ....160..120J; 2020ApJ...901..109H; 2020MNRAS.493.1388Y; 2022ApJS..259...35A; 2022AJ....163..152S,5,,TIC 172422382,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7592165,8.94103628,main06-09 vet pass,,,KNOWN,local:ARPS_Caceres2019 ARPS_Caceres2019 KACT 55 x4,2019AJ....158...58C; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2014ApJS..211...24M; 2015ApJ...809....8B; 2023ApJ...952..131M,7,,TIC 158166433,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6203421,258.96863523,main06-09 vet pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2018MNRAS.476.1224A; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2011A&A...529A..89D; 2013A&A...557L..10N; 2013A&A...560A...4R (+7),15,TCE1 P=455.3800; TCE1 P=555.7550; TCE2 P=492.4170; TCE2 P=575.3800; TCE3 P=296.9330; TCE3 P=380.4960,TIC 137210756,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4489997,1.99144092,main06-09 vet pass,,,IN_PAPERS,,2019MNRAS.490.2112B; 2019MNRAS.485.2380M; 2013A&A...557L..10N,3,,TIC 169562793,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3553885,309.03095524,main06-09 vet pass,,,IN_PAPERS,,2017MNRAS.466.3344E; 2018ApJS..239...32P; 2021AJ....161..170S; 2019AJ....158..147H; 2019MNRAS.482..616B; 2020ApJ...901..109H; 2020ApJ...900....4S; 2019MNRAS.489.4641E (+4),12,,TIC 138365657,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9508620,8.98894305,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 123444564,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6853172,20.88471565,main06-09 vet pass,,,IN_PAPERS,,2020AJ....160..108B; 2020ApJ...890...23L; 2024A&A...689A.250C; 2018ApJ...866...99B; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A,7,K06776.01 CANDIDATE P=28.6555; TCE1 P=28.6548; TCE1 P=28.6569,TIC 158794691,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9291618,1.90614637,main06-09 vet pass,,,IN_PAPERS,,2017MNRAS.471.2491M; 2019MNRAS.490.3158C; 2020AJ....160..120J; 2020A&A...638A..59B; 2018A&A...620A.172Z; 2023ApJS..265...50C; 2019MNRAS.485.2380M; 2014ASPC..485..223B (+11),19,TCE1 P=0.5240; TCE1 P=1.7196; TCE2 P=0.5240,TIC 272074262,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7905528,374.31630724,main06-09 vet pass,,,IN_PAPERS,,2021NatAs...5...86Y; 2021AJ....161..170S; 2020AJ....160..120J; 2019AJ....158..147H; 2020ApJ...900....4S; 2020ApJS..251...15Z; 2019ApJ...879...69T; 2022ApJS..259...35A (+4),12,,TIC 272372117,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8867434,5.06966239,main06-09 vet pass,,,KNOWN,local:ARPS_Caceres2019 ARPS_Caceres2019 KACT 73 =,2019AJ....158...58C; 2016A&A...594A..39F; 2015ApJ...809....8B,3,,TIC 164560048,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5281818,304.15413604,main06-09 vet pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2021A&A...647A..62O; 2022A&A...668A.101O; 2020MNRAS.499.3481A; 2013ApJS..209....5S; 2013A&A...560A...4R; 2014ApJS..211...24M; 2016A&A...594A..39F (+2),10,TCE1 P=391.0990; TCE1 P=717.5600,TIC 138426453,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9116231,368.05681444,main06-09 vet pass,,,IN_PAPERS,,2020AJ....160..120J; 2020ApJ...900....4S; 2020MNRAS.493.1388Y; 2019ApJ...879...69T; 2022AJ....163..152S; 2011A&A...529A..89D; 2018AJ....156...18P; 2023ApJS..266....4L (+1),9,,TIC 239234962; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10583089,465.83840166,main06-09 vet pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..120J; 2019ApJ...879...69T; 2022ApJS..259...35A; 2022AJ....163..152S; 2016A&A...594A..39F; 2015ApJ...809....8B; 2018ApJS..235...38T (+2),10,TCE1 P=1.4492; TCE1 P=524.8490; TCE2 P=283.7650; TCE2 P=389.7630; TCE3 P=319.4110; TCE3 P=407.0520,TIC 164557346,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3120726,9.27507135,main06-09 vet pass,,,IN_PAPERS,,2021ApJS..255...17S; 2023ApJ...952..131M,2,,TIC 137635008,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8801761,4.04496931,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 164554662,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7450893,368.03638084,main06-09 vet pass,,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,,TIC 270611713,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9597357,9.01312222,main06-09 vet pass,,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,,TIC 271662688,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8538964,13.35172537,main06-09 vet pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 123355581,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7188178,4.87323296,main06-09 vet pass,,,IN_PAPERS,,2021AJ....161..170S; 2017MNRAS.469.4578H; 2018MNRAS.476.3233H; 2015ApJ...809....8B; 2018ApJS..236...42Y; 2026ApJ..1003...49L,6,TCE1 P=394.2300,TIC 158555212,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7619120,3.37810103,main06-09 vet pass,,,IN_PAPERS,,2019MNRAS.485.2380M; 2021ApJS..255...17S; 2023ApJ...952..131M,3,,TIC 271432651,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10121344,5.34648213,main06-09 vet pass,,,IN_PAPERS,,2019MNRAS.485.2380M; 2021ApJS..255...17S; 2016A&A...594A..39F; 2024MNRAS.533.1290S; 2023ApJ...952..131M,5,,TIC 123495072,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4355503,337.95131044,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2022AJ....164..213G; 2011AJ....141...50W; 2011A&A...529A..89D; 2013A&A...557L..10N; 2013A&A...560A...4R (+11),19,K07691.01 FALSE POSITIVE P=0.5708; TCE1 P=513.6020; TCE1 P=546.7110; TCE2 P=299.2480; TCE2 P=463.5250; TCE3 P=0.5708,TIC 121785583,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3661206,1.05814605,pilot/s20k/main01-02 v2.2 new pass,,TCE3 P=1.4108 is 4/3 of ours; TCE4 P=1.4109 is 4/3 of ours,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B,2,TCE1 P=1.2060; TCE1 P=3.5863; TCE2 P=431.4300; TCE3 P=1.4108; TCE4 P=1.4109,TIC 139104335,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5631257,5.02693458,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 138962335,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12109451,0.57785018,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2015ApJ...809....8B; 2023MNRAS.522...29G,2,,TIC 290032799; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10161309,437.25860645,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2021AJ....161..170S; 2021ApJS..255...17S; 2015ApJ...809....8B; 2024MNRAS.533.1290S; 2023ApJ...952..131M,5,,TIC 273876419,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12307455,5.59764715,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2013A&A...557L..10N; 2013A&A...560A...4R; 2014ApJS..211...24M; 2015ApJ...809....8B; 2015A&A...583A..65R (+2),10,,"TIC 26474708; listed by an independent search whose periods are not loaded here, compare by hand: Kunimoto+2020 search of all Kepler data","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11182570,4.2182805,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2019MNRAS.485.2380M; 2023A&A...675A.180G,2,,TIC 399953683; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5868059,695.61423368,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2021ApJS..255...17S; 2016A&A...594A..39F; 2024MNRAS.533.1290S; 2023ApJ...952..131M,4,TCE1 P=532.5290,TIC 121942995,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7257373,36.6779921,pilot/s20k/main01-02 v2.2 new pass,,,EB_STAR,"local:EB_Kirk2016 morph 0.25 (EB, P=10.4669); simbad KOI-6034 otype EB* (EB)",2018ApJS..235....5Q; 2019ApJS..244...43Z; 2019MNRAS.489.1644W; 2025RNAAS...9..152B; 2024A&A...685A..62I; 2023A&A...672A.176P; 2017AJ....154..250L; 2011AJ....141...83P (+14),22,K06034.01 FALSE POSITIVE P=5.2335; TCE1 P=5.2335; TCE2 P=5.2336; TCE3 P=2.6164; morph 0.25 P=10.4669,"TIC 351802641; 14 linked paper(s) about binaries or eclipsing binaries mention the star; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9970558,367.54597444,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 268059410,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3330643,14.61362232,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2020AJ....160..120J; 2022ApJS..259...35A; 2022ApJ...930....7A; 2022AJ....163..152S; 2016A&A...594A..39F; 2015ApJ...809....8B,6,,TIC 121535724; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7047824,8.46619268,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2023NatAs...7..900C; 2020AJ....160..108B; 2020ApJ...890...23L; 2022AJ....163..179P; 2024A&A...689A.250C; 2023A&A...679L..12G; 2023AJ....165..168O; 2018ApJ...866...99B (+20),28,K02806.01 CONFIRMED P=24.7544; K02806.01 Kepler-1353 b CONFIRMED P=24.7544; Kepler-1353 b (Kepler) P=24.7544; TCE1 P=24.7543; TCE1 P=24.7544,TIC 271960006; ExoFOP-TESS follow-up files 1,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4838376,4.73795439,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2020AJ....160...90A; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2013A&A...560A...4R; 2014ApJS..211...24M; 2015ApJ...809....8B; 2015A&A...583A..65R (+3),11,,TIC 137752888,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7021194,18.64617913,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 158552898,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5024146,23.74621175,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2019A&A...628A..41P; 1974A&AS...13..143A; 2010AJ....140.1268T; 2013AJ....146...43P; 2014AJ....148...38M; https://openalex.org/W3029923343,6,TCE1 P=0.7872,TIC 139109354; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4574195,1.3062247,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 138892491,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9150898,3.39495062,pilot/s20k/main01-02 v2.2 new pass,,,IN_PAPERS,,2019ApJS..241...29Y; 2021ApJS..255...17S; 2014ApJS..211...24M; 2017ApJ...834..207M; 2015ApJ...809....8B; 2019ApJS..244...37G; 2023ApJ...952..131M,7,,TIC 159389329,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7216003,1.377190,glow survivor (glow01),planet,,IN_PAPERS,,2021ApJS..255...17S; 2012ApJS..199...24T; 2013A&A...557L..10N; 2014ApJS..211...24M; 2016A&A...594A..39F; 2023ApJ...952..131M,6,TCE1 P=3.8784,"TIC 272178898; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5814568,1.255508,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021AJ....161..189L; 2019MNRAS.485.2380M; 2014ApJS..211...24M,3,,TIC 169824025,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9581296,1.519879,glow survivor (glow01),planet,,IN_PAPERS,,1993yCat.3135....0C; 2017MNRAS.467.1830B; 2019MNRAS.490.3158C; 2020AJ....160..120J; 2019MNRAS.490.2112B; 2023ApJS..265...50C; 2019MNRAS.485.2380M; 2014ASPC..485..223B (+6),14,,TIC 158841775,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12934846,0.580012,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2013A&A...560A...4R; 2016A&A...594A..39F; 2015A&A...583A..65R,5,TCE1 P=3.1296,TIC 267744612,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12218729,0.504162,glow survivor (glow01),,,IN_PAPERS,,2022AJ....164...25A; 2018A&A...620A.172Z; 2015ApJ...809....8B; 2016ApJ...829...23D; https://doi.org/10.3847/1538-3881/ac6fea,5,TCE1 P=0.5373; TCE1 P=337.0730; TCE2 P=352.2220; TCE3 P=457.1570,TIC 351194061,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6593286,1.830978,glow survivor (glow01),,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 158553771,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10153521,1.738862,glow survivor (glow01),planet,,IN_PAPERS,,2014ApJS..211...24M; 2015ApJ...809....8B; 2023ApJ...952..131M; 2019ApJS..244...21S,4,,TIC 272278850,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8016222,5.608037,glow survivor (glow01),brown-dwarf-or-star,,EB_STAR,simbad TYC 3132-2102-1 otype SB* (EB),2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2023A&A...674A..34G; 2017PASP..129g2001S; 2011MNRAS.415.3921F; 2012MNRAS.427.2723J; 2013A&A...557L..10N (+8),16,,TIC 158318611; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2554543,1.519036,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M,1,,TIC 120637104,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9836233,0.747127,glow survivor (glow01),planet,,IN_PAPERS,,2016A&A...594A..39F; 2015ApJ...809....8B; 2023ApJ...952..131M; 2019ApJS..244...21S,4,,TIC 270789930,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7698937,0.644271,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2013A&A...557L..10N; 2020MNRAS.491.3586L; 2025A&A...704A.332A,6,TCE1 P=1.3727; TCE1 P=1.3728; TCE2 P=1.3727; TCE2 P=122.0750; TCE3 P=198.1300; TCE4 P=86.5833,TIC 272715886,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10864126,3.547675,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2013A&A...557L..10N,2,,TIC 26750940,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5617535,0.789295,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016A&A...594A..39F,3,TCE1 P=0.9776; TCE1 P=1.7395; TCE2 P=1.2102; TCE2 P=1.7627; TCE3 P=132.9800; TCE3 P=4.8989,TIC 122712315,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8122232,0.955735,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016A&A...594A..39F; 2018A&A...614A..46B; 2018MNRAS.474.4322M; 2020MNRAS.491.3586L,7,TCE1 P=2.9554; TCE1 P=4.4317; TCE2 P=2.2157; TCE2 P=2.9534; TCE3 P=2.2158,TIC 268484415; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9307142,1.601730,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2014ApJS..211...24M; 2016A&A...594A..39F; 2023ApJ...952..131M,6,,TIC 239310207,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3560436,0.528554,glow survivor (glow01),,,IN_PAPERS,,2020AJ....160..120J; 2020ApJ...901..109H; 2022ApJ...929...33H; 2022AJ....163..152S; 2015ApJ...809....8B; 2022ApJS..259...35A; 2023ApJ...950..142H,7,TCE1 P=191.0650,TIC 139103950,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7974841,2.843470,glow survivor (glow01),planet,,EB_STAR,simbad HD 187139 otype SB* (EB),1993yCat.3135....0C; 2018MNRAS.480.2953G; 2020AJ....160..120J; 2021ApJS..254...42B; 2018A&A...620A.172Z; 2019A&A...623A..72K; 1997A&A...323L..49P; 2007A&A...474..653V (+29),37,TCE1 P=537.5620; TCE2 P=364.8490; TCE3 P=227.1500,TIC 272609523; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4175721,2.002246,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2021ApJS..255...17S; 2023ApJ...952..131M,3,TCE1 P=544.1760,TIC 184166543,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6220647,0.723914,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160...90A; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2013A&A...557L..10N; 2013A&A...560A...4R; 2014ApJS..211...24M; 2015ApJ...809....8B (+2),10,,TIC 184424343,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5944041,1.097736,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160..253L; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2013A&A...560A...4R; 2014ApJS..211...24M; 2015ApJ...809....8B,7,,TIC 120686858,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9786364,1.399709,glow survivor (glow01),planet,,IN_PAPERS,,2020AJ....160...90A; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2022A&A...663A...4S; 2022A&A...664A..78F; 2016ApJS..225...32B; 2013A&A...560A...4R; 2014ApJS..211...24M (+4),12,,TIC 273372493,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6391726,1.335902,glow survivor (glow01),planet,,IN_PAPERS,,2017MNRAS.467.1830B; 2019MNRAS.490.2112B; 2019MNRAS.485.2380M,3,,TIC 171511141,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3851707,3.129134,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2016A&A...594A..39F,1,,TIC 351061815,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9603149,0.549499,glow survivor (glow01),planet,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 273132124,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3660006,0.969293,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016ApJ...829...23D,3,TCE1 P=0.5428; TCE1 P=0.9928; TCE2 P=0.9448; TCE2 P=0.9928,TIC 138889186,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9050785,1.052647,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..189L; 2020MNRAS.499.3481A; 2014ApJS..211...24M,3,TCE1 P=1.8539; TCE1 P=3.1948; TCE2 P=107.5690; TCE2 P=3.1949; TCE3 P=3.1951,TIC 239276674,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10933861,0.832366,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..189L; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2014ApJS..211...24M; 2016ApJ...829...23D,5,,TIC 28089224,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6585606,1.741740,glow survivor (glow01),,,NEW?,,,0,,,"local,archive,simbad,arxiv,openalex",lit_check_candidates.csv
+9305952,1.284464,glow survivor (glow01),planet,,IN_PAPERS?,,2020A&A...638A..59B; 2021MNRAS.503.3279S; 2022A&A...659A..59T; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2018A&A...614A..46B,6,TCE1 P=0.6554; TCE1 P=0.7228; TCE2 P=0.7228; TCE2 P=76.2649; TCE3 P=80.3402; TCE4 P=40.9694,,"local,archive,simbad,arxiv,openalex",lit_check_candidates.csv
+8018769,2.654809,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020AJ....160..120J; 2021AJ....161..189L; 2019ApJ...879...69T; 2020MNRAS.499.3481A; 2022ApJS..259...35A; 2022AJ....163..152S; 2013A&A...557L..10N; 2014ApJS..211...24M (+2),10,TCE1 P=1.3930; TCE10 P=102.5520; TCE2 P=187.6880; TCE2 P=2.7861; TCE3 P=2.7862; TCE3 P=21.5805,TIC 158629487,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10029231,0.772303,glow survivor (glow01),planet,,NEW,,,0,,TIC 273683726,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11924366,1.211870,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2013A&A...560A...4R; 2016A&A...594A..39F; 2015A&A...583A..65R,5,TCE1 P=0.7215; TCE1 P=0.9620; TCE2 P=0.9621; TCE2 P=30.9997; TCE3 P=130.5080,TIC 351193065,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9217583,2.450921,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020AJ....160..108B; 2020ApJ...890...23L; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2019MNRAS.485.2380M; 2018ApJ...866...99B; 2014ApJS..211...24M; 2016A&A...594A..39F (+8),16,K05642.01 CANDIDATE P=222.2806; TCE1 P=222.2800,TIC 159761539; ExoFOP-TESS follow-up files 3,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7469364,1.926186,glow survivor (glow01),planet,,IN_PAPERS,,2021ApJS..255...17S; 2014ApJS..211...24M; 2016A&A...594A..39F; 2015ApJ...809....8B; 2016AJ....152..181H; 2023ApJ...952..131M,6,,TIC 273573556,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8430119,1.827435,glow survivor (glow01),planet,,IN_PAPERS,,2022MNRAS.517.4187T; 2023ApJS..266...14T; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2011MNRAS.415.3531B; 2016A&A...594A..39F,6,TCE1 P=0.5374; TCE1 P=4.4432; TCE2 P=2.8866; TCE2 P=4.4433; TCE3 P=1.5386; TCE3 P=427.2380,TIC 159763678,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7958279,1.249917,glow survivor (glow01),planet,,IN_PAPERS?,,2019MNRAS.485.2380M,1,,,"local,archive,simbad,arxiv,openalex",lit_check_candidates.csv
+2310586,1.377585,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2013A&A...560A...4R; 2015A&A...583A..65R; 2018A&A...614A..46B; 2026A&A...712A.220A; https://doi.org/10.1051/0004-6361/202660809,8,TCE1 P=0.5855; TCE1 P=1.2076,TIC 138035828,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8712155,1.951635,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2013A&A...557L..10N; 2016A&A...594A..39F,4,TCE1 P=1.8868; TCE1 P=5.6602; TCE2 P=136.1940; TCE3 P=1.1470,TIC 268481277,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5976006,1.909740,glow survivor (glow01),planet,,IN_PAPERS,,2021ApJS..255...17S; 2016A&A...594A..39F; 2023ApJ...952..131M,3,,TIC 184423403,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8976195,0.788229,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2016A&A...594A..39F,2,TCE1 P=1.1131; TCE1 P=1.1546; TCE2 P=1.1547,TIC 268155947,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3217554,0.704580,glow survivor (glow01),planet,,IN_PAPERS,,2017MNRAS.471.2491M; 2019MNRAS.490.3158C; 2020AJ....160..120J; 2020A&A...638A..59B; 2023ApJS..265...50C; 2019MNRAS.485.2380M; 2014ASPC..485..223B; 2022AJ....163..152S (+10),18,TCE1 P=0.7223; TCE1 P=0.7228; TCE2 P=0.7223; TCE2 P=0.9935; TCE3 P=1.9145; TCE4 P=1.9145,TIC 120693310,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8112584,0.548834,glow survivor (glow01),planet,,IN_PAPERS,,2018MNRAS.479..183B; 2013A&A...557L..10N; 2014ApJS..211...24M; 2016A&A...594A..39F,4,TCE1 P=0.7824; TCE1 P=0.7833; TCE2 P=0.5232,TIC 272608854,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5568100,0.998855,glow survivor (glow01),planet,,NEW,,,0,,TIC 172876470,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5120062,5.349349,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021AJ....161..170S; 2021ApJS..255...17S; 2016A&A...594A..39F; 2023ApJ...952..131M,4,,TIC 168816330,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11137377,1.381811,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2013A&A...560A...4R; 2015A&A...583A..65R; 2020MNRAS.491.3586L; 2025A&A...704A.332A,7,,TIC 26493488,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4999645,3.195164,glow survivor (glow01),planet,,IN_PAPERS,,2017MNRAS.467.1830B; 2019MNRAS.490.2112B; 2022ApJS..259...63S; 2019MNRAS.485.2380M; 2013MNRAS.431.2240B; 2016A&A...594A..39F,6,,TIC 121465729,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3627370,1.501504,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2020MNRAS.491.3586L; 2025A&A...704A.332A,5,,TIC 120499949,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5088315,3.322239,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.490.2112B; 2019MNRAS.485.2380M,2,,TIC 121603739,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10556064,1.129938,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016ApJ...829...23D,3,TCE1 P=0.6584; TCE1 P=0.6720; TCE2 P=0.8100; TCE2 P=171.3360; TCE3 P=363.6810,TIC 268384110,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5087608,5.159595,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021ApJS..255...17S; 2016A&A...594A..39F; 2015ApJ...809....8B; 2023ApJ...952..131M,4,,TIC 121465542,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7106648,0.663516,glow survivor (glow01),planet,,IN_PAPERS,,2021A&A...650A.151G; 2020A&A...638A..59B; 2018A&A...620A.172Z; 2020ApJS..251...15Z; 2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2011A&A...534A.125U (+7),15,TCE1 P=1.2593; TCE2 P=0.6296; TCE2 P=0.6297; TCE3 P=0.6297; TCE3 P=79.3930; TCE4 P=18.0125,TIC 158721722,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3215800,1.327344,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2011A&A...534A.125U; 2019RAA....19....1Q; https://doi.org/10.1088/1674-4527/19/1/1,3,,TIC 399793602,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5180796,1.729095,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2011A&A...534A.125U; 2013A&A...557L..10N; 2016A&A...594A..39F; 2016ApJ...829...23D; 2019RAA....19....1Q (+2),10,TCE1 P=0.5896; TCE2 P=0.7606; TCE3 P=78.4463,TIC 122138842,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7700880,1.148739,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B,2,TCE1 P=2.7118; TCE1 P=4.1439; TCE10 P=29.8899; TCE2 P=1.0359; TCE2 P=1.5539; TCE3 P=130.8540,TIC 273140783,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10593036,3.270132,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M,1,,TIC 158839663,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2718672,1.501811,glow survivor (glow01),planet,,IN_PAPERS,,2017MNRAS.467.1830B; 2019MNRAS.485.2380M; 2013MNRAS.431.2240B,3,TCE1 P=0.9962; TCE2 P=0.5556,TIC 137685764,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8288248,1.418723,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 1988A&AS...75..163C; 1952ApJ...116..592M,3,TCE1 P=1.0154,TIC 158390858,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9418692,5.145044,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019ApJS..241...29Y; 2021ApJS..255...17S; 2013ApJS..209....5S; 2019AJ....158..122K; 2023ApJ...952..131M; 2023MNRAS.522...29G,6,,TIC 273042599; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8261157,1.118625,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2013A&A...557L..10N; 2016A&A...594A..39F; 2018A&A...614A..46B,6,TCE1 P=1.1722; TCE2 P=1.1722,TIC 239238431,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9099811,2.976694,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020AJ....160..253L; 2015ApJ...807...45D; 2016MNRAS.457.2877G; 2023ApJ...952..131M; 2019ApJS..244...21S,5,,TIC 271772204,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6057776,3.990412,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2015ApJ...809....8B; 2023ApJ...952..131M; 2019ApJS..244...21S,3,,TIC 184253422,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8230025,0.621391,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2020ApJS..251...15Z; 2019ApJ...879...69T; 2019MNRAS.485.2380M; 2022AJ....163..152S; 2018MNRAS.479..183B; 2011A&A...534A.125U; 2016A&A...594A..39F (+5),13,TCE1 P=525.5490; TCE2 P=229.3700; TCE3 P=441.2130; TCE4 P=583.1200; TCE5 P=314.9970; TCE6 P=326.4880,TIC 159450646,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6071673,1.463781,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021ApJS..255...17S; 2023ApJ...952..131M,2,,TIC 171972149,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10029231,0.770655,glow survivor (glow01),planet,,NEW,,,0,,TIC 273683726,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4476186,0.530537,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016ApJ...829...23D,3,TCE1 P=1.1094; TCE1 P=8.5674; TCE1 P=8.5684; TCE2 P=159.8660; TCE2 P=8.5679; TCE2 P=8.5680,TIC 378086536,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7838889,0.524684,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016A&A...594A..39F; 2016ApJ...829...23D; 2018A&A...614A..46B,6,TCE1 P=0.5204; TCE1 P=1.0166; TCE1 P=2.3790; TCE2 P=0.5204; TCE2 P=1.0166; TCE3 P=0.9165,TIC 272942498,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6233899,0.923398,glow survivor (glow01),planet,,IN_PAPERS,,2016A&A...594A..39F; 2018MNRAS.474.4322M,2,TCE1 P=0.8299; TCE1 P=0.8300; TCE2 P=1.6599; TCE2 P=44.0124; TCE3 P=26.5308; TCE4 P=48.9438,TIC 171967528; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10164866,3.551788,glow survivor (glow01),planet,,IN_PAPERS,,2020AJ....160..120J; 2019ApJ...879...69T; 2022ApJS..259...35A; 2022AJ....163..152S; 2016A&A...594A..39F,5,,TIC 268707883,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10938077,1.234607,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2013A&A...560A...4R; 2015A&A...583A..65R,3,,TIC 416529490,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3627370,1.871374,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2020MNRAS.491.3586L; 2025A&A...704A.332A,5,,TIC 120499949,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8264198,4.593319,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 185057864,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8265649,0.713311,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....162...98B,1,,TIC 185184151,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10029231,0.773941,glow survivor (glow01),planet,,NEW,,,0,,TIC 273683726,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10734935,1.116098,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2023ApJS..266...14T; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016ApJ...829...23D; 2018A&A...614A..46B,6,TCE1 P=0.6550; TCE1 P=0.6553; TCE2 P=0.6550; TCE3 P=1.5107; TCE3 P=103.7790; TCE4 P=1.1559,TIC 26816693,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9243562,0.541318,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2018A&A...614A..46B,4,TCE1 P=0.5735; TCE1 P=2.2253; TCE2 P=0.5735; TCE2 P=0.7992; TCE3 P=0.6966,TIC 239234654,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9278696,0.937672,glow survivor (glow01),planet,,IN_PAPERS,,2016A&A...594A..39F,1,TCE1 P=0.6713; TCE1 P=0.8391; TCE1 P=4.7976; TCE2 P=0.6713; TCE2 P=0.8391; TCE3 P=0.6513,TIC 159581462,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3127996,1.362469,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2023A&A...677A..63M; 2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2016A&A...594A..39F; 2013A&A...560A...4R; 2015MNRAS.454.1792K; 2015A&A...583A..65R (+11),19,,TIC 138568637; 3 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2852669,1.061708,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019ApJS..241...29Y; 2020AJ....160...90A; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2025A&A...699A.226G; 2014ApJS..211...24M; 2015ApJ...809....8B; 2023ApJ...952..131M (+3),11,,TIC 137220368; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10490234,2.160655,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....162...32Q; 2019MNRAS.490.2112B; 2019MNRAS.485.2380M,3,,TIC 274200494,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4659837,1.033235,glow survivor (glow01),planet,,IN_PAPERS,,2021A&A...650A.151G; 2018A&A...620A.172Z; 2019MNRAS.485.2380M; 2023A&A...670A..24S; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2020MNRAS.491.3586L; 2025A&A...704A.332A (+1),9,TCE1 P=1.8356; TCE2 P=130.6790; TCE3 P=318.1090; TCE4 P=138.9380; TCE5 P=63.9260; TCE6 P=41.3954,TIC 138042341,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4677684,3.231905,glow survivor (glow01),planet,,IN_PAPERS,,1993yCat.3135....0C; 2020AJ....160..120J; 2020A&A...638A..59B; 2019MNRAS.485.2380M; 2022AJ....163..152S; 2018MNRAS.479..183B; 1936AnHar.100....0C; 2011A&A...534A.125U (+6),14,TCE1 P=0.5196,TIC 169183754,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7553235,1.231065,glow survivor (glow01),planet,,IN_PAPERS,,2023ApJS..266...14T; 2020MNRAS.499.3481A; 2019MNRAS.485.2380M; 2013A&A...557L..10N; 2014ApJS..211...24M; 2016A&A...594A..39F,6,TCE1 P=0.5831; TCE1 P=0.6697; TCE2 P=0.5437,TIC 273782784,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7541746,1.789218,glow survivor (glow01),planet,K06886.01 FALSE POSITIVE P=4.1747 is 7/3 of ours; TCE1 P=4.1752 is 7/3 of ours,IN_PAPERS,,2019MNRAS.485.2380M; 2013A&A...557L..10N; 2016A&A...594A..39F; 2016ApJ...822...86M; 2021MNRAS.504.5327A,5,K06886.01 FALSE POSITIVE P=4.1747; TCE1 P=12.5273; TCE1 P=4.1752; TCE1 P=4.1761; TCE2 P=2.5055,TIC 271762679,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10297233,0.638242,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M; 2018MNRAS.479..183B,2,TCE1 P=0.6139; TCE1 P=0.6140,TIC 269024616,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8264720,0.505715,glow survivor (glow01),planet,,IN_PAPERS,,2021MNRAS.503.3279S; 2022A&A...659A..59T; 2019MNRAS.485.2380M; 2024A&A...684A.112F; 2018MNRAS.479..183B; 2009AcA....59..193M; 2010AstL...36..338F; 2013A&A...557L..10N (+4),12,TCE1 P=0.7019; TCE2 P=116.6440,TIC 185058102,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7765585,1.668619,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2012MNRAS.426.2413B; 2017MNRAS.466.1290N; 2018A&A...614A..46B; https://doi.org/10.1093/mnras/stw3072,7,TCE1 P=0.6665; TCE1 P=5.9291; TCE2 P=1.2800; TCE2 P=4.2669; TCE2 P=4.2671; TCE3 P=0.6665,TIC 271966981,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10619321,1.767419,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..189L; 2020MNRAS.499.3481A; 2019MNRAS.485.2380M; 2014ApJS..211...24M,4,,TIC 273874735,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11152950,1.618448,glow survivor (glow01),planet,,IN_PAPERS,,2020MNRAS.499.3481A; 2019MNRAS.485.2380M; 2014ApJS..211...24M; 2021MNRAS.504.5327A,4,K08045.01 FALSE POSITIVE P=4.1736; TCE1 P=4.1737,TIC 28448950,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8715159,1.647756,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021ApJS..255...17S; 2016A&A...594A..39F; 2023ApJ...952..131M,3,,TIC 269267701,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9418205,1.376598,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M,1,TCE1 P=1.4491; TCE1 P=2.4049; TCE2 P=1.4494,TIC 272845933,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12354315,6.194016,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 267672887,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12105744,6.788643,glow survivor (glow01),brown-dwarf-or-star,TCE1 P=33.9433 is 5/1 of ours,IN_PAPERS,,2021AJ....161..170S; 2022AJ....163..152S; 2016A&A...594A..39F; 2015ApJ...809....8B; 2022ApJS..259...35A,5,TCE1 P=33.9433,TIC 298969268,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5824126,7.393977,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 172772166,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6344983,6.894034,glow survivor (glow01),brown-dwarf-or-star,,EB_STAR,simbad TYC 3127-2055-1 otype SB* (EB),2020AJ....160..120J; 2023A&A...674A..34G; 2022ApJS..259...35A; 2022AJ....163..152S; 2016A&A...594A..39F; 2025A&A...702A.144L,6,,TIC 120106126,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5872972,1.952270,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2013A&A...557L..10N; 2016ApJ...829...23D; 2018A&A...614A..46B,6,TCE1 P=0.5537; TCE1 P=1.2127; TCE2 P=1.3841; TCE2 P=79.0830; TCE3 P=19.9409; TCE4 P=79.3917,TIC 122597825,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3938178,4.372131,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.490.3158C; 2020AJ....160..120J; 2018A&A...620A.172Z; 2019MNRAS.485.2380M; 2022ApJS..259...35A; 2014ASPC..485..223B; 2022AJ....163..152S,7,,TIC 120764831,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9757451,6.938558,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M; 2016A&A...594A..39F,2,,TIC 164784021,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6309896,4.408947,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 170652285,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5865262,2.884364,glow survivor (glow01),planet,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 121464155,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4751168,3.367036,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.485.2380M,1,,TIC 137971837,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3544875,7.128262,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,,TIC 137218796,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11241782,8.413881,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2016A&A...594A..39F,1,,TIC 290034659,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7137952,1.453189,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016A&A...594A..39F; 2018A&A...614A..46B,5,TCE1 P=0.5496; TCE1 P=5.1922; TCE2 P=2.2083; TCE2 P=2.2084; TCE2 P=3.8269; TCE3 P=1.2836,TIC 272950058,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6954041,6.794899,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 270607684,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3760077,1.583311,glow survivor (glow01),planet,,IN_PAPERS,,2016ApJ...829...23D,1,,TIC 378084452,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8911885,3.259536,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..170S; 2020AJ....160..120J; 2022ApJS..259...35A; 2022AJ....163..152S; 2016A&A...594A..39F,5,,TIC 239235801,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8044433,8.521623,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 272717633,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+7547739,4.925642,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,,TIC 272943855,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8289770,5.220125,glow survivor (glow01),planet,,NEW,,,0,,TIC 158628792,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10188415,6.345688,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2022A&A...667A..31B; 2019ApJ...872..137S; 2020AJ....160..120J; 2020ApJ...900....4S; 2019ApJ...879...69T; 2022ApJS..259...35A; 2022AJ....163..152S; 2016A&A...594A..39F (+3),11,TCE1 P=57.1220,TIC 123446961; 2 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11719760,4.652681,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..170S; 2019MNRAS.485.2380M; 2016A&A...594A..39F,3,,TIC 27396651,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2715209,0.968249,glow survivor (glow01),planet,,IN_PAPERS?,,2015ApJ...809....8B,1,,,"local,archive,simbad,arxiv,openalex",lit_check_candidates.csv
+9591519,0.913992,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2016ApJ...829...23D; 2018A&A...614A..46B,5,TCE1 P=1.1247; TCE2 P=1.1248; TCE3 P=1.1248; TCE3 P=1.2117,TIC 275575596,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10026458,0.764199,glow survivor (glow01),planet,,EB_STAR,simbad KOI-6076 otype EB* (EB),2012ApJS..199...24T; 2011AJ....142..160S; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,6,K06076.01 FALSE POSITIVE P=9.9344; TCE1 P=9.9344; TCE2 P=9.9344; TCE2 P=9.9345,"TIC 273045210; 1 linked paper(s) about binaries or eclipsing binaries mention the star; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8488878,0.527438,glow survivor (glow01),planet,,IN_PAPERS,,2011ApJ...736...19B; 2013MNRAS.436.1883W; 2014ApJS..210...19B; 2014AJ....147..119C; 2015ApJS..217...16R; 2016ApJ...822...86M; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,8,K01248.01 FALSE POSITIVE P=5.8019; TCE1 P=5.8019; TCE2 P=5.8020; TCE3 P=5.8021,TIC 159047486,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12646712,5.581884,glow survivor (glow01),planet,,IN_PAPERS,,2022ApJS..259...63S; 2019MNRAS.485.2380M; 2016A&A...594A..39F,3,,TIC 406952161,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+12216495,9.748846,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 27639506,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4953626,7.727524,glow survivor (glow01),planet,,NEW,,,0,,TIC 171501200,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6849167,0.651822,glow survivor (glow01),planet,,IN_PAPERS,,2017MNRAS.466.3344E; 2018ApJS..239...32P; 2017MNRAS.469.4578H; 2018MNRAS.475.5487S; 2020A&A...639A...7J; 2020A&A...639A..63G; 2019ApJ...878...21T; 2019MNRAS.482..616B (+28),36,,TIC 158426864; 2 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6504295,1.538035,glow survivor (glow01),planet,,IN_PAPERS,,2021ApJS..255...17S; 2016A&A...594A..39F; 2023ApJ...952..131M,3,,TIC 120421090,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9142203,3.640063,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.490.2112B; 2019MNRAS.485.2380M,2,,TIC 279912488,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8689192,0.779313,glow survivor (glow01),planet,,IN_PAPERS,,2019A&A...622A..85N; 2017MNRAS.472.1618G; 2021AJ....161..189L; 2020MNRAS.499.3481A; 2013A&A...557L..10N; 2014ApJS..211...24M; 2017ApJ...834..207M; 2016A&A...594A..39F (+3),11,,TIC 63065888,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6277594,0.813607,glow survivor (glow01),planet,K05255.01 FALSE POSITIVE P=3.6612 is 9/2 of ours; TCE1 P=3.6610 is 9/2 of ours; TCE1 P=3.6611 is 9/2 of ours,IN_PAPERS,,2021AJ....161..189L; 2020MNRAS.499.3481A; 2021ApJS..255...17S; 2013A&A...557L..10N; 2014ApJS..211...24M; 2017ApJ...834..207M; 2015ApJ...814..130M; 2015ApJ...801....3M (+7),15,K05255.01 FALSE POSITIVE P=3.6612; TCE1 P=3.6608; TCE1 P=3.6610; TCE1 P=3.6611; TCE2 P=435.7310,TIC 122066752; ExoFOP-TESS follow-up files 6,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4671547,0.838402,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.490.3158C; 2019ApJS..241...29Y; 2020ApJ...888...43C; 2021AJ....161..189L; 2021A&A...652A.107V; 2020AJ....160..120J; 2019ApJ...879...69T; 2023AJ....165..267H (+23),31,TCE1 P=281.8410; TCE1 P=417.6920; TCE2 P=417.1210; TCE2 P=546.4110; TCE3 P=296.3620; TCE4 P=557.9070,TIC 184297311,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10027247,0.588725,glow survivor (glow01),planet,,IN_PAPERS,,2019A&A...627A..49Z; 2023A&A...675A.114C; 2023NatAs...7..900C; 2022ApJ...928...12D; 2020AJ....160..253L; 2020ApJ...890...23L; 2021MNRAS.505.3329C; 2022AJ....164..138S (+62),70,K02418.01 CONFIRMED P=86.8295; K02418.01 Kepler-1229 b CONFIRMED P=86.8295; Kepler-1229 b (Kepler) P=86.8290; TCE1 P=86.8287; TCE1 P=86.8292; TCE1 P=86.8307,TIC 273373582; ExoFOP-TESS follow-up files 4; 5 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9654946,1.332616,glow survivor (glow01),brown-dwarf-or-star,,NEW?,,,0,,,"local,archive,simbad,arxiv,openalex",lit_check_candidates.csv
+6630226,6.404950,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 273506346,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6780790,5.231415,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020ApJS..251...15Z; 2021ApJS..255...17S; 2022A&A...664A..78F; 2014ApJS..211...24M; 2016A&A...594A..39F; 2023ApJ...952..131M,6,,TIC 63371372,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3458990,4.895289,glow survivor (glow01),brown-dwarf-or-star,TCE1 P=17.1348 is 7/2 of ours; TCE1 P=17.1349 is 7/2 of ours; TCE1 P=17.1350 is 7/2 of ours,IN_PAPERS,,2021AJ....161..170S; 2019MNRAS.485.2380M; 2012ApJS..199...24T,3,TCE1 P=17.1348; TCE1 P=17.1349; TCE1 P=17.1350; TCE2 P=17.1382,"TIC 139036938; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8110941,1.469371,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2020A&A...638A..59B; 2020MNRAS.492.3143T; 2018MNRAS.479..183B; 2012MNRAS.426.2413B; 2013A&A...557L..10N; 2016A&A...594A..39F; 2017MNRAS.466.1290N; 2018A&A...614A..46B,8,,TIC 272270926,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9110374,8.035555,glow survivor (glow01),planet,,IN_PAPERS,,2022ApJS..259...63S; 2019MNRAS.485.2380M; 2016A&A...594A..39F,3,,TIC 274020322,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3858988,1.996267,glow survivor (glow01),planet,,IN_PAPERS,,2012ApJS..199...24T; 2014AJ....147..119C; 2015ApJS..217...16R; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,7,K03388.01 FALSE POSITIVE P=25.9519; TCE1 P=25.9521; TCE1 P=25.9523; TCE2 P=25.9519; TCE2 P=25.9520; TCE2 P=25.9521,"TIC 138303496; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3116946,5.198069,glow survivor (glow01),planet,,IN_PAPERS,,2023ApJS..266...14T; 2019MNRAS.485.2380M,2,,TIC 137219694,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+1429120,0.638494,glow survivor (glow01),planet,,IN_PAPERS,,2019MNRAS.490.2112B; 2019MNRAS.485.2380M,2,TCE1 P=0.7606; TCE2 P=0.7606,TIC 122515280,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8740371,9.696662,glow survivor (glow01),planet,,IN_PAPERS,,1993yCat.3135....0C; 2017MNRAS.467.1830B; 2019MNRAS.490.3158C; 2020AJ....160..120J; 2021ApJS..254...42B; 2020ApJ...894....5R; 2021AJ....162...32Q; 2019A&A...623A..72K (+11),19,,TIC 279913154; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3858917,1.996377,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2012ApJ...754..129S; 2012ApJS..199...24T; 2014AJ....147..119C; 2015ApJS..217...16R; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,8,K03294.01 FALSE POSITIVE P=25.9522; TCE1 P=25.9519; TCE1 P=25.9520; TCE2 P=25.9519; TCE2 P=25.9520,"TIC 138303476; listed by an independent search whose periods are not loaded here, compare by hand: Planet Hunters short-period search (Schwamb+2012), Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5471688,1.380825,glow survivor (glow01),planet,K03499.01 FALSE POSITIVE P=12.4281 is 9/1 of ours; TCE1 P=12.4262 is 9/1 of ours; TCE2 P=12.4263 is 9/1 of ours,IN_PAPERS,,2014AJ....147..119C; 2015ApJS..217...16R; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,6,K03499.01 FALSE POSITIVE P=12.4281; K03499.02 FALSE POSITIVE P=0.9628; TCE1 P=12.4255; TCE1 P=12.4257; TCE1 P=12.4262; TCE2 P=12.4258,TIC 169815926,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3970729,1.436719,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...638A..59B; 2019MNRAS.485.2380M; 2018MNRAS.479..183B; 2011A&A...534A.125U,4,TCE1 P=0.6036; TCE1 P=2.9819,TIC 184086901,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3455586,1.573254,glow survivor (glow01),planet,,IN_PAPERS,,2019ApJS..241...29Y; 2019MNRAS.485.2380M; 2012MNRAS.423.3420B,3,,TIC 377872294,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4569806,3.645178,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.485.2380M,1,,TIC 138436460,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+3858988,1.526552,glow survivor (glow01),planet,,IN_PAPERS,,2012ApJS..199...24T; 2014AJ....147..119C; 2015ApJS..217...16R; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,7,K03388.01 FALSE POSITIVE P=25.9519; TCE1 P=25.9521; TCE1 P=25.9523; TCE2 P=25.9519; TCE2 P=25.9520; TCE2 P=25.9521,"TIC 138303496; listed by an independent search whose periods are not loaded here, compare by hand: Tenenbaum+2012 Q1-Q3 TCE list","local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8461391,0.523131,glow survivor (glow01),planet,,IN_PAPERS,,2020A&A...643A.122S; 2019MNRAS.485.2380M; 2010AstL...36..338F,3,,TIC 185110423,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8892211,0.575792,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..170S; 2018MNRAS.475.3633W; 2020AJ....160..120J; 2020ApJ...900....4S; 2019ApJ...879...69T; 2018MNRAS.476.3233H; 2022ApJS..259...35A; 2022ApJ...927..167L (+4),12,,TIC 270955197,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2854634,0.968275,glow survivor (glow01),planet,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 351057250,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2715194,0.968297,glow survivor (glow01),planet,,IN_PAPERS,,2021ApJS..255...17S; 2015ApJ...809....8B; 2023ApJ...952..131M,3,TCE1 P=373.6100,TIC 351056816,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2571868,0.505890,glow survivor (glow01),planet,,IN_PAPERS,,1993yCat.3135....0C; 2017MNRAS.471.2491M; 2019MNRAS.490.3158C; 2020AJ....160..120J; 2020A&A...638A..59B; 2018A&A...620A.172Z; 2023ApJS..265...50C; 2019MNRAS.485.2380M (+13),21,TCE1 P=1.3235; TCE1 P=1.3236; TCE2 P=0.5346; TCE3 P=0.5257,TIC 122452155; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2580645,3.296831,glow survivor (glow01),planet,,NEW,,,0,,TIC 137636297,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2577786,0.968280,glow survivor (glow01),planet,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 351056703,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9593536,1.886360,glow survivor (glow01),,,NEW,,,0,,TIC 270855135,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5201641,0.814416,glow survivor (glow01),planet,,IN_PAPERS,,2014AJ....148...38M; 2015ApJ...809....8B,2,,TIC 184163194; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9336090,0.639131,glow survivor (glow01),planet,,IN_PAPERS,,2016AJ....152....6W; 2017MNRAS.466.3344E; 2018ApJS..239...32P; 2021AJ....161..170S; 2018MNRAS.475.5487S; 2020AJ....160..120J; 2020A&A...639A..63G; 2019ApJ...878...21T (+21),29,,TIC 158935102; 1 linked paper(s) about binaries or eclipsing binaries mention the star,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8331180,1.152174,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 185111216,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9766158,0.583671,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..170S; 2017MNRAS.469.4578H; 2018MNRAS.476.3233H; 2022ApJ...927..167L; 2018ApJS..236...42Y,5,,TIC 159175207,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8175049,4.037888,glow survivor (glow01),planet,,NEW,,,0,,TIC 271349693,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8196963,2.006584,glow survivor (glow01),planet,,NEW,,,0,,TIC 184998528,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+6954606,2.816383,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 270610152,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10659591,0.745109,glow survivor (glow01),planet,,IN_PAPERS,,2020MNRAS.499.3481A; 2021ApJS..255...17S; 2022A&A...664A..78F; 2014ApJS..211...24M; 2023ApJ...952..131M,5,,TIC 159052400,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11152950,0.973297,glow survivor (glow01),planet,,IN_PAPERS,,2020MNRAS.499.3481A; 2019MNRAS.485.2380M; 2014ApJS..211...24M; 2021MNRAS.504.5327A,4,K08045.01 FALSE POSITIVE P=4.1736; TCE1 P=4.1737,TIC 28448950,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+8396299,6.388418,glow survivor (glow01),brown-dwarf-or-star,,NEW,,,0,,TIC 185110734,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+4857734,0.584865,glow survivor (glow01),planet,,IN_PAPERS,,2019ApJS..241...29Y; 2015ApJ...809....8B,2,TCE1 P=0.9013; TCE1 P=1.3519,TIC 169182875,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5558988,3.871175,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2021ApJS..255...17S; 2023ApJ...952..131M,2,,TIC 170344420,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+2715503,0.968249,glow survivor (glow01),planet,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 137348700,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10073672,1.082569,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2023NatAs...7..900C; 2020AJ....160..108B; 2020ApJ...890...23L; 2022AJ....163..179P; 2024A&A...689A.250C; 2013MNRAS.436.1883W; 2014ApJS..210...19B; 2013ApJ...775L..11M (+19),27,K02764.01 CANDIDATE P=2.2530; TCE1 P=2.2530; TCE2 P=359.6300,TIC 159644390; ExoFOP-TESS follow-up files 1,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5385575,0.835106,glow survivor (glow01),planet,,IN_PAPERS,,2013A&A...557L..10N; 2013A&A...560A...4R; 2014AJ....147..119C; 2015ApJS..217...16R; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A (+2),10,K03965.01 FALSE POSITIVE P=12.4256; TCE1 P=12.4252; TCE1 P=12.4253; TCE2 P=12.4255; TCE2 P=12.4256; TCE2 P=12.4258,TIC 169558236,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10207304,4.739710,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2019MNRAS.490.2112B; 2019MNRAS.485.2380M; 2016A&A...594A..39F,3,,TIC 62917060,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5002138,1.181266,glow survivor (glow01),planet,,IN_PAPERS,,2015ApJ...809....8B,1,,TIC 121865565,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5385773,4.412146,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2015ApJS..217...31M; 2016ApJ...822...86M; 2015ApJ...809....8B; 2021MNRAS.504.5327A; 2017MNRAS.465.2634A,5,K06005.01 FALSE POSITIVE P=12.4254; TCE1 P=12.4252; TCE1 P=12.4253; TCE1 P=12.4254; TCE2 P=12.4233; TCE2 P=12.4243,TIC 169815380,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+9304913,2.857017,glow survivor (glow01),brown-dwarf-or-star,,IN_PAPERS,,2015ApJ...809....8B,1,TCE1 P=0.5593; TCE2 P=0.5594,TIC 269270555,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+11612501,0.729712,glow survivor (glow01),planet,,IN_PAPERS,,2021AJ....161..170S; 2017MNRAS.469.4578H; 2018MNRAS.476.3233H; 2018ApJS..236...42Y,4,,TIC 26748076,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+10412054,2.797454,glow survivor (glow01),planet,,NEW,,,0,,TIC 271252206,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
+5566612,2.710442,glow survivor (glow01),planet,,KNOWN,local:Millholland2017_nontransitingHJ Millholland2017_nontransitingHJ phase-curve hot Jupiter candidate =,2017AJ....154...83M; 2015ApJ...809....8B,2,,TIC 172423529,"local,archive,exofop,simbad,arxiv,openalex",lit_check_candidates.csv
