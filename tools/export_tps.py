@@ -132,5 +132,12 @@ tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid
 # inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
 ffmt = '%.17g' if INVERT else '%.6f'
 np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
+# KR_TABLE_BIN=1 (speed, KBonus): also write OUT.f64, the text above parsed back (column-major float64), which
+# make_tps_input.m reads in place of Octave's ASCII load (~0.8 s per star). numpy's loadtxt parses with correct
+# rounding, as Octave's load does: bitwise equal on real and synthetic tables (%.8f, %.6f, %.17g).
+if os.environ.get('KR_TABLE_BIN') == '1':
+    np.asfortranarray(np.loadtxt(out, dtype='<f8', ndmin=2)).T.tofile(out + '.f64')
+elif os.path.exists(out + '.f64'):
+    os.remove(out + '.f64')                                  # never leave a sidecar from an older table
 assert okt.sum() >= 2, 'need at least two valid timestamps'
 print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')

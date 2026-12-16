@@ -78,6 +78,7 @@ if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_sta
   python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
   make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
   export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+  export KR_TABLE_BIN=${KR_TABLE_BIN:-1}   # speed only: binary copy of the parsed table (tools/export_tps.py), same doubles
   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
   echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
   KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)

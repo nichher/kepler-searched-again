@@ -101,6 +101,8 @@ int on_sgolayfilt(const double *x, int len, int p, int n, double *y);  /* sgolay
 int on_xcorr_biased_pos(const double *x, int n, double *r);
 /* [a, E, k] = autoregressburg_modified(x, p): a has p + 1 entries, E p + 1, k p */
 int on_burg(const double *x, int n, int p, double *a, double *E, double *k);
+/* E only, bitwise equal to on_burg's E (speed) */
+int on_burg_energy(const double *x, int n, int p, double *E);
 
 #ifdef __cplusplus
 }
