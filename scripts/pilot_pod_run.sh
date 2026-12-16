@@ -75,6 +75,8 @@ if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_sta
   STAR=scripts/kbonus_star.sh
   make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
   export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+  echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
   if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
 fi
 [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }

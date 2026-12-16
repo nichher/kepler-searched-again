@@ -3,6 +3,8 @@
 # Lesson from the main run: rented GPUs die mid-run. Results are pulled every PULL_MIN minutes (default 10)
 # into res/results/$STAGE/<label>-<id>/live/, so a lost machine loses at most PULL_MIN of work; stars
 # without a result are listed by the workflow as the retry list.
+# NUM_GPUS (default 1): rent an N-GPU machine; MAX_RATE is then the whole machine's $/h. The pod spreads
+# folds over all its GPUs (KR_NGPUS, scripts/pilot_pod_run.sh pipeline kbonus).
 # One Vast.ai machine end to end, for benchmarks and small stages (GitHub Actions; vastai CLI set up
 # with the API key; an SSH key registered; run from the repo root with branch pilot-results in ./res):
 #   rent the cheapest offer of GPU type $1 (Vast query syntax, e.g. RTX_3090) that has >= MIN_CPU
@@ -16,7 +18,7 @@ set -u -o pipefail
 GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
 V() { vastai "$@"; }
 log() { echo "[$LABEL] $*"; }
-q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
 offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
