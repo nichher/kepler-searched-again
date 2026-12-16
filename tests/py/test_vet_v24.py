@@ -1,86 +1,128 @@
 #!/usr/bin/env python3
-"""vet_periodic v2.4 (synthetic, no network):
-1. a short-period transit (dur / P > 0.1) without a secondary is not failed as 'secondary' (the scan used to
-   start at phase 0.1, inside the primary);
-2. snr_clip is required in every mode (99 events at 0.65 sigma + one 8-sigma glitch: snr 7.2, snr_clip 6.5);
-3. a centroid offset fixed on the sky, which cancels in detector coordinates over four rotated quarters, is found
-   on the sky (cen_sig) while the detector-frame diagnostic (cen_sig_det) misses it;
-4. cen_sig >= 5 asks for a difference image at any implied offset (centroid-check warning, not a fail)."""
+"""vet_periodic v2.4 (synthetic, no network), after the MAI-2 review of 946b5dd:
+1. a short-period transit (dur / P > 0.1) without a secondary is not failed as 'secondary';
+2. snr_clip: required in every mode, missing or non-finite fails ('no-snr-clip') unless --legacy-rows, and the threshold
+   applies to the raw value (6.995 fails a 7.0 floor);
+3. real Kepler WCS fixture (KIC 11259686's aperture CD matrix, which is the same in all four seasons), centroid noise
+   correlated between MOM_CENTR1 and MOM_CENTR2, and gaps: a source offset is recovered on the sky within its error,
+   and pure noise gives cen_sig ~ 1 (the full 2-D covariance and gap-aware windows keep it calibrated);
+4. per-quarter depths: the same sky offset seen through quarters with different dilution is still recovered;
+5. a synthetic 90-degree rotation of the matrix between quarters (algebra check only: real stars keep one matrix);
+6. warnings: centroid-check at cen_sig >= 5 at any offset, centroid-disagree for a strong v2.3 mission-average
+   centroid with a weak per-quarter one."""
 import math, os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_vet_periodic import fake_lc, run  # noqa: E402
 import vet_periodic as vp  # noqa: E402
 
+# KIC 11259686, aperture image WCS (CDELT_i * PC_ij), deg / pixel; identical in seasons 0-3 (modules 15/3/11/23, output 3)
+KEPLER_CD = np.array([[5.174893e-04, -9.926917e-04], [-9.786211e-04, -5.093498e-04]])
+EP, P, DUR_H = 55000.3, 5.0, 3.0
 
-def with_wcs(lc, angles_deg, sky_shift=None, ep=55000.3, P=5.0, dur_h=3.0):
-    """Give each quarter a pixel -> sky matrix rotated by its angle (4" pixels); optionally move the in-transit
-    centroid by a fixed sky offset (deg), seen in each quarter through the inverse of its matrix."""
-    s = 3.98 / 3600
-    lc = {k: v.copy() for k, v in lc.items()}
+
+def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None):
+    """fake_lc's 4 quarters with real WCS, correlated centroid noise, a 2-day gap in each quarter, and an in-transit
+    centroid shift = depth_q x source offset (sky offset -> pixels through the quarter's matrix)."""
+    rng = np.random.default_rng(seed)
+    lc = fake_lc(seed, depth=0.0)
+    t, qt = lc['t'], lc['qt']
+    ph = (t - EP + 0.5 * P) % P - 0.5 * P
+    intr = np.abs(ph) < 0.5 * DUR_H / 24
+    keep = np.ones(t.size, bool)
+    for q in range(4):                                     # a gap of 2 days inside every quarter
+        t0 = t[qt == q][0] + 40
+        keep &= ~((qt == q) & (t > t0) & (t < t0 + 2))
+    g = rng.standard_normal((2, t.size))
+    lc['cx'] = 500 + cen_noise * g[0]
+    lc['cy'] = 300 + cen_noise * (rho * g[0] + math.sqrt(1 - rho * rho) * g[1])
     for k in ('cd11', 'cd12', 'cd21', 'cd22'):
-        lc[k] = np.full(lc['t'].size, np.nan)
-    ph = (lc['t'] - ep + 0.5 * P) % P - 0.5 * P
-    intr = np.abs(ph) < 0.5 * dur_h / 24
-    for q, a in zip(range(4), angles_deg):
-        sel = lc['qt'] == q; c, si = math.cos(math.radians(a)), math.sin(math.radians(a))
-        cd = s * np.array([[c, -si], [si, c]])
+        lc[k] = np.zeros(t.size)
+    off = np.asarray(offset_arcsec, float) / 3600
+    for q in range(4):
+        sel = qt == q
+        cd = KEPLER_CD if cds is None else cds[q]
         lc['cd11'][sel], lc['cd12'][sel], lc['cd21'][sel], lc['cd22'][sel] = cd[0, 0], cd[0, 1], cd[1, 0], cd[1, 1]
-        if sky_shift is not None:
-            dpix = np.linalg.solve(cd, np.asarray(sky_shift))
-            lc['cx'][sel & intr] += dpix[0]; lc['cy'][sel & intr] += dpix[1]
-    return lc
+        dq = depth * (1.0 if dilution is None else dilution[q])
+        lc['pdc'][sel & intr] -= dq; lc['sap'][sel & intr] -= dq
+        dpix = np.linalg.solve(cd, dq * off)               # the photocentre moves by depth x offset
+        lc['cx'][sel & intr] += dpix[0]; lc['cy'][sel & intr] += dpix[1]
+    return {k: v[keep] for k, v in lc.items()}
 
 
 def test_v24_short_period_no_false_secondary():
-    P, dur = 1.2, 4.0                                     # dur / P = 0.14: the old scan's phase 0.1 is in the primary
-    o = run(fake_lc(11, depth=600e-6, P=P, dur_h=dur), P=P, dur_h=dur)
+    Ps, dur = 1.2, 4.0                                     # dur / P = 0.14: the old scan's phase 0.1 is in the primary
+    o = run(fake_lc(11, depth=600e-6, P=Ps, dur_h=dur), P=Ps, dur_h=dur)
     assert o['n_tr'] > 200, o
     assert 'secondary' not in o['fails'], o
     assert not (o['sec_sig'] >= 5), o
-    assert np.isnan(o['sec_phase']) or min(o['sec_phase'], 1 - o['sec_phase']) * P >= dur / 24, o
+    assert np.isnan(o['sec_phase']) or min(o['sec_phase'], 1 - o['sec_phase']) * Ps >= dur / 24, o
 
 
-def test_v24_snr_clip_in_every_mode():
-    base = dict(snr=7.2, snr_clip=6.5, n_tr=100, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=100.0,
-                chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=0.0, cen_offset_pix=0.0, wing_frac=0.0,
-                wing_sig=0.0, period_d=5.0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9,
-                ph05_frac=0.0, ph05_snr=0.0, ph05_n=10, ph05_share=0.1)
+BASE = dict(snr=7.2, snr_clip=6.5, n_tr=100, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=100.0,
+            chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=0.0, cen_offset_pix=0.0, wing_frac=0.0,
+            wing_sig=0.0, period_d=5.0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9,
+            ph05_frac=0.0, ph05_snr=0.0, ph05_n=10, ph05_share=0.1)
+
+
+def verdict(cuts=None, **kw):
+    o = dict(BASE, **kw); vp.verdict(o, 3, cuts=cuts); return o
+
+
+def test_v24_snr_clip_rules():
     for cuts in (None, dict(kbonus=1)):
-        o = dict(base); vp.verdict(o, 3, cuts=cuts)
-        assert 'snr-clipped' in o['fails'].split() and o['pass'] == 0, (cuts, o)
-    o = dict(base, snr_clip=7.5); vp.verdict(o, 3)
-    assert o['pass'] == 1, o
-    o = dict(base); del o['snr_clip']; vp.verdict(o, 3)   # rows from older versions have no snr_clip
-    assert 'snr-clipped' not in o['fails'], o
-    # the glitch example from the review note: snr counts the glitch, snr_clip does not
-    d = np.r_[np.full(99, 0.65), 8.0]
-    snr = d.sum() / math.sqrt(d.size); snr_clip = d[:99].sum() / math.sqrt(99)
-    assert snr > 7.0 > snr_clip, (snr, snr_clip)
+        o = verdict(cuts); assert 'snr-clipped' in o['fails'].split() and o['pass'] == 0, (cuts, o)
+    assert verdict(snr_clip=7.5)['pass'] == 1
+    o = dict(BASE); del o['snr_clip']; vp.verdict(o, 3)
+    assert 'no-snr-clip' in o['fails'].split() and o['pass'] == 0, o           # fails closed
+    o = verdict(snr_clip=float('nan')); assert 'no-snr-clip' in o['fails'].split(), o
+    o = dict(BASE); del o['snr_clip']; vp.verdict(o, 3, cuts=dict(legacy=1))
+    assert 'no-snr-clip' in o['warn'].split() and 'no-snr-clip' not in o['fails'], o
+    o = verdict(snr=7.2, snr_clip=6.995); assert 'snr-clipped' in o['fails'].split(), o   # raw value, not round(.,2)
+    d = np.r_[np.full(99, 0.65), 8.0]                     # the review note's glitch example
+    assert d.sum() / math.sqrt(d.size) > 7.0 > d[:99].sum() / math.sqrt(99)
 
 
-def test_v24_centroid_on_sky_survives_rotation():
-    shift = (2.5e-4 * 3.98 / 3600, 0.0)                   # 0.25 mpix-equivalent per 1 pixel, fixed on the sky
-    lc = with_wcs(fake_lc(5), (0, 90, 180, 270), sky_shift=shift)
-    o = run(lc)
-    assert o['cen_n_quarters'] == 4, o
-    assert o['cen_sig'] > 5, o                            # found on the sky
-    assert o['cen_sig_det'] < 3, o                        # cancels in detector coordinates
-    assert o['cen_ra_mas'] > 0 and abs(o['cen_dec_mas']) < 0.5 * o['cen_ra_mas'], o
-    null = [run(with_wcs(fake_lc(s), (0, 90, 180, 270)))['cen_sig'] for s in range(8)]
-    assert 0.5 < float(np.median(null)) < 2.5, null       # pure noise stays ~1 on the sky too
+def test_v24_real_wcs_offset_recovered_and_null_calibrated():
+    true = (4.0, -2.0)                                     # arcsec, a neighbour at 4.5" (~1.1 px)
+    o = run(kepler_lc(21, depth=1500e-6, offset_arcsec=true))
+    assert o['cen_n_quarters'] == 4 and o['cen_indeterminate'] == 0, o
+    assert o['cen_sig'] > 5, o
+    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+    null = [run(kepler_lc(s, depth=1500e-6))['cen_sig'] for s in range(30, 42)]
+    # 2-D significance of pure noise: median sqrt(chi2_2 median) ~ 1.18; a diagonal covariance with rho = 0.7
+    # noise would misplace it
+    assert 0.6 < float(np.median(null)) < 2.0, null
 
 
-def test_v24_strong_centroid_small_offset_warns():
+def test_v24_quarter_dilution_does_not_bias_offset():
+    true = (3.0, 3.0)
+    o = run(kepler_lc(23, depth=2000e-6, offset_arcsec=true, dilution=(1.0, 0.5, 1.0, 0.5)))
+    assert o['cen_sig'] > 5, o
+    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+
+
+def test_v24_rotated_matrices_algebra():
+    s = 3.98 / 3600
+    cds = []
+    for a in (0, 90, 180, 270):                            # algebra check: real stars keep one matrix (see the docstring)
+        c, si = math.cos(math.radians(a)), math.sin(math.radians(a))
+        cds.append(s * np.array([[c, -si], [si, c]]))
+    true = (4.0, 0.0)
+    o = run(kepler_lc(25, depth=1500e-6, offset_arcsec=true, cds=cds))
+    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+
+
+def test_v24_centroid_warnings():
     for cs, off in ((7.84, 0.80), (5.13, 0.925)):        # KIC 9412623, KIC 10121344 (main06-09)
-        o = dict(snr=20.0, snr_clip=20.0, n_tr=20, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=100.0,
-                 chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=cs, cen_offset_pix=off, wing_frac=0.0,
-                 wing_sig=0.0, period_d=5.0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9,
-                 ph05_frac=0.0, ph05_snr=0.0, ph05_n=10, ph05_share=0.1)
-        vp.verdict(o, 3)
+        o = verdict(snr=20.0, snr_clip=20.0, cen_sig=cs, cen_offset_pix=off)
         assert 'centroid-check' in o['warn'] and o['pass'] == 1, o
-    o = dict(o, cen_sig=4.9, cen_offset_pix=0.8); vp.verdict(o, 3)
-    assert 'centroid-check' not in o['warn'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=4.9, cen_offset_pix=0.8); assert 'centroid-check' not in o['warn'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_sig_det=9.0)
+    assert 'centroid-disagree' in o['warn'] and o['pass'] == 1, o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=3.5, cen_sig_det=9.0); assert 'centroid-disagree' not in o['warn'], o
 
 
 if __name__ == '__main__':
