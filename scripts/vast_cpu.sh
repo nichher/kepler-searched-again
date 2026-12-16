@@ -55,7 +55,8 @@ end() { echo "\$1" > /root/exit_status; touch /root/done; exit 0; }
 export DEBIAN_FRONTEND=noninteractive
 timeout 1200 apt-get -q -o DPkg::Lock::Timeout=600 update > /root/apt.log 2>&1 || end apt-update-failed
 timeout 1200 apt-get -q -y -o DPkg::Lock::Timeout=600 install --no-install-recommends git ca-certificates curl gawk \
-  python3 python3-numpy python3-scipy python3-astropy >> /root/apt.log 2>&1 || end apt-install-failed
+  python3 python3-numpy python3-scipy python3-astropy python3-matplotlib >> /root/apt.log 2>&1 || end apt-install-failed
+python3 -c "import numpy, scipy, astropy, matplotlib" >> /root/apt.log 2>&1 || end python-imports-failed
 cd /root/kepler; touch /root/started
 if [ "$KIND" = glow ]; then
   # the glow code and lists are on branch GLOW_CODE_BRANCH (default vultr-run), cloned read-only from the public repo
