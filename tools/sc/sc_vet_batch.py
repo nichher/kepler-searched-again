@@ -22,7 +22,11 @@ def fetch(kic, d):
     for key in keys:
         out = os.path.join(d, os.path.basename(key))
         if not os.path.exists(out):
-            subprocess.run(['curl', '-fsS', '--retry', '4', '-o', out, f'{S3}/{key}'], check=True)
+            for _ in range(3):
+                if subprocess.run(['curl', '-fsS', '--retry', '5', '--retry-all-errors', '-o', out + '.part', f'{S3}/{key}']).returncode == 0:
+                    os.replace(out + '.part', out); break
+            else:
+                raise RuntimeError(f'download failed: {key}')
     return len(keys)
 
 
@@ -49,7 +53,12 @@ def main():
         d = os.path.join(a.fits, kic)
         res = []
         try:
-            fetch(kic, d)
+            try:
+                fetch(kic, d)
+            except Exception as e:
+                print(f'{kic}: {e}', file=sys.stderr)
+                return [dict(kic=kic, period=r['period'], epoch_bkjd=r['epoch_bkjd'], dur_h=r['dur_h'], mes=r['mes'],
+                             npass=r['npass'], leak=r.get('leak', ''), flags=['fetch_failed']) for r in by[kic]]
             for r in by[kic]:
                 p = subprocess.run([sys.executable, os.path.join(HERE, 'sc_vet.py'), d, kic, str(r['period']), r['epoch_bkjd'], r['dur_h'], '--json'],
                                    capture_output=True, text=True)

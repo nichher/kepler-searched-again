@@ -135,6 +135,7 @@ def vet(t, f, P, t0, dur_h):
     if r['snr'] < 7: fl.append('weak')
     if r['depth_ppm'] > 5e4: fl.append('too_deep')
     if r['odd_even'] > 3: fl.append('odd_even')
+    if r['secondary'] < -3 and -r['sec_ppm'] > 0.5 * r['depth_ppm']: fl.append('sinusoid')   # as bright at phase 0.5 as dim at transit
     if r['secondary'] > 3:   # a deep one is an EB; a shallow one can be a hot planet's occultation (Kepler-10 b: ~10 ppm)
         fl.append('secondary' if r['sec_ppm'] > 0.1 * r['depth_ppm'] else 'occultation?')
     if r['max_offtransit'] > 0.7 * r['snr'] and r['snr'] > 0: fl.append('other_dip')
