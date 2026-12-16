@@ -216,13 +216,13 @@ def test_v23_snr_and_cut_boundaries():
     base = dict(kic='1', period_d=5.0, n_tr=50, depth_ppm=400.0, odd_even_sig=0, sec_sig=0, sec_depth_ppm=0,
                 chi2_p_clip=0.5, max_frac=0.05, sap_ratio=1.0, cen_sig=0, cen_offset_pix=0, wing_frac=0,
                 wing_sig=0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9,
-                ph05_n=50, ph05_snr=0.0, ph05_frac=0.0, ph05_share=0.05)
+                ph05_n=50, ph05_snr=0.0, ph05_frac=0.0, ph05_share=0.05, snr_clip=9.0)   # v2.4 needs snr_clip
     for snr, ms, ok in ((7.0, 7.0, 1), (6.999, 7.0, 0), (7.1, 7.1, 1), (7.09, 7.1, 0), (5.5, 5.5, 1)):
-        o = dict(base, snr=snr); vp.verdict(o, 3, ms)
+        o = dict(base, snr=snr, snr_clip=snr); vp.verdict(o, 3, ms)   # v2.4: snr_clip is required (no clip here)
         assert o['pass'] == ok, (snr, ms, o)
-    o = dict(base, snr=9, half_z=4.0); vp.verdict(o, 3); assert o['pass'] == 1, o     # strict > 4
-    o = dict(base, snr=9, half_z=4.01); vp.verdict(o, 3); assert 'half-mission' in o['fails'], o
-    o = dict(base, snr=9, half_z=4.01); vp.verdict(o, 3, cuts=dict(half_z=5)); assert o['pass'] == 1, o
+    o = dict(base, snr=9, snr_clip=9, half_z=4.0); vp.verdict(o, 3); assert o['pass'] == 1, o     # strict > 4
+    o = dict(base, snr=9, snr_clip=9, half_z=4.01); vp.verdict(o, 3); assert 'half-mission' in o['fails'], o
+    o = dict(base, snr=9, snr_clip=9, half_z=4.01); vp.verdict(o, 3, cuts=dict(half_z=5)); assert o['pass'] == 1, o
     o = dict(base, snr=9, ph05_frac=-0.5, ph05_snr=5); vp.verdict(o, 3); assert 'antiphase' in o['fails'], o
     o = dict(base, snr=9, ph05_frac=-0.5, ph05_snr=5, ph05_n=2); vp.verdict(o, 3)
     assert o['pass'] == 1 and 'ph05-sparse' in o['warn'], o
