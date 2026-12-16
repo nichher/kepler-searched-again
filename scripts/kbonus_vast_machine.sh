@@ -71,10 +71,14 @@ SSH() { ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=y
 SSHT() { local t=$1; shift; timeout "$t" ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }   # with a wall-clock limit
 SCPT() { local t=$1; shift; timeout "$t" scp -q -o StrictHostKeyChecking=no -P "$P" "$@"; }
 log "up at $S:$P after $((i * 10)) s"
-git archive --format=tar -o /tmp/$LABEL.tar HEAD && cp "$LIST" /tmp/$LABEL.stars && tar rf /tmp/$LABEL.tar --transform 's,.*,stars.txt,' /tmp/$LABEL.stars
-printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > /tmp/pod.env && tar rf /tmp/$LABEL.tar -C /tmp pod.env && gzip -nf /tmp/$LABEL.tar
-SSH 'mkdir -p /root/kepler' && scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tar.gz "$S:/root/src.tgz" && SSH 'cd /root/kepler && tar xzf /root/src.tgz' \
+# private staging per machine (review 2026-12-16: /tmp/pod.env was shared by every machine of the run); every step checked
+stg=$(mktemp -d) || { log "mktemp failed"; exit 3; }
+{ git archive --format=tar -o "$stg/src.tar" HEAD && cp "$LIST" "$stg/stars.txt" && tar rf "$stg/src.tar" -C "$stg" stars.txt \
+  && printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > "$stg/pod.env" && tar rf "$stg/src.tar" -C "$stg" pod.env \
+  && gzip -nf "$stg/src.tar"; } || { log "staging failed"; exit 3; }
+SSH 'mkdir -p /root/kepler' && scp -q -o StrictHostKeyChecking=no -P "$P" "$stg/src.tar.gz" "$S:/root/src.tgz" && SSH 'cd /root/kepler && tar xzf /root/src.tgz' \
   || { log "upload failed"; exit 3; }
+rm -rf "$stg"
 stop_new=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-30} * 60 ))   # ~15 min of setup, then RUN_MIN of searching
 SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c} ${PIPELINE:-v2} $stop_new $cpus > /root/run.log 2>&1 &); sleep 3; test -f /root/started" \
   || { log "runner did not start"; exit 3; }
@@ -104,4 +108,7 @@ while read -r b size sha n; do                                   # verify every 
   [ -n "$b" ] || continue
   [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
 done < "$d/batches.txt"
-log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min"
+pst=$(SSHT 60 'cat /root/exit_status 2>/dev/null' || true)   # review 2026-12-16: a failed pod run used to look like success
+echo "${pst:-unknown}" > "$d/pod_exit.txt"
+log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min, pod exit ${pst:-unknown}"
+case "$pst" in 0) ;; *) log "POD RUN FAILED OR UNFINISHED (exit ${pst:-unknown}): see $d/run.log"; exit 4;; esac   # 4: not retried on another offer
