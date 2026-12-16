@@ -2,11 +2,11 @@
 """Vet every unexplained short-cadence detection of a stage.
 
 Usage: sc_vet_batch.py DETECTIONS_CSV OUT_CSV [--fits /tmp/scfits] [--jobs 4] [--keep]
-DETECTIONS_CSV is sc_report.py --out. Rows with a known match are skipped; detections of one star within 0.1% in
+DETECTIONS_CSV is sc_report.py --out. Rows matched to a known signal in period and epoch are skipped (period-only matches are vetted); detections of one star within 0.1% in
 period are merged (highest MES kept). Each star's 1-minute files are fetched from the public Kepler bucket on
 AWS (s3://stpubdata, no account needed), vetted with sc_vet.py, and deleted afterwards unless --keep.
 """
-import argparse, csv, json, os, re, shutil, subprocess, sys, urllib.request
+import argparse, csv, json, os, re, shutil, subprocess, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
@@ -17,7 +17,14 @@ S3 = 'https://stpubdata.s3.amazonaws.com'
 def fetch(kic, d):
     k = f'{int(kic):09d}'
     url = f'{S3}/?list-type=2&prefix=kepler/public/lightcurves/{k[:4]}/{k}/'
-    keys = re.findall(r'<Key>([^<]+_slc\.fits)</Key>', urllib.request.urlopen(url, timeout=60).read().decode())
+    for i in range(5):
+        try:
+            listing = urllib.request.urlopen(url, timeout=60).read().decode(); break
+        except Exception:
+            if i == 4:
+                raise
+            time.sleep(5 * (i + 1))
+    keys = re.findall(r'<Key>([^<]+_slc\.fits)</Key>', listing)
     os.makedirs(d, exist_ok=True)
     for key in keys:
         out = os.path.join(d, os.path.basename(key))
@@ -38,7 +45,12 @@ def main():
     a = ap.parse_args()
     by = defaultdict(list)
     for r in csv.DictReader(open(a.det)):
-        if r.get('match'):
+        # skip only detections matched to a known signal in period AND epoch (sc_report 'known' column);
+        # a period-only match is vetted like any other row. Old files without the column: skip epoch-checked matches.
+        if r.get('known', '') != '':
+            if r['known'] == '1':
+                continue
+        elif r.get('match') and not r['match'].startswith('period-only'):
             continue
         r['mes'] = float(r['mes']); r['period'] = float(r['period'])
         for o in by[r['kic']]:
@@ -63,7 +75,9 @@ def main():
                 p = subprocess.run([sys.executable, os.path.join(HERE, 'sc_vet.py'), d, kic, str(r['period']), r['epoch_bkjd'], r['dur_h'], '--json'],
                                    capture_output=True, text=True)
                 v = json.loads(p.stdout) if p.returncode == 0 else {'flags': ['vet_failed']}
-                v.update(mes=r['mes'], leak=r.get('leak', ''), npass=r['npass'])
+                v.update(mes=r['mes'], leak=r.get('leak', ''), npass=r['npass'], match=r.get('match', ''))
+                if v.get('leak'):
+                    v.setdefault('warnings', []).append('leak?')
                 res.append(v)
         finally:
             if not a.keep:
@@ -74,17 +88,20 @@ def main():
     with ThreadPoolExecutor(a.jobs) as ex:
         for res in ex.map(one, sorted(by)):
             rows += res
-    cols = ['kic', 'period', 'epoch_bkjd', 'dur_h', 'dur_fit_h', 'mes', 'npass', 'depth_ppm', 'snr', 'odd_even', 'secondary', 'sec_ppm',
-            'max_offtransit', 'sub_k', 'halves', 'shape', 'top_event', 'oot_chi2', 'oot_range_ppm', 'n_events', 'leak', 'flags']
+    cols = ['kic', 'period', 'epoch_bkjd', 'epoch_fit_bkjd', 'dur_h', 'dur_fit_h', 'duty', 'mes', 'npass', 'depth_ppm', 'depth_err_ppm',
+            'snr_search', 'snr', 'beta', 'odd_even', 'secondary', 'sec_ppm', 'max_offtransit', 'offtransit_expect', 'sub_k', 'halves',
+            'halves_frac', 'half_snr', 'shape', 'top_event', 'oot_chi2', 'oot_range_ppm', 'bic_box_minus_sine', 'n_events', 'nbins', 'match', 'leak', 'flags', 'warnings']
     with open(a.out, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore'); w.writeheader()
         for r in rows:
-            r['flags'] = ';'.join(r.get('flags', [])) or ('leak' if r.get('leak') else '')
+            r['flags'] = ';'.join(r.get('flags', []))
+            r['warnings'] = ';'.join(r.get('warnings', []))
             w.writerow(r)
     clean = [r for r in rows if not r['flags']]
-    print(f'vetted {len(rows)} detections on {len(by)} stars; no flag: {len(clean)}')
+    print(f'vetted {len(rows)} detections on {len(by)} stars; no hard flag (look by eye): {len(clean)}')
     for r in sorted(clean, key=lambda r: -float(r.get('snr', 0))):
-        print(f"  {r['kic']} P {float(r['period']):.6f} d dur {r['dur_h']} h depth {float(r['depth_ppm']):.0f} ppm MES {r['mes']:.1f} events {r['n_events']}")
+        print(f"  {r['kic']} P {float(r['period']):.6f} d dur {r['dur_fit_h']} h depth {float(r['depth_ppm']):.0f} ppm SNR {float(r['snr']):.1f} "
+              f"MES {r['mes']:.1f} events {r['n_events']} | {r['warnings'] or 'no warning'}")
     return 0
 
 
