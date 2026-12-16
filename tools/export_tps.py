@@ -3,7 +3,8 @@ Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, 
 Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
 Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
 KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search); refused
-together with KR_INJECT / KR_INJECT_RANDOM=1 (see below). Injection depth for a target MES: tools/inj_depth.py."""
+together with KR_INJECT / KR_INJECT_RANDOM=1 (see below). KR_SCRAMBLE=1: season-preserving year scramble
+(tools/season_scramble.py), the second DR25-style false-alarm run; refused with KR_INVERT or injection. Injection depth for a target MES: tools/inj_depth.py."""
 import glob, os, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inj_depth import (target_depth_ppm, search_valid, transit_shape, check_params, parse_range,  # noqa: E402
@@ -58,6 +59,18 @@ lo, hi = idx[okt][0], idx[okt][-1]
 fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
 fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
 mid = fill
+# KR_SCRAMBLE=1: season-preserving year scramble for false-alarm runs (tools/season_scramble.py). Slots keep
+# their own timestamps and quarter labels; only the data move. Refused with KR_INVERT=1 or any injection:
+# each false-alarm run is one transformation of the real data.
+if os.environ.get('KR_SCRAMBLE') == '1':
+    if (os.environ.get('KR_INVERT') == '1' or os.environ.get('KR_INJECT')
+            or os.environ.get('KR_INJECT_RANDOM') == '1'):
+        sys.exit('export_tps.py: KR_SCRAMBLE=1 cannot be combined with KR_INVERT=1 or KR_INJECT / KR_INJECT_RANDOM=1')
+    from season_scramble import scramble_cols
+    _sc = scramble_cols(qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present},
+                        {'flux': np.nan, 'sig': np.nan, 'qual': 0, 'present': False})
+    flux, sig, qual, present = _sc['flux'], _sc['sig'], _sc['qual'], _sc['present']
+    print('season scramble: Q1-Q16 data moved by year (1<->4, 2<->3), seasons kept')
 half = 29.4243814 / 1440 / 2
 bkjd2mjd = 2454833.0 - 2400000.5
 cadgap = ~present
