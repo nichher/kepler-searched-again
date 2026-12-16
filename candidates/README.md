@@ -1,5 +1,14 @@
 # Candidate log
 
+## Update 2026-12-16 16:30 UTC (false-alarm test; details in FREEZE.md, 16:30 entry)
+- The same search and vetter run on 17,856 stars with inverted or season-scrambled light curves (noise only)
+  passed 6 signals, none under 50 days. Scaled to main06–09 (69,938 stars), under 50 d at most 11.6 false passes
+  are expected (95%) against 27 new real ones; over 50 d about 20 are expected against 19 real ones.
+- Kept (under 50 d, where noise gave nothing): KIC 7287677 24.25 d, KIC 11259686 18.52 d, KIC 12166755 22.91 d,
+  KIC 11822200 41.05 d. This test does not make them planets; the checks listed below still apply.
+- Downgraded to "consistent with noise" (over 50 d): KIC 8056914 and KIC 4356441.
+- Single transits (KIC 10284655, 5868059) are outside this test.
+
 ## Update 2026-12-16 14:10 UTC (main06–09 complete; details in FREEZE.md, 13:20 and 14:00 entries)
 - KIC 7287677: NASA's K04815.01 on this star is a DR25 and cumulative CANDIDATE (score 0.848, no false-positive
   flags, 1.12 Earth radii). The new 24.2479 d signal is not an alias of it (period ratio 1.3198, 1.0% from 4:3).
