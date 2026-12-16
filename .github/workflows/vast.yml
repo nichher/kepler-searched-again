@@ -1,0 +1,87 @@
+name: Vast.ai machines (spends money in bench mode)
+# push to branch vast-run -> settings in vast.conf. ACTION=offers lists the cheapest offers (no spend);
+# ACTION=bench rents one machine per GPU type (scripts/vast_bench.sh), runs part of LIST, copies the
+# results to branch pilot-results (results/$STAGE/) and destroys every machine it rented.
+on:
+  push:
+    branches: [vast-run]
+permissions:
+  contents: write
+concurrency:                 # runs may overlap: each run labels its machines kr<run id>-... and cleans up only those
+  group: vast-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  vast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      KLAB: kr${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vast CLI and SSH key
+        run: |
+          pip install -q vastai==1.14.0
+          vastai set api-key "$VAST_API_KEY" > /dev/null
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-$GITHUB_RUN_ID"
+      - name: Offers
+        run: |
+          source vast.conf
+          for g in $GPUS RTX_A4000 RTX_A5000 RTX_5090 L4 RTX_4070_Ti; do
+            echo "== $g"
+            vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 verified=true rentable=true" -o 'dph_total' --raw \
+              | jq -r '.[0:4][] | "  $\(.dph_total * 1000 | round / 1000)/h  \(.cpu_cores_effective | floor) CPUs \(.cpu_name)  \(.cpu_ram / 1024 | floor) GB  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
+          done
+      - name: GPU test (ACTION=gputest)
+        if: always()
+        run: |
+          set -u; source vast.conf
+          [ "$ACTION" = gputest ] || { echo "ACTION=$ACTION"; exit 0; }
+          r=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true); echo "ssh key: ${kid:-not parsed: $(echo "$r" | head -c 200)}"; echo "$kid" > /tmp/ssh_key_id
+          export TEST_SCRIPT MAX_RATE MIN_CPU
+          declare -A rank; i=0
+          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/gt_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
+          for j in $(seq 0 $((i - 1))); do cat /tmp/gt_$j.log; done
+      - name: Bench
+        if: always()
+        run: |
+          set -u; source vast.conf
+          [ "$ACTION" = bench ] || { echo "ACTION=$ACTION: nothing rented"; exit 0; }
+          kid=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
+          echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
+          source scripts/res_git.sh; res_setup
+          [ -f res/ledger.csv ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > res/ledger.csv
+          export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG
+          n=$(echo $GPUS | wc -w); i=0
+          declare -A rank
+          for g in $GPUS; do                      # a type listed k times gets its k cheapest offers
+            r=${rank[$g]:-0}; rank[$g]=$((r + 1))
+            awk -v n="$n" -v i="$i" '(NR - 1) % n == i' "$LIST" > /tmp/list_$i.txt
+            bash scripts/vast_bench.sh "$g" /tmp/list_$i.txt "$r" > /tmp/bench_$i.log 2>&1 &
+            i=$((i + 1)); sleep 20
+          done
+          wait
+          for j in $(seq 0 $((n - 1))); do echo "################ machine $j"; cat /tmp/bench_$j.log; done
+          res_push "vast $STAGE $(date -u +%FT%TZ)"
+      - name: Keep results as an artifact too (if the push failed, nothing is lost)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ github.run_id }}
+          path: |
+            res/results
+            res/ledger.csv
+            /tmp/bench_*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Clean up (every rented machine destroyed, SSH key removed)
+        if: always()
+        run: |
+          for id in $(vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'); do
+            echo "destroying leftover $id"; vastai destroy instance "$id" -y || vastai destroy instance "$id"
+          done
+          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi
+          echo "instances now: $(vastai show instances --raw | jq length)"
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          true

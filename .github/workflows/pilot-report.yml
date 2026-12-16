@@ -1,0 +1,39 @@
+name: Verification report for a pod stage
+# push to branch report-run -> tools/analysis/pilot_report.py on results/$STAGE of branch pilot-results
+# (settings in report.conf); the report, figures and lists go to branch reports under reports/$STAGE/.
+on:
+  push:
+    branches: [report-run]
+permissions:
+  contents: write
+concurrency:
+  group: pilot-report
+  cancel-in-progress: false
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report
+        run: |
+          set -eu; source report.conf
+          pip install -q matplotlib
+          git fetch -q origin pilot-results data
+          mkdir -p in && git archive origin/pilot-results ledger.csv $(for s in $STAGE; do echo results/$s; done) | tar x -C in
+          git show origin/data:data/dr25_tce.csv > in/tce.csv; git show origin/data:data/dr25_koi.csv > in/koi.csv
+          cmp=""
+          if [ -n "${COMPARE_STAGE:-}" ]; then
+            git archive origin/pilot-results results/$COMPARE_STAGE | tar x -C in
+            bash tools/analysis/unpack_results.sh in/results/$COMPARE_STAGE in/compare > /dev/null; cmp="--compare in/compare"
+          fi
+          python3 tools/analysis/pilot_report.py --stage-dir $(for s in $STAGE; do echo in/results/$s; done) --stars "$LIST" --tce in/tce.csv --koi in/koi.csv \
+            --ledger in/ledger.csv --passes "$PASSES" --expect "$EXPECT" $cmp --out out
+          rm -rf out/unpacked
+      - name: Publish to branch reports
+        run: |
+          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+          source report.conf; cp -r out /tmp/out
+          if git fetch -q origin reports; then git checkout -q -f -B reports origin/reports; else git checkout -q --orphan reports && git rm -rqf . >/dev/null; fi
+          D="reports/$(echo $STAGE | tr ' ' '+')"; rm -rf "$D"; mkdir -p "$D" && cp -r /tmp/out/. "$D/"
+          git add reports && git commit -qm "report $D $(date -u +%FT%TZ)" && git push -q origin HEAD:reports || echo "nothing new"

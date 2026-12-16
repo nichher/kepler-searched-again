@@ -36,15 +36,9 @@ struct ext { float v; long long lag; };
 __device__ __forceinline__ bool better_max(const ext &a, const ext &b) { return a.v > b.v || (a.v == b.v && a.lag >= 0 && (b.lag < 0 || a.lag < b.lag)); }
 __device__ __forceinline__ bool better_min(const ext &a, const ext &b) { return a.v < b.v || (a.v == b.v && a.lag >= 0 && (b.lag < 0 || a.lag < b.lag)); }
 
-#define WARPS (THREADS / 32)
-__device__ __forceinline__ ext shfl_ext(const ext &e, int off) {
-    ext o; o.v = __shfl_down_sync(0xffffffffu, e.v, off); o.lag = __shfl_down_sync(0xffffffffu, e.lag, off); return o;
-}
-
-/* Block per period. Reductions: warp shuffles, then 8 warp results in shared memory.
- * Histogram: dynamic shared 32-bit counters sized to n_bins (a block counts at most nph phases;
- * the host refuses nph >= 2^32). The histogram total equals the block's valid-phase count, so it is
- * added once per block instead of once per valid phase. */
+/* DIAG = false (the search's path: no histogram, no mean-MES estimate, no valid fraction) skips
+   that bookkeeping and its shared memory entirely; max/min MES and lags are computed the same way. */
+template <bool DIAG>
 __global__ void fold_periods_kernel(const float2 *__restrict__ data, int n, const long long *__restrict__ periods,
                                     long long step, int min_ses,
                                     float *max_mes, long long *max_lag, float *min_mes, long long *min_lag,
@@ -52,19 +46,21 @@ __global__ void fold_periods_kernel(const float2 *__restrict__ data, int n, cons
                                     double hist_min, double hist_bin, int n_bins,
                                     unsigned long long *hist_counts, unsigned long long *hist_total)
 {
-    extern __shared__ unsigned int s_hist[];
-    __shared__ ext w_max[WARPS], w_min[WARPS];
-    __shared__ float w_mean[WARPS];
-    __shared__ long long w_valid[WARPS];
+    __shared__ ext s_max[THREADS], s_min[THREADS];
+    __shared__ float s_mean[DIAG ? THREADS : 1];
+    __shared__ long long s_valid[DIAG ? THREADS : 1];
+    __shared__ unsigned long long s_hist[DIAG ? MAX_BINS : 1];
 
-    const int p = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int p = blockIdx.x, t = threadIdx.x;
     const long long P = periods[p];
     const long long last = (long long)(n - 1) << KF_SHIFT;
     /* periods outside (0, KF_MAX_PERIOD] are skipped, as in the CPU reference: MES 0, lags -1, valid fraction -1 */
     const long long nph = (P > 0 && P <= KF_MAX_PERIOD && step > 0) ? (P + step - 1) / step : 0;
 
-    for (int b = t; b < n_bins; b += THREADS) s_hist[b] = 0;
-    __syncthreads();
+    if (DIAG) {
+        for (int b = t; b < n_bins; b += THREADS) s_hist[b] = 0;
+        __syncthreads();
+    }
 
     ext bmax = {-INFINITY, -1}, bmin = {INFINITY, -1};
     float mean_acc = 0.0f; long long n_valid = 0;
@@ -82,42 +78,43 @@ __global__ void fold_periods_kernel(const float2 *__restrict__ data, int n, cons
         float mes = num.s / sden;
         const bool valid = ns >= min_ses && den.s > 0.0f;
         if (!valid) mes = 0.0f;
-        if (valid) {
+        if (DIAG && valid) {
             if (n_bins > 0) {
                 const double x = ((double)mes - hist_min) / hist_bin;
-                if (x > -1.0 && x < (double)n_bins) { int hi = (int)x; if (hi >= 0) atomicAdd(&s_hist[hi], 1u); }
+                if (x > -1.0 && x < (double)n_bins) { int hi = (int)x; if (hi >= 0) atomicAdd(&s_hist[hi], 1ull); }
             }
             n_valid++; mean_acc += sden;
         }
+        if (den.s == 0.0f) mes = 0.0f;
         ext cand = {mes, lag};
         if (better_max(cand, bmax)) bmax = cand;
         if (better_min(cand, bmin)) bmin = cand;
     }
-    for (int off = 16; off > 0; off >>= 1) {
-        ext omax = shfl_ext(bmax, off), omin = shfl_ext(bmin, off);
-        if (better_max(omax, bmax)) bmax = omax;
-        if (better_min(omin, bmin)) bmin = omin;
-        mean_acc += __shfl_down_sync(0xffffffffu, mean_acc, off);
-        n_valid  += __shfl_down_sync(0xffffffffu, n_valid, off);
-    }
-    if (lane == 0) { w_max[warp] = bmax; w_min[warp] = bmin; w_mean[warp] = mean_acc; w_valid[warp] = n_valid; }
+    s_max[t] = bmax; s_min[t] = bmin;
+    if (DIAG) { s_mean[t] = mean_acc; s_valid[t] = n_valid; }
     __syncthreads();
-    for (int b = t; b < n_bins; b += THREADS) if (s_hist[b]) atomicAdd(&hist_counts[b], (unsigned long long)s_hist[b]);
-    if (t == 0) {
-        ext m = w_max[0], q = w_min[0]; float sm = w_mean[0]; long long sv = w_valid[0];
-        for (int w = 1; w < WARPS; w++) {
-            if (better_max(w_max[w], m)) m = w_max[w];
-            if (better_min(w_min[w], q)) q = w_min[w];
-            sm += w_mean[w]; sv += w_valid[w];
+    for (int w = THREADS / 2; w > 0; w >>= 1) {
+        if (t < w) {
+            if (better_max(s_max[t + w], s_max[t])) s_max[t] = s_max[t + w];
+            if (better_min(s_min[t + w], s_min[t])) s_min[t] = s_min[t + w];
+            if (DIAG) { s_mean[t] += s_mean[t + w]; s_valid[t] += s_valid[t + w]; }
         }
-        if (sv && n_bins > 0) atomicAdd(hist_total, (unsigned long long)sv);
+        __syncthreads();
+    }
+    if (DIAG) for (int b = t; b < n_bins; b += THREADS) if (s_hist[b]) atomicAdd(&hist_counts[b], s_hist[b]);
+    if (t == 0) {
+        /* every valid phase is counted once in the histogram total (the reduced count, not a
+           per-phase shared atomic as before) */
+        if (DIAG && n_bins > 0 && s_valid[0]) atomicAdd(hist_total, (unsigned long long)s_valid[0]);
         const bool none = nph == 0;
-        if (max_mes) max_mes[p] = none ? 0.0f : m.v;
-        if (max_lag) max_lag[p] = m.lag;
-        if (min_mes) min_mes[p] = none ? 0.0f : q.v;
-        if (min_lag) min_lag[p] = q.lag;
-        if (mean_mes_est) mean_mes_est[p] = sv ? (float)((double)sm / (double)sv) : 0.0f;
-        if (valid_frac) valid_frac[p] = nph ? (float)((double)sv / (double)nph) : -1.0f;
+        if (max_mes) max_mes[p] = none ? 0.0f : s_max[0].v;
+        if (max_lag) max_lag[p] = s_max[0].lag;
+        if (min_mes) min_mes[p] = none ? 0.0f : s_min[0].v;
+        if (min_lag) min_lag[p] = s_min[0].lag;
+        if (DIAG) {
+            if (mean_mes_est) mean_mes_est[p] = s_valid[0] ? (float)((double)s_mean[0] / (double)s_valid[0]) : 0.0f;
+            if (valid_frac) valid_frac[p] = nph ? (float)((double)s_valid[0] / (double)nph) : -1.0f;
+        }
     }
 }
 
@@ -133,8 +130,6 @@ extern "C" int kfg_fold_periods(const float *corr, const float *norm2, int32_t n
                         && hs->hist_min == hs->hist_min)) return -1;
     const int nb = (hs && hist) ? hs->n_bins : 0;
     if (nb > MAX_BINS) return -1;
-    for (int32_t i = 0; i < n_periods; i++)              /* 32-bit block histogram counters: at most 2^32 - 1 phases */
-        if (periods[i] > 0 && periods[i] <= KF_MAX_PERIOD && kf_num_phases(periods[i], step) > 0xffffffffLL) return -1;
     if (kernel_ms) *kernel_ms = 0.0;
     if (n_periods == 0) {                                /* no work: touch neither the data nor the GPU */
         for (int b = 0; b < nb; b++) hist[b] = 0.0;
@@ -166,16 +161,24 @@ extern "C" int kfg_fold_periods(const float *corr, const float *norm2, int32_t n
     CKG(cudaMemset(dh, 0, nbz * 8)); CKG(cudaMemset(dht, 0, 8));
     CKG(cudaEventCreate(&e0)); CKG(cudaEventCreate(&e1));
     CKG(cudaEventRecord(e0));
-    fold_periods_kernel<<<n_periods, THREADS, (size_t)nb * sizeof(unsigned int)>>>(dd, n, dp, step, min_ses, dmx, dlx, dmn, dln, dme, dvf,
-                                                nb ? hs->hist_min : 0.0, nb ? hs->hist_bin : 1.0, nb, dh, dht);
+    if (nb || mean_mes_est || valid_frac)
+        fold_periods_kernel<true><<<n_periods, THREADS>>>(dd, n, dp, step, min_ses, dmx, dlx, dmn, dln, dme, dvf,
+                                                          nb ? hs->hist_min : 0.0, nb ? hs->hist_bin : 1.0, nb, dh, dht);
+    else    /* the search's path: max/min only */
+        fold_periods_kernel<false><<<n_periods, THREADS>>>(dd, n, dp, step, min_ses, dmx, dlx, dmn, dln, NULL, NULL,
+                                                           0.0, 1.0, 0, NULL, NULL);
     CKG(cudaGetLastError());
     CKG(cudaEventRecord(e1)); CKG(cudaEventSynchronize(e1));
     CKG(cudaEventElapsedTime(&ms, e0, e1));
     /* stage every result first, so a failed copy never leaves the caller's outputs half-written */
-    CKG(cudaMemcpy(o_mx, dmx, np * 4, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_mn, dmn, np * 4, cudaMemcpyDeviceToHost));
-    CKG(cudaMemcpy(o_me, dme, np * 4, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_vf, dvf, np * 4, cudaMemcpyDeviceToHost));
-    CKG(cudaMemcpy(o_lx, dlx, np * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_ln, dln, np * 8, cudaMemcpyDeviceToHost));
-    CKG(cudaMemcpy(hc, dh, nbz * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(&tot, dht, 8, cudaMemcpyDeviceToHost));
+    /* (only the requested outputs are copied back) */
+    if (max_mes) CKG(cudaMemcpy(o_mx, dmx, np * 4, cudaMemcpyDeviceToHost));
+    if (min_mes) CKG(cudaMemcpy(o_mn, dmn, np * 4, cudaMemcpyDeviceToHost));
+    if (mean_mes_est) CKG(cudaMemcpy(o_me, dme, np * 4, cudaMemcpyDeviceToHost));
+    if (valid_frac) CKG(cudaMemcpy(o_vf, dvf, np * 4, cudaMemcpyDeviceToHost));
+    if (max_lag) CKG(cudaMemcpy(o_lx, dlx, np * 8, cudaMemcpyDeviceToHost));
+    if (min_lag) CKG(cudaMemcpy(o_ln, dln, np * 8, cudaMemcpyDeviceToHost));
+    if (nb) { CKG(cudaMemcpy(hc, dh, nbz * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(&tot, dht, 8, cudaMemcpyDeviceToHost)); }
 
     if (max_mes) memcpy(max_mes, o_mx, np * 4);
     if (min_mes) memcpy(min_mes, o_mn, np * 4);

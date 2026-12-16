@@ -1,0 +1,61 @@
+name: NASA TPS vetting on a Runpod pod (spends money)
+# Long NASA-TPS (Octave) reference runs do not fit GitHub's 6-hour job limit, so a pod runs them on
+# its own and this workflow only launches it or collects from it:
+#   push to branch vet-launch  -> rent one pod (stopAt = VET_HOURS), upload the code, start the runs, exit
+#   push to branch vet-collect -> print each star's NASA result from the running pod; delete the pod
+#                                 if every star has finished (or if COLLECT_DELETE=1)
+# Guard: the pod stops itself at stopAt even if nothing collects it.
+on:
+  push:
+    branches: [vet-launch, vet-collect]
+jobs:
+  vet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KEY: ${{ secrets.RUNPOD_API_KEY }}
+      API: https://api.runpod.io/v2
+      VET_HOURS: 9
+      # stage 1 known planets: Kepler-7, -10, -5, -6, -8, -4, -11 (6 planets), -90 (8), -16 (circumbinary), -22
+      STARS: "5780885 11904151 8191672 10874614 6922244 11853905 6541920 11442793 12644769 10593626"
+      COLLECT_DELETE: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Launch
+        if: github.ref_name == 'vet-launch'
+        run: |
+          source scripts/runpod_lib.sh
+          git archive --format=tar.gz -o src.tgz HEAD
+          for spec in "COMMUNITY|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA RTX A5000" "COMMUNITY|NVIDIA GeForce RTX 4090" "SECURE|NVIDIA RTX A5000"; do
+            IFS='|' read -r cloud gpu <<< "$spec"
+            stop=$(date -u -d "+$VET_HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+            body=$(jq -n --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" '{name:"kepler-vet", cloud:$cl, gpu:{id:$g, count:1},
+                   image:"ubuntu:24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep infinity\"]}",
+                   disk:30, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+            pod=$(curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" $API/pods)
+            id=$(echo "$pod" | jq -r '.id // empty'); [ -n "$id" ] || { echo "$gpu: $(echo "$pod" | jq -r '.detail // .')"; continue; }
+            echo "pod $id ($cloud $gpu) at \$$(echo "$pod" | jq -r .cost)/hr, stops by itself at $stop"
+            for i in $(seq 60); do rp_ex $id true | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+            rp_ex $id 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc' | jq -r .stdout
+            if rp_upload $id src.tgz; then
+              rp_ex $id "cd /root/kepler && nohup bash scripts/vet_pod_run.sh '$STARS' > /root/run.log 2>&1 &" | jq -c '{exitCode}'
+              sleep 60; rp_ex $id 'tail -n 5 /root/run.log' | jq -r .stdout; exit 0
+            fi
+            echo "upload failed; deleting"; rp_del $id
+          done
+          exit 1
+      - name: Collect
+        if: github.ref_name == 'vet-collect'
+        run: |
+          source scripts/runpod_lib.sh
+          id=$(curl -s -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '[(if type == "array" then .[] else (.pods // [])[] end) | select(.name == "kepler-vet")][0].id // empty')
+          [ -n "$id" ] || { echo "no kepler-vet pod running"; exit 0; }
+          echo "pod $id"; rp_ex $id 'cat /root/run.log | tail -n 20; echo; cat /root/kepler/build/gate3b/status.txt 2>/dev/null' | jq -r .stdout
+          echo "--- processes (elapsed, cpu time, memory)"
+          rp_ex $id 'ps -eo pid,etime,time,rss,args --sort=-time | grep -E "[o]ctave-cli" | cut -c1-150; uptime; free -g | head -2' | jq -r .stdout
+          for d in $(rp_ex $id 'ls /root/kepler/build/gate3b' | jq -r .stdout); do
+            echo "================ $d"
+            rp_ex $id "tail -n 40 /root/kepler/build/gate3b/$d/log.txt" | jq -r .stdout
+          done
+          done_flag=$(rp_ex $id 'test -f /root/done' | jq -r .exitCode)
+          if [ "$done_flag" = 0 ] || [ "$COLLECT_DELETE" = 1 ]; then rp_del $id; else echo "still running; pod kept"; fi

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One command for gates 1-2: kernel equivalence, regression tests (C + Octave), ASan demo.
+# One command for gates 1-2: kernel equivalence, regression tests (C + Octave), ASan demo,
+# and the whitening-port unit checks against NASA's code.
 # The tests are independent, so they run at the same time; results print in a fixed order.
 # Env: KEPLER_PIPELINE (NASA checkout), STRIDE (grid stride for equivalence; 1 = full grids),
 #      OMP_NUM_THREADS (threads for the equivalence test; default: all cores), SERIAL=1 (one at a time).
@@ -26,6 +27,8 @@ start regression_phase_count  pass "$B/test_regression_phase_count"
 start api_edges               pass env ASAN_OPTIONS=detect_leaks=0 timeout 60 "$B/test_api_edges"
 MUST_MATCH='heap-buffer-overflow.*' start asan_nasa_overflow_demo fail env ASAN_OPTIONS=detect_leaks=0 "$B/asan_overflow_demo"
 start kernel_equivalence      pass env OMP_NUM_THREADS="${OMP_NUM_THREADS:-$NCPU}" "$B/test_kernel_equiv" "$STRIDE"
+start whiten_units            pass bash -c "octave-cli -q tests/octave/whiten/whiten_units.m $B/whiten-units && $B/whiten_units $B/whiten-units"
+start median_filter_fast      pass octave-cli -q tests/octave/whiten/test_median_filter_fast.m
 wait "${PIDS[@]}"
 bad=0
 for i in "${!NAMES[@]}"; do
@@ -37,6 +40,6 @@ for i in "${!NAMES[@]}"; do
   printf '%-34s %-6s (expected %s) %-7s %5ss\n' "$name" "$got" "$expect" "$res" "$secs"
   [ $res = OK ] || bad=$((bad+1))
 done
-echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer" "$LOG"/*.log | sed 's/^/  /'
+echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
 echo; [ $bad -eq 0 ] && echo "ALL GATE 1-2 TESTS: OK" || echo "PROBLEMS: $bad (logs in $LOG)"
 exit $bad
