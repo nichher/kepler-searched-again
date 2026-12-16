@@ -170,6 +170,7 @@ def noise_per_window(res, oot, n):
 
 
 NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
+CEN_NULL_PHASES = (0.17, 0.29, 0.41, 0.59, 0.71, 0.83)     # centroid null epochs (v2.4)
 
 
 def other_mask(t, P, others):
@@ -238,13 +239,13 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
     det_A = np.zeros((2, 2)); det_b = np.zeros(2)
     sky_A = np.zeros((2, 2)); sky_b = np.zeros(2)
     quarters, nq_wcs, nq_short = [], 0, 0
+    rx = lc['cx'] - detrend(t, lc['cx'], qt, mask, win); ry = lc['cy'] - detrend(t, lc['cy'], qt, mask, win)
     for q in np.unique(qt):
         sel = qt == q
         cd = np.array([[lc['cd11'][sel][0], lc['cd12'][sel][0]], [lc['cd21'][sel][0], lc['cd22'][sel][0]]])
         if not np.all(np.isfinite(cd)):
             continue
         nq_wcs += 1
-        rx = lc['cx'] - detrend(t, lc['cx'], qt, mask, win); ry = lc['cy'] - detrend(t, lc['cy'], qt, mask, win)
         fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
         it = intr & sel & fin
         k = int(it.sum())
@@ -449,6 +450,27 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
     out['cen_sig_det'] = out['cen_sig']; out['cen_offset_pix_det'] = out['cen_offset_pix']
     sky = centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res)
+    cen_scale = 1.0
+    if sky is not None and not sky['indeterminate']:
+        # null-epoch calibration (v2.4): the same estimator at epochs with no transit. Real centroids have red noise,
+        # so the window covariance underestimates the error; the median null shift chi2 (2 dof) over its expected
+        # median 2 ln 2 gives the variance scale, as null_chi2red does for the depths. Only scales >= 1 are applied.
+        nulls = []
+        for f in CEN_NULL_PHASES:
+            if min(f, 1 - f) * P < 2 * dur:
+                continue
+            epk = ep + f * P
+            phk = (t - epk + 0.5 * P) % P - 0.5 * P
+            intrk = np.abs(phk) < 0.5 * dur
+            mk = mask | (np.abs(phk) < 1.0 * dur)
+            resk = lc['pdc'] / detrend(t, lc['pdc'], qt, mk, win) - 1
+            sk = centroid_on_sky(lc, t, qt, mk, intrk, ~mk & np.isfinite(resk), win, nin, resk)
+            if sk is not None and not sk['indeterminate']:
+                nulls.append(sk['shift_sig'] ** 2)
+        if len(nulls) >= 3:
+            cen_scale = math.sqrt(max(1.0, float(np.median(nulls)) / (2 * math.log(2))))
+            out['cen_null_scale'] = round(cen_scale, 3); out['cen_null_n'] = len(nulls)
+            out['cen_null_max_sig'] = round(math.sqrt(max(nulls)), 2)
     if sky is not None:
         out['cen_n_quarters'] = sky['nq']
         if sky['indeterminate']:
@@ -457,12 +479,13 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             out['cen_indeterminate'] = 0
             out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
             out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
-            out['cen_shift_sig'] = round(sky['shift_sig'], 2)
-            off = sky['offset'] * 3600; ce = np.sqrt(np.diag(sky['offset_cov'])) * 3600
+            out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale, 2)
+            off = sky['offset'] * 3600; ce = np.sqrt(np.diag(sky['offset_cov'])) * 3600 * cen_scale
             out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
             out['cen_offset_err_arcsec'] = round(float(np.hypot(*ce)), 3)
             # the implied source offset from the photocentre, fitted per quarter (review finding 4)
-            out['cen_sig'] = round(sky['offset_sig'], 2)
+            out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
+            out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
             out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
             out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
             out['cen_quarters'] = sky['quarters']   # q:dx_mpix:dy_mpix:dra_mas:ddec_mas:depth_ppm per quarter

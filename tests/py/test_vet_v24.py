@@ -8,7 +8,8 @@
    and pure noise gives cen_sig ~ 1 (the full 2-D covariance and gap-aware windows keep it calibrated);
 4. per-quarter depths: the same sky offset seen through quarters with different dilution is still recovered;
 5. a synthetic 90-degree rotation of the matrix between quarters (algebra check only: real stars keep one matrix);
-6. warnings: centroid-check at cen_sig >= 5 at any offset, centroid-disagree for a strong v2.3 mission-average
+6. null-epoch calibration: with red centroid noise, pure noise gives a calibrated cen_sig ~ 1 while a real offset stays;
+7. warnings: centroid-check at cen_sig >= 5 at any offset, centroid-disagree for a strong v2.3 mission-average
    centroid with a weak per-quarter one."""
 import math, os, sys
 import numpy as np
@@ -21,7 +22,7 @@ KEPLER_CD = np.array([[5.174893e-04, -9.926917e-04], [-9.786211e-04, -5.093498e-
 EP, P, DUR_H = 55000.3, 5.0, 3.0
 
 
-def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None):
+def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None, cen_red=0.0):
     """fake_lc's 4 quarters with real WCS, correlated centroid noise, a 2-day gap in each quarter, and an in-transit
     centroid shift = depth_q x source offset (sky offset -> pixels through the quarter's matrix)."""
     rng = np.random.default_rng(seed)
@@ -36,6 +37,13 @@ def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2
     g = rng.standard_normal((2, t.size))
     lc['cx'] = 500 + cen_noise * g[0]
     lc['cy'] = 300 + cen_noise * (rho * g[0] + math.sqrt(1 - rho * rho) * g[1])
+    if cen_red:   # AR(1) centroid drift on ~6 h scales: window means scatter more than white noise predicts
+        a = math.exp(-vp.CAD / 0.25)
+        for key in ('cx', 'cy'):
+            e = rng.standard_normal(t.size) * cen_red * math.sqrt(1 - a * a); x = np.zeros(t.size)
+            for i in range(1, t.size):
+                x[i] = a * x[i - 1] + e[i]
+            lc[key] = lc[key] + x
     for k in ('cd11', 'cd12', 'cd21', 'cd22'):
         lc[k] = np.zeros(t.size)
     off = np.asarray(offset_arcsec, float) / 3600
@@ -113,6 +121,20 @@ def test_v24_rotated_matrices_algebra():
     true = (4.0, 0.0)
     o = run(kepler_lc(25, depth=1500e-6, offset_arcsec=true, cds=cds))
     assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+
+
+def test_v24_centroid_null_calibration():
+    # red centroid noise: the raw significance of pure noise is inflated, the null-epoch scale brings it back to ~1
+    raw, cal, scale = [], [], []
+    for sd in range(50, 58):
+        o = run(kepler_lc(sd, depth=1500e-6, cen_red=4e-3))
+        raw.append(o['cen_sig_raw']); cal.append(o['cen_sig']); scale.append(o.get('cen_null_scale', 1.0))
+    assert float(np.median(scale)) > 1.3, (scale, raw)
+    assert float(np.median(raw)) > float(np.median(cal)), (raw, cal)
+    assert 0.5 < float(np.median(cal)) < 2.2, (cal, raw, scale)
+    o = run(kepler_lc(60, depth=3000e-6, offset_arcsec=(6.0, 0.0), cen_red=4e-3))   # a real offset survives it
+    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+    assert o['cen_null_n'] >= 3 and o['cen_sig'] <= o['cen_sig_raw'], o
 
 
 def test_v24_centroid_warnings():
