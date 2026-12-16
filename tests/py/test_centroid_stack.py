@@ -142,11 +142,14 @@ def test_wcs_matrix_exact_entries():
     assert dpix[0] > 0 and dpix[1] < 0, dpix
 
 
-def _write_llc(path, quarter, aperture, t_bkjd, c1, c2, p1, p2):
+def _write_llc(path, quarter, aperture, t_bkjd, c1, c2, p1, p2,
+               quality=None):
     from astropy.io import fits
+    if quality is None:
+        quality = np.zeros(t_bkjd.size, np.int32)
     cols = [fits.Column(name="TIME", format="D", array=t_bkjd),
             fits.Column(name="SAP_QUALITY", format="J",
-                        array=np.zeros(t_bkjd.size, np.int32)),
+                        array=np.asarray(quality, np.int32)),
             fits.Column(name="MOM_CENTR1", format="D", array=c1),
             fits.Column(name="MOM_CENTR2", format="D", array=c2),
             fits.Column(name="POS_CORR1", format="E", array=p1),
@@ -249,8 +252,8 @@ def test_short_period_measured_with_smaller_half_days():
 def test_nulls_short_periods_do_not_crash():
     # P <= 4 d crashed with U[2, P-2]; both null modes now work.
     for period, half, mode in ((3.5, 1.5, "window-margin"),
-                               (3.0, 1.5, "real-transit-masked"),
-                               (2.0, 0.98, "real-transit-masked"),
+                               (3.0, 1.5, "real-transit-modelled"),
+                               (2.0, 0.98, "real-transit-modelled"),
                                (2.0, 0.9, "window-margin")):
         data = continuous(0.0, 0.0, period, days=80, seed=6)
         nulls, info = cs.null_shifts(data, period, EP0, 1.5, n_null=5,
@@ -365,6 +368,277 @@ def test_input_validation():
         pass
     else:
         raise AssertionError("period 0 reached the file reader")
+
+
+
+# ---------------------------------------------------------------------------
+# Second MAI-2 review (kitty-t19-fix)
+# ---------------------------------------------------------------------------
+
+def test_neighbour_one_pixel_away_injected_shift():
+    """A source 3.98" (one Kepler pixel) away: inject its predicted shift,
+    recover it, and tell it apart from an on-target dip."""
+    nb = 3.98 * np.array([0.6, -0.8])                  # east, north arcsec
+    depth = 300.0                                      # ppm
+    pred = cs.predicted_shift(depth, nb)               # arcsec
+    assert abs(np.linalg.norm(pred) * 1e3 - 1.194) < 1e-3
+    u = -nb
+    un = u / np.linalg.norm(u)
+    p_pred = float(pred @ un)
+    blend = synthetic(pred[0] * 1e3, pred[1] * 1e3, seed=21)
+    r = cs.fit_shift(blend, P0, EP0, 1.5)
+    s = np.array(r["shift_arcsec"])
+    C = np.array(r["cov_jackknife_arcsec2"])
+    p, sig, z0 = cs.projection_z(s, C, u)
+    assert abs(p - p_pred) < 3 * sig, (p, p_pred, sig)
+    assert z0 > 10, z0                   # clearly not on target
+    assert cs.chi2_2d(s - pred, C) < 13.8   # consistent at 99.9%
+    on = synthetic(0.0, 0.0, seed=22)
+    r0 = cs.fit_shift(on, P0, EP0, 1.5)
+    s0 = np.array(r0["shift_arcsec"])
+    C0 = np.array(r0["cov_jackknife_arcsec2"])
+    p0, sig0, _ = cs.projection_z(s0, C0, u)
+    assert (p0 - p_pred) / sig0 < -10, (p0, p_pred, sig0)
+    # And the report says the same, with no nulls requested.
+    res = cs.analyse(1, P0, EP0, 1.5, None, data=blend, n_null=0)
+    txt = cs.report(res, depth_ppm=depth, neighbour=tuple(nb))
+    assert "predicted %+.3f mas" % (p_pred * 1e3) in txt, txt
+    assert "nan" not in txt.lower(), txt
+
+
+def test_wcs_matrix_matches_astropy_pix2world():
+    """wcs_matrix columns are d(east, north)/d(col, row) of the APERTURE
+    TAN WCS, east = dRA cos(dec), checked against astropy at several
+    pixels (CRVAL of Kepler-512)."""
+    from astropy.wcs import WCS
+    hdr = {"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+           "CRVAL1": 291.36066, "CRVAL2": 48.91674,
+           "CRPIX1": 4.5, "CRPIX2": 5.5,
+           "CUNIT1": "deg", "CUNIT2": "deg"}
+    hdr.update(Q4_APERTURE)
+    w = WCS(hdr)
+    m = cs.wcs_matrix(Q4_APERTURE)
+    h = 1e-3
+    for px in ((4.5, 5.5), (0.0, 0.0), (9.0, 2.0)):
+        base = np.array(px)
+        ra0, de0 = w.all_pix2world([base], 0)[0]
+        for j in range(2):
+            step = base.copy()
+            step[j] += h
+            ra1, de1 = w.all_pix2world([step], 0)[0]
+            dra = ((ra1 - ra0 + 180.0) % 360.0) - 180.0
+            east = dra * np.cos(np.radians(0.5 * (de0 + de1))) * 3600 / h
+            north = (de1 - de0) * 3600 / h
+            assert np.allclose([east, north], m[:, j], rtol=2e-3, atol=0), \
+                (px, j, (east, north), m[:, j])
+
+
+def test_nan_and_quality_cadences_dropped_both_readers():
+    import tempfile
+    n = 400
+    t = 1000.0 + np.arange(n) * cs.CAD_D
+    rng = np.random.default_rng(31)
+    c1 = 500 + rng.normal(0, 1e-3, n)
+    c2 = 700 + rng.normal(0, 1e-3, n)
+    p1 = rng.normal(0, 1e-3, n)
+    p2 = rng.normal(0, 1e-3, n)
+    qual = np.zeros(n, np.int32)
+    qual[[3, 50, 51]] = [1, 128, 1 << 17]      # any non-zero bit drops it
+    t[10] = np.nan
+    c1[20] = np.nan
+    c2[30] = np.nan
+    p1[40] = np.nan
+    p2[60] = np.nan
+    c1[3] = np.nan                               # flagged and NaN: once
+    dropped = {3, 10, 20, 30, 40, 50, 51, 60}
+    want_t = np.array([t[i] for i in range(n) if i not in dropped])
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "q4_llc.fits")
+        _write_llc(path, 4, Q4_APERTURE, t, c1, c2, p1, p2, quality=qual)
+        a = cs.load_centroids([path])
+        real = cs._read_llc
+        try:
+            cs._read_llc = cs._read_llc_stdlib
+            b = cs.load_centroids([path])
+        finally:
+            cs._read_llc = real
+    for r in (a, b):
+        assert r["n_total"] == n
+        assert len(r["t"]) == n - len(dropped), len(r["t"])
+        assert np.allclose(r["t"], want_t + cs.BKJD_TO_MJD, rtol=0,
+                           atol=1e-9)
+        for key in ("east", "north", "pos_east", "pos_north"):
+            assert np.all(np.isfinite(r[key])), key
+    for key in ("t", "east", "north", "pos_east", "pos_north"):
+        assert np.allclose(a[key], b[key], rtol=0, atol=1e-9), key
+
+
+def _gappy_windows():
+    data = synthetic(0.0, 0.0, seed=33)
+    k = np.round((data["t"] - EP0) / P0).astype(int)
+    tc = EP0 + k * P0
+    dt = data["t"] - tc
+    tmpl = cs.box_template(data["t"], tc, 1.5)
+    keep = np.ones(len(dt), bool)
+    # Window 0: transit + exactly 10 baseline cadences each side
+    # (about 25 cadences in all) -> kept.
+    w0 = k == 0
+    oot = w0 & (tmpl == 0)
+    pre = np.where(oot & (dt < 0))[0]
+    post = np.where(oot & (dt > 0))[0]
+    keep[pre[:-10]] = False
+    keep[post[10:]] = False
+    # Window 1: only 9 baseline cadences after the transit -> one-sided.
+    w1 = k == 1
+    post1 = np.where(w1 & (tmpl == 0) & (dt > 0))[0]
+    keep[post1[9:]] = False
+    # Window 2: only one cadence with template > 0.5 -> few_in.
+    full2 = np.where((k == 2) & (tmpl > 0.5))[0]
+    keep[full2[1:]] = False
+    # Window 3: a 12 h gap in the pre-transit baseline -> still kept.
+    keep[(k == 3) & (dt > -1.0) & (dt < -0.5)] = False
+    return _subset(data, keep), k[keep]
+
+
+def test_gap_retention_counts():
+    data, k = _gappy_windows()
+    assert int((k == 0).sum()) < 30           # would fail a 30-cadence rule
+    r = cs.fit_shift(data, P0, EP0, 1.5, clip_sigma=None, return_index=True)
+    assert r["n_windows"] == 50, r["n_windows"]
+    assert r["n_windows_with_data"] == 52
+    assert r["windows_rejected"] == {"few_in": 1, "one_sided": 1,
+                                     "few_cadences": 0}, r["windows_rejected"]
+    want = int((~np.isin(k, [1, 2])).sum())
+    assert r["n_cadences"] == want, (r["n_cadences"], want)
+    assert set(np.unique(k[r["use_index"]])) == set(range(52)) - {1, 2}
+    # The old total minimum is still available on request.
+    r30 = cs.fit_shift(data, P0, EP0, 1.5, clip_sigma=None, min_cadences=30)
+    assert r30["n_windows"] == 49
+    assert r30["windows_rejected"]["few_cadences"] == 1
+
+
+def test_short_period_floor_without_total_minimum():
+    # T14 = 1 h, min_oot_side 10: half_days 0.25 d is enough, so P = 0.55 d
+    # is measurable (it was not with the 30-cadence total rule).
+    data = continuous(3.0, -2.0, 0.55, days=40, seed=34, t14_h=1.0)
+    r = cs.fit_shift(data, 0.55, EP0, 1.0, half_days=0.25)
+    assert r["n_windows"] > 60
+    assert abs(r["east"]["shift_arcsec"] * 1e3 - 3.0) < 0.5
+    assert abs(r["north"]["shift_arcsec"] * 1e3 + 2.0) < 0.5
+
+
+def test_null_real_transit_modelled_keeps_gap_geometry():
+    """Short-period nulls keep every real cadence (the real transit is a
+    fitted column, not cut out), so a null window holds every cadence
+    within +-half_days of its centre, as a real window does, and a large
+    real shift does not leak into the nulls."""
+    data = continuous(20.0, -20.0, 3.0, days=150, seed=35)
+    nulls, info = cs.null_shifts(data, 3.0, EP0, 1.5, n_null=6,
+                                 clip_sigma=None)
+    assert info["mode"] == "real-transit-modelled"
+    assert info["obtained"] == 6 and info["failed"] == 0, info
+    assert np.all(np.abs(nulls * 1e3) < 0.5), nulls * 1e3
+    lo, hi = info["phase_range"]
+    real_tmpl = cs.box_template(
+        data["t"], EP0 + np.round((data["t"] - EP0) / 3.0) * 3.0, 1.5)
+    for phase in (lo, 0.5 * (lo + hi), hi):
+        ep = EP0 + phase * 3.0
+        good = cs.fit_shift(data, 3.0, ep, 1.5, clip_sigma=None,
+                            jackknife=False, nuisance=real_tmpl,
+                            return_index=True)
+        k = np.round((data["t"] - ep) / 3.0)
+        inwin = np.abs(data["t"] - (ep + k * 3.0)) <= 1.5
+        used = np.unique(k[good["use_index"]])
+        want = np.where(inwin & np.isin(k, used))[0]
+        assert np.array_equal(np.sort(good["use_index"]), want), phase
+        assert real_tmpl[want].sum() > 1.0     # real transits were in there
+        assert np.max(np.abs(good["shift_arcsec"])) * 1e3 < 0.5, phase
+    # Without the real-transit column the 20 mas transit biases the null.
+    bad = cs.fit_shift(data, 3.0, EP0 + lo * 3.0, 1.5, clip_sigma=None,
+                       jackknife=False)
+    assert np.max(np.abs(bad["shift_arcsec"])) * 1e3 > 1.0
+
+
+def test_singular_covariance_no_crash():
+    assert np.isnan(cs.chi2_2d([1.0, 1.0], [[1.0, 1.0], [1.0, 1.0]]))
+    assert np.isnan(cs.chi2_2d([1.0, 1.0], np.zeros((2, 2))))
+    assert np.isnan(cs.chi2_2d([1.0, 1.0], np.full((2, 2), np.nan)))
+    assert np.isnan(cs.chi2_2d([1.0, 1.0], [[1.0, 0.0], [0.0, -1.0]]))
+    assert abs(cs.chi2_2d([3.0, 4.0], [[1.0, 0.0], [0.0, 4.0]]) - 13.0) \
+        < 1e-12
+    data = synthetic(0.1, 0.1, seed=36)
+    res = cs.analyse(1, P0, EP0, 1.5, None, data=data, n_null=0)
+    a = 1e-9
+    res["fit"]["cov_jackknife_arcsec2"] = [[a, a], [a, a]]
+    txt = cs.report(res, depth_ppm=88.0, neighbour=(-1.5, -0.59))
+    assert "singular" in txt and "chi2 vs neighbour prediction n/a" in txt
+    res["fit"]["cov_jackknife_arcsec2"] = [[0.0, 0.0], [0.0, 0.0]]
+    res["fit"]["east"]["jackknife_err_arcsec"] = 0.0
+    txt = cs.report(res, depth_ppm=88.0, neighbour=(-1.5, -0.59))
+    assert "n/a" in txt
+
+
+def test_one_null_and_no_nulls_reported():
+    import warnings
+    # No nulls: synthetic() has data only around the real transits, so
+    # every null epoch falls in a gap.
+    data = synthetic(0.0, 0.0, seed=37, n_windows=10)
+    res = cs.analyse(1, P0, EP0, 1.5, None, data=data, n_null=4)
+    assert res["status"] == "ok"
+    assert res["null_status"] == "none", res["null_status"]
+    assert res["null_info"]["obtained"] == 0
+    assert res["null_info"]["tries"] == 3 * 4 + 10
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        txt = cs.report(res, depth_ppm=88.0, neighbour=(-1.5, -0.59))
+    assert "WARNING: 0 null epochs obtained of 4" in txt, txt
+    assert "nan" not in txt.lower(), txt
+    # One null: no ddof=1 NaN, no null-std z.
+    data = continuous(0.0, 0.0, 6.0, days=100, seed=38)
+    res = cs.analyse(1, 6.0, EP0, 1.5, None, data=data, n_null=1)
+    assert res["null_status"] == "ok" and len(res["null_shifts_mas"]) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        txt = cs.report(res, depth_ppm=88.0, neighbour=(-1.5, -0.59))
+    assert "std n/a" in txt and "(n=1)" in txt, txt
+    assert "nan" not in txt.lower(), txt
+    assert "with null std" not in txt
+    # Fewer than asked: flagged "short".
+    nulls, info = cs.null_shifts(data, 6.0, EP0, 1.5, n_null=5, max_tries=2)
+    assert info["obtained"] == 2 and info["requested"] == 5
+
+
+def test_cli_rejects_bad_neighbour_and_depth():
+    import contextlib
+    import io
+    base = ["1", "--period", str(P0), "--epoch-mjd", str(EP0),
+            "--t14-h", "1.5", "--cache", "/nonexistent-cache"]
+    for extra in (["--neighbour", "0,0", "--depth-ppm", "88"],
+                  ["--neighbour", "-1.5,-0.59", "--depth-ppm", "nan"],
+                  ["--neighbour", "-1.5,-0.59", "--depth-ppm", "0"],
+                  ["--neighbour", "-1.5,-0.59", "--depth-ppm", "-5"],
+                  ["--neighbour", "nan,1", "--depth-ppm", "88"],
+                  ["--neighbour", "1", "--depth-ppm", "88"],
+                  ["--neighbour", "a,b", "--depth-ppm", "88"],
+                  ["--neighbour", "1,2,3", "--depth-ppm", "88"],
+                  ["--neighbour", "-1.5,-0.59"],
+                  ["--depth-ppm", "88"]):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                cs.main(base + extra)
+        except SystemExit as e:
+            assert e.code == 2, (extra, e.code)
+        else:
+            raise AssertionError("%r accepted" % (extra,))
+    for bad in ((0.0, (1.0, 1.0)), (float("nan"), (1.0, 1.0)),
+                (88.0, (0.0, 0.0)), (88.0, (float("inf"), 0.0))):
+        try:
+            cs.validate_neighbour(*bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("%r accepted" % (bad,))
 
 
 if __name__ == "__main__":
