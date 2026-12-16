@@ -1,0 +1,60 @@
+name: oracle-glow (self-hosted Oracle VM) - glow shard
+on:
+  push:
+    branches: [oracle-glow]
+permissions:
+  contents: read
+jobs:
+  glow:
+    runs-on: [self-hosted, oracle]
+    timeout-minutes: 380
+    concurrency: {group: oracle, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps (venv in the runner's temp dir)
+        run: |
+          python3 --version
+          if ! python3 -c 'import numpy, scipy, astropy' 2>/dev/null; then
+            python3 -m venv "$RUNNER_TEMP/gv" && "$RUNNER_TEMP/gv/bin/pip" install -q numpy scipy astropy
+            echo "$RUNNER_TEMP/gv/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Glow search
+        run: |
+          source oracle-glow.conf
+          python3 -c 'import numpy, astropy; from astropy.timeseries import LombScargle; print("numpy", numpy.__version__, "astropy", astropy.__version__)'
+          OUT=$RUNNER_TEMP/gout/$GLOW_STAGE TMP=$RUNNER_TEMP/gtmp; rm -rf "$OUT" "$TMP"; mkdir -p "$OUT" "$TMP"
+          NCPU=$(nproc --all)
+          export LC_ALL=C OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONWARNINGS=ignore
+          memjobs=$(awk '/MemAvailable/ { print int(($2 / 1024 - 4000) / 1200) }' /proc/meminfo)
+          n=${GLOW_WORKERS:-$(( (NCPU - 2) * 3 / 2 ))}; [ "$n" -gt "$memjobs" ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
+          stop=$(( $(date +%s) + GLOW_RUN_MIN * 60 ))
+          echo "lines $GLOW_START + $GLOW_COUNT, $n workers ($NCPU vCPU, $(free -g | awk '/Mem:/ { print $2 }') GB)"
+          nice -n 10 timeout -k 60 $(( GLOW_RUN_MIN * 60 + 900 )) python3 -I tools/analysis/glow_batch.py --list "$GLOW_LIST" \
+            --start "$GLOW_START" --count "$GLOW_COUNT" --out "$OUT" --tmp "$TMP" --known data/known/dr25_koi_ephem.csv \
+            --workers "$n" --fetch-threads 6 --deadline "$stop" > "$OUT/batch.log" 2>&1; rc=$?
+          echo "oracle stage $GLOW_STAGE commit $GITHUB_SHA nproc $NCPU workers $n rc $rc" > "$OUT/vm_run.txt"
+          tail -3 "$OUT/batch.log"; rm -rf "$TMP"
+      - name: Keep results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-glow
+          path: ${{ runner.temp }}/gout
+  collect:
+    needs: glow
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: code}
+      - uses: actions/checkout@v4
+        with: {ref: pilot-results, path: res}
+      - uses: actions/download-artifact@v4
+        with: {name: oracle-glow, path: gout}
+      - name: Commit to pilot-results
+        run: |
+          bash code/scripts/glow_commit_results.sh "$PWD/gout" "$PWD/res"
