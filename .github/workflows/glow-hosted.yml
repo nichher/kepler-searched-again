@@ -1,0 +1,94 @@
+name: glow search on GitHub-hosted runners (free, no rented machines)
+on:
+  push:
+    branches: [glow-hosted-run]
+    paths: [glowhosted.conf]
+permissions:
+  contents: write
+concurrency:
+  group: glow-hosted-${{ github.sha }}
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numpy, scipy, astropy
+        run: python3 -m pip install -q numpy scipy astropy
+      - name: Search this part of the stage
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -uo pipefail
+          source glowhosted.conf
+          per=$(( (GLOW_COUNT + JOBS - 1) / JOBS ))
+          start=$(( GLOW_START + PART * per ))
+          end=$(( GLOW_START + GLOW_COUNT ))
+          count=$(( end - start )); [ "$count" -gt "$per" ] && count=$per
+          [ "$count" -gt 0 ] || { echo "nothing to do"; exit 0; }
+          OUT=$PWD/out/$STAGE-h$PART; mkdir -p "$OUT" /tmp/glowtmp
+          stop=$(( $(date +%s) + RUN_MIN * 60 ))
+          echo "lines $start + $count, $(nproc) CPUs, stop $(date -u -d @$stop)"
+          python3 -I tools/analysis/glow_batch.py --list "$GLOW_LIST" --start "$start" --count "$count" \
+            --out "$OUT" --tmp /tmp/glowtmp --known data/known/dr25_koi_ephem.csv --workers "$(nproc)" \
+            --fetch-threads 6 --deadline "$stop" > "$OUT/batch.log" 2>&1; rc=$?
+          echo "exit $rc"; tail -5 "$OUT/batch.log"; cat "$OUT/batch_summary.json" 2>/dev/null || true
+          echo "hosted runner part $PART lines $start+$count exit $rc" > "$OUT/vm_run.txt"
+          [ -f "$OUT/candidates.csv" ] && gzip -f "$OUT/candidates.csv"
+          true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glow-part-${{ matrix.part }}
+          path: out/
+          retention-days: 14
+  collect:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code
+      - uses: actions/checkout@v4
+        with:
+          ref: pilot-results
+          path: res
+          fetch-depth: 1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: glow-part-*
+          path: parts
+          merge-multiple: true
+      - name: Merge the parts into one stage directory and push to pilot-results
+        run: |
+          set -uo pipefail
+          source code/glowhosted.conf
+          M=merged/$STAGE; mkdir -p "$M"
+          ls parts
+          cat parts/$STAGE-h*/status.txt > "$M/status.txt" 2>/dev/null || true
+          first=1
+          for f in parts/$STAGE-h*/candidates.csv.gz; do
+            [ -f "$f" ] || continue
+            if [ $first = 1 ]; then zcat "$f"; first=0; else zcat "$f" | tail -n +2; fi
+          done | gzip > "$M/candidates.csv.gz"
+          for d in parts/$STAGE-h*/; do echo "== $d"; cat "$d/vm_run.txt" "$d/batch_summary.json" 2>/dev/null; tail -3 "$d/batch.log" 2>/dev/null; done > "$M/batch.log"
+          python3 - "$M" parts "$STAGE" <<'PY'
+          import json, glob, sys, collections
+          m, parts, st = sys.argv[1:]
+          tot = collections.Counter(); status = collections.Counter(); stopped = False
+          for f in sorted(glob.glob(f'{parts}/{st}-h*/batch_summary.json')):
+              s = json.load(open(f))
+              for k in ('stars_in_range', 'already_done', 'run', 'rows', 'not_started'):
+                  tot[k] += s.get(k, 0)
+              status.update(s.get('status', {})); stopped |= bool(s.get('stopped_by_deadline'))
+          out = dict(tot); out['status'] = dict(status); out['stopped_by_deadline'] = stopped
+          out['parts'] = len(glob.glob(f'{parts}/{st}-h*/batch_summary.json')); out['runner'] = 'github-hosted'
+          json.dump(out, open(f'{m}/batch_summary.json', 'w'), indent=1); print(out)
+          PY
+          echo "$(wc -l < "$M/status.txt") stars in status.txt"
+          bash code/scripts/glow_commit_results.sh "$PWD/merged" "$PWD/res"
