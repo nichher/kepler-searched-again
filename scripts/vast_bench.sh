@@ -16,7 +16,9 @@ q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 
 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
 offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
+       | select((.geolocation // "") | test(", (CN)$") | not)] | .[$r] // .[-1] // empty')
+# no hosts in mainland China: main08 (2026-12-16) lost 2 machines there that could not reach GitHub or apt   # RANK-th cheapest: several machines of one type
 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
 # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
 # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
@@ -102,4 +104,8 @@ done
 SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
 SSH 'pkill -f pilot_pod_run.sh; pkill -f xargs' 2>/dev/null || true   # nothing new starts while the last batch is packed
 for k in 1 2 3; do collect final && break; log "final collection incomplete (try $k of 3)"; sleep 30; done
+# a machine whose runner failed during setup (no network, apt, build) searched nothing: exit 3 so that
+# vast_machine.sh rents a replacement for its share (main08 lost 2 shares this way)
+if [ "$(ls "$d/batches" | grep -c tgz)" = 0 ] && [ "$(SSH 'cat /root/exit_status' 2>/dev/null || echo 1)" != 0 ]; then
+  log "runner failed before any star was saved; this share needs another machine"; exit 3; fi
 log "done: $(ls "$d/batches" | grep -c tgz) batches, $(wc -l < "$d/missing.txt" 2>/dev/null || echo ?) stars missing, run took $(( ($(date +%s) - t0) / 60 )) min"
