@@ -261,8 +261,15 @@ static long remove_transits(double *flux, unsigned char *repl, const int *lab, l
    Several GPUs (KR_NGPUS = G > 1, default 1): G x KR_GPU_SLOTS slots, and the process holding slot i folds on
    GPU i mod G (CUDA_VISIBLE_DEVICES set before the first CUDA call; an existing CUDA_VISIBLE_DEVICES list is
    indexed into). With KR_NGPUS unset the slots and the device are exactly as before. */
+/* KR_NGPUS: unset -> 1; otherwise must be a whole positive integer (a typo must not silently mean one GPU) */
+static int kr_ngpus(void) {
+  const char *e = getenv("KR_NGPUS"); if (!e || !*e) return 1;
+  char *end; errno = 0; long v = strtol(e, &end, 10);
+  if (errno || *end || v < 1 || v > 64) { fprintf(stderr, "KR_NGPUS='%s' is not an integer in 1..64\n", e); exit(2); }
+  return (int)v;
+}
 static void gpu_pick_device(int slot) {
-  int g = getenv("KR_NGPUS") ? atoi(getenv("KR_NGPUS")) : 1;
+  int g = kr_ngpus();
   if (g <= 1) return;
   int k = slot % g;
   const char *vis = getenv("CUDA_VISIBLE_DEVICES");
@@ -295,7 +302,7 @@ static int gpu_slot_acquire(double *wait_s) {
   if (!strcmp(dir, "none")) { gpu_pick_device(0); return -1; }
   int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
   if (n < 1) n = 1;
-  int ng = getenv("KR_NGPUS") ? atoi(getenv("KR_NGPUS")) : 1;
+  int ng = kr_ngpus();
   if (ng > 1) n *= ng;
   double t0 = now_s();
   char p[1024];

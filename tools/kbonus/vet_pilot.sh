@@ -3,34 +3,82 @@
 # Usage: vet_pilot.sh CANDS.csv OUTDIR [invert]   (CANDS from tools/kbonus/pilot_summary.py; vets class 'new',
 #   passes <= 3, P < 30 d). Light curves: KBonus file -> kbonus_to_llc.py (flat flux, PSFFRAC gate, and --invert
 #   for KR_INVERT runs) in OUTDIR/cache/<pid09>/, the layout vet_periodic.py's cache expects.
-set -u
-C=$1; O=$2; INV=${3:-}; mkdir -p "$O/cache"
-python3 - "$C" "$O/tovet.csv" <<'PY'
+# Outputs: OUTDIR/tovet.csv (rows vetted), OUTDIR/vet/ (PNGs + one merged metrics.csv), OUTDIR/vet.log,
+#   OUTDIR/fetch_failed.txt (sources that could not be fetched/converted; their rows are not vetted).
+# Exit status: 0 only if every step and every vetter worker succeeded.
+set -uo pipefail
+die() { echo "vet_pilot: $*" >&2; exit 1; }
+[ $# -ge 2 ] || die "usage: vet_pilot.sh CANDS.csv OUTDIR [invert]"
+C=$1; O=$2; INV=${3:-}; mkdir -p "$O/cache" "$O/vet" || die "mkdir $O"
+J=${VET_JOBS:-1}
+[[ "$J" =~ ^[1-9][0-9]*$ ]] || die "VET_JOBS must be an integer >= 1 (got '$J')"
+NP=$(nproc 2>/dev/null || echo 1); [ "$J" -le "$NP" ] || J=$NP
+
+python3 - "$C" "$O/tovet_all.csv" <<'PY' || die "candidate filter failed"
 import csv, sys
-r = [x for x in csv.DictReader(open(sys.argv[1])) if x['class'] == 'new' and int(x['pass']) <= 3 and float(x['period_d']) < 30]
-w = csv.DictWriter(open(sys.argv[2], 'w', newline=''), fieldnames=list(r[0].keys())); w.writeheader(); w.writerows(r)
+rd = csv.DictReader(open(sys.argv[1])); fn = rd.fieldnames or ['kic']
+r = [x for x in rd if x['class'] == 'new' and int(x['pass']) <= 3 and float(x['period_d']) < 30]
+w = csv.DictWriter(open(sys.argv[2], 'w', newline=''), fieldnames=fn); w.writeheader(); w.writerows(r)
 print(len(r), 'candidates on', len({x['kic'] for x in r}), 'sources', file=sys.stderr)
 PY
-fetch() {   # pid -> converted quarters in the cache
+
+fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
   local p=$1 path d; d=$O/cache/$(printf %09d "$p"); [ -s "$d/MANIFEST" ] && return 0
   path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
-  curl -fsSL --retry 4 --max-time 300 -o "$O/cache/$p.fits" "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" || return 1
-  python3 tools/kbonus/kbonus_to_llc.py "$O/cache/$p.fits" "$d" "$p" --flux flat --min-psffrac 0.5 --min-quarters 2 ${INV:+--invert} > /dev/null
+  [ -n "$path" ] || { echo "fetch $p: not in list" >&2; return 1; }
+  curl -fsSL --retry 4 --max-time 300 -o "$O/cache/$p.fits" "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
+    || { echo "fetch $p: download failed" >&2; rm -f "$O/cache/$p.fits"; return 1; }
+  python3 tools/kbonus/kbonus_to_llc.py "$O/cache/$p.fits" "$d" "$p" --flux flat --min-psffrac 0.5 --min-quarters 2 ${INV:+--invert} > /dev/null \
+    || { echo "fetch $p: convert failed" >&2; rm -f "$O/cache/$p.fits"; rm -rf "$d"; return 1; }
   rm -f "$O/cache/$p.fits"
 }
 export -f fetch; export O INV
-tail -n +2 "$O/tovet.csv" | cut -d, -f1 | sort -u | xargs -P 6 -I{} bash -c 'fetch {}'
-# VET_JOBS parallel vetters (default 1), each on every VET_JOBS-th source's rows (vet_periodic.py is serial)
-J=${VET_JOBS:-1}
-for j in $(seq 0 $((J - 1))); do
-  python3 - "$O/tovet.csv" "$O/part$j.csv" "$J" "$j" <<'PY'
+tail -n +2 "$O/tovet_all.csv" | cut -d, -f1 | sort -u > "$O/sources.txt"
+xargs -P 6 -I{} bash -c 'fetch {}' < "$O/sources.txt"   # status checked per source below, not via xargs
+: > "$O/fetch_failed.txt"
+while read -r p; do [ -s "$O/cache/$(printf %09d "$p")/MANIFEST" ] || echo "$p" >> "$O/fetch_failed.txt"; done < "$O/sources.txt"
+NF=$(wc -l < "$O/fetch_failed.txt"); [ "$NF" = 0 ] || echo "vet_pilot: $NF sources not fetched (fetch_failed.txt); their rows are skipped" >&2
+
+# keep only rows whose source has a complete cache entry, then split by CRC of the source id
+python3 - "$O/tovet_all.csv" "$O/fetch_failed.txt" "$O/tovet.csv" "$O" "$J" <<'PY' || die "split failed"
 import csv, sys, zlib
-rows = list(csv.DictReader(open(sys.argv[1]))); n, i = int(sys.argv[3]), int(sys.argv[4])
-w = csv.DictWriter(open(sys.argv[2], 'w', newline=''), fieldnames=list(rows[0].keys()) if rows else ['kic']); w.writeheader()
-w.writerows(r for r in rows if zlib.crc32(r['kic'].encode()) % n == i)
+src, bad, out, o, n = sys.argv[1], set(open(sys.argv[2]).read().split()), sys.argv[3], sys.argv[4], int(sys.argv[5])
+rd = csv.DictReader(open(src)); fn = rd.fieldnames or ['kic']
+rows = [r for r in rd if r['kic'] not in bad]
+csv.DictWriter(open(out, 'w', newline=''), fieldnames=fn).writeheader()
+with open(out, 'a', newline='') as f: csv.DictWriter(f, fieldnames=fn).writerows(rows)
+for i in range(n):
+    w = csv.DictWriter(open(f'{o}/part{i}.csv', 'w', newline=''), fieldnames=fn); w.writeheader()
+    w.writerows(r for r in rows if zlib.crc32(r['kic'].encode()) % n == i)
 PY
-  python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet" --cache "$O/cache" --kbonus > "$O/vet$j.log" 2>&1 &
-done
-wait
-cat "$O"/vet[0-9]*.log > "$O/vet.log"; rm -f "$O"/part[0-9]*.csv "$O"/vet[0-9]*.log
+rm -f "$O/tovet_all.csv" "$O/sources.txt"
+
+NROWS=$(($(wc -l < "$O/tovet.csv") - 1)); RC=0
+if [ "$NROWS" -gt 0 ]; then
+  pids=()
+  for j in $(seq 0 $((J - 1))); do      # each worker gets its own outdir: vet_periodic.py writes one metrics.csv per outdir
+    python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet$j" --cache "$O/cache" --kbonus > "$O/vet$j.log" 2>&1 &
+    pids+=($!)
+  done
+  for j in "${!pids[@]}"; do wait "${pids[$j]}" || { echo "vet_pilot: worker $j failed (see vet$j.log)" >&2; RC=1; }; done
+  cat "$O"/vet[0-9]*.log > "$O/vet.log"
+  python3 - "$O" "$J" <<'PY' || { echo "vet_pilot: metrics merge failed" >&2; RC=1; }
+import csv, os, sys, glob, shutil
+o, n = sys.argv[1], int(sys.argv[2]); rows, fn = [], None
+for j in range(n):
+    d = f'{o}/vet{j}'; m = f'{d}/metrics.csv'
+    if not os.path.isdir(d): continue
+    if os.path.exists(m):
+        rd = csv.DictReader(open(m)); fn = fn or rd.fieldnames; rows += list(rd)
+    for p in glob.glob(f'{d}/*.png'): shutil.move(p, f'{o}/vet/{os.path.basename(p)}')
+if fn:
+    w = csv.DictWriter(open(f'{o}/vet/metrics.csv', 'w', newline=''), fieldnames=fn); w.writeheader(); w.writerows(rows)
+print(len(rows), 'metric rows merged', file=sys.stderr)
+PY
+  [ "$RC" = 0 ] && rm -rf "$O"/vet[0-9]* || true   # keep per-worker dirs and logs if anything failed
+else
+  echo "vet_pilot: no candidates to vet" >&2; : > "$O/vet.log"
+fi
+rm -f "$O"/part[0-9]*.csv
 [ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
+exit $RC
