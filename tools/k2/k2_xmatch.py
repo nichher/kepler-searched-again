@@ -26,10 +26,28 @@ def get(url, data=None, timeout=60, tries=3):
     raise err
 
 
+VIZ = ["https://vizier.cfa.harvard.edu", "https://vizier.nao.ac.jp", "https://vizier.cds.unistra.fr"]
+SIMB = ["https://simbad.cfa.harvard.edu", "https://simbad.cds.unistra.fr"]
+
+
+def get_any(bases, path, data=None, timeout=30):
+    """Try each mirror in turn; remember the first one that answers."""
+    err = None
+    for b in list(bases):
+        try:
+            txt = get(b + path, data=data, timeout=timeout, tries=1)
+            if bases[0] != b:
+                bases.remove(b); bases.insert(0, b)
+            return txt
+        except Exception as e:  # noqa: BLE001
+            err = e
+    raise err
+
+
 def vizier(source, ra, dec, rad_s, cols="**", maxrows=50):
     q = {"-source": source, "-c": f"{ra} {dec}", "-c.rs": str(rad_s), "-out": cols, "-out.add": "_r",
          "-out.max": str(maxrows), "-sort": "_r"}
-    txt = get("https://vizier.cds.unistra.fr/viz-bin/asu-tsv?" + urllib.parse.urlencode(q))
+    txt = get_any(VIZ, "/viz-bin/asu-tsv?" + urllib.parse.urlencode(q))
     lines = [l for l in txt.splitlines() if l and not l.startswith("#")]
     if len(lines) < 3:
         return [], txt
@@ -41,7 +59,7 @@ def vizier(source, ra, dec, rad_s, cols="**", maxrows=50):
 def vizier_all(ra, dec, rad_s):
     """Titles of every VizieR table with a source within rad_s arcsec."""
     q = {"-c": f"{ra} {dec}", "-c.rs": str(rad_s), "-out.max": "1", "-out": "_r"}
-    txt = get("https://vizier.cds.unistra.fr/viz-bin/asu-tsv?" + urllib.parse.urlencode(q), timeout=60, tries=1)
+    txt = get_any(VIZ, "/viz-bin/asu-tsv?" + urllib.parse.urlencode(q), timeout=60)
     names, titles = [], []
     for l in txt.splitlines():
         if l.startswith("#Table"):
@@ -56,7 +74,7 @@ def simbad(ra, dec, rad_s):
             "FROM basic WHERE CONTAINS(POINT('ICRS',ra,dec), CIRCLE('ICRS',%f,%f,%f))=1 ORDER BY r") % (
         ra, dec, ra, dec, rad_s / 3600.0)
     data = urllib.parse.urlencode({"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}).encode()
-    txt = get("https://simbad.cds.unistra.fr/simbad/sim-tap/sync", data=data)
+    txt = get_any(SIMB, "/simbad/sim-tap/sync", data=data)
     return list(csv.DictReader(io.StringIO(txt))), txt
 
 
@@ -114,76 +132,110 @@ def sep(ra1, dec1, ra2, dec2):
     return math.degrees(math.acos(max(-1, min(1, c)))) * 3600
 
 
+def load_planets():
+    q = "select pl_name,ra,dec,pl_orbper,disc_facility from pscomppars"
+    txt = get("https://exoplanetarchive.ipac.caltech.edu/TAP/sync?" + urllib.parse.urlencode({"query": q, "format": "csv"}),
+              timeout=120)
+    out = []
+    for r in csv.DictReader(io.StringIO(txt)):
+        try:
+            out.append((float(r["ra"]), float(r["dec"]), r["pl_name"], r["pl_orbper"], r["disc_facility"]))
+        except ValueError:
+            pass
+    return out
+
+
+def one_star(r, a):
+    ra, dec, e = float(r["ra"]), float(r["dec"]), r["epic"]
+    o = {"epic": e, "P": r.get("P", ""), "depth": r.get("depth", "")}
+    raw = io.StringIO()
+
+    def step(name, fn):
+        try:
+            fn()
+        except Exception as ex:  # noqa: BLE001
+            raw.write(f"## {name} ERROR {ex}\n"); o[name] = "err"
+
+    def s_simbad():
+        res, txt = simbad(ra, dec, 5); raw.write("## simbad\n" + txt + "\n")
+        o["simbad"], o["simbad_type"] = (res[0]["main_id"], res[0]["otype"]) if res else ("-", "")
+    def s_vsx():
+        res, txt = vizier("B/vsx/vsx", ra, dec, 10, "Name,Type,Period"); raw.write("## vsx\n" + txt + "\n")
+        o["vsx"], o["vsx_type"], o["vsx_period"] = (res[0].get("Name", ""), res[0].get("Type", ""), res[0].get("Period", "")) if res else ("-", "", "")
+    def s_gaia():
+        res, txt = vizier("I/355/gaiadr3", ra, dec, 12, "Source,Gmag,RUWE"); raw.write("## gaia\n" + txt + "\n")
+        res = [x for x in res if x.get("Gmag")]
+        if res:
+            g0 = float(res[0]["Gmag"]); o["gaia_G"], o["gaia_ruwe"] = res[0]["Gmag"], res[0].get("RUWE", "")
+            o["gaia_nb12"] = str(len(res) - 1)
+            o["gaia_nb_dG"] = ",".join(f"{float(x['Gmag']) - g0:.1f}@{float(x['_r']):.1f}" for x in res[1:6])
+        else:
+            o["gaia_G"] = "-"
+    def s_gvar():
+        res, txt = vizier("I/358/vclassre", ra, dec, 3, "Source,Class"); raw.write("## gaia var\n" + txt + "\n")
+        o["gaia_var"] = res[0].get("Class", "") if res else "-"
+        res, txt = vizier("I/358/veb", ra, dec, 3, "Source,Freq"); raw.write("## gaia eb\n" + txt + "\n")
+        o["gaia_eb_P"] = (f"{1 / float(res[0]['Freq']):.5f}" if res[0].get("Freq") else "yes") if res else "-"
+    for name, fn in (("simbad", s_simbad), ("vsx", s_vsx), ("gaia_G", s_gaia), ("gaia_var", s_gvar)):
+        step(name, fn)
+    if a._i < a.all_limit:
+        try:
+            names, txt = vizier_all(ra, dec, 4)
+            o["n_catalogs"] = str(len(names))
+            keys = ("eclips", "binar", "variab", "planet", "candidate", "transit", "flare", "rotation")
+            o["flag_catalogs"] = " | ".join(n for n in names if any(k in n.lower() for k in keys))[:900]
+            raw.write("## all catalogs\n" + "\n".join(names) + "\n")
+        except Exception:  # noqa: BLE001
+            o["n_catalogs"] = "err"
+    open(f"{a.out}/raw/{e}.txt", "w").write(raw.getvalue())
+    return o
+
+
 def main():
+    from concurrent.futures import ThreadPoolExecutor
     ap = argparse.ArgumentParser()
     ap.add_argument("inp"); ap.add_argument("--out", default="xmatch")
     ap.add_argument("--all-limit", type=int, default=0, help="also list every VizieR catalog near the first N stars (slow)")
+    ap.add_argument("--threads", type=int, default=4)
     a = ap.parse_args()
     os.makedirs(f"{a.out}/raw", exist_ok=True)
     t1 = time.time(); tois = load_tois(); print("TOI list", None if tois is None else len(tois), "in", round(time.time() - t1), "s", flush=True)
+    try:
+        pls = load_planets(); print("confirmed planets", len(pls), flush=True)
+    except Exception as ex:  # noqa: BLE001
+        pls = None; print("planet list failed", ex, flush=True)
     rows = list(csv.DictReader(open(a.inp), delimiter="\t"))
-    cols = ["epic", "P", "depth", "simbad", "simbad_type", "vsx", "vsx_type", "vsx_period", "gaia_G", "gaia_ruwe",
-            "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P", "epic_Kp", "epic_teff", "epic_rad", "toi",
-            "n_catalogs", "flag_catalogs"]
-    w = csv.writer(open(f"{a.out}/xmatch.tsv", "w"), delimiter="\t"); w.writerow(cols)
-    import tempfile
-    tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
-    tmp.write("epic,ra,dec\n" + "".join(f"{r['epic']},{r['ra']},{r['dec']}\n" for r in rows)); tmp.close()
-    X = {}; t0 = time.time()
-    for key, cat, dist in (("simbad", "simbad", 5), ("vsx", "vizier:B/vsx/vsx", 10), ("gaia", "vizier:I/355/gaiadr3", 12),
-                           ("gvar", "vizier:I/358/vclassre", 3), ("geb", "vizier:I/358/veb", 3), ("epic", "vizier:IV/34/epic", 3)):
-        try:
-            X[key], txt = cds_xmatch(tmp.name, cat, dist)
-        except Exception as ex:  # noqa: BLE001
-            X[key], txt = None, f"ERROR {ex}"
-        open(f"{a.out}/raw/_{key}.csv", "w").write(txt)
-        print(key, "matched", None if X[key] is None else len(X[key]), "after", round(time.time() - t0), "s", flush=True)
-    for i, r in enumerate(rows):
-        ra, dec, e = float(r["ra"]), float(r["dec"]), r["epic"]
-        o = dict.fromkeys(cols, ""); o.update(epic=e, P=r.get("P", ""), depth=r.get("depth", ""))
-        def first(key):
-            if X[key] is None:
-                return None
-            return X[key].get(e, [])
-        v = first("simbad")
-        if v is None: o["simbad"] = "err"
-        elif v: o["simbad"], o["simbad_type"] = pick(v[0], "main_id"), pick(v[0], "main_type", "otype")
-        v = first("vsx")
-        if v is None: o["vsx"] = "err"
-        elif v: o["vsx"], o["vsx_type"], o["vsx_period"] = pick(v[0], "Name"), pick(v[0], "Type"), pick(v[0], "Period")
-        v = first("gaia")
-        if v is None: o["gaia_G"] = "err"
-        elif v:
-            v = [x for x in v if pick(x, "Gmag")]
-            if v:
-                g0 = float(pick(v[0], "Gmag")); o["gaia_G"], o["gaia_ruwe"] = pick(v[0], "Gmag"), pick(v[0], "RUWE")
-                o["gaia_nb12"] = str(len(v) - 1)
-                o["gaia_nb_dG"] = ",".join(f"{float(pick(x, 'Gmag')) - g0:.1f}@{float(x['angDist']):.1f}" for x in v[1:6])
-        v = first("gvar")
-        if v: o["gaia_var"] = pick(v[0], "Class")
-        v = first("geb")
-        if v:
-            f = pick(v[0], "Freq")
-            o["gaia_eb_P"] = f"{1 / float(f):.5f}" if f else "yes"
-        v = first("epic")
-        if v: o["epic_Kp"], o["epic_teff"], o["epic_rad"] = pick(v[0], "Kpmag", "Kp"), pick(v[0], "Teff"), pick(v[0], "R", "Rad")
-        if i < a.all_limit:
+    for host_list, path in ((VIZ, "/viz-bin/asu-tsv?-source=B/vsx/vsx&-c=0+0&-c.rs=1"), (SIMB, "/simbad/sim-tap/availability")):
+        for b in list(host_list):
+            t = time.time()
             try:
-                names, txt = vizier_all(ra, dec, 4)
-                o["n_catalogs"] = str(len(names))
-                keys = ("eclips", "binar", "variab", "planet", "candidate", "transit", "flare", "rotation")
-                o["flag_catalogs"] = " | ".join(n for n in names if any(k in n.lower() for k in keys))[:900]
-                open(f"{a.out}/raw/{e}.txt", "w").write("\n".join(names))
+                get(b + path, timeout=20, tries=1); print("reachable", b, round(time.time() - t, 1), "s", flush=True)
             except Exception as ex:  # noqa: BLE001
-                o["n_catalogs"] = "err"
-        if tois is not None:
-            near = [(sep(ra, dec, t[0], t[1]), t) for t in tois if abs(t[1] - dec) < 0.01]
-            near = [x for x in near if x[0] < 21]
-            o["toi"] = ";".join(f"TOI-{t[2]} {t[3]} P={t[4]} ({s:.0f}\")" for s, t in sorted(near)) or "-"
-        else:
-            o["toi"] = "err"
-        w.writerow([o[c] for c in cols])
-        print(e, o["simbad_type"], o["vsx_type"], o["gaia_var"], o["gaia_eb_P"], o["toi"], o["n_catalogs"], flush=True)
+                print("NOT reachable", b, ex, flush=True); host_list.remove(b); host_list.append(b)
+    cols = ["epic", "P", "depth", "known_planet", "toi", "simbad", "simbad_type", "vsx", "vsx_type", "vsx_period",
+            "gaia_G", "gaia_ruwe", "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P", "n_catalogs", "flag_catalogs"]
+    jobs = []
+    with ThreadPoolExecutor(a.threads) as ex:
+        for i, r in enumerate(rows):
+            a2 = argparse.Namespace(**vars(a)); a2._i = i
+            jobs.append((r, ex.submit(one_star, r, a2)))
+        w = csv.writer(open(f"{a.out}/xmatch.tsv", "w"), delimiter="\t"); w.writerow(cols)
+        t0 = time.time()
+        for r, f in jobs:
+            o = f.result(); ra, dec = float(r["ra"]), float(r["dec"])
+            if tois is not None:
+                near = sorted((sep(ra, dec, t[0], t[1]), t) for t in tois if abs(t[1] - dec) < 0.01)
+                o["toi"] = ";".join(f"TOI-{t[2]} {t[3]} P={t[4]}" for s_, t in near if s_ < 21) or "-"
+            else:
+                o["toi"] = "err"
+            if pls is not None:
+                near = sorted((sep(ra, dec, p[0], p[1]), p) for p in pls if abs(p[1] - dec) < 0.01)
+                o["known_planet"] = ";".join(f"{p[2]} P={p[3]} ({p[4]})" for s_, p in near if s_ < 10) or "-"
+            else:
+                o["known_planet"] = "err"
+            w.writerow([o.get(c, "") for c in cols])
+            print(o["epic"], o.get("known_planet"), o.get("toi"), o.get("simbad_type"), o.get("vsx_type"), o.get("gaia_var"),
+                  o.get("gaia_eb_P"), f"{time.time() - t0:.0f}s", flush=True)
 
 
 if __name__ == "__main__":
