@@ -26,10 +26,10 @@ CUDA=/usr/local/cuda; NCU=$(ls $CUDA/bin/ncu $CUDA/nsight-compute*/ncu 2>/dev/nu
 echo "ncu: ${NCU:-none}  nsys: ${NSYS:-none}"
 export KR_PASSES=1
 /usr/bin/time -f "wall %e s" ./build/kr_search $D > /dev/null 2> $OUT/plain.err; tail -1 $OUT/plain.err
-if [ -n "$NCU" ] && timeout 1200 $NCU --target-processes all -k regex:fold --launch-count 6 \
+if [ -n "$NCU" ] && timeout 1200 $NCU --target-processes all -k regex:'screen_kernel|refine_dense_kernel|refine_sparse_kernel' --launch-count 9 \
      --section SpeedOfLight --section Occupancy --section LaunchStats --section MemoryWorkloadAnalysis --section ComputeWorkloadAnalysis --section WarpStateStats \
      ./build/kr_search $D > $OUT/ncu.txt 2>&1 && ! grep -q ERR_NVGPUCTRPERM $OUT/ncu.txt; then
-  echo "=== ncu (first 6 fold kernel launches)"; grep -v "^==PROF==\|^fold\|^best\|^star\|^tce\|^peak" $OUT/ncu.txt | head -400
+  echo "=== ncu (first 9 screen/refine kernel launches)"; grep -v "^==PROF==\|^fold\|^best\|^star\|^tce\|^peak" $OUT/ncu.txt | head -400
 else
   echo "ncu unavailable or no counter access: $(grep -m1 -o 'ERR_NVGPUCTRPERM\|error.*' $OUT/ncu.txt 2>/dev/null | head -c 200)"
   if [ -n "$NSYS" ]; then
