@@ -19,7 +19,7 @@ Sources (all public, read-only, no account needed except ADS):
   local     data/known/all_known_signals.csv (all KOI deliveries, Q1-Q16/DR24/DR25 TCEs, Kirk+2016 EBs)
   archive   NASA Exoplanet Archive TAP: cumulative KOI, DR25 KOI, DR25/DR24/Q1-Q16 TCE tables, and a
             15-arcsec cone on the TOI and confirmed-planet (ps) tables around the DR25 position
-  exofop    ExoFOP-Kepler target page (KOIs, follow-up notes) and ExoFOP-TESS (TIC, TOIs, CTOIs)
+  exofop    ExoFOP target page by KIC id (TIC id, TOIs, CTOIs, count of follow-up files)
   simbad    SIMBAD TAP: main id, object types, and every paper SIMBAD links to the star (ADS bibcodes;
             SIMBAD also indexes stars that appear only in a paper's tables)
   ads       ADS full-text search for "KIC N" (only when ADS_TOKEN is set; free token from ADS)
@@ -101,6 +101,7 @@ class Net:
     def __init__(self, cache, delay=0.4, max_fail=8):
         self.cache, self.delay, self.max_fail = cache, delay, max_fail
         self.fails = {}  # host -> consecutive failures; a host that keeps failing is skipped (circuit breaker)
+        self.max_fail_host = {'api.semanticscholar.org': 40, 'api.openalex.org': 12}
         os.makedirs(cache, exist_ok=True)
 
     def get(self, url, data=None, headers=None, key=None, tries=3):
@@ -109,8 +110,9 @@ class Net:
         if os.path.exists(path):
             return open(path, encoding='utf-8', errors='replace').read()
         host = urllib.parse.urlparse(url).netloc
-        if self.fails.get(host, 0) >= self.max_fail:
-            raise RuntimeError(f'{host}: skipped after {self.max_fail} failures in a row')
+        mf = self.max_fail_host.get(host, self.max_fail)
+        if self.fails.get(host, 0) >= mf:
+            raise RuntimeError(f'{host}: skipped after {mf} failures in a row')
         body = urllib.parse.urlencode(data).encode() if data else None
         last = None
         for i in range(tries):
@@ -123,7 +125,10 @@ class Net:
                 time.sleep(self.delay)
                 return txt
             except urllib.error.HTTPError as e:
-                last = f'HTTP {e.code}'
+                try:
+                    last = f'HTTP {e.code}: {e.read()[:200]!r}'
+                except Exception:  # noqa: BLE001
+                    last = f'HTTP {e.code}'
                 if e.code in (400, 401, 403, 404):
                     break
                 time.sleep(3 * (i + 1) * (4 if e.code == 429 else 1))
@@ -140,8 +145,15 @@ def tap_rows(net, url, query, extra=None):
         data = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query}
     txt = net.get(url, data=data)
     if txt.lstrip().startswith('<'):
-        raise RuntimeError(f'{url}: not CSV: {txt[:120]!r}')
-    return list(csv.DictReader(txt.splitlines()))
+        raise RuntimeError(f'{url}: not CSV: {txt[:300]!r}')
+    rows = list(csv.DictReader(txt.splitlines()))
+    m = re.search(r'select\s+(.*?)\s+from', query, re.I | re.S)
+    if m:
+        need = [c.strip().split('.')[-1].split(' as ')[-1] for c in m.group(1).split(',')]
+        head = txt.splitlines()[0] if txt else ''
+        if not all(c in head.split(',') for c in need):
+            raise RuntimeError(f'unexpected answer for {need}: {txt[:300]!r}')
+    return rows
 
 
 DEADLINE = {}  # source name -> time.time() after which it stops asking (set in run())
@@ -225,21 +237,12 @@ def src_archive(net, kics, log):
 
 
 def src_exofop(net, kics, log):
-    """ExoFOP-Kepler page (KOI names, follow-up note count) and ExoFOP-TESS (TIC id, TOIs, CTOIs)."""
+    """ExoFOP (the old ExoFOP-Kepler pages now 404; ExoFOP-TESS resolves KIC ids): TIC id, TOIs, CTOIs, follow-up files."""
     out, ok, info = {k: [] for k in kics}, {}, {}
     for k in kics:
         if over('exofop'):
             break
         good, notes = True, []
-        try:
-            html = net.get(f'https://exofop.ipac.caltech.edu/kepler/edit_target.php?id={k}')
-            kois = sorted(set(re.findall(r'K\d{5}\.\d{2}', html)))
-            for koi in kois:
-                out[k].append(('exofop:Kepler', koi, float('nan'), False))
-            if kois:
-                notes.append('ExoFOP-Kepler KOIs ' + ','.join(kois))
-        except Exception as e:  # noqa: BLE001
-            good = False; log(f'exofop kepler {k}: {e}')
         try:
             t = net.get('https://exofop.ipac.caltech.edu/tess/target.php?' + urllib.parse.urlencode(
                 {'id': f'KIC {k}', 'json': ''}))
@@ -331,7 +334,7 @@ def src_s2(net, kics, log):
             ok[k] = True
         except Exception as e:  # noqa: BLE001
             ok[k] = False; log(f's2 {k}: {e}')
-        time.sleep(1.1)
+        time.sleep(3)
     return papers, ok
 
 
