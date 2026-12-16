@@ -1,6 +1,6 @@
 #!/bin/bash
 # One machine of the full K2 run, driven from a GitHub Actions runner:
-#   rent the cheapest Vast offer of GPU type $1 (offer rank $2), upload this commit and shard $3 (a jobs
+#   rent a Vast offer of GPU type $1 (eastern hosts in K2_GEO_PREFER first, then cheapest; $2 unused), upload this commit and shard $3 (a jobs
 #   file, "EPIC CAMPAIGN key [key]" lines), set up (scripts/k2/k2_setup.sh), run scripts/k2/k2_machine.sh
 #   on it detached, copy finished chunk files back to $4 every few minutes, destroy the machine at the end.
 # The machine stops taking new chunks at STOP_EPOCH (env, Unix time) and destroys itself after
@@ -14,8 +14,16 @@ iid=""; cleanup() { [ -n "$iid" ] && { log "destroying $iid"; vastai destroy ins
 trap cleanup EXIT
 git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
 for try in 1 2 3; do
-  offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true ${K2_OFFER_EXTRA:-}" -o 'dph_total' --raw | jq -c ".[$RANK] // empty")
-  [ -n "$offer" ] || { log "no offer at rank $RANK"; exit 2; }
+  # offers in K2_GEO_PREFER (regex on geolocation; MAST's S3 bucket is in us-east-1, so eastern hosts download
+  # several times faster) come first, cheapest first within each group; drivers on this runner claim offers
+  # through /tmp/k2claim so two drivers never take the same one
+  exec 9>/tmp/k2claim.lock; flock 9; touch /tmp/k2claim
+  offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true ${K2_OFFER_EXTRA:-}" -o 'dph_total' --raw \
+    | jq -c --arg re "${K2_GEO_PREFER:-^$}" --slurpfile skip <(jq -R 'tonumber? // empty' /tmp/k2claim | jq -s .) \
+      '[.[] | select(.id as $i | ($skip[0] | index($i)) | not)] | sort_by([((.geolocation // "") | test($re) | not), .dph_total]) | .[0] // empty')
+  [ -n "$offer" ] && echo "$offer" | jq -r .id >> /tmp/k2claim
+  flock -u 9; exec 9>&-
+  [ -n "$offer" ] || { log "no offer left"; exit 2; }
   oid=$(echo "$offer" | jq -r .id); log "try $try: offer $oid \$$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000')/h $(echo "$offer" | jq -r '.geolocation // "?"')"
   guard="(sleep ${K2_GUARD_S:-21600}; curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
   iid=$(vastai create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 30 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw | jq -r '.new_contract // empty')
