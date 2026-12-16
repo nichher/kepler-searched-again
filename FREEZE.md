@@ -776,7 +776,7 @@ with their date and reason; results are reported against the plan below, not a p
   hexagonal lattice in coordinates where the mismatch is close to isotropic (log P and log D, scaled by the
   local mismatch metric), and limiting durations at each period to the range allowed by main-sequence stellar
   densities (D roughly proportional to P^(1/3)), would cover the same worst-case MES loss with fewer templates
-  (the hexagonal lattice alone needs about 13% fewer points than a square one in 2-D; the duration limit saves
+  (the hexagonal lattice alone needs about 23% fewer points than a square one in 2-D (covering density 1.209 vs 1.571); the duration limit saves
   more at long periods). Cost: it departs from NASA's TPS grid, so the false-alarm runs, injection recovery and
   the DR25 comparison would all have to be redone. Worth considering only for a new survey (the K2 run), not
   for this rerun.
