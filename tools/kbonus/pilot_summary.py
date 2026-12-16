@@ -86,9 +86,13 @@ st, det = read(a.res)
 rows = []
 for pid, ds in det.items():
     s = src[pid]
-    for d in ds:
+    for d in sorted(ds, key=lambda d: d['ps']):
         lk = leak_match(d, [s['tpf']] + ([s['nn']] if s['nn'] else []))
         bk = [x for x in betka.get(s['gaia'], ()) if pmatch(d['P'], x[0])]
+        if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
+            for r0 in rows:
+                if r0['pid'] == pid and r0['cls'] == 'leak' and pmatch(d['P'], r0['period_d']):
+                    lk = 'repeat:' + r0['leak']; break
         cls = 'leak' if lk else ('betka' if bk else 'new')
         rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
