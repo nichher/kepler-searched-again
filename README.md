@@ -23,7 +23,9 @@ search was not built to find.**
 > 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
 > confirmed planet or a planet candidate yet.** The K2 and 1-minute-cadence searches have finished (38 K2
 > signals of interest; the 1-minute search found no planet); the main side projects, including what did not work, are under
-> [Stretch goals](#stretch-goals-what-we-tried). Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
+> [Stretch goals](#stretch-goals-what-we-tried). A check against the NASA archive, ExoFOP, SIMBAD, arXiv, OpenAlex and other published
+> Kepler searches found no earlier report of any of these signals ([details](docs/literature_check.md)).
+> Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
 
 | | |
 |---|---|
@@ -112,6 +114,15 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   on 17,856 stars whose light curves were flipped or season-scrambled. Under 50 days noise passed nothing
   (at most 11.6 false passes expected in main06–09, against 27 new real ones); over 50 days about 20 are
   expected, against 19 real ones, so long-period signals are not candidates on the search alone.
+- **Literature and archive check (new stage):** `tools/analysis/lit_check.py` checks every candidate against the
+  NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, arXiv, OpenAlex and the candidate
+  tables of independent Kepler searches, matching by star and period (ADS and Semantic Scholar join when their
+  keys are set), and labels each one KNOWN, EB_STAR, IN_PAPERS or NEW. It runs on free GitHub runners (see
+  "Literature check" under Run). First run, 245 signals: none of the five signals of interest has an earlier
+  report; 5 weaker signals were already reported (KIC 7037405, a known eclipsing binary; KIC 8867434 and 7592165,
+  candidates from the ARPS search of 2019; KIC 5566612, a phase-curve hot Jupiter candidate from 2017). It also
+  found a bug that hid 2,494 known eclipsing binaries from our earlier cross-matches (fixed).
+  [Full results](docs/literature_check.md).
 - **Still running:** the glow rerun (last shard finishing), deep checks of the 38 K2 signals of interest,
   and a recalibration of the centroid check (see [Stretch goals](#stretch-goals-what-we-tried)).
 
@@ -131,7 +142,7 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 | **Short-period signal triage** | Kitty (an AI collaborator) checked the 28 new short-period signals against Gaia neighbours and eclipsing-binary catalogs | Free | From Kitty's notes: 6 planet-like, 2 unclear, the rest blends, eclipsing binaries or the star itself. The blend calls that used the old centroid score no longer hold and need other evidence (Gaia neighbours, depth by season) | Partly reopened |
 | **False-alarm test** | The same search and vetter on 17,856 stars with flipped or season-scrambled light curves | Small part of the main-run cost | Under 50 days, 27 real passes against at most 12 from noise: real signals. Over 50 days, about as many as noise: not candidates on the search alone | Done |
 | **TESS and radial-velocity check** | Looked for the leads in TESS data (`tools/analysis/tess_check.py`) and checked for published radial-velocity data | Free | Leading signals are too shallow for TESS; it rules out one weaker signal and marks another as a likely eclipsing binary. We found no radial-velocity data that decides any lead | Done |
-| **Literature and catalog check** | Searched papers and NASA's archive tables for the Kepler signals of interest (the K2 ones are still to check) | Free | Only KIC 8016222 was already published (as a binary) | Done |
+| **Literature and catalog check** | Checked every Kepler candidate against NASA's archive tables, ExoFOP, SIMBAD, arXiv, OpenAlex and other published Kepler searches (`tools/analysis/lit_check.py`; the K2 signals are still to check) | Free | None of the five signals of interest has an earlier report; 5 weaker signals were already reported (listed above). It also found a bug that hid 2,494 known eclipsing binaries from earlier cross-matches (fixed) | Done |
 | **Self-lensing binaries** | A search for white dwarfs magnifying their companion (upward blips instead of dips) | Small | Worked on the 5 known self-lensing binaries; nothing new in the first 4,349 pilot stars searched | Done; nothing found |
 | **ExoMiner cross-check** | Score new signals with NASA's machine-learning vetter | Free | ExoMiner's released weights do not cover Kepler, so it cannot score new Kepler signals; NASA's published DR25 per-TCE scores are used instead | Not usable for new signals |
 | **Re-whitening** | A different noise whitening to find the later planets of multi-planet systems | Small | Recovered fewer of NASA's later detections (54 of 129, against 64 without it) | Not adopted |
@@ -157,6 +168,7 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 | `.github/workflows/runpod-pilot.yml`, `pilot.conf` | Push to `pilot-launch` starts one pod per shard of a star list; push to `pilot-collect` prints progress, copies results to branch `pilot-results`, and deletes finished pods. |
 | `.github/workflows/dr25-lists.yml` | Downloads DR25 star/TCE/KOI lists from the NASA Exoplanet Archive (TAP) to branch `data`. |
 | `llm/` | Jobs run through OpenRouter by `.github/workflows/llm.yml` (independent code review, README drafts); outputs on branch `llm-out`. This README was drafted by a free model from `llm/facts/` and checked by hand. |
+| `tools/analysis/lit_check.py`, `.github/workflows/lit-check.yml`, `lit.conf` | Literature and archive check of candidates (see "Literature check" under Run). |
 | `FREEZE.md` | What the pilot and later stages run and how they will be judged, written before any pilot result. |
 | `tools/analysis/` | `unpack_results.sh` (result batches to flat files), `pilot_recovery.py` (DR25 TCE recovery by FREEZE.md's rules), `recovery.py` (stage 2). |
 | `ref/` | NASA's unmodified `fold_time_series_algorithm.h`, compiled three ways for side-by-side comparison. |
@@ -181,6 +193,30 @@ nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfol
   -o build/kr_search -lgomp -lfftw3   # as scripts/pilot_pod_run.sh builds it
 KR_PASSES=4 build/kr_search DUMPDIR   # DUMPDIR from stitch_dump.m; up to 4 search passes
 ```
+
+### Literature check (before anything is called a new find)
+
+Every vetter pass goes through `tools/analysis/lit_check.py` before it is called new. It reads any CSV with
+columns `kic` and `period_d` (empty for a single transit), asks each source about the star, and adds
+`lit_status` (KNOWN: a KOI, TCE, TOI, planet, eclipsing binary or independent-search candidate at this period or
+x2, /2, x3, /3, x4, /4; EB_STAR: a
+catalogued eclipsing binary at another period; IN_PAPERS: papers mention the star but not this period, so
+someone reads them; NEW: nothing found), `lit_matches`, `lit_papers` and `lit_sources`. A trailing `?` means a
+source failed for that star. It is its own stage, so it does not touch the vetter's code.
+
+```bash
+python3 tools/analysis/lit_check.py --offline PASSES.csv --out lit.csv          # local catalogue only
+python3 tools/analysis/lit_check.py PASSES.csv --out lit.csv --md lit.md        # all sources (needs internet)
+```
+
+On GitHub: list the CSVs in `lit.conf` and push to branch `lit-check-run`, start the workflow by hand
+(`gh workflow run lit-check.yml -f inputs=PASSES.csv -f name=NAME`), or call `.github/workflows/lit-check.yml`
+from another workflow after a vet run. Results go to branch `lit-check-out` under `NAME/latest/`; answers are
+saved there too (`cache/`, kept 30 days), so reruns are fast and stay inside OpenAlex's free limit of about 100
+searches a day. Optional repository secrets: `ADS_TOKEN` (free ADS account) turns on ADS full-text search
+(without it, ADS papers still come in through SIMBAD's links); `S2_API_KEY` turns on Semantic Scholar;
+`OPENALEX_API_KEY` raises the OpenAlex limit. SIMBAD is read through the Harvard mirror, because the CDS host
+turns GitHub's runners away. Candidate tables of other searches live in `data/known/independent_searches.csv`.
 
 Environment variables for the gapfill mex files (`fill_short_gaps.mex`,
 `identify_astrophysical_events.mex`, built by `make gapfill-mex` into

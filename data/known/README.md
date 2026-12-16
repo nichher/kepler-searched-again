@@ -19,3 +19,14 @@ star's light curve before a candidate is vetted.
   (9,564 KOIs, every delivery), Q1-Q16, DR24 and DR25 TCE tables, and the Kirk et al. 2016 Kepler EB
   catalogue. Use it (tools/analysis/xmatch_known.py) before calling a detection new: dr25_koi_ephem.csv
   lacks ~1,500 earlier KOIs.
+
+## independent_searches.csv
+
+Candidate tables from searches of Kepler data outside the Kepler pipeline, so `tools/analysis/lit_check.py`
+can match our periods against them (columns source, kic, label, period_d, ref):
+- ARPS_Caceres2019: the 97 new candidates (KACT 1-97) of Caceres et al. 2019, AJ 158, 58 (arXiv 1905.09852), Table 5.
+- Millholland2017_nontransitingHJ: the 60 non-transiting hot Jupiter candidates found from phase curves by
+  Millholland & Laughlin 2017, AJ 154, 83 (arXiv 1706.06602).
+Both were transcribed from the arXiv PDFs on 2026-12-16 (the VizieR copies are on CDS, which GitHub's runners
+cannot reach); spot-checked rows: KACT 55 (KIC 7592165, 2.235186 d), KACT 73 (KIC 8867434, 5.069553 d),
+KIC 5566612 (2.7099 d). Add more tables here as they come up.
