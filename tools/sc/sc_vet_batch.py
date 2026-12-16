@@ -66,7 +66,7 @@ def main():
         for res in ex.map(one, sorted(by)):
             rows += res
     cols = ['kic', 'period', 'epoch_bkjd', 'dur_h', 'dur_fit_h', 'mes', 'npass', 'depth_ppm', 'snr', 'odd_even', 'secondary', 'sec_ppm',
-            'max_offtransit', 'sub_k', 'halves', 'shape', 'top_event', 'n_events', 'leak', 'flags']
+            'max_offtransit', 'sub_k', 'halves', 'shape', 'top_event', 'oot_chi2', 'oot_range_ppm', 'n_events', 'leak', 'flags']
     with open(a.out, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore'); w.writeheader()
         for r in rows:

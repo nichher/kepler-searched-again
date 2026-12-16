@@ -13,6 +13,7 @@ FITSDIR holds the star's *_slc.fits. The light curve goes through tools/sc/sc_du
   halves     depth in the first and second half of the data differ by this many sigma
   shape      depth in the central half of the transit over the depth in the outer half (V-shaped EB: < 0.6)
   top_event  share of the summed signal in the single strongest event (one event carrying it: > 0.3)
+  oot_chi2   out-of-transit phase curve against flat (a wave there: pulsation, spots, contact binary)
 
 Flags in the last line; no flag does not make a planet. It makes a signal of interest worth a closer look.
 """
@@ -114,7 +115,23 @@ def vet(t, f, P, t0, dur_h):
     s = np.bincount(ep[inn] - ep.min(), weights=np.median(f[out]) - f[inn])
     r['top_event'] = s.max() / s[s > 0].sum() if (s > 0).any() else np.nan
     r['n_events'] = int((np.bincount(ep[inn] - ep.min()) > 0).sum())
+    # out-of-transit phase curve: flat for a transit, a wave for a pulsating or spotted star or a contact binary
+    nb = int(min(100, max(20, P / (dur / 3))))
+    phb = (((t - t0) / P + 0.5) % 1)
+    ib = np.minimum((phb * nb).astype(int), nb - 1)
+    cen = (np.arange(nb) + 0.5) / nb - 0.5
+    keep = np.abs(cen * P) > dur
+    cnt = np.bincount(ib, None, nb); mu = np.bincount(ib, f, nb) / np.maximum(cnt, 1)
+    sig = 1.4826 * np.median(np.abs(np.diff(f))) / np.sqrt(2)
+    m = keep & (cnt > 10)
+    if m.sum() > 5:
+        z = (mu[m] - np.average(mu[m], weights=cnt[m])) * np.sqrt(cnt[m]) / sig
+        r['oot_chi2'] = float(np.mean(z ** 2))
+        r['oot_range_ppm'] = float((mu[m].max() - mu[m].min()) * 1e6)
+    else:
+        r['oot_chi2'] = np.nan; r['oot_range_ppm'] = np.nan
     fl = []
+    if r['oot_chi2'] > 5 and r['oot_range_ppm'] > 0.3 * r['depth_ppm']: fl.append('wave_out_of_transit')
     if r['snr'] < 7: fl.append('weak')
     if r['depth_ppm'] > 5e4: fl.append('too_deep')
     if r['odd_even'] > 3: fl.append('odd_even')

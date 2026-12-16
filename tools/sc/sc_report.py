@@ -83,22 +83,42 @@ def match(t, known, tol=2e-3):
 
 
 def other_star_index(known):
-    """(period, kic, label) for every known signal, sorted by period, for the leak check."""
-    return sorted((P, kic, lab) for kic, rows in known.items() for P, e, lab, d, src in rows)
+    """(period, kic, label, epoch) for every known signal, sorted by period, for the leak check."""
+    return sorted((P, kic, lab, e) for kic, rows in known.items() for P, e, lab, d, src in rows)
 
 
-def leak(t, idx, tol=2e-4):
-    """Another star's known signal at the same period (or x2, x1/2): light from a neighbour, likely an EB."""
+def leak(t, idx, tol=3e-5):
+    """Another star's known signal at the same period (or x2, x1/2) and the same epoch: light from a neighbour.
+    Kepler periods of a few days are known to ~1e-5, so a looser match finds chance coincidences among 80k signals."""
     import bisect
     out = []
     for a in (1, 2, 0.5):
         P = t['period'] * a
         i = bisect.bisect_left(idx, (P * (1 - tol),))
         while i < len(idx) and idx[i][0] <= P * (1 + tol):
-            if idx[i][1] != t['kic'] and not any(f'KIC {idx[i][1]} ' in o for o in out):
-                out.append(f'{idx[i][2]} KIC {idx[i][1]} x{a:g}')
+            Pk, kic, lab, e = idx[i]
+            if kic != t['kic'] and e == e and not any(f'KIC {kic} ' in o for o in out):
+                d = ((t['epoch_bkjd'] - e) / min(Pk, t['period'])) % 1
+                d = min(d, 1 - d) * min(Pk, t['period']) * 24
+                if d < max(1.0, t['dur_h']):
+                    out.append(f'{lab} KIC {kic} x{a:g} {d:.1f}h')
             i += 1
     return '; '.join(out[:3])
+
+
+def shared(rows, tol=1e-4):
+    """Unexplained detections at the same period on other stars of this stage (shared systematics or one source)."""
+    rows = sorted(rows, key=lambda t: t['period'])
+    for i, t in enumerate(rows):
+        n = set()
+        for j in range(i - 1, -1, -1):
+            if rows[j]['period'] < t['period'] * (1 - tol): break
+            n.add(rows[j]['kic'])
+        for j in range(i + 1, len(rows)):
+            if rows[j]['period'] > t['period'] * (1 + tol): break
+            n.add(rows[j]['kic'])
+        n.discard(t['kic'])
+        t['shared'] = ' '.join(str(k) for k in sorted(n)[:5]) + (f' (+{len(n) - 5})' if len(n) > 5 else '')
 
 
 def main():
@@ -127,14 +147,16 @@ def main():
                 t['match'] = match(t, known)
                 t['leak'] = '' if t['match'] else leak(t, idx)
                 rows.append(t)
+    shared([t for t in rows if not t['match']])
     rows.sort(key=lambda t: (t['kic'], t['period']))
     print(f'detections (det 1): {len(rows)}; matched to a known signal: {sum(1 for t in rows if t["match"])}')
     for t in rows:
         print(f'  {t["kic"]} {t["block"]} q{t["quarters"]} P {t["period"]:.6f} d dur {t["dur_h"]} h MES {t["mes"]:.1f} '
-              f'n {t["ntr"]} | {t["match"] or ("same period as " + t["leak"] if t["leak"] else "NEW")}')
+              f'n {t["ntr"]} | {t["match"] or ("same period and epoch as " + t["leak"] if t["leak"] else "NEW")}'
+              + (f' | also on {t["shared"]}' if t.get('shared') else ''))
     if a.out:
         with open(a.out, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=['kic', 'block', 'quarters', 'months', 'npass', 'dur_h', 'mes', 'period', 'epoch_bkjd', 'ntr', 'det', 'match', 'leak'])
+            w = csv.DictWriter(f, extrasaction='ignore', fieldnames=['kic', 'block', 'quarters', 'months', 'npass', 'dur_h', 'mes', 'period', 'epoch_bkjd', 'ntr', 'det', 'match', 'leak', 'shared'])
             w.writeheader(); w.writerows(rows)
     # known short-period signals on searched stars that no detection matched (recovery check)
     miss, seen = [], set()
