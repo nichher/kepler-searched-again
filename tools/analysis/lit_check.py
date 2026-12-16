@@ -60,6 +60,20 @@ def period_match(P, p, tol):
     return None
 
 
+def period_related(P, p, tol=1e-4, nmax=10):
+    """'n/d' when our period P is a small-integer fraction of a catalogue period p (p/P = n/d, n,d <= nmax,
+    not 1, 2, 3, 1/2, 1/3, which period_match already covers), to within tol. A hint, not a verdict: with many
+    signals per star some ratios land near a fraction by chance (about 1 in 300 pairs at tol 1e-4)."""
+    if not (P and p) or P != P or p != p or period_match(P, p, 0.005):
+        return None
+    x = p / P
+    for d in range(1, nmax + 1):
+        for n in range(1, nmax + 1):
+            if math.gcd(n, d) == 1 and abs(x / (n / d) - 1) < tol:
+                return f'{n}/{d}'
+    return None
+
+
 def period_in_text(P, text):
     """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24')."""
     if not P or not text:
@@ -101,6 +115,7 @@ def verdict(P, entries, papers, ok, tried, tol):
 class Net:
     def __init__(self, cache, delay=0.4, max_fail=8, max_age_days=30):
         self.cache, self.delay, self.max_fail = cache, delay, max_fail
+        self.timeout = {'simbad.harvard.edu': 150}
         self.max_age = max_age_days * 86400  # older answers are asked again (new papers appear)
         self.fails = {}  # host -> consecutive failures; a host that keeps failing is skipped (circuit breaker)
         self.max_fail_host = {'api.semanticscholar.org': 40, 'api.openalex.org': 12, 'simbad.harvard.edu': 30}
@@ -122,7 +137,7 @@ class Net:
         for i in range(tries):
             try:
                 req = urllib.request.Request(url, data=body, headers={'User-Agent': UA, **(headers or {})})
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with urllib.request.urlopen(req, timeout=self.timeout.get(host, 60)) as r:
                     txt = r.read().decode('utf-8', errors='replace')
                 open(path, 'w', encoding='utf-8').write(txt)
                 self.fails[host] = 0
@@ -471,8 +486,10 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
         k, P = r['kic'], fnum(r.get('period_d'))
         st, m, pl = verdict(P if P == P else None, entries[k], papers[k], ok[k], tried, tol)
         others = sorted({f'{lab} P={p:.4f}' for s, lab, p, _ in entries[k] if p == p and not period_match(P, p, tol)})
+        rel = sorted({f'{lab} P={p:.4f} is {period_related(P, p)} of ours' for s, lab, p, _ in entries[k]
+                      if period_related(P, p)})
         r = dict(r)
-        r.update(lit_status=st, lit_matches='; '.join(m), lit_papers='; '.join(pl[:8]) + (f' (+{len(pl) - 8})' if len(pl) > 8 else ''),
+        r.update(lit_related='; '.join(rel[:4]), lit_status=st, lit_matches='; '.join(m), lit_papers='; '.join(pl[:8]) + (f' (+{len(pl) - 8})' if len(pl) > 8 else ''),
                  lit_n_papers=len(pl), lit_other_signals='; '.join(others[:6]), lit_notes='; '.join(notes[k]),
                  lit_sources=','.join(ok[k]))
         out.append(r)
@@ -495,12 +512,12 @@ def write_md(out, tried, path):
     with open(path, 'w') as f:
         f.write(f"Sources that ran: {', '.join(tried)}. Counts: "
                 + ', '.join(f'{k} {v}' for k, v in sorted(cnt.items())) + '\n\n')
-        f.write('| KIC | period (d) | from | status | matches | papers mentioning the star | other signals on the star | links |\n'
-                '|---|---|---|---|---|---|---|---|\n')
+        f.write('| KIC | period (d) | from | status | matches | papers mentioning the star | other signals on the star | period a simple fraction of a known one (hint) | links |\n'
+                '|---|---|---|---|---|---|---|---|---|\n')
         for r in rows:
             P = fnum(r.get('period_d'))
             f.write(f"| {r['kic']} | {P:.4f} | {r['_src']} | {r['lit_status']} | {r['lit_matches'] or '-'} | "
-                    f"{r['lit_n_papers']}: {r['lit_papers'] or '-'} | {r['lit_other_signals'] or '-'} | {links(r['kic'])} |\n"
+                    f"{r['lit_n_papers']}: {r['lit_papers'] or '-'} | {r['lit_other_signals'] or '-'} | {r.get('lit_related') or '-'} | {links(r['kic'])} |\n"
                     .replace('nan', 'single'))
 
 

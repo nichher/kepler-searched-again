@@ -37,6 +37,11 @@ assert st == 'KNOWN', st
 st, _, _ = L.verdict(24.2479, [], [], ['local'], tried, 0.005)
 assert st == 'NEW?', st
 
+# fraction hint: KIC 12105744 6.788643 d against its TCE at 33.9433 d is 5/1; 2x is left to period_match
+assert L.period_related(6.788643, 33.9433) == '5/1'
+assert L.period_related(10.0, 20.0) is None
+assert L.period_related(24.2479, 18.3722) is None
+
 # end to end, offline (local catalogue only)
 d = tempfile.mkdtemp()
 inp, out, md = (os.path.join(d, x) for x in ('in.csv', 'out.csv', 'out.md'))
