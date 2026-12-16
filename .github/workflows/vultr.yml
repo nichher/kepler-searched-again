@@ -5,7 +5,9 @@ name: Vultr (read-only listing, or ACTION=nasa / glow on one rented CPU VM)
 #                artifact vultr-nasa-results, ALWAYS destroy the VM. Spends money: docs/vultr_nasa.md.
 #   ACTION=glow  rent ONE CPU VM (GLOW_PLAN), run the glow (BEER phase-curve) search on lines GLOW_START ..
 #                GLOW_START+GLOW_COUNT-1 of GLOW_LIST, bring out/<GLOW_STAGE> back as artifact
-#                vultr-glow-<GLOW_STAGE>, ALWAYS destroy the VM. Spends money: docs/glow_full_run.md.
+#                vultr-glow-<GLOW_STAGE>, ALWAYS destroy the VM, then commit the results to branch pilot-results
+#                (results/glow/<GLOW_STAGE>/). Spends money: docs/glow_full_run.md.
+#   ACTION=glowcollect  copy the vultr-glow-* artifacts of the runs in GLOW_COLLECT_RUNS to pilot-results (free)
 on:
   push:
     branches: [vultr-run]
@@ -26,7 +28,7 @@ jobs:
         name: Read vultr.conf
         run: |
           ACTION=list; [ -f vultr.conf ] && source vultr.conf
-          case "${ACTION:-list}" in list|nasa|glow) ;; *) echo "unknown ACTION=$ACTION (list, nasa or glow)"; exit 1;; esac
+          case "${ACTION:-list}" in list|nasa|glow|glowcollect) ;; *) echo "unknown ACTION=$ACTION (list, nasa, glow or glowcollect)"; exit 1;; esac
           echo "ACTION=${ACTION:-list}"; echo "action=${ACTION:-list}" >> "$GITHUB_OUTPUT"
           st=none; [[ "${GLOW_STAGE:-}" =~ ^[A-Za-z0-9._-]+$ ]] && st=$GLOW_STAGE; echo "stage=$st" >> "$GITHUB_OUTPUT"
 
@@ -109,6 +111,8 @@ jobs:
     if: needs.conf.outputs.action == 'glow'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    permissions:
+      contents: write   # only the last step uses it: results to branch pilot-results (the VM never sees a token)
     # one paid glow shard at a time; settings also refuses while any other instance is on the account
     concurrency: {group: vultr-glow, cancel-in-progress: false}
     steps:
@@ -152,3 +156,49 @@ jobs:
           name: vultr-glow-${{ needs.conf.outputs.stage }}
           path: ${{ runner.temp }}/out
           if-no-files-found: warn
+      - name: Check out pilot-results (results/glow only)
+        if: always()
+        uses: actions/checkout@v4
+        with:
+          ref: pilot-results
+          path: pr
+          fetch-depth: 1
+          sparse-checkout: results/glow
+      - name: Commit the results to pilot-results (results/glow/<stage>/)
+        if: always()
+        timeout-minutes: 10
+        run: scripts/glow_commit_results.sh "$RUNNER_TEMP/out" "$GITHUB_WORKSPACE/pr"
+
+  glowcollect:
+    needs: conf
+    if: needs.conf.outputs.action == 'glowcollect'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download the vultr-glow-* artifacts of GLOW_COLLECT_RUNS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source vultr.conf
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/src"
+          for r in ${GLOW_COLLECT_RUNS:-}; do
+            [[ "$r" =~ ^[0-9]+$ ]] || { echo "bad run id $r"; exit 1; }
+            gh run download "$r" -R "$GITHUB_REPOSITORY" -p 'vultr-glow-*' -D "$RUNNER_TEMP/dl/$r" || echo "run $r: no artifact"
+          done
+          for d in "$RUNNER_TEMP"/dl/*/*/*/; do [ -f "$d/status.txt" ] && cp -r "$d" "$RUNNER_TEMP/src/"; done
+          ls -la "$RUNNER_TEMP/src"
+      - name: Check out pilot-results (results/glow only)
+        uses: actions/checkout@v4
+        with:
+          ref: pilot-results
+          path: pr
+          fetch-depth: 1
+          sparse-checkout: results/glow
+      - name: Commit to pilot-results
+        run: scripts/glow_commit_results.sh "$RUNNER_TEMP/src" "$GITHUB_WORKSPACE/pr"
