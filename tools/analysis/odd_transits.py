@@ -66,9 +66,12 @@ def to_grid(t, f):
     return t0 + np.arange(n) * CAD, g
 
 
-def detrend(tg, fg, window=2.0, mask=None, node=0.25):
+def detrend(tg, fg, window=2.0, mask=None, node=0.25, clip_sign=1):
     """Running median per continuous segment (gaps > 1 d split segments). mask: True = exclude from
-    the trend (e.g. eclipses), those cadences are set NaN in the output."""
+    the trend (e.g. eclipses), those cadences are set NaN in the output.
+    clip_sign: +1 clips cadences more than 5 sigma ABOVE the trend (flares, cosmic rays in a real light curve);
+    -1 clips those more than 5 sigma BELOW it, which is the same cut mirrored for a flipped (f -> 2 - f) light
+    curve, so that a flipped control is processed exactly as the mirror image of the real one."""
     f = fg.copy()
     if mask is not None:
         f[mask] = np.nan
@@ -93,11 +96,12 @@ def detrend(tg, fg, window=2.0, mask=None, node=0.25):
             continue
         trend = np.interp(ts, nodes[ok], med[ok])
         out[seg] = fs / trend - 1.0
-    # clip single-cadence upward outliers (flares, cosmic rays) only; dips are the signal
+    # clip outliers above the trend (flares, cosmic rays) only; dips are the signal. For a flipped light curve
+    # the flares lie below the trend, so the mirrored cut (clip_sign=-1) is applied instead.
     r = out[np.isfinite(out)]
     if r.size:
         s = 1.4826 * np.median(np.abs(r - np.median(r)))
-        out[out > 5 * s] = np.nan
+        out[clip_sign * out > 5 * s] = np.nan
     return out
 
 
@@ -130,6 +134,9 @@ def ses(r, kernel, block=1.0, halfwin=3.0, minfrac=0.75):
     dep[good] = num[jj[good]] / den[jj[good]]
     # local robust scatter of the depth series
     nb = int(round(block / CAD)); hw = int(round(halfwin / block))
+    # the scatter needs several kernel lengths of depth samples: widen the window for long kernels (a template
+    # longer than ~2.3 d, e.g. a comet tail with tau >= 0.5 d, would otherwise never get a scatter estimate)
+    hw = max(hw, int(math.ceil((3 * n / nb - 1) / 2)))
     nblk = int(math.ceil(x.size / nb))
     sig = np.full(nblk, np.nan)
     for b in range(nblk):

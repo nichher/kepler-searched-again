@@ -29,7 +29,10 @@ import odd_transits as ot  # noqa: E402
 CAD = ot.CAD
 TTV_DURS = [1.5, 2.5, 3.5, 5.0, 7.0, 9.0, 12.0]
 CBP_DURS = [3.0, 5.0, 7.0, 10.0, 14.0]
-TAUS = [0.1, 0.25, 0.5, 1.0]
+# Comet-tail decay times. Longer tails (0.5, 1 d) were tried after review: their 4-8 d templates overlap the 3-day
+# running-median trend and pick up starspot variability (22 of 60 quiet stars gave a lopsided dip at SES >= 15,
+# and KIC 3542116's published dips fell in rank), so they are left out.
+TAUS = [0.1, 0.25]
 
 
 def load_known(path):
@@ -70,7 +73,7 @@ def prep(kic, cache, invert, window, mask_fn=None, inject=None):
         f = f * inject(t)
     tg, fg = ot.to_grid(t, f)
     mask = mask_fn(tg, fg) if mask_fn else None
-    r = ot.detrend(tg, fg, window, mask=mask)
+    r = ot.detrend(tg, fg, window, mask=mask, clip_sign=-1 if invert else 1)
     return tg, r, mask
 
 
