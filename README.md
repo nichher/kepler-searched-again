@@ -5,20 +5,26 @@ against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target 
 search was not built to find.**
 
 [Results page](https://nichher.github.io/kepler-tps-rewrite/) ·
-[30-second video](https://nichher.github.io/kepler-tps-rewrite/#story) ·
+[Videos](https://nichher.github.io/kepler-tps-rewrite/#videos) ·
 [Signals and evidence](candidates/README.md) ·
 [Rules fixed before results](FREEZE.md) ·
 [Reproduce the top signal](https://nichher.github.io/kepler-tps-rewrite/#reproduce)
 
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Project trailer" width="100%"></a>
+
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Top-signal trailer" width="100%"></a>
+
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
-> **Status (16 Dec 2026, evening UTC):** the main run is finished and the survey-wide false-alarm test is in:
-> under 50 days, the same search on noise-only light curves passed nothing, against 27 new signals in the real
-> data. The two leading signals of interest are a 24.25-day, about Earth-sized signal beside NASA candidate
-> K04815.01 on KIC 7287677, and a single 15-hour transit on KIC 10284655 (NASA's search needs three transits).
-> A check against the NASA archive, ExoFOP, SIMBAD, arXiv and OpenAlex found no earlier report of either
-> signal ([details](docs/literature_check.md)). **Neither is a confirmed planet or a planet candidate yet.** Criticism welcome:
-> [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
+> **Status (16 Dec 2026, 17:30 UTC):** the top signal of interest is a 24.25-day, about Earth-sized
+> signal beside NASA candidate K04815.01 on KIC 7287677, in no NASA list. A false-alarm test on 17,856
+> noise-only stars (flipped or season-scrambled light curves) passed no signal under 50 days, so this one
+> and three other short-period signals stay on the list. A single
+> 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
+> confirmed planet or a planet candidate yet.** The K2 search and a 1-minute-cadence search are still
+> running. A check against the NASA archive, ExoFOP, SIMBAD, arXiv, OpenAlex and other published Kepler searches
+> found no earlier report of any of these signals ([details](docs/literature_check.md)).
+> Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
 
 | | |
 |---|---|
@@ -92,34 +98,35 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   RunPod and Vast.ai, saving results to GitHub as they go. For main06–09, all 69,938 stars are
   saved (after reruns of machines that failed). Every result batch is vetted as it lands
   (`vet-live` workflow) on free GitHub runners and the project's own machines.
-- **Candidates:** a short list of signals that are in no NASA list and pass every check so far is kept in
-  [candidates/README.md](candidates/README.md), with what would confirm or kill each one. **None is a
-  planet candidate yet.** Under 50 days, four stay: a 24.25-day, about Earth-sized signal on KIC 7287677 (a star
-  with one known candidate, K04815.01 at 18.37 d), an 18.5-day signal on Kepler-512 (KIC 11259686, probably a
-  faint neighbour star 1.7 arcsec away), a weak 22.9-day signal on KIC 12166755 (close to the star's rotation
-  period), and a 41.05-day signal on KIC 11822200. The best single transit is a 15-hour event on KIC 10284655
-  (a kind of signal NASA's search was not built to find: it needs 3 transits).
-- **Dropped or downgraded:** KIC 8056914 and 4356441 (periods over 50 days, where noise alone gives as many
-  passes as the real data); KIC 7031027 (the host is a red giant, so the signal would need a star-sized
-  companion); KIC 8016222 (already published as a binary star).
-- **False-alarm test (done):** the same search and vetter on 17,856 stars with flipped or season-scrambled light
-  curves, which cannot hold real transits. Under 50 days, noise passed nothing: at most about 12 false passes are
-  expected across the main run, against 27 new real ones. Over 50 days, noise predicts about 20 and the real
-  data gave 19, so long-period passes are treated as noise unless something else supports them.
-- **TESS (done):** `tools/analysis/tess_check.py`. The leading signals are too shallow for TESS to see. TESS
-  rules out one weaker signal (KIC 9291618) and marks another (KIC 7258889) as a likely eclipsing binary.
+- **Signals of interest** (details, and what would confirm or rule out each one, in
+  [candidates/README.md](candidates/README.md) and [FREEZE.md](FREEZE.md)). **None is a planet candidate yet.**
+  - KIC 7287677, 24.25 days: the strongest. About 1.1 Earth radii if it is a planet, beside NASA's
+    candidate K04815.01 (18.37 days) on the same star. Passes every check so far.
+  - KIC 10284655: one 15-hour transit, on the target star by a pixel-level check; about 3.6 Earth radii if a planet.
+  - Kepler-512 (KIC 11259686), 18.52 days: may be an eclipsing binary on a faint star 1.7 arcsec away;
+    a telescope observation can decide.
+  - KIC 12166755, 22.91 days: weak; the period matches the star's rotation, so more likely the star itself.
+  - KIC 11822200, 41.05 days: kept by the false-alarm test.
+- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to see;
+  it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables, a
+  literature search, and the false-alarm test: the same search and vetter
+  on 17,856 stars whose light curves were flipped or season-scrambled. Under 50 days noise passed nothing
+  (at most 11.6 false passes expected in main06–09, against 27 new real ones); over 50 days about 20 are
+  expected, against 19 real ones, so long-period signals are not candidates on the search alone.
 - **Literature and archive check (new stage):** `tools/analysis/lit_check.py` checks every candidate against the
   NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, arXiv, OpenAlex and the candidate
   tables of independent Kepler searches, matching by star and period (ADS and Semantic Scholar join when their
   keys are set), and labels each one KNOWN, EB_STAR, IN_PAPERS or NEW. It runs on free GitHub runners (see
-  "Literature check" under Run). First run, 245 signals: none of the five leading signals has an earlier report;
-  5 signals were already reported (KIC 7037405, a known eclipsing binary; KIC 8867434 and 7592165, candidates
-  from the ARPS search of 2019; KIC 5566612, a phase-curve hot Jupiter candidate from 2017). It also found a bug
-  that hid 2,494 known eclipsing binaries from our earlier cross-matches (fixed).
+  "Literature check" under Run). First run, 245 signals: none of the five signals of interest has an earlier
+  report; 5 weaker signals were already reported (KIC 7037405, a known eclipsing binary; KIC 8867434 and 7592165,
+  candidates from the ARPS search of 2019; KIC 5566612, a phase-curve hot Jupiter candidate from 2017). It also
+  found a bug that hid 2,494 known eclipsing binaries from our earlier cross-matches (fixed).
   [Full results](docs/literature_check.md).
-- **Running now:** a K2 search, a 1-minute-cadence search, and the rerun of the phase-curve ("glow") search for
-  reflected light and beaming, which NASA's pipeline never ran (`tools/analysis/glow_search.py`). A self-lensing
-  search on the pilot found no candidate.
+- **Still running:** a search of K2 (Kepler's second mission), a search of the 1-minute-cadence light curves,
+  the glow rerun below, and a star-by-star look at the 28 new short-period signals.
+- **Other searches:** a phase-curve ("glow") search for reflected light and beaming, which NASA's
+  pipeline never ran, is being rerun on many-core rented CPU machines and free GitHub runners
+  (`tools/analysis/glow_search.py`); a self-lensing search on the pilot found no candidate.
 
 ## What's here
 
