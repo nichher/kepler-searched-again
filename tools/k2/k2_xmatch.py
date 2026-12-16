@@ -81,11 +81,16 @@ def simbad(ra, dec, rad_s):
 def cds_xmatch(inp_csv, cat, dist):
     """One CDS XMatch call for all stars (cat = vizier:<table> or simbad). Returns rows keyed by epic."""
     import subprocess
-    r = subprocess.run(["curl", "-sS", "--max-time", "150", "-X", "POST",
-                        "https://cdsxmatch.u-strasbg.fr/xmatch/api/v1/sync",
-                        "-F", "request=xmatch", "-F", f"distMaxArcsec={dist}", "-F", "RESPONSEFORMAT=csv",
-                        "-F", f"cat1=@{inp_csv}", "-F", "colRA1=ra", "-F", "colDec1=dec", "-F", f"cat2={cat}"],
-                       capture_output=True, text=True)
+    for host in ("https://cdsxmatch.cds.unistra.fr", "https://cdsxmatch.u-strasbg.fr"):
+        r = subprocess.run(["curl", "-sS", "--connect-timeout", "20", "--max-time", "150", "-X", "POST",
+                            host + "/xmatch/api/v1/sync",
+                            "-F", "request=xmatch", "-F", f"distMaxArcsec={dist}", "-F", "RESPONSEFORMAT=csv",
+                            "-F", f"cat1=@{inp_csv}", "-F", "colRA1=ra", "-F", "colDec1=dec", "-F", f"cat2={cat}"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and "angDist" in r.stdout[:2000]:
+            break
+    if not (r.returncode == 0 and "angDist" in r.stdout[:2000]):
+        raise RuntimeError((r.stderr or r.stdout)[:300])
     out = {}
     for row in csv.DictReader(io.StringIO(r.stdout)):
         out.setdefault(row.get("epic", ""), []).append(row)
@@ -176,8 +181,33 @@ def one_star(r, a):
         o["gaia_var"] = res[0].get("Class", "") if res else "-"
         res, txt = vizier("I/358/veb", ra, dec, 3, "Source,Freq"); raw.write("## gaia eb\n" + txt + "\n")
         o["gaia_eb_P"] = (f"{1 / float(res[0]['Freq']):.5f}" if res[0].get("Freq") else "yes") if res else "-"
+    B = getattr(a, "bulk", {})
+    def f(x):
+        try: return float(x)
+        except Exception: return None  # noqa: E701
+    if "simbad" in B:
+        m = B["simbad"].get(e, []); o["simbad"] = pick(m[0], "main_id") if m else "-"
+        o["simbad_type"] = pick(m[0], "main_type", "otype", "other_types") if m else ""
+    if "vsx" in B:
+        m = B["vsx"].get(e, [])
+        o["vsx"], o["vsx_type"], o["vsx_period"] = (pick(m[0], "Name"), pick(m[0], "Type"), pick(m[0], "Period")) if m else ("-", "", "")
+    if "gaia" in B:
+        m = [x for x in B["gaia"].get(e, []) if f(pick(x, "Gmag")) is not None]
+        if m:
+            g0 = f(pick(m[0], "Gmag")); o["gaia_G"], o["gaia_ruwe"] = pick(m[0], "Gmag"), pick(m[0], "RUWE")
+            o["gaia_nb12"] = str(len(m) - 1)
+            o["gaia_nb_dG"] = ",".join(f"{f(pick(x, 'Gmag')) - g0:.1f}@{f(x['angDist']):.1f}" for x in m[1:6])
+        else:
+            o["gaia_G"] = "-"
+    if "gvar" in B:
+        m = B["gvar"].get(e, []); o["gaia_var"] = pick(m[0], "Class") if m else "-"
+    if "geb" in B:
+        m = B["geb"].get(e, []); fr = f(pick(m[0], "Freq")) if m else None
+        o["gaia_eb_P"] = (f"{1 / fr:.5f}" if fr else "yes") if m else "-"
+    need = {"simbad": "simbad", "vsx": "vsx", "gaia_G": "gaia", "gaia_var": "gvar"}
     for name, fn in (("simbad", s_simbad), ("vsx", s_vsx), ("gaia_G", s_gaia), ("gaia_var", s_gvar)):
-        step(name, fn)
+        if need[name] not in B or (name == "gaia_var" and "geb" not in B):
+            step(name, fn)
     if a._i < a.all_limit:
         try:
             names, txt = vizier_all(ra, dec, 4)
@@ -212,6 +242,20 @@ def main():
                 get(b + path, timeout=20, tries=1); print("reachable", b, round(time.time() - t, 1), "s", flush=True)
             except Exception as ex:  # noqa: BLE001
                 print("NOT reachable", b, ex, flush=True); host_list.remove(b); host_list.append(b)
+    bulk = {}
+    tmp = f"{a.out}/in.csv"
+    with open(tmp, "w") as f:
+        f.write("epic,ra,dec\n" + "".join(f"{r['epic']},{r['ra']},{r['dec']}\n" for r in rows))
+    for name, cat, dist in (("simbad", "simbad", 5), ("vsx", "vizier:B/vsx/vsx", 10), ("gaia", "vizier:I/355/gaiadr3", 12),
+                            ("gvar", "vizier:I/358/vclassre", 3), ("geb", "vizier:I/358/veb", 3)):
+        t = time.time()
+        try:
+            res, txt = cds_xmatch(tmp, cat, dist); bulk[name] = res
+            open(f"{a.out}/raw/bulk_{name}.csv", "w").write(txt)
+            print("bulk", name, "ok", len(res), "stars matched in", round(time.time() - t), "s", flush=True)
+        except Exception as ex:  # noqa: BLE001
+            print("bulk", name, "FAILED", str(ex)[:200], flush=True)
+    a.bulk = bulk
     cols = ["epic", "P", "depth", "known_planet", "toi", "simbad", "simbad_type", "vsx", "vsx_type", "vsx_period",
             "gaia_G", "gaia_ruwe", "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P", "n_catalogs", "flag_catalogs"]
     jobs = []
@@ -219,7 +263,7 @@ def main():
         for i, r in enumerate(rows):
             a2 = argparse.Namespace(**vars(a)); a2._i = i
             jobs.append((r, ex.submit(one_star, r, a2)))
-        w = csv.writer(open(f"{a.out}/xmatch.tsv", "w"), delimiter="\t"); w.writerow(cols)
+        wf = open(f"{a.out}/xmatch.tsv", "w"); w = csv.writer(wf, delimiter="\t"); w.writerow(cols)
         t0 = time.time()
         for r, f in jobs:
             o = f.result(); ra, dec = float(r["ra"]), float(r["dec"])
@@ -233,7 +277,7 @@ def main():
                 o["known_planet"] = ";".join(f"{p[2]} P={p[3]} ({p[4]})" for s_, p in near if s_ < 10) or "-"
             else:
                 o["known_planet"] = "err"
-            w.writerow([o.get(c, "") for c in cols])
+            w.writerow([o.get(c, "") for c in cols]); wf.flush()
             print(o["epic"], o.get("known_planet"), o.get("toi"), o.get("simbad_type"), o.get("vsx_type"), o.get("gaia_var"),
                   o.get("gaia_eb_P"), f"{time.time() - t0:.0f}s", flush=True)
 
