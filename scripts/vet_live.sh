@@ -23,7 +23,10 @@
 set -uo pipefail
 WORKER=$1; PROCS=$2; STOP=$3
 ROOT=$(cd "$(dirname "$0")/.." && pwd); cd "$ROOT"
+# vetlive.conf gives the defaults; VL_STAGES / VET_ARGS already in the environment win
+env_stages=${VL_STAGES:-}; env_args=${VET_ARGS-unset}
 [ -f vetlive.conf ] && source vetlive.conf
+VL_STAGES=${env_stages:-${VL_STAGES:-}}; [ "$env_args" = unset ] || VET_ARGS=$env_args
 VL_STATE=${VL_STATE:-${RUNNER_TEMP:-/tmp}/vetlive}; VL_CACHE=${VL_CACHE:-$VL_STATE/lc}
 PY=${PY:-python3}; VL_NICE=${VL_NICE:-0}; VL_IDLE_S=${VL_IDLE_S:-240}; VL_STALE_MIN=${VL_STALE_MIN:-90}
 VL_STAGES=${VL_STAGES:?no stages}; VET_ARGS=${VET_ARGS:-}
