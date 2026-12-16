@@ -13,12 +13,12 @@ print(len(r), 'candidates on', len({x['kic'] for x in r}), 'sources', file=sys.s
 PY
 fetch() {   # pid -> converted quarters in the cache
   local p=$1 path d; d=$O/cache/$(printf %09d "$p"); [ -s "$d/MANIFEST" ] && return 0
-  path=$(awk -v p="$p" '$1 == p { print $3; exit }' data/lists/kbonus_pilot.txt)
+  path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
   curl -fsSL --retry 4 --max-time 300 -o "$O/cache/$p.fits" "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" || return 1
   python3 tools/kbonus/kbonus_to_llc.py "$O/cache/$p.fits" "$d" "$p" --flux flat --min-psffrac 0.5 --min-quarters 2 ${INV:+--invert} > /dev/null
   rm -f "$O/cache/$p.fits"
 }
 export -f fetch; export O INV
 tail -n +2 "$O/tovet.csv" | cut -d, -f1 | sort -u | xargs -P 6 -I{} bash -c 'fetch {}'
-python3 tools/analysis/vet_periodic.py "$O/tovet.csv" --outdir "$O/vet" --cache "$O/cache" > "$O/vet.log" 2>&1
-rm -rf "$O/cache"
+python3 tools/analysis/vet_periodic.py "$O/tovet.csv" --outdir "$O/vet" --cache "$O/cache" --kbonus > "$O/vet.log" 2>&1
+[ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
