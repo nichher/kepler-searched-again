@@ -44,8 +44,14 @@ $(B)/asan_overflow_demo: tests/asan/asan_overflow_demo.c | $(B)
 # Whitening port (needs FFTW3). No FMA contraction, so rounding stays close to Octave's.
 WHITEN_CFLAGS := $(CFLAGS) -ffp-contract=off
 FFTW_LIBS ?= -lfftw3
-.PHONY: whiten
+.PHONY: whiten kr_search_cpu
 whiten: $(B)/whiten_units $(B)/whiten_golden
+
+# kr_search with the CPU reference fold instead of CUDA (tests: tests/py/test_inj_mes_e2e.py; not for production)
+CXX ?= g++
+kr_search_cpu: $(B)/kr_search_cpu
+$(B)/kr_search_cpu: tools/kr_search.cu src/kfold.h src/whiten.h $(B)/kfold.o $(B)/whiten.o
+	$(CXX) -O2 -fopenmp -DFOLD_CPU -x c++ $< -x none $(B)/kfold.o $(B)/whiten.o -o $@ $(FFTW_LIBS) -lm
 
 $(B)/whiten.o: src/whiten.c src/whiten.h | $(B)
 	$(CC) $(WHITEN_CFLAGS) -c $< -o $@

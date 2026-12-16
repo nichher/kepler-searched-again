@@ -1,0 +1,93 @@
+name: vet search batches as they land (hosted + Oracle + RockPro64 + laptop)
+# push to branch vet-live-run (or run by hand): every job runs scripts/vet_live.sh, which takes the result batches
+# of VL_STAGES (vetlive.conf) from branch pilot-results one at a time through a claim queue on branch vet-live
+# and pushes each batch's vet_periodic.py metrics there (out/<stage>/<pod>/bNNNN.csv). The jobs only share that
+# branch, so any number can run, a runner that is offline only leaves its own job queued, and a rerun picks up
+# where the last one stopped. Progress: python3 tools/analysis/vet_live_summary.py --fetch
+# Each self-hosted runner has its own job, so a busy or asleep one never blocks the others.
+on:
+  push:
+    branches: [vet-live-run]
+  workflow_dispatch:
+permissions:
+  contents: write          # pushes to branch vet-live
+# checkout in a subdirectory of its own: vet_live.sh makes its repo a partial clone (pilot-results' tree without
+# its ~1 GB of tarballs), which must not leak into the checkout other workflows reuse on the self-hosted runners
+defaults:
+  run:
+    working-directory: vetlive
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.m.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vetlive
+          persist-credentials: false
+      - id: m
+        run: |
+          source vetlive.conf
+          echo "shards=$(seq 0 $((${HOSTED_JOBS:-12} - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+  hosted:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vetlive
+      - run: bash scripts/vet_live_env.sh
+      - name: Vet batches as they land
+        run: |
+          source vetlive.conf
+          stop=$(( $(date +%s) + $(awk -v h="${HOSTED_HOURS:-5.67}" 'BEGIN { print int(h * 3600) }') ))
+          VL_STATE=$RUNNER_TEMP/vetlive scripts/vet_live.sh "gh${{ matrix.shard }}-${{ github.run_id }}" "$(nproc)" "$stop"
+  oracle:
+    runs-on: [self-hosted, oracle]
+    timeout-minutes: 630
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vetlive
+      - run: bash scripts/vet_live_env.sh
+      - name: Vet batches as they land (lowest CPU priority)
+        run: |
+          source vetlive.conf
+          stop=$(( $(date +%s) + $(awk -v h="${SELF_HOURS:-10}" 'BEGIN { print int(h * 3600) }') ))
+          nproc; free -g | head -2
+          VL_STATE=$RUNNER_TEMP/vetlive VL_NICE=19 scripts/vet_live.sh "oracle-${{ github.run_id }}" "${ORACLE_PROCS:-20}" "$stop"
+  rockpro64:
+    runs-on: [self-hosted, rockpro64]
+    timeout-minutes: 630
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vetlive
+      - run: bash scripts/vet_live_env.sh
+      - name: Vet batches as they land (lowest CPU priority)
+        run: |
+          source vetlive.conf
+          stop=$(( $(date +%s) + $(awk -v h="${SELF_HOURS:-10}" 'BEGIN { print int(h * 3600) }') ))
+          nproc; free -m | head -2
+          VL_STATE=$RUNNER_TEMP/vetlive VL_NICE=19 scripts/vet_live.sh "rockpro64-${{ github.run_id }}" "$(nproc)" "$stop"
+  laptop:
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 630
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vetlive
+      - run: bash scripts/vet_live_env.sh
+      - name: Vet batches as they land (half the cores, lowest CPU priority)
+        run: |
+          source vetlive.conf
+          stop=$(( $(date +%s) + $(awk -v h="${SELF_HOURS:-10}" 'BEGIN { print int(h * 3600) }') ))
+          # leave the laptop usable: half its threads less one (the runner once lost contact when starved)
+          n=$(( $(nproc) / 2 - 1 )); [ "$n" -lt 1 ] && n=1
+          VL_STATE=$RUNNER_TEMP/vetlive VL_NICE=19 scripts/vet_live.sh "laptop-${{ github.run_id }}" "$n" "$stop"
