@@ -1,0 +1,49 @@
+name: Literature check of candidates (is the star or this period already known?)
+# Push to branch lit-check-run: runs tools/analysis/lit_check.py on the CSVs named in lit.conf against the NASA
+# Exoplanet Archive, ExoFOP, SIMBAD, ADS (if ADS_TOKEN is set), Semantic Scholar, arXiv and OpenAlex.
+# Read-only on those services. Writes lit_check.csv / lit_check.md to branch lit-check-out (folder LIT_NAME/)
+# and prints both to the job log. Other workflows can call it after a vet run with `uses:` + `inputs`.
+on:
+  push:
+    branches: [lit-check-run, 'claude/project-thread-koaesm']
+    paths: [lit.conf, tools/analysis/lit_check.py, .github/workflows/lit-check.yml, data/lists/lit_check_candidates.csv]
+  workflow_call:
+    inputs:
+      inputs: {type: string, required: true, description: 'space-separated candidate CSVs in the repo'}
+      name: {type: string, default: 'vet'}
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        env:
+          ADS_TOKEN: ${{ secrets.ADS_TOKEN }}
+          S2_API_KEY: ${{ secrets.S2_API_KEY }}
+          CALL_INPUTS: ${{ inputs.inputs }}
+          CALL_NAME: ${{ inputs.name }}
+        run: |
+          set -u
+          . ./lit.conf
+          IN=${CALL_INPUTS:-$LIT_INPUTS}; NAME=${CALL_NAME:-$LIT_NAME}
+          mkdir -p /tmp/out
+          python3 -I tools/analysis/lit_check.py $IN --sources "$LIT_SOURCES" \
+            --out /tmp/out/lit_check.csv --md /tmp/out/lit_check.md --cache /tmp/out/cache 2> /tmp/out/lit_check.log | tail -400
+          echo "==== LOG"; cat /tmp/out/lit_check.log
+          echo "==== MD"; cat /tmp/out/lit_check.md
+          echo "$NAME" > /tmp/out/NAME
+      - name: Save to branch lit-check-out
+        if: always()
+        run: |
+          NAME=$(cat /tmp/out/NAME); D=$NAME/$(date -u +%Y%m%dT%H%M%SZ)
+          git config user.name "lit-check"; git config user.email "actions@users.noreply.github.com"
+          if git fetch -q origin lit-check-out; then git checkout -q -B lit-check-out FETCH_HEAD
+          else git checkout -q --orphan lit-check-out && git rm -rqf . >/dev/null; fi
+          mkdir -p "$D" "$NAME/latest"
+          cp /tmp/out/lit_check.csv /tmp/out/lit_check.md /tmp/out/lit_check.log "$D/"
+          cp /tmp/out/lit_check.csv /tmp/out/lit_check.md "$NAME/latest/"
+          git add "$NAME" && git commit -qm "lit check $D" && git push -q origin HEAD:lit-check-out || echo "nothing new"

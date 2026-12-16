@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Literature and archive check of candidate signals: is the star, or this exact period, already known?
+
+Runs after the vetter (vet_periodic.py passes, single-event passes, glow survivors) and before anything is
+called a new find. It does not edit vet_periodic.py; it reads any CSV with columns kic and period_d (period_d
+may be empty for a single transit) and writes the same rows back with four extra columns:
+
+    lit_status   KNOWN      a catalogue entry on this star at this period (or x2, /2, x3, /3): KOI, TCE,
+                            confirmed planet, TOI/CTOI, or eclipsing-binary catalogue
+                 EB_STAR    the star is a catalogued eclipsing binary (any period) or SIMBAD calls it one
+                 IN_PAPERS  no period match, but papers mention the star: someone has to read them
+                 NEW        nothing found in any source that answered
+                 (a trailing "?" means at least one source failed for this star, so the answer is incomplete)
+    lit_matches  what matched, ";"-separated
+    lit_papers   papers that mention the star (bibcode or title), ";"-separated, at most 8
+    lit_sources  sources that answered for this star
+
+Sources (all public, read-only, no account needed except ADS):
+  local     data/known/all_known_signals.csv (all KOI deliveries, Q1-Q16/DR24/DR25 TCEs, Kirk+2016 EBs)
+  archive   NASA Exoplanet Archive TAP: cumulative KOI, DR25 KOI, DR25/DR24/Q1-Q16 TCE tables, and a
+            15-arcsec cone on the TOI and confirmed-planet (ps) tables around the DR25 position
+  exofop    ExoFOP-Kepler target page (KOIs, follow-up notes) and ExoFOP-TESS (TIC, TOIs, CTOIs)
+  simbad    SIMBAD TAP: main id, object types, and every paper SIMBAD links to the star (ADS bibcodes;
+            SIMBAD also indexes stars that appear only in a paper's tables)
+  ads       ADS full-text search for "KIC N" (only when ADS_TOKEN is set; free token from ADS)
+  s2        Semantic Scholar full-text snippet search for "KIC N"; a snippet that also contains our
+            period to 2 decimals is reported as a period match
+  arxiv     arXiv search (title, abstract, comments) for "KIC N"
+  openalex  OpenAlex full-text search for "KIC N"
+
+Usage:
+  lit_check.py IN.csv [IN2.csv ...] --out OUT.csv --md OUT.md [--sources local,archive,...] [--tol 0.005]
+  lit_check.py --offline IN.csv --out OUT.csv     (local catalogue only: no network)
+Rows are de-duplicated by (kic, period rounded to 0.001 d). Raw answers are cached in --cache (default
+lit_cache/) so a rerun does not ask the services again.
+"""
+import argparse, csv, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import xmatch_known  # noqa: E402
+
+UA = 'kepler-tps-rewrite lit_check (github.com/nichher/kepler-tps-rewrite)'
+ARCHIVE = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
+SIMBAD = ['https://simbad.cds.unistra.fr/simbad/sim-tap/sync', 'https://simbad.harvard.edu/simbad/sim-tap/sync']
+ALL_SOURCES = ['local', 'archive', 'exofop', 'simbad', 'ads', 's2', 'arxiv', 'openalex']
+MULTS = ((1, '='), (2, 'x2'), (0.5, '/2'), (3, 'x3'), (1 / 3, '/3'))
+EB_TYPES = {'EB*', 'EB', 'EB?', 'EB*?', 'Al*', 'bL*', 'WU*', 'El*', 'SB*'}
+
+
+# ---------------------------------------------------------------- matching (pure, tested offline)
+def period_match(P, p, tol):
+    """Name of the relation between our period P and a catalogue period p ('=', 'x2', ...) or None."""
+    if not (P and p) or P != P or p != p:
+        return None
+    for m, name in MULTS:
+        if abs(P / (p * m) - 1) < tol:
+            return name
+    return None
+
+
+def period_in_text(P, text):
+    """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24')."""
+    if not P or not text:
+        return False
+    for s in {f'{P:.2f}', f'{int(P * 100) / 100:.2f}'}:
+        if re.search(r'(?<![\d.])' + re.escape(s), text):
+            return True
+    return False
+
+
+def verdict(P, entries, papers, ok, tried, tol):
+    """entries: [(source, label, period, is_eb)]; papers: [(where, ref, snippet)].
+    Returns (status, matches, papers_list)."""
+    matches, eb, known = [], False, False
+    for src, lab, p, is_eb in entries:
+        rel = period_match(P, p, tol)
+        if rel:
+            matches.append(f'{src} {lab} {rel}')
+            known = True
+        if is_eb:
+            eb = True
+            if not rel:
+                matches.append(f'{src} {lab} (EB, P={p:.4f})' if p == p else f'{src} {lab} (EB)')
+    for where, ref, snip in papers:
+        if period_in_text(P, snip):
+            matches.append(f'{where} paper with our period: {ref}')
+            known = True
+    status = 'KNOWN' if known else 'EB_STAR' if eb else 'IN_PAPERS' if papers else 'NEW'
+    if set(tried) - set(ok):
+        status += '?'
+    seen, plist = set(), []
+    for _, ref, _ in papers:
+        if ref not in seen:
+            seen.add(ref); plist.append(ref)
+    return status, sorted(set(matches)), plist
+
+
+# ---------------------------------------------------------------- network with cache
+class Net:
+    def __init__(self, cache, delay=0.4):
+        self.cache, self.delay = cache, delay
+        os.makedirs(cache, exist_ok=True)
+
+    def get(self, url, data=None, headers=None, key=None, tries=4):
+        key = key or re.sub(r'[^A-Za-z0-9]+', '_', url + (urllib.parse.urlencode(data) if data else ''))[-180:]
+        path = os.path.join(self.cache, key)
+        if os.path.exists(path):
+            return open(path, encoding='utf-8', errors='replace').read()
+        body = urllib.parse.urlencode(data).encode() if data else None
+        last = None
+        for i in range(tries):
+            try:
+                req = urllib.request.Request(url, data=body, headers={'User-Agent': UA, **(headers or {})})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    txt = r.read().decode('utf-8', errors='replace')
+                open(path, 'w', encoding='utf-8').write(txt)
+                time.sleep(self.delay)
+                return txt
+            except urllib.error.HTTPError as e:
+                last = f'HTTP {e.code}'
+                if e.code in (400, 401, 403, 404):
+                    break
+                time.sleep(5 * (i + 1) * (3 if e.code == 429 else 1))
+            except Exception as e:  # noqa: BLE001
+                last = str(e)[:80]
+                time.sleep(5 * (i + 1))
+        raise RuntimeError(f'{url.split("?")[0]}: {last}')
+
+
+def tap_rows(net, url, query, extra=None):
+    data = {'query': query, 'format': 'csv'}
+    if extra:
+        data = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query}
+    txt = net.get(url, data=data)
+    if txt.lstrip().startswith('<'):
+        raise RuntimeError(f'{url}: not CSV: {txt[:120]!r}')
+    return list(csv.DictReader(txt.splitlines()))
+
+
+def fnum(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return float('nan')
+
+
+# ---------------------------------------------------------------- sources
+def src_local(kics, tol):
+    known = xmatch_known.load()
+    out = {k: [] for k in kics}
+    for k in kics:
+        for src, lab, p in known.get(k, []):
+            out[k].append((f'local:{src}', lab, p, src.startswith('EB')))
+    return out
+
+
+def src_archive(net, kics, log):
+    out = {k: [] for k in kics}
+    pos = {}
+    tables = [
+        ('cumulative', "select kepid,kepoi_name,kepler_name,koi_disposition,koi_period from cumulative where kepid in ({})",
+         lambda r: (f"{r['kepoi_name']} {r.get('kepler_name') or ''} {r['koi_disposition']}".replace('  ', ' '), r['koi_period'])),
+        ('DR25_KOI', "select kepid,kepoi_name,koi_disposition,koi_period from q1_q17_dr25_koi where kepid in ({})",
+         lambda r: (f"{r['kepoi_name']} {r['koi_disposition']}", r['koi_period'])),
+        ('DR25_TCE', "select kepid,tce_plnt_num,tce_period from q1_q17_dr25_tce where kepid in ({})",
+         lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
+        ('DR24_TCE', "select kepid,tce_plnt_num,tce_period from q1_q17_dr24_tce where kepid in ({})",
+         lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
+        ('Q1Q16_TCE', "select kepid,tce_plnt_num,tce_period from q1_q16_tce where kepid in ({})",
+         lambda r: (f"TCE{r['tce_plnt_num']}", r['tce_period'])),
+    ]
+    ok = set()
+    for i in range(0, len(kics), 200):
+        chunk = ','.join(kics[i:i + 200])
+        for name, q, f in tables:
+            try:
+                for r in tap_rows(net, ARCHIVE, q.format(chunk)):
+                    lab, p = f(r)
+                    out[r['kepid']].append((f'archive:{name}', lab.strip(), fnum(p), False))
+                ok.add(name)
+            except Exception as e:  # noqa: BLE001
+                log(f'archive {name}: {e}')
+        try:
+            for r in tap_rows(net, ARCHIVE, "select kepid,ra,dec from keplerstellar where "
+                              f"st_delivname='q1_q17_dr25_stellar' and kepid in ({chunk})"):
+                pos[r['kepid']] = (fnum(r['ra']), fnum(r['dec']))
+        except Exception as e:  # noqa: BLE001
+            log(f'archive keplerstellar: {e}')
+    cone_ok = {}
+    for k in kics:
+        if k not in pos:
+            continue
+        ra, de = pos[k]
+        circ = f"contains(point('icrs',ra,dec),circle('icrs',{ra},{de},0.0042))=1"
+        good = True
+        for name, q, f in (
+                ('TOI', f"select toi,tid,tfopwg_disp,pl_orbper from toi where {circ}",
+                 lambda r: (f"TOI-{r['toi']} TIC {r['tid']} {r['tfopwg_disp']}", r['pl_orbper'])),
+                ('planet', f"select pl_name,pl_orbper,disc_facility from pscomppars where {circ}",
+                 lambda r: (f"{r['pl_name']} ({r['disc_facility']})", r['pl_orbper']))):
+            try:
+                for r in tap_rows(net, ARCHIVE, q):
+                    lab, p = f(r)
+                    out[k].append((f'archive:{name}', lab, fnum(p), False))
+            except Exception as e:  # noqa: BLE001
+                good = False
+                log(f'archive {name} cone KIC {k}: {e}')
+        cone_ok[k] = good
+    ok_by = {k: len(ok) == len(tables) and cone_ok.get(k, False) for k in kics}
+    return out, ok_by, pos
+
+
+def src_exofop(net, kics, log):
+    """ExoFOP-Kepler page (KOI names, follow-up note count) and ExoFOP-TESS (TIC id, TOIs, CTOIs)."""
+    out, ok, info = {k: [] for k in kics}, {}, {}
+    for k in kics:
+        good, notes = True, []
+        try:
+            html = net.get(f'https://exofop.ipac.caltech.edu/kepler/edit_target.php?id={k}')
+            kois = sorted(set(re.findall(r'K\d{5}\.\d{2}', html)))
+            for koi in kois:
+                out[k].append(('exofop:Kepler', koi, float('nan'), False))
+            if kois:
+                notes.append('ExoFOP-Kepler KOIs ' + ','.join(kois))
+        except Exception as e:  # noqa: BLE001
+            good = False; log(f'exofop kepler {k}: {e}')
+        try:
+            t = net.get('https://exofop.ipac.caltech.edu/tess/target.php?' + urllib.parse.urlencode(
+                {'id': f'KIC {k}', 'json': ''}))
+            j = json.loads(t)
+            tic = (j.get('basic_info') or {}).get('tic_id') or ''
+            for toi in j.get('tois') or []:
+                out[k].append(('exofop:TOI', f"TOI-{toi.get('toi')} {toi.get('tfopwg_disp') or ''}".strip(),
+                               fnum(toi.get('period')), False))
+            for c in j.get('ctois') or []:
+                out[k].append(('exofop:CTOI', f"CTOI {c.get('ctoi')}", fnum(c.get('period')), False))
+            nfu = sum(len(j.get(s) or []) for s in ('imaging', 'spectroscopy', 'photometry'))
+            if tic:
+                notes.append(f'TIC {tic}')
+            if nfu:
+                notes.append(f'ExoFOP-TESS follow-up files {nfu}')
+        except Exception as e:  # noqa: BLE001
+            good = False; log(f'exofop tess {k}: {e}')
+        ok[k], info[k] = good, notes
+    return out, ok, info
+
+
+def src_simbad(net, kics, log):
+    out, papers, ok = {k: [] for k in kics}, {k: [] for k in kics}, {}
+    for i in range(0, len(kics), 50):
+        chunk = kics[i:i + 50]
+        ids = ','.join(f"'KIC {k}'" for k in chunk)
+        q_types = ("select i.id, b.main_id, o.otype from ident as i join basic as b on b.oid = i.oidref "
+                   f"left join otypes as o on o.oidref = i.oidref where i.id in ({ids})")
+        q_refs = ("select i.id, r.bibcode, r.year, r.title from ident as i join has_ref as h on h.oidref = i.oidref "
+                  f"join ref as r on r.oidbib = h.oidbibref where i.id in ({ids})")
+        done = False
+        for url in SIMBAD:
+            try:
+                for r in tap_rows(net, url, q_types, extra=True):
+                    k = r['id'].replace('KIC', '').strip()
+                    ot = (r.get('otype') or '').strip()
+                    if ot in EB_TYPES:
+                        out[k].append(('simbad', f"{r['main_id']} otype {ot}", float('nan'), True))
+                for r in tap_rows(net, url, q_refs, extra=True):
+                    k = r['id'].replace('KIC', '').strip()
+                    papers[k].append(('simbad', r['bibcode'], r.get('title') or ''))
+                done = True
+                break
+            except Exception as e:  # noqa: BLE001
+                log(f'simbad {url}: {e}')
+        for k in chunk:
+            ok[k] = done
+    return out, papers, ok
+
+
+def src_ads(net, kics, log):
+    tok = os.environ.get('ADS_TOKEN')
+    if not tok:
+        return None, None
+    papers, ok = {k: [] for k in kics}, {}
+    for k in kics:
+        q = f'full:"KIC {k}" OR full:"KIC{k}" OR full:"KIC-{k}"'
+        try:
+            j = json.loads(net.get('https://api.adsabs.harvard.edu/v1/search/query?' + urllib.parse.urlencode(
+                {'q': q, 'fl': 'bibcode,title', 'rows': 50}), headers={'Authorization': f'Bearer {tok}'},
+                key=f'ads_{k}'))
+            for d in j['response']['docs']:
+                papers[k].append(('ads', d['bibcode'], ' '.join(d.get('title') or [])))
+            ok[k] = True
+        except Exception as e:  # noqa: BLE001
+            ok[k] = False; log(f'ads {k}: {e}')
+    return papers, ok
+
+
+def src_s2(net, kics, log):
+    papers, ok = {k: [] for k in kics}, {}
+    hdr = {'x-api-key': os.environ['S2_API_KEY']} if os.environ.get('S2_API_KEY') else {}
+    for k in kics:
+        try:
+            j = json.loads(net.get('https://api.semanticscholar.org/graph/v1/snippet/search?' + urllib.parse.urlencode(
+                {'query': f'"KIC {k}"', 'limit': 20}), headers=hdr, key=f's2_{k}', tries=6))
+            for d in j.get('data') or []:
+                txt = (d.get('snippet') or {}).get('text') or ''
+                if str(k) not in txt.replace(' ', ''):
+                    continue  # fuzzy hit on another number
+                title = (d.get('paper') or {}).get('title') or '?'
+                papers[k].append(('s2', title, txt))
+            ok[k] = True
+        except Exception as e:  # noqa: BLE001
+            ok[k] = False; log(f's2 {k}: {e}')
+        time.sleep(1.1)
+    return papers, ok
+
+
+def src_arxiv(net, kics, log):
+    papers, ok = {k: [] for k in kics}, {}
+    for k in kics:
+        try:
+            x = net.get('https://export.arxiv.org/api/query?' + urllib.parse.urlencode(
+                {'search_query': f'all:"KIC {k}"', 'max_results': 20}), key=f'arxiv_{k}')
+            for ent in re.findall(r'<entry>(.*?)</entry>', x, re.S):
+                t = re.search(r'<title>(.*?)</title>', ent, re.S)
+                s = re.search(r'<summary>(.*?)</summary>', ent, re.S)
+                aid = re.search(r'<id>(.*?)</id>', ent)
+                text = (t.group(1) if t else '') + ' ' + (s.group(1) if s else '')
+                if str(k) in text:
+                    papers[k].append(('arxiv', aid.group(1).strip() if aid else '?', text))
+            ok[k] = True
+        except Exception as e:  # noqa: BLE001
+            ok[k] = False; log(f'arxiv {k}: {e}')
+        time.sleep(3)
+    return papers, ok
+
+
+def src_openalex(net, kics, log):
+    papers, ok = {k: [] for k in kics}, {}
+    for k in kics:
+        try:
+            j = json.loads(net.get('https://api.openalex.org/works?' + urllib.parse.urlencode(
+                {'filter': f'fulltext.search:"KIC {k}"', 'per-page': 25, 'select': 'id,doi,display_name'}),
+                key=f'openalex_{k}'))
+            for d in j.get('results') or []:
+                papers[k].append(('openalex', d.get('doi') or d.get('id'), d.get('display_name') or ''))
+            ok[k] = True
+        except Exception as e:  # noqa: BLE001
+            ok[k] = False; log(f'openalex {k}: {e}')
+    return papers, ok
+
+
+# ---------------------------------------------------------------- main
+def read_inputs(paths):
+    rows, seen = [], set()
+    for path in paths:
+        for r in csv.DictReader(open(path)):
+            k = str(int(float(r['kic'])))
+            P = fnum(r.get('period_d'))
+            key = (k, round(P, 3) if P == P else None)
+            if key in seen:
+                continue
+            seen.add(key)
+            r = dict(r); r['kic'] = k; r['_src'] = os.path.basename(path)
+            rows.append(r)
+    return rows
+
+
+def run(rows, sources, tol, cache, log=lambda s: print(s, file=sys.stderr)):
+    kics = sorted({r['kic'] for r in rows}, key=int)
+    net = Net(cache)
+    entries = {k: [] for k in kics}
+    papers = {k: [] for k in kics}
+    ok = {k: [] for k in kics}
+    tried = []
+    notes = {k: [] for k in kics}
+
+    def add(src, e=None, p=None, okmap=None):
+        for k in kics:
+            if e:
+                entries[k] += e.get(k, [])
+            if p:
+                papers[k] += p.get(k, [])
+            if okmap is None or okmap.get(k):
+                ok[k].append(src)
+
+    if 'local' in sources:
+        tried.append('local'); add('local', e=src_local(kics, tol))
+    if 'archive' in sources:
+        tried.append('archive'); e, okm, _ = src_archive(net, kics, log); add('archive', e=e, okmap=okm)
+    if 'exofop' in sources:
+        tried.append('exofop'); e, okm, info = src_exofop(net, kics, log); add('exofop', e=e, okmap=okm)
+        for k in kics:
+            notes[k] += info.get(k, [])
+    if 'simbad' in sources:
+        tried.append('simbad'); e, p, okm = src_simbad(net, kics, log); add('simbad', e=e, p=p, okmap=okm)
+    if 'ads' in sources:
+        p, okm = src_ads(net, kics, log)
+        if p is None:
+            log('ads: skipped (no ADS_TOKEN)')
+        else:
+            tried.append('ads'); add('ads', p=p, okmap=okm)
+    for name, fn in (('s2', src_s2), ('arxiv', src_arxiv), ('openalex', src_openalex)):
+        if name in sources:
+            tried.append(name); p, okm = fn(net, kics, log); add(name, p=p, okmap=okm)
+
+    out = []
+    for r in rows:
+        k, P = r['kic'], fnum(r.get('period_d'))
+        st, m, pl = verdict(P if P == P else None, entries[k], papers[k], ok[k], tried, tol)
+        others = sorted({f'{lab} P={p:.4f}' for s, lab, p, _ in entries[k] if p == p and not period_match(P, p, tol)})
+        r = dict(r)
+        r.update(lit_status=st, lit_matches='; '.join(m), lit_papers='; '.join(pl[:8]) + (f' (+{len(pl) - 8})' if len(pl) > 8 else ''),
+                 lit_n_papers=len(pl), lit_other_signals='; '.join(others[:6]), lit_notes='; '.join(notes[k]),
+                 lit_sources=','.join(ok[k]))
+        out.append(r)
+    return out, tried
+
+
+def links(k):
+    return (f'[archive](https://exoplanetarchive.ipac.caltech.edu/overview/KIC%20{k}) · '
+            f'[ExoFOP](https://exofop.ipac.caltech.edu/kepler/edit_target.php?id={k}) · '
+            f'[SIMBAD](https://simbad.cds.unistra.fr/simbad/sim-id?Ident=KIC+{k}) · '
+            f'[ADS](https://ui.adsabs.harvard.edu/search/q=full%3A%22KIC%20{k}%22)')
+
+
+def write_md(out, tried, path):
+    order = {'KNOWN': 0, 'EB_STAR': 1, 'IN_PAPERS': 2, 'NEW': 3}
+    rows = sorted(out, key=lambda r: (order.get(r['lit_status'].rstrip('?'), 9), int(r['kic'])))
+    cnt = {}
+    for r in out:
+        cnt[r['lit_status']] = cnt.get(r['lit_status'], 0) + 1
+    with open(path, 'w') as f:
+        f.write(f"Sources that ran: {', '.join(tried)}. Counts: "
+                + ', '.join(f'{k} {v}' for k, v in sorted(cnt.items())) + '\n\n')
+        f.write('| KIC | period (d) | from | status | matches | papers mentioning the star | other signals on the star | links |\n'
+                '|---|---|---|---|---|---|---|---|\n')
+        for r in rows:
+            P = fnum(r.get('period_d'))
+            f.write(f"| {r['kic']} | {P:.4f} | {r['_src']} | {r['lit_status']} | {r['lit_matches'] or '-'} | "
+                    f"{r['lit_n_papers']}: {r['lit_papers'] or '-'} | {r['lit_other_signals'] or '-'} | {links(r['kic'])} |\n"
+                    .replace('nan', 'single'))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('inputs', nargs='+')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--md')
+    ap.add_argument('--sources', default=','.join(ALL_SOURCES))
+    ap.add_argument('--offline', action='store_true', help='local catalogue only')
+    ap.add_argument('--tol', type=float, default=0.005)
+    ap.add_argument('--cache', default='lit_cache')
+    a = ap.parse_args()
+    sources = ['local'] if a.offline else a.sources.split(',')
+    rows = read_inputs(a.inputs)
+    out, tried = run(rows, sources, a.tol, a.cache)
+    cols = list(dict.fromkeys(k for r in out for k in r if k != '_src')) + ['input_file']
+    with open(a.out, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore')
+        w.writeheader()
+        for r in out:
+            w.writerow({**r, 'input_file': r['_src']})
+    if a.md:
+        write_md(out, tried, a.md)
+    for r in out:
+        print(r['kic'], r.get('period_d', ''), r['lit_status'], r['lit_matches'] or '-', f"papers {r['lit_n_papers']}")
+
+
+if __name__ == '__main__':
+    main()
