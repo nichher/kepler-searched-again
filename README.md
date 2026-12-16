@@ -19,7 +19,7 @@ search was not built to find.**
 > **Status (16 Dec 2026, 17:30 UTC):** the top signal of interest is a 24.25-day, about Earth-sized
 > signal beside NASA candidate K04815.01 on KIC 7287677, in no NASA list. A false-alarm test on 17,856
 > noise-only stars (flipped or season-scrambled light curves) passed no signal under 50 days, so this one
-> and three other short-period signals stay on the list, and two long-period ones were downgraded. A single
+> and three other short-period signals stay on the list. A single
 > 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
 > confirmed planet or a planet candidate yet.** The K2 search and a 1-minute-cadence search are still
 > running. Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
@@ -105,9 +105,6 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
     a telescope observation can decide.
   - KIC 12166755, 22.91 days: weak; the period matches the star's rotation, so more likely the star itself.
   - KIC 11822200, 41.05 days: kept by the false-alarm test.
-  - No longer leads: KIC 8056914 and 4356441 (over 50 days, where noise alone gives as many passes as the
-    real search), KIC 7031027 (the host is a red giant), KIC 8016222 (glow signal; already published as
-    a binary star, Faigler et al. 2012).
 - **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to see;
   it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables, a
   literature search, and the false-alarm test: the same search and vetter
