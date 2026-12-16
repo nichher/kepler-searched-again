@@ -31,6 +31,9 @@ def main():
                     help='quarters whose header PSFFRAC (share of the PSF on the stamp) is below this are written as '
                          'gaps: off-stamp seasons have 3-9x the scatter and 10%% drifts that TPS detects at every '
                          'period (KBonus pilot kbv1: every source detected, 6 passes each). KBonus_star default 0.5')
+    ap.add_argument('--invert', action='store_true',
+                    help='flip PDCSAP_FLUX about its per-quarter median (vetting the KR_INVERT false-alarm runs; the search '
+                         'flips in export_tps.py the same way)')
     ap.add_argument('--min-quarters', type=int, default=1,
                     help='exit 3 (skip the source) if fewer quarters than this pass the PSFFRAC gate')
     a = ap.parse_args()
@@ -97,6 +100,9 @@ def main():
             names.append(name)
             # good quarter (MAI-2): Q1-Q17 only (export_tps.py drops Q0), and >= 50 % of cadences with finite
             # positive flux AND finite positive uncertainty (cadences export_tps.py actually keeps)
+            if a.invert and np.isfinite(flux).any():
+                med = np.nanmedian(flux)
+                flux = 2 * med - flux
             usable = np.isfinite(flux) & (flux > 0) & np.isfinite(ferr) & (ferr > 0)
             if use != 'gated' and 1 <= q <= 17 and usable.mean() >= 0.5:
                 good += 1

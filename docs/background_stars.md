@@ -118,6 +118,30 @@ off its stamp in 3 of the 4 seasons (PSFFRAC 0.08-0.18 here); those quarters hav
 Keeping only on-stamp quarters halves the stitched flux's robust scatter (0.0051 -> 0.0024) and should bring the
 search back to ~1 pass. Cost: fewer quarters per source (typically one season in four for faint neighbours).
 
+### Pilot science result: flipped control and vetting (kbv6 real vs kbv7i flipped, 2026-12-16)
+
+Same 512 sources, same settings (flattened PSF flux, PSFFRAC gate, 30-d cap); passes 1-3, P < 30 d, after removing
+leakage (ephemeris match to the neighbour's KOI/TCE/EB) and systematics (same period and epoch on >= 2 other sources):
+
+| | 'new' detections | on sources | pass `vet_periodic.py` v2.2 | credible |
+|---|---:|---:|---:|---:|
+| real (kbv6) | 263 | 159 | 2 | **0** |
+| flipped (kbv7i) | 570 | 294 | 0 | 0 |
+
+- Before vetting the flipped light curves give *more* detections than the real ones: KBonus PSF photometry has more
+  upward than downward glitches. The raw detection count says nothing about planets.
+- After vetting both are clean. The 2 real passes (900133920 at 26.90 d, 900119344 at 29.51 d, both G ~ 17.3) are
+  each one single-cadence glitch (17,000 / 33,000 ppm) with every other event near zero: per-transit chi2 p < 1e-160,
+  single-event share 0.39 / 0.35, just under the vetter's 0.4. **Vetter hole (shared code, flagged for the main
+  run):** a per-transit chi2 p that extreme with one event that deep should fail even below the share limit.
+- The `sap-pdc` test fails on most KBonus candidates by construction (the SAP aperture of a background source is
+  mostly the bright neighbour); it needs a KBonus-specific version (flux-deficit across the stamp's sources).
+- Expected planets in this pilot: ~0.01 (Betka: 10 validated in 406,547 sources). The pilot cannot find planets;
+  it shows the chain runs clean.
+
+Vetting driver: `tools/kbonus/vet_pilot.sh` (converter `--invert` for the flipped run). Wall time here: ~25 min for
+833 candidates on 2 cores, MAST downloads included.
+
 ## 6. Cost of a full run (measured, 2026-12-16)
 
 GPU benchmarks on Vast (`.github/workflows/kbonus-vast.yml`, research budget, ~$0.15-0.30 each), all 512 pilot
@@ -157,10 +181,9 @@ list, the flipped-light-curve control must set the threshold, as in the main run
 
 ## 7. Recommendation
 
-Provisional (pilot only):
+Updated after the control (2026-12-16):
 - Do not build a new extraction: KBonus is the PSF photometry this needed.
-- The search is now cheap enough (~$55 calibrated for the 168k usable background sources) that the decision
-  rests on false alarms, not money. Next: flipped and scrambled runs of the 512 pilot sources (~$0.30) to measure
-  the false-alarm rate at P < 30 d, and injections for completeness. Go to the full run only if real detections
-  clearly exceed the flipped/scrambled ones after leakage and systematics are removed.
+- Next, before any full run: a 10,000-source stage, normal + flipped (~$2 on one 3090, ~3 h), vetted on the Oracle
+  VM, with two vetter fixes first (single-glitch hole; KBonus version of the SAP/PSF test). Go to the full
+  calibrated run (~$55) only if flipped survivors stay ~0 per 10k and the real ones are not all artifacts.
 - Offer Betka our leak/systematic lists and TPS results as a cross-check rather than racing his v3.
