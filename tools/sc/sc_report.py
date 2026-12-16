@@ -82,6 +82,25 @@ def match(t, known, tol=2e-3):
     return best[1] if best else ''
 
 
+def other_star_index(known):
+    """(period, kic, label) for every known signal, sorted by period, for the leak check."""
+    return sorted((P, kic, lab) for kic, rows in known.items() for P, e, lab, d, src in rows)
+
+
+def leak(t, idx, tol=2e-4):
+    """Another star's known signal at the same period (or x2, x1/2): light from a neighbour, likely an EB."""
+    import bisect
+    out = []
+    for a in (1, 2, 0.5):
+        P = t['period'] * a
+        i = bisect.bisect_left(idx, (P * (1 - tol),))
+        while i < len(idx) and idx[i][0] <= P * (1 + tol):
+            if idx[i][1] != t['kic'] and not any(f'KIC {idx[i][1]} ' in o for o in out):
+                out.append(f'{idx[i][2]} KIC {idx[i][1]} x{a:g}')
+            i += 1
+    return '; '.join(out[:3])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('root')
@@ -101,19 +120,21 @@ def main():
         print(f'  {k} {s["status"].split("|")[0].strip() if s["status"] else "?"} {len(s["blocks"])} '
               f'{sum(b["months"] for b in s["blocks"])} {sum(b["span"] for b in s["blocks"]):.0f} '
               f'{sum(b.get("fold_s", 0) for b in s["blocks"]):.1f}')
-    rows = []
+    rows, idx = [], other_star_index(known)
     for s in stars.values():
         for t in s['tces']:
             if t['det']:
-                t['match'] = match(t, known); rows.append(t)
+                t['match'] = match(t, known)
+                t['leak'] = '' if t['match'] else leak(t, idx)
+                rows.append(t)
     rows.sort(key=lambda t: (t['kic'], t['period']))
     print(f'detections (det 1): {len(rows)}; matched to a known signal: {sum(1 for t in rows if t["match"])}')
     for t in rows:
         print(f'  {t["kic"]} {t["block"]} q{t["quarters"]} P {t["period"]:.6f} d dur {t["dur_h"]} h MES {t["mes"]:.1f} '
-              f'n {t["ntr"]} | {t["match"] or "NEW"}')
+              f'n {t["ntr"]} | {t["match"] or ("same period as " + t["leak"] if t["leak"] else "NEW")}')
     if a.out:
         with open(a.out, 'w', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=['kic', 'block', 'quarters', 'months', 'npass', 'dur_h', 'mes', 'period', 'epoch_bkjd', 'ntr', 'det', 'match'])
+            w = csv.DictWriter(f, fieldnames=['kic', 'block', 'quarters', 'months', 'npass', 'dur_h', 'mes', 'period', 'epoch_bkjd', 'ntr', 'det', 'match', 'leak'])
             w.writeheader(); w.writerows(rows)
     # known short-period signals on searched stars that no detection matched (recovery check)
     miss, seen = [], set()
