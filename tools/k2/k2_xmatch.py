@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cross-match K2 signals of interest with public catalogs (run where the network is open, e.g. GitHub Actions).
+One CDS XMatch call per catalog for all stars; the optional all-catalog VizieR cone (--all-limit) is per star and slow.
 
 Input: TSV with columns epic, ra, dec, P (days), depth (ppm). Output (to --out dir):
   xmatch.tsv   one row per star: SIMBAD name/type, VSX type/period, Gaia DR3 (G, RUWE, neighbours within 12"
@@ -40,7 +41,7 @@ def vizier(source, ra, dec, rad_s, cols="**", maxrows=50):
 def vizier_all(ra, dec, rad_s):
     """Titles of every VizieR table with a source within rad_s arcsec."""
     q = {"-c": f"{ra} {dec}", "-c.rs": str(rad_s), "-out.max": "1", "-out": "_r"}
-    txt = get("https://vizier.cds.unistra.fr/viz-bin/asu-tsv?" + urllib.parse.urlencode(q), timeout=120)
+    txt = get("https://vizier.cds.unistra.fr/viz-bin/asu-tsv?" + urllib.parse.urlencode(q), timeout=60, tries=1)
     names, titles = [], []
     for l in txt.splitlines():
         if l.startswith("#Table"):
@@ -57,6 +58,30 @@ def simbad(ra, dec, rad_s):
     data = urllib.parse.urlencode({"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}).encode()
     txt = get("https://simbad.cds.unistra.fr/simbad/sim-tap/sync", data=data)
     return list(csv.DictReader(io.StringIO(txt))), txt
+
+
+def cds_xmatch(inp_csv, cat, dist):
+    """One CDS XMatch call for all stars (cat = vizier:<table> or simbad). Returns rows keyed by epic."""
+    import subprocess
+    r = subprocess.run(["curl", "-sS", "--max-time", "600", "--retry", "2", "-X", "POST",
+                        "https://cdsxmatch.u-strasbg.fr/xmatch/api/v1/sync",
+                        "-F", "request=xmatch", "-F", f"distMaxArcsec={dist}", "-F", "RESPONSEFORMAT=csv",
+                        "-F", f"cat1=@{inp_csv}", "-F", "colRA1=ra", "-F", "colDec1=dec", "-F", f"cat2={cat}"],
+                       capture_output=True, text=True)
+    out = {}
+    for row in csv.DictReader(io.StringIO(r.stdout)):
+        out.setdefault(row.get("epic", ""), []).append(row)
+    for v in out.values():
+        v.sort(key=lambda x: float(x.get("angDist") or 99))
+    return out, r.stdout[:20000] + r.stderr
+
+
+def pick(row, *names):
+    for n in names:
+        for k in row:
+            if k == n or k.lower() == n.lower():
+                return row[k]
+    return ""
 
 
 def load_tois():
@@ -92,6 +117,7 @@ def sep(ra1, dec1, ra2, dec2):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("inp"); ap.add_argument("--out", default="xmatch")
+    ap.add_argument("--all-limit", type=int, default=0, help="also list every VizieR catalog near the first N stars (slow)")
     a = ap.parse_args()
     os.makedirs(f"{a.out}/raw", exist_ok=True)
     tois = load_tois()
@@ -100,47 +126,56 @@ def main():
             "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P", "epic_Kp", "epic_teff", "epic_rad", "toi",
             "n_catalogs", "flag_catalogs"]
     w = csv.writer(open(f"{a.out}/xmatch.tsv", "w"), delimiter="\t"); w.writerow(cols)
-    for r in rows:
+    import tempfile
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
+    tmp.write("epic,ra,dec\n" + "".join(f"{r['epic']},{r['ra']},{r['dec']}\n" for r in rows)); tmp.close()
+    X = {}
+    for key, cat, dist in (("simbad", "simbad", 5), ("vsx", "vizier:B/vsx/vsx", 10), ("gaia", "vizier:I/355/gaiadr3", 12),
+                           ("gvar", "vizier:I/358/vclassre", 3), ("geb", "vizier:I/358/veb", 3), ("epic", "vizier:IV/34/epic", 3)):
+        try:
+            X[key], txt = cds_xmatch(tmp.name, cat, dist)
+        except Exception as ex:  # noqa: BLE001
+            X[key], txt = None, f"ERROR {ex}"
+        open(f"{a.out}/raw/_{key}.csv", "w").write(txt)
+        print(key, "matched", None if X[key] is None else len(X[key]), flush=True)
+    for i, r in enumerate(rows):
         ra, dec, e = float(r["ra"]), float(r["dec"]), r["epic"]
         o = dict.fromkeys(cols, ""); o.update(epic=e, P=r.get("P", ""), depth=r.get("depth", ""))
-        raw = io.StringIO()
-
-        def step(name, fn):
+        def first(key):
+            if X[key] is None:
+                return None
+            return X[key].get(e, [])
+        v = first("simbad")
+        if v is None: o["simbad"] = "err"
+        elif v: o["simbad"], o["simbad_type"] = pick(v[0], "main_id"), pick(v[0], "main_type", "otype")
+        v = first("vsx")
+        if v is None: o["vsx"] = "err"
+        elif v: o["vsx"], o["vsx_type"], o["vsx_period"] = pick(v[0], "Name"), pick(v[0], "Type"), pick(v[0], "Period")
+        v = first("gaia")
+        if v is None: o["gaia_G"] = "err"
+        elif v:
+            v = [x for x in v if pick(x, "Gmag")]
+            if v:
+                g0 = float(pick(v[0], "Gmag")); o["gaia_G"], o["gaia_ruwe"] = pick(v[0], "Gmag"), pick(v[0], "RUWE")
+                o["gaia_nb12"] = str(len(v) - 1)
+                o["gaia_nb_dG"] = ",".join(f"{float(pick(x, 'Gmag')) - g0:.1f}@{float(x['angDist']):.1f}" for x in v[1:6])
+        v = first("gvar")
+        if v: o["gaia_var"] = pick(v[0], "Class")
+        v = first("geb")
+        if v:
+            f = pick(v[0], "Freq")
+            o["gaia_eb_P"] = f"{1 / float(f):.5f}" if f else "yes"
+        v = first("epic")
+        if v: o["epic_Kp"], o["epic_teff"], o["epic_rad"] = pick(v[0], "Kpmag", "Kp"), pick(v[0], "Teff"), pick(v[0], "R", "Rad")
+        if i < a.all_limit:
             try:
-                fn()
+                names, txt = vizier_all(ra, dec, 4)
+                o["n_catalogs"] = str(len(names))
+                keys = ("eclips", "binar", "variab", "planet", "candidate", "transit", "flare", "rotation")
+                o["flag_catalogs"] = " | ".join(n for n in names if any(k in n.lower() for k in keys))[:900]
+                open(f"{a.out}/raw/{e}.txt", "w").write("\n".join(names))
             except Exception as ex:  # noqa: BLE001
-                raw.write(f"## {name} ERROR {ex}\n"); o[name] = o[name] or "err"
-
-        def s_simbad():
-            res, txt = simbad(ra, dec, 5); raw.write("## simbad\n" + txt + "\n")
-            if res: o["simbad"], o["simbad_type"] = res[0]["main_id"], res[0]["otype"]
-        def s_vsx():
-            res, txt = vizier("B/vsx/vsx", ra, dec, 10, "Name,Type,Period"); raw.write("## vsx\n" + txt + "\n")
-            if res: o["vsx"], o["vsx_type"], o["vsx_period"] = res[0].get("Name", ""), res[0].get("Type", ""), res[0].get("Period", "")
-        def s_gaia():
-            res, txt = vizier("I/355/gaiadr3", ra, dec, 12, "Source,Gmag,RUWE,VarFlag"); raw.write("## gaia\n" + txt + "\n")
-            res = [x for x in res if x.get("Gmag")]
-            if res:
-                g0 = float(res[0]["Gmag"]); o["gaia_G"], o["gaia_ruwe"] = res[0]["Gmag"], res[0].get("RUWE", "")
-                o["gaia_nb12"] = str(len(res) - 1)
-                o["gaia_nb_dG"] = ",".join(f"{float(x['Gmag']) - g0:.1f}@{float(x['_r']):.1f}" for x in res[1:6])
-        def s_gvar():
-            res, txt = vizier("I/358/vclassre", ra, dec, 3, "Source,Class,ClassSc"); raw.write("## gaia var\n" + txt + "\n")
-            if res: o["gaia_var"] = res[0].get("Class", "")
-            res, txt = vizier("I/358/veb", ra, dec, 3, "Source,Freq"); raw.write("## gaia eb\n" + txt + "\n")
-            if res and res[0].get("Freq"):
-                o["gaia_eb_P"] = f"{1 / float(res[0]['Freq']):.5f}"
-        def s_epic():
-            res, txt = vizier("IV/34/epic", ra, dec, 3, "ID,Kpmag,Teff,R"); raw.write("## epic\n" + txt + "\n")
-            if res: o["epic_Kp"], o["epic_teff"], o["epic_rad"] = res[0].get("Kpmag", ""), res[0].get("Teff", ""), res[0].get("R", "")
-        def s_all():
-            names, txt = vizier_all(ra, dec, 4); raw.write("## all catalogs\n" + "\n".join(names) + "\n")
-            o["n_catalogs"] = str(len(names))
-            keys = ("eclips", "binar", "variab", "planet", "candidate", "transit", "flare", "rotation")
-            o["flag_catalogs"] = " | ".join(n for n in names if any(k in n.lower() for k in keys))[:900]
-        for name, fn in (("simbad", s_simbad), ("vsx", s_vsx), ("gaia_G", s_gaia), ("gaia_var", s_gvar),
-                         ("epic_Kp", s_epic), ("n_catalogs", s_all)):
-            step(name, fn); time.sleep(0.3)
+                o["n_catalogs"] = "err"
         if tois is not None:
             near = [(sep(ra, dec, t[0], t[1]), t) for t in tois if abs(t[1] - dec) < 0.01]
             near = [x for x in near if x[0] < 21]
@@ -148,8 +183,7 @@ def main():
         else:
             o["toi"] = "err"
         w.writerow([o[c] for c in cols])
-        open(f"{a.out}/raw/{e}.txt", "w").write(raw.getvalue())
-        print(e, o["simbad_type"], o["vsx_type"], o["gaia_var"], o["toi"], o["n_catalogs"], flush=True)
+        print(e, o["simbad_type"], o["vsx_type"], o["gaia_var"], o["gaia_eb_P"], o["toi"], o["n_catalogs"], flush=True)
 
 
 if __name__ == "__main__":
