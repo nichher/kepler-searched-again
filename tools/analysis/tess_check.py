@@ -82,7 +82,7 @@ def label(row):
         return 'TESS-silent', 'no TESS light curve'
     if row['ntr_cov'] < 2:
         return 'TESS-silent', f"{row['ntr_cov']} transit(s) inside TESS data"
-    if row['snr_exp'] < SNR_MIN:
+    if not np.isfinite(row['snr_exp']) or row['snr_exp'] < SNR_MIN:
         return 'TESS-silent', f"expected TESS SNR {row['snr_exp']:.1f} < {SNR_MIN:g}"
     de = row['depth_exp']
     for which in ('pred', 'best'):
@@ -136,7 +136,7 @@ def kic_to_tic(kic):
         t = Catalogs.query_criteria(catalog='Tic', KIC=int(kic))
         if len(t):
             r = t[0]
-            return str(r['ID']), float(r['contratio'] or 0) if 'contratio' in t.colnames else 0.0, float(r['Tmag'])
+            return str(r['ID']), _finite(r['contratio']) if 'contratio' in t.colnames else 0.0, _finite(r['Tmag'], np.nan)
     except Exception as e:  # noqa: BLE001
         print(f'  TIC by KIC failed: {e}', file=sys.stderr)
     t = Catalogs.query_object(f'KIC {kic}', radius=3 / 3600, catalog='TIC')
@@ -144,7 +144,7 @@ def kic_to_tic(kic):
         return '', 0.0, float('nan')
     t.sort('dstArcSec')
     r = t[0]
-    return str(r['ID']), float(r['contratio'] or 0) if 'contratio' in t.colnames else 0.0, float(r['Tmag'])
+    return str(r['ID']), _finite(r['contratio']) if 'contratio' in t.colnames else 0.0, _finite(r['Tmag'], np.nan)
 
 
 def tess_curves(tic, cache):
@@ -155,7 +155,7 @@ def tess_curves(tic, cache):
         return None
     authors = [str(a) for a in sr.table['author']]
     pick = None
-    for want in ('SPOC', 'TESS-SPOC', 'QLP'):
+    for want in ('SPOC', 'TESS-SPOC', 'QLP', 'GSFC-ELEANOR-LITE', 'TGLC'):
         idx = [i for i, a in enumerate(authors) if a == want]
         if idx:
             pick = (want, idx)
@@ -181,6 +181,22 @@ def tess_curves(tic, cache):
     return np.concatenate(ts), np.concatenate(fs), want, len(ts)
 
 
+def _finite(x, default=0.0):
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return default
+    return x if np.isfinite(x) else default
+
+
+def clip(f, depth):
+    """Drop single-point outliers: above 1 + 5 sigma, or below 1 - max(8 sigma, 5 x the expected depth)
+    (a real dip of the expected depth stays)."""
+    sig = 1.4826 * np.median(np.abs(f - np.median(f)))
+    lo = 1 - max(8 * sig, 5 * depth)
+    return (f < 1 + 5 * sig) & (f > lo)
+
+
 def flatten(t, f, dur_d):
     """Running median detrend with a window of max(3 durations, 0.75 d), done per contiguous segment."""
     from scipy.ndimage import median_filter
@@ -192,7 +208,7 @@ def flatten(t, f, dur_d):
     for a, b in zip(np.r_[0, gaps], np.r_[gaps, len(t)]):
         seg = f[a:b]
         out[a:b] = seg / median_filter(seg, size=min(w, (len(seg) // 2) * 2 + 1), mode='nearest')
-    keep = np.isfinite(out) & (out < 1 + 5 * 1.4826 * np.nanmedian(np.abs(out - np.nanmedian(out))))
+    keep = np.isfinite(out)
     return t[keep], out[keep]
 
 
@@ -217,9 +233,10 @@ def check(c, tois, cache):
     if got is not None:
         t, f, src, nsec = got
         t, f = flatten(t, f, dur_d)
+        if src != 'SPOC' and src != 'TESS-SPOC':
+            depth = depth / (1 + max(_finite(contra), 0)); res['depth_exp'] = depth
+        k = clip(f, depth); t, f = t[k], f[k]
         res.update(have_tess=1, tess_source=src, sectors=nsec)
-        if src == 'QLP':
-            depth = depth / (1 + max(contra, 0)); res['depth_exp'] = depth
         t0 = mjd_to_btjd(float(c['epoch_mjd']))
         n_cyc = (np.median(t) - t0) / P
         sp = period_sigma(P, dur_d * 24, ntr_k)

@@ -49,3 +49,11 @@ assert tc.toi_lookup(tois, '111', 5.0)[0].startswith('TOI 9.01')
 assert tc.toi_lookup(tois, '111', 7.0)[0] == ''
 assert abs(tc.mjd_to_btjd(58000.0) - 1000.5) < 1e-9
 print('tess_check ok')
+# nan expected SNR is silent, not contradicts; outlier clip keeps a real dip and drops a lone spike
+assert tc.label(row(snr_exp=float('nan'), sig_pred=-5))[0] == 'TESS-silent'
+f = curve(500e-6); f[100] = 0.8; f[200] = 1.2
+k = tc.clip(f, 500e-6)
+assert not k[100] and not k[200] and k.sum() > f.size - 50
+d, e, _, _ = tc.box_depth(t[k], f[k], P, t0, dur)
+assert abs(d - 500e-6) < 100e-6
+print('tess_check nan/clip ok')
