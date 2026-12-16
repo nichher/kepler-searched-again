@@ -41,22 +41,40 @@ def load(fitsdir, kic):
 
 
 def box(t, f, P, t0, dur, ph0=0.0, sel=None):
-    """Mean in-window flux deficit (depth) and its error at phase ph0 (fraction of P)."""
-    ph = ((t - t0 - ph0 * P + 0.5 * P) % P) - 0.5 * P
+    """Depth at phase ph0 (fraction of P) and its error from the scatter of single-event depths (each event against
+    its own neighbouring out-of-transit flux), so red noise and season-to-season changes count in the error."""
+    x = (t - t0 - ph0 * P) / P
+    ep = np.round(x).astype(np.int64)
+    ph = (x - ep) * P
     inn = np.abs(ph) < dur / 2
     out = (np.abs(ph) > dur) & (np.abs(ph) < 3 * dur)
     if sel is not None:
         inn &= sel; out &= sel
     if inn.sum() < 3 or out.sum() < 3:
         return np.nan, np.nan
-    sig = 1.4826 * np.median(np.abs(f[out] - np.median(f[out])))
-    dep = np.median(f[out]) - f[inn].mean()
-    return dep, sig / np.sqrt(inn.sum())
+    e0 = ep.min(); nE = ep.max() - e0 + 1
+    si = np.bincount(ep[inn] - e0, f[inn], nE); ni = np.bincount(ep[inn] - e0, None, nE)
+    so = np.bincount(ep[out] - e0, f[out], nE); no = np.bincount(ep[out] - e0, None, nE)
+    ok = (ni >= 2) & (no >= 4)
+    if ok.sum() < 3:
+        return np.nan, np.nan
+    d = so[ok] / no[ok] - si[ok] / ni[ok]
+    w = ni[ok]
+    dep = np.average(d, weights=w)
+    err = np.sqrt(np.average((d - dep) ** 2, weights=w) / max(ok.sum() - 1, 1))
+    return dep, err
 
 
 def vet(t, f, P, t0, dur_h):
+    # the search's duration grid is coarse; refine the box width (and so the shape test) on the light curve
+    best = None
+    for x in (0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.2, 1.5):
+        d_, e_ = box(t, f, P, t0, x * dur_h / 24)
+        if d_ == d_ and e_ > 0 and (best is None or d_ / e_ > best[0]):
+            best = (d_ / e_, x * dur_h)
+    dur_h = best[1] if best else dur_h
     dur = dur_h / 24
-    r = {}
+    r = {'dur_fit_h': dur_h}
     dep, err = box(t, f, P, t0, dur)
     r['depth_ppm'] = dep * 1e6; r['snr'] = dep / err
     ep = np.round((t - t0) / P).astype(int)

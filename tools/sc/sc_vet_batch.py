@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Vet every unexplained short-cadence detection of a stage.
+
+Usage: sc_vet_batch.py DETECTIONS_CSV OUT_CSV [--fits /tmp/scfits] [--jobs 4] [--keep]
+DETECTIONS_CSV is sc_report.py --out. Rows with a known match are skipped; detections of one star within 0.1% in
+period are merged (highest MES kept). Each star's 1-minute files are fetched from the public Kepler bucket on
+AWS (s3://stpubdata, no account needed), vetted with sc_vet.py, and deleted afterwards unless --keep.
+"""
+import argparse, csv, json, os, re, shutil, subprocess, sys, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+S3 = 'https://stpubdata.s3.amazonaws.com'
+
+
+def fetch(kic, d):
+    k = f'{int(kic):09d}'
+    url = f'{S3}/?list-type=2&prefix=kepler/public/lightcurves/{k[:4]}/{k}/'
+    keys = re.findall(r'<Key>([^<]+_slc\.fits)</Key>', urllib.request.urlopen(url, timeout=60).read().decode())
+    os.makedirs(d, exist_ok=True)
+    for key in keys:
+        out = os.path.join(d, os.path.basename(key))
+        if not os.path.exists(out):
+            subprocess.run(['curl', '-fsS', '--retry', '4', '-o', out, f'{S3}/{key}'], check=True)
+    return len(keys)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('det'); ap.add_argument('out')
+    ap.add_argument('--fits', default='/tmp/scfits'); ap.add_argument('--jobs', type=int, default=4)
+    ap.add_argument('--keep', action='store_true')
+    a = ap.parse_args()
+    by = defaultdict(list)
+    for r in csv.DictReader(open(a.det)):
+        if r.get('match'):
+            continue
+        r['mes'] = float(r['mes']); r['period'] = float(r['period'])
+        for o in by[r['kic']]:
+            if abs(o['period'] / r['period'] - 1) < 1e-3:
+                if r['mes'] > o['mes']:
+                    o.update(r)
+                break
+        else:
+            by[r['kic']].append(r)
+
+    def one(kic):
+        d = os.path.join(a.fits, kic)
+        res = []
+        try:
+            fetch(kic, d)
+            for r in by[kic]:
+                p = subprocess.run([sys.executable, os.path.join(HERE, 'sc_vet.py'), d, kic, str(r['period']), r['epoch_bkjd'], r['dur_h'], '--json'],
+                                   capture_output=True, text=True)
+                v = json.loads(p.stdout) if p.returncode == 0 else {'flags': ['vet_failed']}
+                v.update(mes=r['mes'], leak=r.get('leak', ''), npass=r['npass'])
+                res.append(v)
+        finally:
+            if not a.keep:
+                shutil.rmtree(d, ignore_errors=True)
+        return res
+
+    rows = []
+    with ThreadPoolExecutor(a.jobs) as ex:
+        for res in ex.map(one, sorted(by)):
+            rows += res
+    cols = ['kic', 'period', 'epoch_bkjd', 'dur_h', 'dur_fit_h', 'mes', 'npass', 'depth_ppm', 'snr', 'odd_even', 'secondary', 'sec_ppm',
+            'max_offtransit', 'sub_k', 'halves', 'shape', 'top_event', 'n_events', 'leak', 'flags']
+    with open(a.out, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore'); w.writeheader()
+        for r in rows:
+            r['flags'] = ';'.join(r.get('flags', [])) or ('leak' if r.get('leak') else '')
+            w.writerow(r)
+    clean = [r for r in rows if not r['flags']]
+    print(f'vetted {len(rows)} detections on {len(by)} stars; no flag: {len(clean)}')
+    for r in sorted(clean, key=lambda r: -float(r.get('snr', 0))):
+        print(f"  {r['kic']} P {float(r['period']):.6f} d dur {r['dur_h']} h depth {float(r['depth_ppm']):.0f} ppm MES {r['mes']:.1f} events {r['n_events']}")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
