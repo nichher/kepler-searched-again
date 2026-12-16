@@ -240,7 +240,7 @@ def gaussian_prior_grid(P, tref, sig_P, sig_t, cov_tp=0.0, n_cyc_max=1.0, dur=0.
     w = np.exp(-0.5 * (ZT ** 2 + ZP ** 2)); w /= w.sum()
     sig_T_max = math.sqrt(max(sig_t ** 2 + (n_cyc_max * sig_P) ** 2 + 2 * n_cyc_max * abs(cov_tp), 0.0))
     return dict(P=(P + DP).ravel(), t=(tref + DT).ravel(), w=w.ravel(), coarse=coarse, shape=(nt, npp),
-                sig_T_max=sig_T_max, k=k)
+                sig_T_max=sig_T_max, k=k, sig_t=sig_t, sig_P=sig_P, cov_tp=float(cov_tp))
 
 
 # ------------------------------------------------------------------ TESS stacking
@@ -296,10 +296,16 @@ def sector_noise(ser, dur, mask, rng, n=400, period=None):
         d, k, no, _, same, q = measure(ser, tc, dur, period)
         ok = same & (k >= 0.7 * dur / cad) & (no >= 10) & np.isfinite(d)
         if mask is not None:
-            # drop boxes whose whole window (transit + baseline) touches protected points
-            a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+            # drop boxes whose whole window (transit + baseline) touches protected points; for short periods
+            # every window does, so then only the in-transit part (+ gap) must stay clear (a real transit in
+            # the baseline can only make the noise look larger)
             cm = np.concatenate([[0], np.cumsum(mask)])
-            ok &= (cm[b] - cm[a]) == 0
+            a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+            clear = (cm[b] - cm[a]) == 0
+            if (ok & clear).sum() < 20:
+                a = np.searchsorted(ser.t, tc - dur / 2 - gap); b = np.searchsorted(ser.t, tc + dur / 2 + gap)
+                clear = (cm[b] - cm[a]) == 0
+            ok &= clear
         qr = q_ref(dur, cad, period)
         out_noise[s] = robust_std(d[ok] * np.sqrt(qr / q[ok])) if ok.sum() >= 20 else np.nan
     return out_noise, out_cad
@@ -394,22 +400,65 @@ def inject(ser, P, tref, dur, depth):
 
 
 def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=99, prepare=None):
-    """Everything after the TESS series is built. prior: gaussian_prior_grid dict (+ P0, t0, sig_P, lost).
-    prepare(offset=0, event=None) -> (series, noise, cad) rebuilds the TESS series from the raw products with the
-    protected windows shifted by `offset` (nulls) or with a transit injected into the raw flux before detrending
-    (injections), so both go through the same processing as the real data. Without it (tests) the built series
-    is reused."""
+    """Everything after the TESS series is built. prior: gaussian_prior_grid dict (+ P0, t0, lost).
+    TESS processing is phase-blind (nothing protected, long trend window), so the real stack, the nulls and the
+    noise estimate all see identical processing. Injections go into the raw flux before detrending
+    (prepare(event=(P, tref)) -> (series, noise, cad); without it, tests add a box to the built series) and
+    measure how much of a transit the processing keeps; the Bayes factor then tests the depth TESS would really
+    show (Kepler depth x attenuation). Nulls: the same search at phase offsets on the series with the real
+    windows cut out; their scatter at the nominal ephemeris calibrates an error inflation factor (>= 1), and
+    they give a Monte Carlo p-value (1 + exceed)/(1 + n). No p-value when the phase is lost at TESS."""
     Pg, tg, w = prior['P'], prior['t'], prior['w']
-    d, e, k = stack(ser, Pg, tg, dur, noise, cad, period=prior['P0'])
+    P, t0 = prior['P0'], prior['t0']
+    d, e, k = stack(ser, Pg, tg, dur, noise, cad, period=P)
     has = k > 0
-    n_cov_w = float(np.sum(w * k))
-    out = dict(n_cov=int(round(n_cov_w)), n_cov_max=int(k.max()) if k.size else 0,
+    out = dict(n_cov=int(round(float(np.sum(w * k)))), n_cov_max=int(k.max()) if k.size else 0,
                frac_prior_covered=float(np.sum(w[has])))
+    # injections (kept for the recovery test after calibration) and attenuation
+    runs, atts = [], []
+    for _ in range(n_inj):
+        gi = int(rng.choice(len(w), p=w))
+        if prepare is None:
+            s2, ni, ci = inject(ser, Pg[gi], tg[gi], dur, depth), noise, cad
+        else:
+            s2, ni, ci = prepare(event=(Pg[gi], tg[gi]))
+        if s2 is None:
+            runs.append(None); continue
+        di, ei, ki = stack(s2, Pg, tg, dur, ni, ci, period=P)
+        runs.append((di, ei, ki))
+        if ki[gi] > 0 and has[gi]:
+            atts.append((di[gi] - d[gi]) / depth)
+    att = float(np.clip(np.median(atts), 0.2, 1.0)) if len(atts) >= 3 else 1.0
+    deff = depth * att
+    out['attenuation'] = att; out['depth_tess_expected'] = deff
+    # nulls
+    kk = prior.get('k', 3.5)
+    sep = 2 * kk * prior.get('sig_T_max', 0.0) + 1.5 * dur
+    lost = bool(prior.get('lost', False) or sep >= P / 2)
+    nulls, z = [], []
+    if not lost and has.any():
+        n = np.round((ser.t - t0) / P)
+        var = prior.get('sig_t', 0.0) ** 2 + (n * prior.get('sig_P', 0.0)) ** 2 + 2 * n * prior.get('cov_tp', 0.0)
+        cut = np.abs(ser.t - (t0 + n * P)) < kk * np.sqrt(np.maximum(var, 0.0)) + dur
+        sn = Series(ser.t[~cut], ser.r[~cut], ser.sec[~cut])
+        for _ in range(n_null):
+            u = rng.uniform(sep, P - sep)
+            dn, en, kn = stack(sn, Pg, tg + u, dur, noise, cad, period=P)
+            if not (kn > 0).any():
+                continue
+            nulls.append((dn, en))
+            d0, e0, k0 = stack(sn, [P], [t0 + u], dur, noise, cad, period=P)
+            if k0[0] > 0:
+                z.append(d0[0] / e0[0])
+    z = np.array(z)
+    infl = max(1.0, robust_std(z)) if z.size >= 20 else 1.0
+    out['error_inflation'] = float(infl); out['n_null_used'] = len(nulls); out['phase_lost'] = lost
+    e = e * infl
     ew = e[has]
     e_typ = float(np.exp(np.sum(w[has] * np.log(ew)) / max(np.sum(w[has]), 1e-300))) if has.any() else np.inf
     out['e_typ'] = e_typ
-    out['snr_exp'] = float(depth / e_typ) if np.isfinite(e_typ) else 0.0
-    out['lbf'] = log_bf(d, e, w, depth) if has.any() else 0.0
+    out['snr_exp'] = float(deff / e_typ) if np.isfinite(e_typ) else 0.0
+    out['lbf'] = log_bf(d, e, w, deff) if has.any() else 0.0
     i = int(np.argmax(np.where(has, d / e, -np.inf))) if has.any() else 0
     out['best'] = dict(P=float(Pg[i]), t=float(tg[i]), depth=float(d[i]) if has.any() else float('nan'),
                        err=float(e[i]), n=int(k[i]))
@@ -420,66 +469,21 @@ def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=9
         out['depth_prior_err'] = float(1 / math.sqrt(np.sum(w[has] / np.sum(w[has]) / e[has] ** 2)))
     else:
         out['depth_prior_mean'] = out['depth_prior_err'] = float('nan')
-    out['depth_ratio'] = out['best']['depth'] / depth if depth > 0 else float('nan')
-    out['depth_limit'] = depth_limit(d, e, w) if has.any() else float('nan')
-    # nulls: the same search at phase offsets far enough that null windows never overlap the real ones.
-    # Each null is rebuilt from the raw flux with its own protected windows, so the nulls also calibrate the
-    # errors: the scatter of null stacked depths at the nominal ephemeris, in units of their quoted errors,
-    # gives an inflation factor (>= 1) applied to every error below. Monte Carlo p-value (1 + exceed)/(1 + n);
-    # no calibrated FAP when the phase is lost at TESS.
-    P, t0 = prior['P0'], prior['t0']
-    sep = prior.get('k', 3.5) * prior.get('sig_T_max', 0.0) + 2 * dur
-    lost = prior.get('lost', False) or sep >= P / 2
-    nulls, z = [], []
-    if not lost:
-        for _ in range(n_null):
-            u = rng.uniform(sep, P - sep)
-            sn, nn, cn = (ser, noise, cad) if prepare is None else prepare(offset=u)
-            if sn is None:
-                continue
-            dn, en, kn = stack(sn, Pg, tg + u, dur, nn, cn, period=P)
-            if not (kn > 0).any():
-                continue
-            nulls.append((dn, en))
-            d0, e0, k0 = stack(sn, [P], [t0 + u], dur, nn, cn, period=P)
-            if k0[0] > 0:
-                z.append(d0[0] / e0[0])
-    z = np.array(z)
-    infl = max(1.0, robust_std(z)) if z.size >= 20 else 1.0
-    out['error_inflation'] = float(infl); out['n_null_used'] = len(nulls)
-    if infl > 1.0:
-        e = e * infl
-        out['lbf'] = log_bf(d, e, w, depth) if has.any() else 0.0
-        e_typ *= infl; out['e_typ'] = e_typ
-        out['snr_exp'] = float(depth / e_typ) if np.isfinite(e_typ) else 0.0
-        out['depth_prior_err'] *= infl
-        out['depth_limit'] = depth_limit(d, e, w) if has.any() else float('nan')
-        out['best']['err'] *= infl
-    nl = np.array([log_bf(dn, en * infl, w, depth) for dn, en in nulls])
+    out['depth_ratio'] = out['best']['depth'] / deff if deff > 0 else float('nan')
+    # limit on the processed depth, converted to a true (Kepler-scale) depth
+    out['depth_limit'] = depth_limit(d, e, w) / att if has.any() else float('nan')
+    nl = np.array([log_bf(dn, en * infl, w, deff) for dn, en in nulls])
     out['null_lbf'] = nl.tolist()
     out['null_exceed'] = int(np.sum(nl >= out['lbf']))
     out['fap'] = float((1 + out['null_exceed']) / (1 + len(nl))) if len(nl) else float('nan')
-    out['phase_lost'] = bool(lost)
-    # injections at ephemerides drawn from the prior, into the raw flux before detrending
-    rec = 0; inj = []
-    for _ in range(n_inj):
-        gi = rng.choice(len(w), p=w)
-        if prepare is None:
-            s2, ni, ci = inject(ser, Pg[gi], tg[gi], dur, depth), noise, cad
-        else:
-            s2, ni, ci = prepare(event=(Pg[gi], tg[gi]))
-        if s2 is None:
-            inj.append(0.0); continue
-        di, ei, ki = stack(s2, Pg, tg, dur, ni, ci, period=P)
-        lb = log_bf(di, ei * infl, w, depth) if (ki > 0).any() else 0.0
-        inj.append(lb); rec += lb >= LN100
+    inj = [0.0 if r is None else (log_bf(r[0], r[1] * infl, w, deff) if (r[2] > 0).any() else 0.0) for r in runs]
     out['inj_lbf'] = inj
-    out['inj_rec'] = rec / n_inj if n_inj else float('nan')
+    out['inj_rec'] = float(np.mean(np.array(inj) >= LN100)) if inj else float('nan')
     out['label'], out['note'] = verdict(out)
     return out
 
 
-def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig):
+def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdepth=None):
     """Single-transit candidate: per trial period, Kepler exclusion and TESS Bayes factor."""
     nmax_t = max(1.0, (ser.t.max() - t1) / pmin) if ser.t.size else 1.0
     step = dur / 4 / nmax_t
@@ -489,13 +493,14 @@ def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig):
     # shallower than the event (a measurement, not just coverage, so a real second dip keeps the period open)
     kex = np.zeros(len(Ps), bool)
     cad_k = 29.4244 / 1440
+    kd = depth if kdepth is None else kdepth
     for c in range(1, int((kser.t.max() - kser.t.min()) / pmin) + 2):
         for sgn in (1, -1):
             tc = t1 + sgn * c * Ps
             d, k, no, _, _, q = measure(kser, tc, dur)
             with np.errstate(invalid='ignore'):
                 e = ksig * np.sqrt(q)
-                kex |= (k >= 0.5 * dur / cad_k) & (no >= 10) & np.isfinite(d) & ((depth - d) / e >= 5)
+                kex |= (k >= 0.5 * dur / cad_k) & (no >= 10) & np.isfinite(d) & ((kd - d) / e >= 5)
     lbf = np.zeros(len(Ps)); n_cov = np.zeros(len(Ps), int)
     if ser.t.size:
         chunk = 20000
@@ -561,11 +566,11 @@ def segments(t, gap=0.5):
     return list(zip(np.r_[0, cut], np.r_[cut, len(t)]))
 
 
-def detrend(t, f, mask, dur, regs=None):
-    """Per segment: optional linear regression of f on regressors (unmasked points), then running median
-    (window max(3 dur, 0.75 d)) ignoring masked points. Returns normalised flux."""
+def detrend(t, f, mask, dur, regs=None, w=None):
+    """Per segment: optional linear regression of f on regressors (unmasked points), then a running local
+    quadratic (window w, default max(3 dur, 0.75 d)) ignoring masked points. Returns normalised flux."""
     out = np.full_like(f, np.nan)
-    w = max(3 * dur, 0.75)
+    w = max(3 * dur, 0.75) if w is None else w
     for a, b in segments(t):
         tt, ff, mm = t[a:b], f[a:b].copy(), mask[a:b]
         if b - a < 30:
@@ -775,6 +780,12 @@ def tess_products(tic, ra, dec, tmag, neigh, cache, log):
     return products
 
 
+def tess_window(dur):
+    """Trend window for TESS: long (nothing is protected), so a transit loses only a little depth; injections
+    measure how much. Local box baselines (+-0.75 d) take out what the trend leaves."""
+    return max(8 * dur, 2.0)
+
+
 def box_fraction(t, P, tref, dur, exposure):
     """Fraction of each exposure (centred on t) inside a box transit; P None = single event at tref."""
     dt = np.abs(t - tref) if not P else np.abs(((t - tref + P / 2) % P) - P / 2)
@@ -796,7 +807,7 @@ def build_tess(products, mask_fn, dur, depth, rng, log, period=None, event=None,
                 ex = float(np.median(np.diff(t)))
                 f = f * (1.0 - depth * dil * box_fraction(t, event[0], event[1], dur, ex))
             m = mask_fn(t)
-            fn = detrend(t, f, m, dur, regs)
+            fn = detrend(t, f, m, dur, regs, w=tess_window(dur))
             ok = np.isfinite(fn)
             ok &= clip_mask(fn, depth * dil) | m
             if ok.sum() < 200:
@@ -841,7 +852,6 @@ def run_one(c, cache, n_inj, n_null, outdir, log):
         log(f"  Kepler refit: P {post['P']:.6f} +- {post['sig_P']:.2e}, tref {post['tref']:.4f} +- {post['sig_t']*24:.2f} h, "
             f"depth {post['depth']*1e6:.0f} ppm, SNR {post['snr']:.1f}, chi2r {post['chi2r']:.2f}")
         P, tref, sP, st = post['P'], post['tref'], post['sig_P'], post['sig_t']
-        mask_fn = lambda t, offset=0.0: windows_mask(t, P, tref + offset, sP, st, dur, cov_tp=post['cov_tp'])  # noqa: E731
     else:
         # single: refine the time and depth of the one event
         dts = np.linspace(-dur, dur, 201)
@@ -850,17 +860,16 @@ def run_one(c, cache, n_inj, n_null, outdir, log):
         t1 = t00 + dts[j]; depth = float(s_[j] / n_[j]) if n_[j] else dep_in
         res['kepler'] = dict(t1=t1, depth=depth, snr=float(depth / (ksig / math.sqrt(max(n_[j], 1)))))
         res['depth_used_ppm'] = depth * 1e6
-        mask_fn = lambda t, offset=0.0: np.zeros(len(t), bool)  # noqa: E731
     period = P if kind != 'single' else None
     products = tess_products(tic, ra, dec, tmag, neigh, cache, log)
-    tser, table, choice = build_tess(products, mask_fn, dur, depth, rng, log, period=period)
+    blind = lambda t: np.zeros(len(t), bool)  # noqa: E731  (TESS processing is phase-blind)
+    tser, table, choice = build_tess(products, blind, dur, depth, rng, log, period=period)
 
-    def prepare(offset=0.0, event=None):
-        ts, _, _ = build_tess(products, lambda t: mask_fn(t, offset), dur, depth, rng, None, period=period,
-                              event=event, choice=choice)
+    def prepare(event=None):
+        ts, _, _ = build_tess(products, blind, dur, depth, rng, None, period=period, event=event, choice=choice)
         if ts is None:
             return None, {}, {}
-        nz, cz = sector_noise(ts, dur, mask_fn(ts.t, offset), rng, period=period)
+        nz, cz = sector_noise(ts, dur, None, rng, period=period)
         return ts, nz, cz
     res['sectors'] = table
     res['n_sectors_total'] = len(table)
@@ -868,7 +877,7 @@ def run_one(c, cache, n_inj, n_null, outdir, log):
     if tser is None:
         res.update(label="can't test", note='no usable TESS data')
         return res, None
-    noise, cad = sector_noise(tser, dur, mask_fn(tser.t), rng, period=period)
+    noise, cad = sector_noise(tser, dur, None, rng, period=period)
     if kind != 'single':
         tmid_tess = float(np.median(tser.t))
         n_cyc = (tmid_tess - tref) / P
@@ -887,7 +896,19 @@ def run_one(c, cache, n_inj, n_null, outdir, log):
         plot_periodic(outdir, kic, tag, tser, kser, P, tref, dur, depth, prior, noise, cad, res)
     else:
         pmin = float(c.get('pmin') or 100); pmax = float(c.get('pmax') or 3000)
-        a, Ps, cls, lbf = analyse_single(tser, kser, res['kepler']['t1'], dur, depth, pmin, pmax, noise, cad, ksig)
+        # attenuation of a single event by the TESS processing, from injections at random covered times
+        atts = []
+        for ti in rng.choice(tser.t, size=min(8, tser.t.size), replace=False):
+            s2, _, _ = prepare(event=(0.0, float(ti)))
+            if s2 is None:
+                continue
+            d1 = measure(s2, np.array([ti]), dur)[0][0]; d0 = measure(tser, np.array([ti]), dur)[0][0]
+            if np.isfinite(d1) and np.isfinite(d0):
+                atts.append((d1 - d0) / depth)
+        att = float(np.clip(np.median(atts), 0.2, 1.0)) if len(atts) >= 3 else 1.0
+        res['attenuation'] = att
+        a, Ps, cls, lbf = analyse_single(tser, kser, res['kepler']['t1'], dur, depth * att, pmin, pmax, noise, cad,
+                                         ksig, kdepth=depth)
         res.update(a); res['pmin'] = pmin; res['pmax'] = pmax
         plot_single(outdir, kic, tag, tser, res['kepler']['t1'], dur, depth, Ps, cls, lbf)
     return res, tser

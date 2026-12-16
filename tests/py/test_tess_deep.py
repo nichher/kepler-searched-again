@@ -119,7 +119,8 @@ def test_uneven_depths_keep_timing():
 
 
 def test_prepare_path_reprocesses_raw_flux():
-    """Nulls and injections rebuilt from raw products (variability + detrending) give the right verdicts."""
+    """Phase-blind processing of raw products (variability + long trend window), injections before
+    detrending: right verdicts, and the measured attenuation is modest."""
     depth = 400e-6
     kser = kepler(depth)
     post, pr = prior_for(kser, depth)
@@ -131,21 +132,31 @@ def test_prepare_path_reprocesses_raw_flux():
             t = ts.t[m]
             f = (1 - ts.r[m]) * (1 + 0.003 * np.sin(2 * np.pi * t / 3.1))
             products[int(s)] = [('FFI r1.5', t, f, None, 1.0)]
-        mask_fn = lambda t, offset=0.0: td.windows_mask(t, post['P'], post['tref'] + offset, post['sig_P'],
-                                                        post['sig_t'], DUR, cov_tp=post['cov_tp'])
+        blind = lambda t: np.zeros(len(t), bool)
         g = np.random.default_rng(5)
-        tser, table, choice = td.build_tess(products, mask_fn, DUR, post['depth'], g, None, period=post['P'])
+        tser, table, choice = td.build_tess(products, blind, DUR, post['depth'], g, None, period=post['P'])
 
-        def prepare(offset=0.0, event=None):
-            s2, _, _ = td.build_tess(products, lambda t: mask_fn(t, offset), DUR, post['depth'], g, None,
-                                     period=post['P'], event=event, choice=choice)
-            nz, cz = td.sector_noise(s2, DUR, mask_fn(s2.t, offset), g, period=post['P'])
+        def prepare(event=None):
+            s2, _, _ = td.build_tess(products, blind, DUR, post['depth'], g, None, period=post['P'],
+                                     event=event, choice=choice)
+            nz, cz = td.sector_noise(s2, DUR, None, g, period=post['P'])
             return s2, nz, cz
-        noise, cad = td.sector_noise(tser, DUR, mask_fn(tser.t), g, period=post['P'])
+        noise, cad = td.sector_noise(tser, DUR, None, g, period=post['P'])
         a = td.analyse_periodic(tser, pr, DUR, post['depth'], noise, cad, np.random.default_rng(1), n_inj=6,
                                 n_null=49, prepare=prepare)
-        print('prepare', tdepth, a['label'], a['note'])
+        print('prepare', tdepth, a['label'], a['note'], 'att', round(a['attenuation'], 2), 'infl',
+              round(a['error_inflation'], 2))
         assert a['label'] == want, (want, a['note'])
+        assert 0.6 < a['attenuation'] <= 1.0
+
+
+def test_short_period_noise_defined():
+    """At P < 2 d every baseline window touches a protected window; the noise must still be measured."""
+    Ps, dur = 0.8375, 1.8 / 24
+    ts = tess(0.0, 300e-6)
+    m = td.windows_mask(ts.t, Ps, T0, 1e-7, 0.002, dur)
+    noise, cad = td.sector_noise(ts, dur, m, np.random.default_rng(0), period=Ps)
+    assert all(np.isfinite(v) for v in noise.values()), noise
 
 
 if __name__ == '__main__':
