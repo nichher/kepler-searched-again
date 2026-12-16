@@ -21,6 +21,7 @@ What replaces NASA's quarter stitching for K2 (K2 has no TPS run of its own in o
 Each file is one whitening segment ("quarter" label 1, 2, ...).
 
 Usage: k2_dump.py OUTDIR EPIC file1.fits [file2.fits ...]
+       k2_dump.py --batch < jobs   (one "OUTDIR EPIC FILE [FILE ...]" per line; one process for many stars)
 Env: K2_TRIM_START_D (days dropped at the start of each file, thermal settling; default 0.5),
      K2_KNOT_D (default 1.5), K2_DECOR_D (default 3), K2_INVERT=1 (flip the flux: false-alarm runs),
      K2_DURATIONS (comma list, hours; default DR25's 14).
@@ -166,12 +167,9 @@ def decorrelate(t, y, p1, p2, win_d):
     return out
 
 
-def main():
-    if len(sys.argv) < 4:
-        print(__doc__, file=sys.stderr)
-        return 2
-    out, epic = sys.argv[1], int(sys.argv[2])
-    files = sys.argv[3:]
+def run(argv):
+    out, epic = argv[0], int(argv[1])
+    files = argv[2:]
     trim_d = float(os.environ.get("K2_TRIM_START_D", "0.5"))
     knot_d = float(os.environ.get("K2_KNOT_D", "1.5"))
     decor_w = float(os.environ.get("K2_DECOR_D", "3"))
@@ -263,6 +261,26 @@ def main():
         fh.write(f"campaign {camp}\nngood {int(isgood.sum())}\nnfiles {len(parts)}\nflux {','.join(cols)}\n")
     print(f"k2dump {epic} {camp} ncad {n} good {int(isgood.sum())} cdpp_ppm {cd:.1f} flux {','.join(cols)} ok")
     return 0
+
+
+def main():
+    # --batch: one "OUTDIR EPIC FILE [FILE ...]" job per line on stdin, so that one process (one numpy and
+    # astropy start-up, ~0.4 s) prepares many stars; prints one k2dump line per job, flushed at once
+    if sys.argv[1:] == ["--batch"]:
+        for line in sys.stdin:
+            a = line.split()
+            if len(a) < 3:
+                continue
+            try:
+                run(a)
+            except Exception as e:  # one bad file must not stop the worker
+                print(f"k2dump {a[1]} - fail exception {type(e).__name__}: {str(e)[:120]}")
+            sys.stdout.flush()
+        return 0
+    if len(sys.argv) < 4:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return run(sys.argv[1:])
 
 
 if __name__ == "__main__":
