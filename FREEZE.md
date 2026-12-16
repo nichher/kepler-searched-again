@@ -722,3 +722,9 @@ with their date and reason; results are reported against the plan below, not a p
   pilot-results through branch vet-live and run vet_periodic.py (v2.3, --min-events 3 --known
   data/known/dr25_koi_ephem.csv) on the robust candidates (rows identical to pilot_report.py's, checked on 10
   batches and in tests.yml). Results: vet-live out/<stage>/<pod>/bNNNN.csv; summary tools/analysis/vet_live_summary.py.
+- 08:20-08:30 UTC (Vast balance $81 per Nick, $78.42 read at 08:24): main0809r2 cancelled after minutes (a
+  cancelled run skips its Clean up step: its one live machine was destroyed by the new ACTION=destroy, vast-run
+  d7cd5e7) and rerun as main0809r3 on 10 RTX 3090s (RUN_MIN 120). main06v: the last 500-1,000 stars of RunPod
+  main06 shards 0, 2, 4, 5, 6 (data/lists/main06_tail1.txt, 3,300 stars; those pods would not reach them before
+  their stop) on 5 Vast machines; stars searched twice are counted once. Live vetting cut to 4 hosted jobs
+  (run 49752646885) because the Vast controller runs queued for hosted job slots.
