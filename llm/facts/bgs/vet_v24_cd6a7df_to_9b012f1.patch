@@ -1,0 +1,358 @@
+diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+index a33ce8bb..a4ed0498 100644
+--- a/tests/py/test_vet_v24.py
++++ b/tests/py/test_vet_v24.py
+@@ -8,23 +8,25 @@
+    and pure noise gives cen_sig ~ 1 (the full 2-D covariance and gap-aware windows keep it calibrated);
+ 4. per-quarter depths: the same sky offset seen through quarters with different dilution is still recovered;
+ 5. a synthetic 90-degree rotation of the matrix between quarters (algebra check only: real stars keep one matrix);
+-6. warnings: centroid-check at cen_sig >= 5 at any offset, centroid-disagree for a strong v2.3 mission-average
++6. null-epoch calibration: with red centroid noise, pure noise gives a calibrated cen_sig ~ 1 while a real offset stays;
++7. warnings: centroid-check at cen_sig >= 5 at any offset, centroid-disagree for a strong v2.3 mission-average
+    centroid with a weak per-quarter one."""
+ import math, os, sys
+ import numpy as np
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from test_vet_periodic import fake_lc, run  # noqa: E402
+ import vet_periodic as vp  # noqa: E402
++REAL_LOAD_LC = vp.load_lc      # test_vet_periodic.run() monkeypatches vp.load_lc; the FITS test needs the real one
+ 
+ # KIC 11259686, aperture image WCS (CDELT_i * PC_ij), deg / pixel; identical in seasons 0-3 (modules 15/3/11/23, output 3)
+ KEPLER_CD = np.array([[5.174893e-04, -9.926917e-04], [-9.786211e-04, -5.093498e-04]])
+ EP, P, DUR_H = 55000.3, 5.0, 3.0
+ 
+ 
+-def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None):
++def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None, cen_red=0.0):
+     """fake_lc's 4 quarters with real WCS, correlated centroid noise, a 2-day gap in each quarter, and an in-transit
+     centroid shift = depth_q x source offset (sky offset -> pixels through the quarter's matrix)."""
+-    rng = np.random.default_rng(seed)
++    rng = np.random.default_rng(seed + 100000)            # independent of fake_lc's flux noise (same seed there)
+     lc = fake_lc(seed, depth=0.0)
+     t, qt = lc['t'], lc['qt']
+     ph = (t - EP + 0.5 * P) % P - 0.5 * P
+@@ -36,6 +38,13 @@ def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2
+     g = rng.standard_normal((2, t.size))
+     lc['cx'] = 500 + cen_noise * g[0]
+     lc['cy'] = 300 + cen_noise * (rho * g[0] + math.sqrt(1 - rho * rho) * g[1])
++    if cen_red:   # AR(1) centroid drift on ~6 h scales: window means scatter more than white noise predicts
++        a = math.exp(-vp.CAD / 0.25)
++        for key in ('cx', 'cy'):
++            e = rng.standard_normal(t.size) * cen_red * math.sqrt(1 - a * a); x = np.zeros(t.size)
++            for i in range(1, t.size):
++                x[i] = a * x[i - 1] + e[i]
++            lc[key] = lc[key] + x
+     for k in ('cd11', 'cd12', 'cd21', 'cd22'):
+         lc[k] = np.zeros(t.size)
+     off = np.asarray(offset_arcsec, float) / 3600
+@@ -115,14 +124,106 @@ def test_v24_rotated_matrices_algebra():
+     assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+ 
+ 
++def test_v24_centroid_null_calibration():
++    # red centroid noise: the raw significance of pure noise is inflated, the null-epoch scale brings it back to ~1
++    raw, cal, scale = [], [], []
++    for sd in range(50, 58):
++        o = run(kepler_lc(sd, depth=1500e-6, cen_red=4e-3))
++        raw.append(o['cen_sig_raw']); cal.append(o['cen_sig']); scale.append(o.get('cen_null_scale', 1.0))
++    assert float(np.median(scale)) > 1.3, (scale, raw)
++    assert float(np.median(raw)) > float(np.median(cal)), (raw, cal)
++    assert 0.5 < float(np.median(cal)) < 2.2, (cal, raw, scale)
++    o = run(kepler_lc(60, depth=3000e-6, offset_arcsec=(6.0, 0.0), cen_red=4e-3))   # a real offset survives it
++    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
++    assert o['cen_null_n'] >= 3 and o['cen_sig'] <= o['cen_sig_raw'], o
++
++
+ def test_v24_centroid_warnings():
+     for cs, off in ((7.84, 0.80), (5.13, 0.925)):        # KIC 9412623, KIC 10121344 (main06-09)
+         o = verdict(snr=20.0, snr_clip=20.0, cen_sig=cs, cen_offset_pix=off)
+         assert 'centroid-check' in o['warn'] and o['pass'] == 1, o
+     o = verdict(snr=20.0, snr_clip=20.0, cen_sig=4.9, cen_offset_pix=0.8); assert 'centroid-check' not in o['warn'], o
+-    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_sig_det=9.0)
++    # centroid-disagree compares two shift significances, and only on a determinate per-quarter result
++    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig=0.7, cen_sig_det=9.0, cen_indeterminate=0)
+     assert 'centroid-disagree' in o['warn'] and o['pass'] == 1, o
+-    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=3.5, cen_sig_det=9.0); assert 'centroid-disagree' not in o['warn'], o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=3.5, cen_sig_det=9.0, cen_indeterminate=0)
++    assert 'centroid-disagree' not in o['warn'], o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=1)
++    assert 'centroid-disagree' not in o['warn'] and 'centroid-indeterminate' in o['warn'], o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
++    assert 'centroid-disagree' not in o['warn'], o
++
++
++def test_v24_load_lc_reads_real_aperture_wcs():
++    # end to end through load_lc: a temporary Kepler-format LLC file whose APERTURE header carries the real
++    # KIC 11259686 Q2 keywords; the expected pixel -> sky derivative comes independently from astropy.wcs
++    import tempfile
++    from astropy.io import fits
++    from astropy.wcs import WCS
++    hdr = dict(CTYPE1='RA---TAN', CTYPE2='DEC--TAN', CRVAL1=298.2689294574333, CRVAL2=48.91673529380066,
++               CRPIX1=3.5, CRPIX2=4.5, CDELT1=-0.001104176140632, CDELT2=0.001104176140631647,
++               PC1_1=-0.4686597, PC1_2=0.8990302, PC2_1=-0.8862879, PC2_2=-0.4612198, CUNIT1='deg', CUNIT2='deg')
++    n = 200
++    cols = [fits.Column(name=c, format='D', array=v) for c, v in (
++        ('TIME', 200.0 + np.arange(n) * vp.CAD), ('PDCSAP_FLUX', np.ones(n)), ('SAP_FLUX', np.ones(n)),
++        ('MOM_CENTR1', np.full(n, 500.0)), ('MOM_CENTR2', np.full(n, 300.0)))] + \
++        [fits.Column(name='SAP_QUALITY', format='J', array=np.zeros(n, int))]
++    with tempfile.TemporaryDirectory() as d:
++        f = os.path.join(d, 'kplr011259686-2009259160929_llc.fits')
++        ap = fits.ImageHDU(np.ones((8, 7), np.int32), name='APERTURE')
++        for k, v in hdr.items():
++            ap.header[k] = v
++        fits.HDUList([fits.PrimaryHDU(header=fits.Header([('QUARTER', 2)])),
++                      fits.BinTableHDU.from_columns(cols, name='LIGHTCURVE'), ap]).writeto(f)
++        lc = REAL_LOAD_LC([f])
++        cd = np.array([[lc['cd11'][0], lc['cd12'][0]], [lc['cd21'][0], lc['cd22'][0]]])
++        w = WCS(fits.open(f)[2].header)
++        x0, y0 = 3.0, 4.0
++        c0 = w.pixel_to_world_values(x0, y0); cx = w.pixel_to_world_values(x0 + 0.01, y0); cy = w.pixel_to_world_values(x0, y0 + 0.01)
++        dec0 = math.radians(c0[1])
++        J = np.array([[(cx[0] - c0[0]) * math.cos(dec0), (cy[0] - c0[0]) * math.cos(dec0)],
++                      [cx[1] - c0[1], cy[1] - c0[1]]]) / 0.01     # d(RA cos dec, Dec) / d(col, row), deg per pixel
++        assert np.allclose(cd, J, rtol=2e-3, atol=1e-9), (cd, J)
++        assert lc['qt'][0] == 2 and np.all(lc['cd11'] == lc['cd11'][0])
++
++
++def test_v24_windows_do_not_cross_gaps():
++    # a 50 mpix centroid step across each quarter's 2-day gap (25x the per-cadence noise). One window bridging the gap
++    # would add ~0.05^2 / n_windows to the window variance (~5x the noise level here); split runs add nothing
++    lc = kepler_lc(41, depth=1500e-6, rho=0.0)
++    t, qt = lc['t'], lc['qt']
++    sel = qt == 0; t0 = t[sel][0] + 40
++    lc['cx'][sel & (t > t0)] += 0.05
++    nin = 6
++    C = vp.window_cov((lc['cx'] - np.where(t > t0, 0.05, 0.0), lc['cy']), sel, nin, t)     # no step at all
++    Cs = vp.window_cov((lc['cx'], lc['cy']), sel, nin, t)                                  # step across the gap
++    # the step changes the two runs' means, which np.cov over all windows does see (a between-run term), so compare
++    # with the variance after removing each run's own mean: it must equal the no-step value (no bridged window)
++    idx = np.flatnonzero(sel); br = np.flatnonzero(np.diff(t[idx]) > 1.5 * vp.CAD) + 1
++    assert len(br) >= 1
++    x = lc['cx'].copy()
++    for run_ in np.split(idx, br):
++        x[run_] -= x[run_].mean()
++    y = lc['cx'] - np.where(t > t0, 0.05, 0.0)
++    for run_ in np.split(idx, br):
++        y[run_] -= y[run_].mean()
++    Cr = vp.window_cov((x, lc['cy']), sel, nin, t); Cn = vp.window_cov((y, lc['cy']), sel, nin, t)
++    assert C is not None and Cs is not None and Cr is not None
++    assert abs(Cr[0, 0] / Cn[0, 0] - 1) < 1e-6, (Cr[0, 0], Cn[0, 0])     # identical windows: none crosses the gap
++    expect = (2e-3) ** 2 / nin
++    assert Cr[0, 0] < 2.0 * expect, (Cr[0, 0], expect)
++
++
++def test_v24_offset_coverage_over_seeds():
++    # ~95 % of 2-D 2-sigma regions (chi2_2 < 5.99) should contain the true offset; a mis-sized covariance fails this
++    true = np.array([4.0, -2.0]); hits = 0; n = 16
++    for sd in range(100, 100 + n):
++        o = run(kepler_lc(sd, depth=1500e-6, offset_arcsec=tuple(true)))
++        d = np.array([o['cen_offset_ra_arcsec'], o['cen_offset_dec_arcsec']]) - true
++        sr, sd_, c = o['cen_offset_ra_err_arcsec'], o['cen_offset_dec_err_arcsec'], o['cen_offset_corr']
++        C = np.array([[sr * sr, c * sr * sd_], [c * sr * sd_, sd_ * sd_]])
++        hits += float(d @ np.linalg.solve(C, d)) < 5.99
++    assert hits >= 12, hits                               # >= 75 % of 16 (binomial slack around 95 %)
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 6b12e6ff..4ec3db7f 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -170,6 +170,7 @@ def noise_per_window(res, oot, n):
+ 
+ 
+ NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
++CEN_NULL_PHASES = (0.17, 0.29, 0.41, 0.59, 0.71, 0.83)     # centroid null epochs (v2.4)
+ 
+ 
+ def other_mask(t, P, others):
+@@ -206,7 +207,7 @@ def chi2_wm(d, w):
+     return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
+ 
+ 
+-def window_cov(cols, sel, nin, t, min_windows=12):
++def window_cov(cols, sel, nin, t, min_windows=30, max_cond=1e4):
+     """Covariance of n-cadence means of the columns (rows of `cols`), from windows formed only inside contiguous runs
+     of `sel` cadences (a time gap > 1.5 cadences ends a run), so no window bridges a gap or a quarter edge
+     (v2.4, review finding 2). None when fewer than min_windows windows exist (the caller treats that as indeterminate)."""
+@@ -221,7 +222,14 @@ def window_cov(cols, sel, nin, t, min_windows=12):
+             means.append([c[w].mean() for c in cols])
+     if len(means) < min_windows:
+         return None
+-    return np.cov(np.array(means).T, ddof=1)
++    C = np.cov(np.array(means).T, ddof=1)
++    # a near-singular estimate (few windows for 3 parameters, a constant column) is unusable (review of cd6a7df)
++    if not np.all(np.isfinite(C)) or np.any(np.diag(C) <= 0):
++        return None
++    dn = 1 / np.sqrt(np.diag(C))                    # judge the conditioning on the correlation matrix: the columns
++    if np.linalg.cond(C * np.outer(dn, dn)) > max_cond:   # differ in scale by orders of magnitude
++        return None
++    return C
+ 
+ 
+ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
+@@ -238,13 +246,13 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
+     det_A = np.zeros((2, 2)); det_b = np.zeros(2)
+     sky_A = np.zeros((2, 2)); sky_b = np.zeros(2)
+     quarters, nq_wcs, nq_short = [], 0, 0
++    rx = lc['cx'] - detrend(t, lc['cx'], qt, mask, win); ry = lc['cy'] - detrend(t, lc['cy'], qt, mask, win)
+     for q in np.unique(qt):
+         sel = qt == q
+         cd = np.array([[lc['cd11'][sel][0], lc['cd12'][sel][0]], [lc['cd21'][sel][0], lc['cd22'][sel][0]]])
+         if not np.all(np.isfinite(cd)):
+             continue
+         nq_wcs += 1
+-        rx = lc['cx'] - detrend(t, lc['cx'], qt, mask, win); ry = lc['cy'] - detrend(t, lc['cy'], qt, mask, win)
+         fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
+         it = intr & sel & fin
+         k = int(it.sum())
+@@ -254,6 +262,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
+             continue
+         sd = np.array([rx[it].mean(), ry[it].mean()]); dq = float(-res[it].mean())
+         Cs = C3[:2, :2] * nin / k; vd = float(C3[2, 2]) * nin / k
++        cds_pix = C3[:2, 2] * nin / k * -1.0     # Cov(s, d): d is minus the residual mean
+         try:
+             Wd = np.linalg.inv(Cs)
+         except np.linalg.LinAlgError:
+@@ -262,7 +271,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
+         ss = cd @ sd; Cq = cd @ Cs @ cd.T
+         Wq = np.linalg.inv(Cq)
+         sky_A += Wq; sky_b += Wq @ ss
+-        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd))
++        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, cds=cd @ cds_pix))
+     if not quarters:
+         return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short) if nq_wcs else None
+     out = dict(indeterminate=False, nq=len(quarters), nq_wcs=nq_wcs, nq_short=nq_short)
+@@ -270,19 +279,49 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res):
+         return float(math.sqrt(max(v @ A @ v, 0.0)))
+     Sd = np.linalg.solve(det_A, det_b); out['det_shift'] = Sd; out['det_sig'] = sig(Sd, det_A)
+     Ss = np.linalg.solve(sky_A, sky_b); out['sky_shift'] = Ss; out['shift_sig'] = sig(Ss, sky_A)
+-    o = np.zeros(2)
+-    for _ in range(4):                    # the depth error enters the weights through o: iterate
+-        A = np.zeros((2, 2)); b = np.zeros(2)
+-        for x in quarters:
+-            W = np.linalg.inv(x['Cq'] + np.outer(o, o) * x['vd'])
+-            A += x['dq'] ** 2 * W; b += x['dq'] * W @ x['ss']
+-        try:
+-            o = np.linalg.solve(A, b)
+-        except np.linalg.LinAlgError:
+-            return dict(out, indeterminate=True)
+-    out['offset'] = o; out['offset_cov'] = np.linalg.inv(A); out['offset_sig'] = sig(o, A)
+     out['quarters'] = ';'.join(f"{x['q']}:{x['sd'][0] * 1e3:.4g}:{x['sd'][1] * 1e3:.4g}:{x['ss'][0] * 3.6e6:.4g}:"
+                                f"{x['ss'][1] * 3.6e6:.4g}:{x['dq'] * 1e6:.4g}" for x in quarters)
++    # Source offset o (arcsec on the sky) from s_q = d_q o: maximum likelihood with each quarter's residual covariance
++    #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
++    # (centroid-depth cross-covariance kept), over quarters whose depth is positive at >= 2 sigma; the covariance of o
++    # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
++    fitq = [x for x in quarters if x['dq'] > 0 and x['dq'] / math.sqrt(x['vd']) >= 2]
++    out['nq_fit'] = len(fitq)
++    if not fitq:
++        out['offset_indeterminate'] = True
++        return out
++    k_as = 3600.0                                          # deg -> arcsec: the fit works in arcsec
++    Q = [(x['dq'], x['ss'] * k_as, x['Cq'] * k_as ** 2, x['vd'], x['cds'] * k_as) for x in fitq]
++    def m2lnl(o):
++        tot = 0.0
++        for dq, ss, Cq, vd, cds in Q:
++            S = Cq + np.outer(o, o) * vd - np.outer(o, cds) - np.outer(cds, o)
++            sgn, ld = np.linalg.slogdet(S)
++            if sgn <= 0:
++                return 1e300
++            r = ss - dq * o
++            tot += r @ np.linalg.solve(S, r) + ld
++        return tot
++    A0 = sum(dq ** 2 * np.linalg.inv(Cq) for dq, ss, Cq, vd, cds in Q)
++    b0 = sum(dq * np.linalg.inv(Cq) @ ss for dq, ss, Cq, vd, cds in Q)
++    o0 = np.linalg.solve(A0, b0)
++    from scipy.optimize import minimize
++    res_o = minimize(m2lnl, o0, method='Nelder-Mead', options=dict(xatol=1e-6, fatol=1e-8, maxiter=4000))
++    o = res_o.x
++    h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
++    H = np.zeros((2, 2)); f0 = m2lnl(o)
++    for i in range(2):
++        for j in range(2):
++            ei = np.eye(2)[i] * h; ej = np.eye(2)[j] * h
++            H[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej) + m2lnl(o - ei - ej)) / (4 * h * h)
++    try:
++        cov = 2.0 * np.linalg.inv(H)
++        if not np.all(np.isfinite(cov)) or np.any(np.linalg.eigvalsh(cov) <= 0):
++            raise np.linalg.LinAlgError
++    except np.linalg.LinAlgError:
++        cov = np.linalg.inv(A0)                            # fall back to the linear GLS covariance
++    out['offset'] = o; out['offset_cov'] = cov
++    out['offset_sig'] = float(math.sqrt(max(o @ np.linalg.solve(cov, o), 0.0)))
+     return out
+ 
+ 
+@@ -449,6 +488,27 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
+     out['cen_sig_det'] = out['cen_sig']; out['cen_offset_pix_det'] = out['cen_offset_pix']
+     sky = centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res)
++    cen_scale = 1.0
++    if sky is not None and not sky['indeterminate']:
++        # null-epoch calibration (v2.4): the same estimator at epochs with no transit. Real centroids have red noise,
++        # so the window covariance underestimates the error; the median null shift chi2 (2 dof) over its expected
++        # median 2 ln 2 gives the variance scale, as null_chi2red does for the depths. Only scales >= 1 are applied.
++        nulls = []
++        for f in CEN_NULL_PHASES:
++            if min(f, 1 - f) * P < 2 * dur:
++                continue
++            epk = ep + f * P
++            phk = (t - epk + 0.5 * P) % P - 0.5 * P
++            intrk = np.abs(phk) < 0.5 * dur
++            mk = mask | (np.abs(phk) < 1.0 * dur)
++            resk = lc['pdc'] / detrend(t, lc['pdc'], qt, mk, win) - 1
++            sk = centroid_on_sky(lc, t, qt, mk, intrk, ~mk & np.isfinite(resk), win, nin, resk)
++            if sk is not None and not sk['indeterminate']:
++                nulls.append(sk['shift_sig'] ** 2)
++        if len(nulls) >= 3:
++            cen_scale = math.sqrt(max(1.0, float(np.median(nulls)) / (2 * math.log(2))))
++            out['cen_null_scale'] = round(cen_scale, 3); out['cen_null_n'] = len(nulls)
++            out['cen_null_max_sig'] = round(math.sqrt(max(nulls)), 2)
+     if sky is not None:
+         out['cen_n_quarters'] = sky['nq']
+         if sky['indeterminate']:
+@@ -457,13 +517,23 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+             out['cen_indeterminate'] = 0
+             out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
+             out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
+-            out['cen_shift_sig'] = round(sky['shift_sig'], 2)
+-            off = sky['offset'] * 3600; ce = np.sqrt(np.diag(sky['offset_cov'])) * 3600
+-            out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
+-            out['cen_offset_err_arcsec'] = round(float(np.hypot(*ce)), 3)
+-            # the implied source offset from the photocentre, fitted per quarter (review finding 4)
+-            out['cen_sig'] = round(sky['offset_sig'], 2)
+-            out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
++            out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale, 2)
++            out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
++            out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
++            if sky.get('offset_indeterminate') or 'offset' not in sky:
++                out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
++            else:
++                off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
++                out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
++                out['cen_offset_ra_err_arcsec'] = round(float(math.sqrt(cov[0, 0])), 3)
++                out['cen_offset_dec_err_arcsec'] = round(float(math.sqrt(cov[1, 1])), 3)
++                out['cen_offset_corr'] = round(float(cov[0, 1] / math.sqrt(cov[0, 0] * cov[1, 1])), 3)
++                out['cen_offset_err_arcsec'] = round(float(math.sqrt(np.trace(cov))), 3)
++                # the implied source offset from the photocentre, fitted per quarter (review findings 1, 4)
++                out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
++                out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
++                out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
++                out['cen_offset_indeterminate'] = 0
+             out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
+             out['cen_quarters'] = sky['quarters']   # q:dx_mpix:dy_mpix:dra_mas:ddec_mas:depth_ppm per quarter
+     # v2.2 consistency (stellar or neighbour variability passes the box tests): depth in the two halves of
+@@ -567,7 +637,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+     # v2.4 (review finding 3, minimum form): the v2.3 mission-average centroid (cen_sig_det) is strong but the per-quarter
+     # estimate is not. A star's pixel axes keep their sky orientation in every season (Kepler's 4-fold focal plane), so
+     # this is a disagreement between estimators, not a frame effect; neither result clears the star on its own.
+-    if g('cen_sig_det') >= 5 and not g('cen_sig') >= 3: warn.append('centroid-disagree')
++    # compares like with like (review of cd6a7df): two shift significances, v2.3's pooled one and the calibrated
++    # per-quarter combination, only when the per-quarter one is determinate
++    if (o.get('cen_indeterminate') == 0 and np.isfinite(g('cen_shift_sig')) and np.isfinite(g('cen_sig_det'))
++            and g('cen_sig_det') >= 5 and g('cen_shift_sig') < 3):
++        warn.append('centroid-disagree')
+     if o.get('cen_indeterminate') == 1: warn.append('centroid-indeterminate')
+     if not 0 < g('depth_ppm') < 50000: f.append('depth')
+     # dip not confined to the transit window (modulation, wide eclipse): see wing_frac in vet()
