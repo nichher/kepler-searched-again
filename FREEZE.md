@@ -715,3 +715,10 @@ with their date and reason; results are reported against the plan below, not a p
   machine and those offers have 12 CPUs per GPU (runs use 24), so 8 single-GPU machines are faster. Instead
   main07 moves from RunPod to Vast now (12 machines, MAX_RATE $0.45/h, run 49741530847); main06 stays on
   RunPod (saving every 10 min).
+- 08:12 UTC: main0809r2 (vast-run 1daaed6, data/lists/main0809_retry2.txt, 6,644 stars): main08 shares 10-11 and
+  main09 shares 4-5, whose 4080/4070 Ti machines never started, on 5 RTX 3090s at up to $0.45/h.
+- Live vetting (Nick, 07:15 UTC: vet each batch as it lands): branch vet-live-code, workflow vet-live.yml (push
+  vet-live-run, run 49749536263): 10 hosted jobs + Oracle, RockPro64 and laptop runners claim batches of
+  pilot-results through branch vet-live and run vet_periodic.py (v2.3, --min-events 3 --known
+  data/known/dr25_koi_ephem.csv) on the robust candidates (rows identical to pilot_report.py's, checked on 10
+  batches and in tests.yml). Results: vet-live out/<stage>/<pod>/bNNNN.csv; summary tools/analysis/vet_live_summary.py.
