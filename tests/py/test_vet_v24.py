@@ -138,6 +138,23 @@ def test_v24_centroid_null_calibration():
     assert o['cen_null_n'] >= 3 and o['cen_sig'] <= o['cen_sig_raw'], o
 
 
+def test_v24_null_offsets_when_transits_miss_quarters():
+    # long periods: the real transits fall in a few quarters and a null epoch in others. The null offset fit must
+    # still run there (mission depth, this quarter's own error), not drop every quarter. The real epoch's quarterly
+    # depths are replaced by quarters that never occur, as for a null epoch in other quarters.
+    real = vp.centroid_on_sky
+    def disjoint(*a, **k):
+        if k.get('fix_dq') is not None:
+            k['fix_dq'] = {999: (1e-3, 1e-12)}
+        return real(*a, **k)
+    vp.centroid_on_sky = disjoint
+    try:
+        o = run(kepler_lc(52, depth=1500e-6, cen_red=4e-3))
+    finally:
+        vp.centroid_on_sky = real
+    assert o.get('cen_null_n_offset', 0) >= 3 and not o.get('cen_offset_uncalibrated'), o
+
+
 # real per-season aperture CD matrices (deg / pixel) from the CD survey of the main06-09 passes (2026-12-16)
 REAL_CD = {
     '7619120': [[5.440843e-04, 9.496941e-04, -9.590008e-04, 5.490742e-04], [5.455649e-04, 9.486994e-04, -9.578114e-04, 5.505182e-04],
@@ -158,7 +175,7 @@ def test_v24_real_season_matrices_ordinary_and_module13():
         if kic == '7619120':
             off = (5.0, -3.0)
         else:                                              # season-0 pixel shift (1, -1) -> season-1 shift (-1, 1)
-            v = M[0] @ np.array([1.0, -1.0]); off = tuple(v / np.hypot(*v) * 6.0 * 3600)
+            v = M[0] @ np.array([1.0, -1.0]); off = tuple(v / np.hypot(*v) * 6.0)             # 6 arcsec on the sky
         o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=off, cds=M))
         assert o['cen_shift_sig'] > 5 and o['cen_sig'] > 5, (kic, o)
         for got, want in ((o['cen_offset_ra_arcsec'], off[0]), (o['cen_offset_dec_arcsec'], off[1])):
