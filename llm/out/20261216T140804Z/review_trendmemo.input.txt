@@ -1,0 +1,2641 @@
+# Adversarial review: is this C memoization of NASA's fit_trend bit-identical?
+
+src/gapfill.c is a C port of NASA Kepler TPS gap filling. The patch llm/facts/stitch/trendmemo.patch (already applied to
+the attached src/gapfill.c; the pre-patch file is attached as llm/facts/stitch/gapfill_pre_memo.c) replaces
+gf_fit_trend's refits with a per-order cache (trend_cache / trend_append / fit_trend_cached) and shares that cache
+across the up-to-three fit_trend calls for one cadence inside gf_fill_short_gaps, clearing it before the cadence is
+written.
+
+Requirement: for every input, the new code must produce bit-identical outputs (trend, order_out, pcoef, mu, return
+code), the same gf_condest_upper calls in the same order with the same arguments (they draw from an RNG), and the same
+RNG state afterwards, as the pre-patch code. Results go into a check mode that compares against NASA's m-code bitwise.
+
+Find any input or control path where the two differ. In particular check: (1) every exit of the order loop (df == 0
+rollback, mse <= 0 break, condest > 1e6 rollback, maxOrder, CI increase) and which order's trend/coefs/mu end up returned;
+(2) whether any value cached in a row could differ from what the old code recomputed at the same point (delta buffer
+reuse, mci timing, nearest extrapolation, ncom); (3) whether the cache can be reused across calls whose inputs (steps,
+len, cw, ncw, ts) differ inside gf_fill_short_gaps (cite the lines that could change them between the calls); (4) error
+paths, memory leaks, double frees, out-of-bounds (rows capacity vs. orders visited, TREND_ORDERS); (5) behaviour when
+navail, nsteps or maxOrder are 0 or 1.
+
+Answer: a list of concrete findings, each with file:line, a minimal triggering scenario, and severity (breaks
+bit-identity / crash / leak / cosmetic). If you find none in a category, say "none found" for it. Be concise.
+
+
+===== FILE: llm/facts/stitch/trendmemo.patch (283 lines) =====
+     1	--- a/src/gapfill.c
+     2	+++ b/src/gapfill.c
+     3	@@ -738,99 +738,139 @@
+     4	 
+     5	 /* ------------------------------------------------------------------ fit_trend */
+     6	 
+     7	-typedef struct { double p[64]; int nc; double mu[2]; } poly_t;
+     8	-
+     9	-static int fit_poly(const double *x, const double *y, int nx, int order, const double *steps, int ns, poly_t *P,
+    10	-                    on_polyfit_s *S, double *trend, double *delta) {
+    11	-  if (order + 1 > 64) return -1;
+    12	-  if (on_polyfit(x, y, nx, order, 1, P->p, S)) return -1;
+    13	-  P->nc = order + 1; P->mu[0] = S->mu[0]; P->mu[1] = S->mu[1];
+    14	-  return on_polyconf(P->p, steps, ns, S, trend, delta);
+    15	+enum { TREND_ORDERS = 64 };
+    16	+
+    17	+typedef struct {
+    18	+  double p[TREND_ORDERS], mu[2];
+    19	+  double *trend, *R, mci;
+    20	+  int nc, df, stop;
+    21	+} trend_row;
+    22	+
+    23	+/* One immutable input window. Only orders [0, nrows) have been visited. */
+    24	+typedef struct {
+    25	+  double *x, *y, *steps, *delta, *nearest;
+    26	+  trend_row *rows;
+    27	+  int nrows;
+    28	+  double aic[TREND_ORDERS];
+    29	+} trend_cache;
+    30	+
+    31	+static void trend_clear(trend_cache *c) {
+    32	+  if (!c->rows) return;
+    33	+  for (int j = 0; j < c->nrows; j++) {
+    34	+    free(c->rows[j].trend);
+    35	+    free(c->rows[j].R);
+    36	+  }
+    37	+  free(c->rows);
+    38	+  free(c->x); free(c->y); free(c->steps); free(c->delta); free(c->nearest);
+    39	+  *c = (trend_cache){0};
+    40	+}
+    41	+
+    42	+/* Append just the next order; count even a partial row for error cleanup. */
+    43	+static int trend_append(trend_cache *c, int navail, int nsteps, int ncom) {
+    44	+  int rc = 0, order = c->nrows++;
+    45	+  trend_row *row = &c->rows[order];
+    46	+  on_polyfit_s S = {0};
+    47	+  ALLOC(row->trend, nsteps);
+    48	+  TRY(on_polyfit(c->x, c->y, navail, order, 1, row->p, &S));
+    49	+  row->nc = S.nc; row->df = S.df;
+    50	+  memcpy(row->mu, S.mu, sizeof row->mu);
+    51	+  TRY(on_polyconf(row->p, c->steps, nsteps, &S, row->trend, c->delta));
+    52	+  if (!S.df) goto done;
+    53	+
+    54	+  int K = row->nc;
+    55	+  double n = ncom, mse = pow(S.normr, 2.0) / n;
+    56	+  if (c->nearest) {
+    57	+    double s = 0.0;
+    58	+    for (int k = 0; k < nsteps; k++) { double d = c->nearest[k] - row->trend[k]; s += sq_el(d, nsteps); }
+    59	+    mse = s / nsteps;
+    60	+  }
+    61	+  if (K != ncom - 1) {
+    62	+    if (mse > 0) {
+    63	+      if (log(mse) >= 0) c->aic[order] = 2 * K + n * log(mse) + 2 * K * (K + 1) / (n - K - 1);
+    64	+      else c->aic[order] = log(n * mse) + 2 * K * (K + 1) / (n - K - 1);
+    65	+    } else {
+    66	+      c->aic[order] = INFINITY;
+    67	+      row->stop = 1;  /* break before condest, unlike K == ncom - 1 */
+    68	+      goto done;
+    69	+    }
+    70	+  } else c->aic[order] = INFINITY;
+    71	+  row->R = S.R;       /* pivoted R from polyfit, not polyconf's R0 */
+    72	+  S.R = NULL;
+    73	+done:
+    74	+  on_polyfit_free(&S);
+    75	+  return rc;
+    76	+}
+    77	+
+    78	+/* All visits before trend_clear must have identical inputs (except rng and outputs). */
+    79	+static int fit_trend_cached(trend_cache *c, int ncom, const int *steps_i, int nsteps, const int *avail, int navail,
+    80	+                            const double *ts, double maxOrderIn, gf_rng *rng, double *trend, int *order_out,
+    81	+                            double *pcoef, double *mu) {
+    82	+  int rc = 0;
+    83	+  if (navail < 1 || nsteps < 0) return -1;
+    84	+  int maxOrder = (int)(maxOrderIn < navail - 1 ? maxOrderIn : navail - 1);
+    85	+  if (!c->rows) {
+    86	+    int cap = maxOrder >= TREND_ORDERS ? TREND_ORDERS : (maxOrder > 0 ? maxOrder + 1 : 1);
+    87	+    ALLOC(c->rows, cap);
+    88	+    ALLOC(c->x, navail); ALLOC(c->y, navail);
+    89	+    ALLOC(c->steps, nsteps); ALLOC(c->delta, nsteps);
+    90	+    for (int k = 0; k < navail; k++) { c->x[k] = avail[k]; c->y[k] = ts[avail[k] - 1]; }
+    91	+    for (int k = 0; k < nsteps; k++) c->steps[k] = steps_i[k];
+    92	+    if (navail > 1 && nsteps > 0 &&
+    93	+        (avail[navail - 1] < steps_i[nsteps - 1] || avail[0] > steps_i[0])) {
+    94	+      ALLOC(c->nearest, nsteps);
+    95	+      on_interp1_nearest_extrap(c->x, c->y, navail, c->steps, nsteps, c->nearest);
+    96	+    }
+    97	+  }
+    98	+
+    99	+  int order = 0;
+   100	+  double prevCI = 1e9;
+   101	+  for (;;) {
+   102	+    if (order >= TREND_ORDERS) return -1;  /* old fit_poly limit, only if reached */
+   103	+    int fresh = order == c->nrows;
+   104	+    if (fresh) TRY(trend_append(c, navail, nsteps, ncom));
+   105	+    trend_row *row = &c->rows[order];
+   106	+    if (row->df == 0) {
+   107	+      if (order > 0) order--;
+   108	+      break;
+   109	+    }
+   110	+    if (row->stop) break;
+   111	+    /* Replay condest even on hits. A different result can expose new orders. */
+   112	+    int cerr = 0;
+   113	+    double ce = gf_condest_upper(row->R, row->nc, rng, &cerr);
+   114	+    if (cerr) { rc = -1; goto done; }
+   115	+    if (fresh) row->mci = on_mean(c->delta, nsteps);
+   116	+    if (ce > 1e6) {
+   117	+      if (--order < 0) return -4;
+   118	+      break;
+   119	+    }
+   120	+    if (order >= maxOrder || row->mci > prevCI) break;
+   121	+    prevCI = row->mci;
+   122	+    order++;
+   123	+  }
+   124	+  int fitted = order > 0 ? argmin_first(c->aic, order + 1) : 0;
+   125	+  const trend_row *selected = &c->rows[fitted];
+   126	+  for (int k = 0; k < nsteps; k++) {
+   127	+    if (isnan(selected->trend[k])) { fitted = 0; selected = &c->rows[0]; break; }
+   128	+  }
+   129	+  if (nsteps) memcpy(trend, selected->trend, (size_t)nsteps * sizeof(double));
+   130	+  *order_out = fitted;
+   131	+  if (pcoef) memcpy(pcoef, selected->p, (size_t)selected->nc * sizeof(double));
+   132	+  if (mu) memcpy(mu, selected->mu, sizeof selected->mu);
+   133	+done:
+   134	+  return rc;
+   135	 }
+   136	 
+   137	 int gf_fit_trend(const int *steps_i, int nsteps, const int *avail, int navail, const double *ts, double maxOrderIn,
+   138	                  gf_rng *rng, double *trend, int *order_out, double *pcoef, double *mu) {
+   139	-  int rc = 0;
+   140	-  double *x = NULL, *y = NULL, *steps = NULL, *delta = NULL, *aic = NULL, *tmp = NULL;
+   141	-  on_polyfit_s S;
+   142	-  poly_t P;
+   143	-  memset(&S, 0, sizeof S);
+   144	-  int maxOrder = (int)(maxOrderIn < navail - 1 ? maxOrderIn : navail - 1);
+   145	-  ALLOC(x, navail); ALLOC(y, navail); ALLOC(steps, nsteps); ALLOC(delta, nsteps); ALLOC(aic, maxOrder + 1);
+   146	-  ALLOC(tmp, nsteps);
+   147	-  for (int k = 0; k < navail; k++) { x[k] = avail[k]; y[k] = ts[avail[k] - 1]; }
+   148	-  for (int k = 0; k < nsteps; k++) steps[k] = steps_i[k];
+   149	-  int bad = 0, order = 0;
+   150	-  double prevCI = 1e9;
+   151	-  for (;;) {
+   152	-    on_polyfit_free(&S);
+   153	-    TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, delta));
+   154	-    if (S.df == 0) {
+   155	-      order = order - 1 > 0 ? order - 1 : 0;
+   156	-      on_polyfit_free(&S);
+   157	-      TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   158	-      break;
+   159	-    }
+   160	-    int K = P.nc;
+   161	-    /* n = length(intersect(nTimeSteps, indexOfAvailable)) */
+   162	-    int ncom = 0;
+   163	-    for (int a = 0, b = 0; a < nsteps && b < navail;) {
+   164	-      if (steps_i[a] == avail[b]) { ncom++; a++; b++; } else if (steps_i[a] < avail[b]) a++; else b++;
+   165	-    }
+   166	-    double n = ncom, mse = pow(S.normr, 2.0) / n;
+   167	-    if (avail[navail - 1] < steps_i[nsteps - 1] || avail[0] > steps_i[0]) {
+   168	-      on_interp1_nearest_extrap(x, y, navail, steps, nsteps, tmp);
+   169	-      double s = 0.0;
+   170	-      for (int k = 0; k < nsteps; k++) { double d = tmp[k] - trend[k]; s += sq_el(d, nsteps); }
+   171	-      mse = s / nsteps;
+   172	-    }
+   173	-    if (K != ncom - 1) {
+   174	-      if (mse > 0) {
+   175	-        if (log(mse) >= 0) aic[order] = 2 * K + n * log(mse) + 2 * K * (K + 1) / (n - K - 1);
+   176	-        else aic[order] = log(n * mse) + 2 * K * (K + 1) / (n - K - 1);
+   177	-      } else { aic[order] = INFINITY; break; }
+   178	-    } else aic[order] = INFINITY;
+   179	-    int cerr = 0;
+   180	-    double ce = gf_condest_upper(S.R, S.nc, rng, &cerr);
+   181	-    if (cerr) { rc = -1; goto done; }
+   182	-    if (ce > 1e6) bad = 1;
+   183	-    double mci = on_mean(delta, nsteps);
+   184	-    if (order >= maxOrder || bad || mci > prevCI) {
+   185	-      if (bad) {
+   186	-        order = order - 1;
+   187	-        if (order < 0) { rc = -4; goto done; }
+   188	-        on_polyfit_free(&S);
+   189	-        TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   190	-      }
+   191	-      break;
+   192	-    }
+   193	-    order = order + 1;
+   194	-    prevCI = mci;
+   195	-  }
+   196	-  int fitted = order;
+   197	-  if (order > 0) {
+   198	-    int m = argmin_first(aic, order + 1);
+   199	-    if (m < fitted) fitted = m;
+   200	-    on_polyfit_free(&S);
+   201	-    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   202	-  } else if (order == 0) {
+   203	-    on_polyfit_free(&S);
+   204	-    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   205	-  }
+   206	-  int anynan = 0;
+   207	-  for (int k = 0; k < nsteps; k++) anynan = anynan || isnan(trend[k]);
+   208	-  if (anynan) {
+   209	-    fitted = 0;
+   210	-    on_polyfit_free(&S);
+   211	-    TRY(fit_poly(x, y, navail, 0, steps, nsteps, &P, &S, trend, NULL));
+   212	-  }
+   213	-  *order_out = fitted;
+   214	-  if (pcoef) memcpy(pcoef, P.p, (size_t)P.nc * sizeof(double));
+   215	-  if (mu) { mu[0] = P.mu[0]; mu[1] = P.mu[1]; }
+   216	-done:
+   217	-  on_polyfit_free(&S);
+   218	-  free(x); free(y); free(steps); free(delta); free(aic); free(tmp);
+   219	+  trend_cache c = {0};
+   220	+  int ncom = 0;
+   221	+  for (int a = 0, b = 0; a < nsteps && b < navail;) {
+   222	+    if (steps_i[a] == avail[b]) { ncom++; a++; b++; } else if (steps_i[a] < avail[b]) a++; else b++;
+   223	+  }
+   224	+  int rc = fit_trend_cached(&c, ncom, steps_i, nsteps, avail, navail, ts, maxOrderIn, rng,
+   225	+                            trend, order_out, pcoef, mu);
+   226	+  trend_clear(&c);
+   227	   return rc;
+   228	 }
+   229	 
+   230	 /* ------------------------------------------------------------------ fill_short_gaps */
+   231	@@ -901,6 +941,7 @@
+   232	   int *gapcad = NULL, *gst = NULL, *gen = NULL, *cw = NULL, *ar = NULL, *lags = NULL, *keep = NULL, *steps = NULL;
+   233	   int ncw = 0, nar = 0, lo = 0, hi = 0, len = 0, nfpe = 0, have_cw = 0;
+   234	   gf_ivec av = {0};
+   235	+  trend_cache tc = {0};
+   236	   memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   237	   *trend_valid = 0;
+   238	   if (unc_in) memcpy(unc, unc_in, (size_t)n * sizeof(double));
+   239	@@ -1009,7 +1050,9 @@
+   240	         if (isEnd[i - 1]) {
+   241	           int ord;
+   242	           double pc[64], mu2[2];
+   243	-          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+   244	+          /* cw is sorted and contained in steps = lo:hi, so ncom == ncw. */
+   245	+          TRY(fit_trend_cached(&tc, ncw, steps, len, cw, ncw, ts, p->maxDetrendPolyOrder,
+   246	+                               rng, trcw, &ord, pc, mu2));
+   247	         } else memcpy(trcw, trend + lo - 1, (size_t)len * sizeof(double));
+   248	         memset(cwmask + lo - 1, 0, (size_t)len);
+   249	         for (int k = 0; k < ncw; k++) cwmask[cw[k] - 1] = 1;
+   250	@@ -1077,7 +1120,8 @@
+   251	       if (useFallback) {
+   252	         int ord;
+   253	         double pc[64], mu2[2];
+   254	-        TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+   255	+        TRY(fit_trend_cached(&tc, ncw, steps, len, cw, ncw, ts, p->maxDetrendPolyOrder,
+   256	+                             rng, trcw, &ord, pc, mu2));
+   257	         if (unc) { for (int k = 0; k < nk; k++) fpe[k] = sq_el(unc[ar[keep[k]] - 1], nk); nfpe = nk; }
+   258	         else { for (int k = 0; k < nk; k++) fpe[k] = 0; nfpe = nk; }
+   259	         on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+   260	@@ -1089,12 +1133,14 @@
+   261	         else {
+   262	           int ord;
+   263	           double pc[64], mu2[2];
+   264	-          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+   265	+          TRY(fit_trend_cached(&tc, ncw, steps, len, cw, ncw, ts, p->maxDetrendPolyOrder,
+   266	+                               rng, trcw, &ord, pc, mu2));
+   267	           on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+   268	         }
+   269	         for (int k = 0; k < nk; k++) aar[k] = ts[ar[keep[k]] - 1] - trcw[ar[keep[k]] - lo];
+   270	         on_mtv(avec, nk, 1, aar, &fitValue);            /* a' * (...) */
+   271	       }
+   272	+      trend_clear(&tc);  /* never reuse across a cadence write or window change */
+   273	       if (unc) {
+   274	         double s2 = 0.0;
+   275	         for (int k = 0; k < nk; k++) s2 += sq_el(unc[ar[keep[k]] - 1], nk);
+   276	@@ -1131,6 +1177,7 @@
+   277	   for (int i = 0; i < n; i++) if (upward[i]) astro[i] = 1;
+   278	   TRY(mask_to_iv(astro, n, astro_out));
+   279	 done:
+   280	+  trend_clear(&tc);
+   281	   free(avail); free(astro); free(upward); free(isEnd); free(zm); free(cwmask);
+   282	   free(tsac); free(work); free(trcw); free(tscw); free(r); free(fpe); free(Ri); free(ri);
+   283	   free(xa); free(ya); free(stp); free(dd); free(aar);
+
+
+===== FILE: llm/facts/stitch/gapfill_pre_memo.c (1140 lines) =====
+     1	/* gapfill.c - C port of NASA's TPS short-gap filling. See gapfill.h. Each function names the
+     2	 * m-file it mirrors; comments quote the MATLAB where the operation order matters. */
+     3	#include <float.h>
+     4	#include <math.h>
+     5	#include <stdlib.h>
+     6	#include <string.h>
+     7	
+     8	#include "gapfill.h"
+     9	#include "octnum.h"
+    10	
+    11	#define EPS DBL_EPSILON
+    12	#define TRY(x) do { if ((x) != 0) { rc = -1; goto done; } } while (0)
+    13	#define ALLOC(p, n) do { (p) = calloc((size_t)((n) > 0 ? (n) : 1), sizeof *(p)); if (!(p)) { rc = -1; goto done; } } while (0)
+    14	
+    15	/* ------------------------------------------------------------------ int vectors / sets */
+    16	
+    17	void gf_iv_free(gf_ivec *a) { if (a) { free(a->v); a->v = NULL; a->n = a->cap = 0; } }
+    18	
+    19	static int iv_reserve(gf_ivec *a, int cap) {
+    20	  if (cap <= a->cap) return 0;
+    21	  int c = a->cap ? a->cap : 16;
+    22	  while (c < cap) c *= 2;
+    23	  int *v = realloc(a->v, (size_t)c * sizeof(int));
+    24	  if (!v) return -1;
+    25	  a->v = v; a->cap = c;
+    26	  return 0;
+    27	}
+    28	static int iv_push(gf_ivec *a, int x) {
+    29	  if (iv_reserve(a, a->n + 1)) return -1;
+    30	  a->v[a->n++] = x;
+    31	  return 0;
+    32	}
+    33	static int iv_set(gf_ivec *a, const int *x, int n) {
+    34	  if (iv_reserve(a, n)) return -1;
+    35	  if (n) memcpy(a->v, x, (size_t)n * sizeof(int));
+    36	  a->n = n;
+    37	  return 0;
+    38	}
+    39	static int cmp_int(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
+    40	static void iv_sort_unique(gf_ivec *a) {
+    41	  if (a->n < 2) return;
+    42	  qsort(a->v, (size_t)a->n, sizeof(int), cmp_int);
+    43	  int k = 1;
+    44	  for (int i = 1; i < a->n; i++) if (a->v[i] != a->v[k - 1]) a->v[k++] = a->v[i];
+    45	  a->n = k;
+    46	}
+    47	/* mask[x - 1] for x in a (values outside 1..n ignored) */
+    48	static void iv_to_mask(const int *a, int na, unsigned char *mask, int n, unsigned char val) {
+    49	  for (int i = 0; i < na; i++) if (a[i] >= 1 && a[i] <= n) mask[a[i] - 1] = val;
+    50	}
+    51	static int mask_to_iv(const unsigned char *mask, int n, gf_ivec *out) {
+    52	  out->n = 0;
+    53	  for (int i = 0; i < n; i++) if (mask[i] && iv_push(out, i + 1)) return -1;
+    54	  return 0;
+    55	}
+    56	
+    57	/* ------------------------------------------------------------------ small statistics helpers */
+    58	
+    59	static double vmin_nan(const double *x, int n) {     /* min(x): NaN ignored, NaN if all NaN */
+    60	  double m = NAN;
+    61	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (isnan(m) || x[i] < m)) m = x[i];
+    62	  return m;
+    63	}
+    64	static int argmin_first(const double *x, int n) {   /* [~, i] = min(x), 0-based, NaN ignored */
+    65	  int b = -1;
+    66	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (b < 0 || x[i] < x[b])) b = i;
+    67	  return b < 0 ? 0 : b;
+    68	}
+    69	static double max_nan(double a, double b) {          /* max(a, b) for scalars, NaN ignored */
+    70	  if (isnan(a)) return b;
+    71	  if (isnan(b)) return a;
+    72	  return a >= b ? a : b;
+    73	}
+    74	/* elementwise square as Octave: x .^ 2 is x * x for arrays, std::pow for a 1x1 value */
+    75	static double sq_el(double x, int numel) { return numel == 1 ? pow(x, 2.0) : x * x; }
+    76	
+    77	/* ------------------------------------------------------------------ robustfit (our stand-in, bisquare) */
+    78	
+    79	static double bisq(double u) { double v = 1 - u * u; return (fabs(u) < 1 ? 1.0 : 0.0) * (v * v); }
+    80	
+    81	/* madsigma: rs = sort(abs(r)); median(rs(max(1,p):end)) / 0.6745 */
+    82	static double madsigma(const double *r, int n, int p, double *work) {
+    83	  int s0 = (p > 1 ? p : 1) - 1, L = n - s0, nan = 0;
+    84	  for (int i = 0; i < n; i++) { work[i] = fabs(r[i]); nan = nan || isnan(work[i]); }
+    85	  /* speed: the median of the sorted suffix rs(s0+1:end) is the order statistic(s) s0+k (and s0+k+1) of |r|:
+    86	     selection gives the same values with no sort (|r| has no -0). NaN sorts last, so it is always in the
+    87	     suffix and the old path returned NaN: same here. */
+    88	  if (L <= 0 || nan) return NAN / 0.6745;
+    89	  if (L == 1) return on_select(work, n, n - 1) / 0.6745;
+    90	  int k = (L + 1) / 2;
+    91	  double m = on_select(work, n, s0 + k - 1);
+    92	  if (L % 2 == 0) { double h = work[s0 + k]; for (int i = s0 + k + 1; i < n; i++) if (work[i] < h) h = work[i]; m += (h - m) / 2; }
+    93	  return m / 0.6745;
+    94	}
+    95	
+    96	/* b(perm(1:r)) = R(1:r,1:r) \ (Q(:,1:r)' * y) with tol = |R(1)| * maxdim * eps; returns rank */
+    97	static int qr_solve_rank(const double *X, int n, int p, const double *y, double *b, on_qr_t *keep, int maxdim) {
+    98	  on_qr_t qr;
+    99	  if (on_qr_econ(X, n, p, 1, 1, &qr)) return -1;
+   100	  double tol = fabs(qr.R[0]) * maxdim * EPS;
+   101	  int r = 0;
+   102	  for (int j = 0; j < p; j++) if (fabs(qr.R[(size_t)j * p + j]) > tol) r++;
+   103	  for (int j = 0; j < p; j++) b[j] = 0.0;
+   104	  if (r > 0) {
+   105	    double *qty = malloc((size_t)r * sizeof(double)), *Rs = malloc((size_t)r * r * sizeof(double));
+   106	    if (!qty || !Rs) { free(qty); free(Rs); on_qr_free(&qr); return -1; }
+   107	    on_mtv(qr.Q, n, r, y, qty);
+   108	    for (int j = 0; j < r; j++) for (int i = 0; i < r; i++) Rs[(size_t)j * r + i] = qr.R[(size_t)j * p + i];
+   109	    int e = on_mldivide(Rs, r, qty, 1, NULL);
+   110	    for (int j = 0; j < r && !e; j++) b[qr.perm[j]] = qty[j];
+   111	    free(qty); free(Rs);
+   112	    if (e) { on_qr_free(&qr); return -1; }
+   113	  }
+   114	  if (keep) *keep = qr; else on_qr_free(&qr);
+   115	  return r;
+   116	}
+   117	
+   118	/* [b, stats] = robustfit(X, y) with X = n x k (no constant column), bisquare, tune 4.685.
+   119	 * Returns b (k + 1 values, constant first) and stats.s. Rows with NaN are dropped first. */
+   120	int gf_robustfit(const double *Xin, int n0, int k, const double *y0, double *b, double *s_out) {
+   121	  const double tune = 4.685, D = sqrt(EPS);
+   122	  int rc = 0, p = k + 1, n = 0;
+   123	  double *X = NULL, *y = NULL, *E = NULL, *h = NULL, *adj = NULL, *r = NULL, *w = NULL, *b0 = NULL;
+   124	  double *xw = NULL, *yw = NULL, *work = NULL, *Xp = NULL, *Rs = NULL;
+   125	  on_qr_t qr;
+   126	  memset(&qr, 0, sizeof qr);
+   127	  ALLOC(X, (size_t)n0 * p); ALLOC(y, n0);
+   128	  for (int i = 0; i < n0; i++) {
+   129	    int ok = !isnan(y0[i]);
+   130	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   131	    if (!ok) continue;
+   132	    y[n] = y0[i];
+   133	    n++;
+   134	  }
+   135	  for (int i = 0, m = 0; i < n0; i++) {               /* X = [ones X] over kept rows */
+   136	    int ok = !isnan(y0[i]);
+   137	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   138	    if (!ok) continue;
+   139	    X[m] = 1.0;
+   140	    for (int j = 0; j < k; j++) X[(size_t)(j + 1) * n + m] = Xin[(size_t)j * n0 + i];
+   141	    m++;
+   142	  }
+   143	  if (n <= p) { rc = -2; goto done; }                 /* stats:robustfit:NotEnoughData */
+   144	  ALLOC(E, (size_t)n * p); ALLOC(h, n); ALLOC(adj, n); ALLOC(r, n); ALLOC(w, n); ALLOC(b0, p);
+   145	  ALLOC(xw, (size_t)n * p); ALLOC(yw, n); ALLOC(work, n); ALLOC(Xp, (size_t)n * p); ALLOC(Rs, (size_t)p * p);
+   146	  int xrank = qr_solve_rank(X, n, p, y, b, &qr, n > p ? n : p);
+   147	  if (xrank <= 0) { rc = -3; goto done; }             /* rank zero or failure */
+   148	  /* E = X(:, perm(1:xrank)) / R(1:xrank, 1:xrank);  h = min(.9999, sum(E.*E, 2)) */
+   149	  for (int j = 0; j < xrank; j++) memcpy(Xp + (size_t)j * n, X + (size_t)qr.perm[j] * n, (size_t)n * sizeof(double));
+   150	  for (int j = 0; j < xrank; j++) for (int i = 0; i < xrank; i++) Rs[(size_t)j * xrank + i] = qr.R[(size_t)j * p + i];
+   151	  TRY(on_mrdivide(Xp, n, xrank, Rs, E));
+   152	  for (int i = 0; i < n; i++) {
+   153	    double s = 0.0;
+   154	    for (int j = 0; j < xrank; j++) { double e = E[(size_t)j * n + i]; s += e * e; }
+   155	    h[i] = s < 0.9999 ? s : 0.9999;                    /* min(0.9999, s), NaN ignored */
+   156	    adj[i] = 1 / sqrt(1 - h[i]);
+   157	  }
+   158	  int dfe = n - xrank;
+   159	  on_mv(X, n, p, b, r);
+   160	  for (int i = 0; i < n; i++) r[i] = y[i] - r[i];
+   161	  double ols_s = on_norm2(r, n) / sqrt((double)dfe);
+   162	  int iter = 0, wxrank = xrank;
+   163	  for (int j = 0; j < p; j++) b0[j] = 0.0;
+   164	  for (int i = 0; i < n; i++) w[i] = 1.0;
+   165	  for (;;) {
+   166	    int go = iter == 0;
+   167	    if (!go) for (int j = 0; j < p && !go; j++) go = fabs(b[j] - b0[j]) > D * max_nan(fabs(b[j]), fabs(b0[j]));
+   168	    if (!go || iter >= 50) break;
+   169	    iter++;
+   170	    if (iter == 1) {                                     /* speed: r = y - X*b from just above, b unchanged */
+   171	      for (int i = 0; i < n; i++) r[i] = r[i] * adj[i];
+   172	    } else {
+   173	      on_mv(X, n, p, b, r);
+   174	      for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];     /* radj = r .* adjfactor */
+   175	    }
+   176	    double s = madsigma(r, n, wxrank, work);
+   177	    if (s == 0) s = 1;
+   178	    double st = s * tune;
+   179	    for (int i = 0; i < n; i++) w[i] = bisq(r[i] / st);
+   180	    memcpy(b0, b, (size_t)p * sizeof(double));
+   181	    /* wfit: sw = sqrt(w); yw = y .* sw; xw = x .* sw */
+   182	    for (int i = 0; i < n; i++) { double sw = sqrt(w[i]); yw[i] = y[i] * sw; for (int j = 0; j < p; j++) xw[(size_t)j * n + i] = X[(size_t)j * n + i] * sw; }
+   183	    wxrank = qr_solve_rank(xw, n, p, yw, b, NULL, n > p ? n : p);
+   184	    if (wxrank < 0) { rc = -1; goto done; }
+   185	  }
+   186	  /* stats.s */
+   187	  on_mv(X, n, p, b, r);
+   188	  for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];
+   189	  double mad_s = madsigma(r, n, xrank, work);
+   190	  double sig = max_nan(mad_s, EPS), st = sig * tune;
+   191	  /* robust_sigma */
+   192	  double sum_d = 0.0, m2 = 0.0;
+   193	  double *dphi = work;                                /* reuse */
+   194	  for (int i = 0; i < n; i++) {
+   195	    double u = r[i] / st, phi = u * bisq(u);
+   196	    double up = u + 0.0001, um = u - 0.0001;
+   197	    dphi[i] = (up * bisq(up) - um * bisq(um)) / (2 * 0.0001);
+   198	    sum_d += dphi[i];
+   199	    m2 += (1 - h[i]) * (phi * phi);
+   200	  }
+   201	  double m1 = sum_d / n;
+   202	  m2 = m2 / (n - xrank);
+   203	  double K = 1 + ((double)xrank / n) * on_var(dphi, n) / pow(m1, 2.0);
+   204	  double robust_s = K * sqrt(m2) * st / fabs(m1);
+   205	  double xr2 = pow((double)xrank, 2.0);
+   206	  *s_out = max_nan(robust_s, sqrt((pow(ols_s, 2.0) * xr2 + pow(robust_s, 2.0) * n) / (xr2 + n)));
+   207	done:
+   208	  free(X); free(y); free(E); free(h); free(adj); free(r); free(w); free(b0); free(xw); free(yw); free(work);
+   209	  free(Xp); free(Rs);
+   210	  on_qr_free(&qr);
+   211	  return rc;
+   212	}
+   213	
+   214	/* ------------------------------------------------------------------ piecewise_robustfit_timeseries */
+   215	
+   216	/* robust_poly_fit_chunk: polyFit (len L), fittedPolyOrder, minAIC */
+   217	static int robust_poly_fit_chunk(const double *ts, const unsigned char *gaps, int L, double madX, double maxOrder,
+   218	                                 double *fit, int *order_out, double *minAIC_out) {
+   219	  int rc = 0, ngap = 0, nf = 0;
+   220	  double *tmp = NULL, *dev = NULL, *D = NULL, *Xs = NULL, *ys = NULL, **coef = NULL;
+   221	  int *idx = NULL, P = 0;
+   222	  int fitted = 0;
+   223	  double minAIC = 1e16;
+   224	  int have_fit = 0;
+   225	  for (int i = 0; i < L; i++) ngap += gaps[i] != 0;
+   226	  if (L - ngap < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   227	  ALLOC(tmp, L); ALLOC(dev, L); ALLOC(idx, L);
+   228	  {
+   229	    int m = 0;
+   230	    for (int i = 0; i < L; i++) if (!gaps[i]) tmp[m++] = ts[i];
+   231	    double med = on_median(tmp, m);
+   232	    for (int i = 0; i < L; i++) dev[i] = fabs(ts[i] - med);
+   233	    double mad = on_median(dev, L);
+   234	    for (int i = 0; i < L; i++) if (dev[i] <= madX * mad && !gaps[i]) idx[nf++] = i;   /* setdiff(find(..), gaps) */
+   235	  }
+   236	  if (nf < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   237	  P = (int)(maxOrder < nf - 2 ? maxOrder : nf - 2);
+   238	  ALLOC(D, (size_t)L * (P + 1));
+   239	  for (int j = 0; j <= P; j++)                         /* (x/L) .^ j, x = 1..L */
+   240	    for (int i = 0; i < L; i++) D[(size_t)j * L + i] = pow((double)(i + 1) / L, (double)j);
+   241	  ALLOC(ys, nf);
+   242	  for (int i = 0; i < nf; i++) ys[i] = ts[idx[i]];
+   243	  if (on_var(ys, nf) < 1e-9) {                         /* polyfit((1:nf)', y, 0) */
+   244	    double *xx = malloc((size_t)nf * sizeof(double)), c;
+   245	    on_polyfit_s S;
+   246	    if (!xx) { rc = -1; goto done; }
+   247	    for (int i = 0; i < nf; i++) xx[i] = i + 1;
+   248	    int e = on_polyfit(xx, ys, nf, 0, 0, &c, &S);
+   249	    free(xx); on_polyfit_free(&S);
+   250	    if (e) { rc = -1; goto done; }
+   251	    for (int i = 0; i < L; i++) fit[i] = D[i] * c;
+   252	    goto out;
+   253	  }
+   254	  ALLOC(coef, P + 1);
+   255	  ALLOC(Xs, (size_t)nf * (P > 0 ? P : 1));
+   256	  for (int j = 0; j <= P && j <= fitted + 2; j++) {
+   257	    /* robustfit(designMatrix(indexForFit, 2:j+1), y) */
+   258	    for (int c = 0; c < j; c++) for (int i = 0; i < nf; i++) Xs[(size_t)c * nf + i] = D[(size_t)(c + 1) * L + idx[i]];
+   259	    coef[j] = malloc((size_t)(j + 1) * sizeof(double));
+   260	    if (!coef[j]) { rc = -1; goto done; }
+   261	    double s;
+   262	    if (gf_robustfit(Xs, nf, j, ys, coef[j], &s)) { rc = -1; goto done; }
+   263	    int K = j + 1;
+   264	    double aic = 2 * K + 0.5 * nf * log(s) + 2 * K * (K + 1) / (double)(nf - K - 1);
+   265	    if (aic < minAIC) { minAIC = aic; fitted = j; }
+   266	    if (j == fitted + 2) {                             /* designMatrix(:,1:f+1) * coeffs{f+1} */
+   267	      on_mv(D, L, fitted + 1, coef[fitted], fit);
+   268	      have_fit = 1;
+   269	    }
+   270	  }
+   271	  if (!have_fit) {                                     /* designMatrix(:,1) * robustPolyCoeffs{1} */
+   272	    for (int i = 0; i < L; i++) fit[i] = D[i] * coef[0][0];
+   273	    minAIC = 0;
+   274	  }
+   275	out:
+   276	  *order_out = fitted;
+   277	  *minAIC_out = minAIC;
+   278	done:
+   279	  if (coef) for (int j = 0; j <= P; j++) free(coef[j]);
+   280	  free(coef); free(tmp); free(dev); free(D); free(Xs); free(ys); free(idx);
+   281	  return rc;
+   282	}
+   283	
+   284	/* generate_timeseries_chunks: chunk [start, end] (1-based) and pads */
+   285	static int generate_chunks(const unsigned char *gaps, int n, int chunk, double offset, int **cs, int **ce, int **p1,
+   286	                           int **p2, int *nch) {
+   287	  int numChunks = n / chunk, rem = n - numChunks * chunk;
+   288	  int first = chunk + (int)ceil(rem / 2.0);
+   289	  if (offset != 0) { numChunks += 1; first -= (int)floor(offset * chunk); }
+   290	  *cs = calloc((size_t)numChunks + 1, sizeof(int)); *ce = calloc((size_t)numChunks + 1, sizeof(int));
+   291	  *p1 = calloc((size_t)numChunks + 1, sizeof(int)); *p2 = calloc((size_t)numChunks + 1, sizeof(int));
+   292	  if (!*cs || !*ce || !*p1 || !*p2) return -1;
+   293	  int navail = 0;
+   294	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   295	  for (int c = 1; c <= numChunks; c++) {
+   296	    int start = 1 + (c > 1) * first + (c - 2 > 0 ? c - 2 : 0) * chunk;
+   297	    int end = (c < numChunks) * (first + (c - 1) * chunk) + (c == numChunks) * n;
+   298	    int ngap = 0;
+   299	    for (int i = start; i <= end; i++) ngap += gaps[i - 1] != 0;
+   300	    (*cs)[c - 1] = start; (*ce)[c - 1] = end;
+   301	    if (gaps[start - 1] && start != 1) {
+   302	      int nleft = 0;
+   303	      for (int i = 1; i < start; i++) nleft += !gaps[i - 1];
+   304	      if (nleft) {
+   305	        int want = nleft - (nleft < ngap ? nleft : ngap) + 1, cnt = 0, li = 0;  /* leftIndex(end-min+1) */
+   306	        for (int i = 1; i < start; i++) if (!gaps[i - 1] && ++cnt == want) { li = i; break; }
+   307	        (*cs)[c - 1] = li; (*p1)[c - 1] = start - li;
+   308	      }
+   309	    }
+   310	    if (gaps[end - 1] && end != n) {
+   311	      int nright = 0;
+   312	      for (int i = end + 1; i <= n; i++) nright += !gaps[i - 1];
+   313	      if (nright) {
+   314	        int want = nright < ngap ? nright : ngap, cnt = 0, ri = 0;
+   315	        for (int i = end + 1; i <= n; i++) if (!gaps[i - 1] && ++cnt == want) { ri = i; break; }
+   316	        (*ce)[c - 1] = ri; (*p2)[c - 1] = ri - end;
+   317	      }
+   318	    }
+   319	  }
+   320	  *nch = numChunks;
+   321	  return 0;
+   322	}
+   323	
+   324	static int fit_chunks(const double *ts, const unsigned char *gaps, int n, int chunk, double madX, double maxOrder,
+   325	                      double offset, double *fits, int *maxorder) {
+   326	  int *cs = NULL, *ce = NULL, *p1 = NULL, *p2 = NULL, nch = 0, rc = 0, pos = 0;
+   327	  double *f = NULL;
+   328	  *maxorder = -1;
+   329	  TRY(generate_chunks(gaps, n, chunk, offset, &cs, &ce, &p1, &p2, &nch));
+   330	  ALLOC(f, n);
+   331	  for (int c = 0; c < nch; c++) {
+   332	    int L = ce[c] - cs[c] + 1, ord;
+   333	    double aic;
+   334	    if (L > n) { rc = -1; goto done; }
+   335	    TRY(robust_poly_fit_chunk(ts + cs[c] - 1, gaps + cs[c] - 1, L, madX, maxOrder, f, &ord, &aic));
+   336	    int keep = L - p1[c] - p2[c];
+   337	    if (keep < 0 || pos + keep > n) { rc = -1; goto done; }
+   338	    memcpy(fits + pos, f + p1[c], (size_t)keep * sizeof(double));
+   339	    pos += keep;
+   340	    if (ord > *maxorder) *maxorder = ord;
+   341	  }
+   342	  if (pos != n) rc = -1;                               /* vertcat must give n values */
+   343	done:
+   344	  free(cs); free(ce); free(p1); free(p2); free(f);
+   345	  return rc;
+   346	}
+   347	
+   348	int gf_piecewise_robustfit(const double *ts_in, int n, double chunkIn, double madX, double maxOrder,
+   349	                           const unsigned char *gaps, double *out) {
+   350	  int rc = 0, navail = 0;
+   351	  double *ts = NULL, *pf = NULL, *pfs = NULL, *xa = NULL, *ya = NULL, *xg = NULL, *yg = NULL, *tr = NULL;
+   352	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   353	  if (navail < 2) { memcpy(out, ts_in, (size_t)n * sizeof(double)); return 0; }
+   354	  int chunk = (int)round(chunkIn);
+   355	  if (n < 11) {
+   356	    int ord; double aic;
+   357	    return robust_poly_fit_chunk(ts_in, gaps, n, madX, maxOrder, out, &ord, &aic);
+   358	  }
+   359	  int numChunks = n / chunk;
+   360	  if (chunk < 5) chunk = 5;
+   361	  if (chunk > n) { chunk = n; numChunks = 1; }
+   362	  if (numChunks == 1) chunk = n;
+   363	  ALLOC(ts, n); ALLOC(pf, n); ALLOC(pfs, n); ALLOC(tr, n);
+   364	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   365	  int o1, o2;
+   366	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0, pf, &o1));
+   367	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0.5, pfs, &o2));
+   368	  int ng = n - navail;
+   369	  if (ng > 0) {                                        /* spline-fill the gaps of ts and both fits */
+   370	    ALLOC(xa, navail); ALLOC(ya, navail); ALLOC(xg, ng); ALLOC(yg, ng);
+   371	    for (int i = 0, a = 0, g = 0; i < n; i++) { if (gaps[i]) xg[g++] = i + 1; else xa[a++] = i + 1; }
+   372	    double *arr[3] = {ts, pf, pfs};
+   373	    for (int t = 0; t < 3; t++) {
+   374	      for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) ya[a++] = arr[t][i];
+   375	      TRY(on_interp1_spline_extrap(xa, ya, navail, xg, ng, yg));
+   376	      for (int i = 0, g = 0; i < n; i++) if (gaps[i]) arr[t][i] = yg[g++];
+   377	    }
+   378	  }
+   379	  for (int i = 0; i < n; i++) {
+   380	    double r1 = fabs(ts[i] - pf[i]), r2 = fabs(ts[i] - pfs[i]);
+   381	    double a1 = r1 * r1, a2 = r2 * r2;
+   382	    double t1 = a2 / ((a1 + a2)), t2 = a1 / ((a1 + a2));
+   383	    if (isnan(t1)) t1 = 0.5;
+   384	    if (isnan(t2)) t2 = 0.5;
+   385	    tr[i] = pf[i] * t1 + pfs[i] * t2;
+   386	  }
+   387	  int sgOrder = o1 > o2 ? o1 : o2, sgWin = chunk / 2;
+   388	  if (sgWin % 2 == 0) sgWin += 1;
+   389	  if (sgOrder > sgWin - 2) sgOrder = sgWin - 2;
+   390	  TRY(on_sgolayfilt(tr, n, sgOrder, sgWin, out));
+   391	done:
+   392	  free(ts); free(pf); free(pfs); free(xa); free(ya); free(xg); free(yg); free(tr);
+   393	  return rc;
+   394	}
+   395	
+   396	/* ------------------------------------------------------------------ giant transits */
+   397	
+   398	/* find_datagap_locations on a mask: run starts/ends (1-based) */
+   399	static int runs_of(const unsigned char *m, int n, gf_ivec *st, gf_ivec *en) {
+   400	  st->n = en->n = 0;
+   401	  for (int i = 0; i < n;) {
+   402	    if (!m[i]) { i++; continue; }
+   403	    int j = i;
+   404	    while (j + 1 < n && m[j + 1]) j++;
+   405	    if (iv_push(st, i + 1) || iv_push(en, j + 1)) return -1;
+   406	    i = j + 1;
+   407	  }
+   408	  return 0;
+   409	}
+   410	
+   411	/* isolate_giant_transits (long cadence: pad 2). Fills gt mask (n), returns mad. */
+   412	static int isolate_giant_transits(const double *ts, int n, double madX, double madXScale, double maxOrder,
+   413	                                  double chunkLen, const unsigned char *gaps, double *trend, int *have_trend,
+   414	                                  unsigned char *gt, int *n_gt, double *mad_out) {
+   415	  int rc = 0;
+   416	  double *res = NULL, *tmp = NULL;
+   417	  gf_ivec st = {0}, en = {0};
+   418	  ALLOC(res, n); ALLOC(tmp, n);
+   419	  if (!*have_trend) {
+   420	    TRY(gf_piecewise_robustfit(ts, n, chunkLen, madX, maxOrder, gaps, trend));
+   421	    *have_trend = 1;
+   422	  }
+   423	  for (int i = 0; i < n; i++) res[i] = ts[i] - trend[i];
+   424	  int m = 0;
+   425	  for (int i = 0; i < n; i++) if (!gaps[i]) tmp[m++] = res[i];
+   426	  double med = on_median(tmp, m);
+   427	  /* right side: residual > med */
+   428	  m = 0;
+   429	  for (int i = 0; i < n; i++) if (res[i] > med && !gaps[i]) tmp[m++] = res[i];
+   430	  double medR = on_median(tmp, m);
+   431	  m = 0;
+   432	  for (int i = 0; i < n; i++) if (res[i] > med) tmp[m++] = fabs(res[i] - medR);
+   433	  double mad = on_median(tmp, m);
+   434	  if (madXScale != 1) {
+   435	    madXScale = mad / madXScale;
+   436	    if (madXScale > 1) madXScale = 1;
+   437	    if (madXScale < 0.5) madXScale = 0.5;
+   438	  }
+   439	  double thr = -madX * madXScale * mad;
+   440	  memset(gt, 0, (size_t)n);
+   441	  int nout = 0;
+   442	  for (int i = 0; i < n; i++) if (res[i] < med && (res[i] - med) < thr) { gt[i] = 1; nout++; }
+   443	  if (nout > 1) {
+   444	    TRY(runs_of(gt, n, &st, &en));
+   445	    for (int k = 0; k < st.n; k++) {
+   446	      int nvalid = 0;
+   447	      for (int i = st.v[k]; i <= en.v[k]; i++) nvalid += !gaps[i - 1];
+   448	      int a = st.v[k], b = en.v[k];
+   449	      if (nvalid > 1) { a -= 2; b += 2; if (a < 1) a = 1; if (b > n) b = n; }
+   450	      for (int i = a; i <= b; i++) gt[i - 1] = 1;
+   451	    }
+   452	  }
+   453	  int c = 0;
+   454	  for (int i = 0; i < n; i++) c += gt[i];
+   455	  *n_gt = c;
+   456	  *mad_out = mad;
+   457	done:
+   458	  free(res); free(tmp); gf_iv_free(&st); gf_iv_free(&en);
+   459	  return rc;
+   460	}
+   461	
+   462	int gf_identify_giant_transits(const double *ts_in, const unsigned char *gaps_in, int n, const gf_params *p,
+   463	                               double maxDutyCycle, const double *trend_in, gf_ivec *gtv, gf_ivec *normal,
+   464	                               double *trend_out, int *trend_valid) {
+   465	  int rc = 0;
+   466	  double *ts = NULL, *x = NULL, *y = NULL, *steps = NULL, *tsi = NULL, *sub = NULL, *subtr = NULL;
+   467	  unsigned char *gaps = NULL, *gt = NULL, *gt2 = NULL, *subg = NULL;
+   468	  int *nidx = NULL;
+   469	  gf_ivec st = {0}, en = {0};
+   470	  gtv->n = normal->n = 0;
+   471	  *trend_valid = 0;
+   472	  ALLOC(ts, n); ALLOC(gaps, n); ALLOC(gt, n); ALLOC(gt2, n); ALLOC(tsi, n); ALLOC(steps, n); ALLOC(nidx, n);
+   473	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   474	  memcpy(gaps, gaps_in, (size_t)n);
+   475	  for (int i = 0; i < n; i++) if (isnan(ts[i])) { gaps[i] = 1; ts[i] = 0; }
+   476	  if (maxDutyCycle < 0) maxDutyCycle = 1;
+   477	  double cad = p->cadenceDurationInMinutes;
+   478	  int maxGT = (int)trunc(p->maxGiantTransitDurationInHours * 60 / cad);
+   479	  double chunkLen = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / cad);
+   480	  int navail = 0;
+   481	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   482	  if (navail < 4) {
+   483	    for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1));
+   484	    goto done;
+   485	  }
+   486	  ALLOC(x, navail); ALLOC(y, navail);
+   487	  for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) { x[a] = i + 1; y[a] = ts[i]; a++; }
+   488	  for (int i = 0; i < n; i++) steps[i] = i + 1;
+   489	  int anygap = navail < n;
+   490	  if (anygap) {
+   491	    if (gaps[0] || gaps[n - 1]) on_interp1_linear(x, y, navail, steps, n, on_median(y, navail), tsi);
+   492	    else on_interp1_linear(x, y, navail, steps, n, NAN, tsi);
+   493	  } else memcpy(tsi, ts, (size_t)n * sizeof(double));
+   494	  int have_trend = trend_in != NULL;
+   495	  if (have_trend) memcpy(trend_out, trend_in, (size_t)n * sizeof(double));
+   496	  double duty = 2, mad1;
+   497	  int ngt;
+   498	  while (duty > maxDutyCycle && chunkLen > p->maxDetrendPolyOrder + 1) {
+   499	    TRY(isolate_giant_transits(tsi, n, p->madXFactor, 1, p->maxDetrendPolyOrder, chunkLen, gaps, trend_out,
+   500	                               &have_trend, gt, &ngt, &mad1));
+   501	    int nnorm = n - ngt;
+   502	    if (ngt > 0 && nnorm > 0) {
+   503	      int m = 0;
+   504	      for (int i = 0; i < n; i++) if (!gt[i]) nidx[m++] = i + 1;
+   505	      free(sub); free(subtr); free(subg);
+   506	      sub = malloc((size_t)m * sizeof(double)); subtr = malloc((size_t)m * sizeof(double)); subg = malloc((size_t)m);
+   507	      if (!sub || !subtr || !subg) { rc = -1; goto done; }
+   508	      for (int k = 0; k < m; k++) { sub[k] = tsi[nidx[k] - 1]; subg[k] = gaps[nidx[k] - 1]; subtr[k] = trend_out[nidx[k] - 1]; }
+   509	      int ht2 = 1, ngt2;
+   510	      double mad2;
+   511	      TRY(isolate_giant_transits(sub, m, p->madXFactor, mad1, p->maxDetrendPolyOrder, chunkLen, subg, subtr, &ht2,
+   512	                                 gt2, &ngt2, &mad2));
+   513	      for (int k = 0; k < m; k++) if (gt2[k]) gt[nidx[k] - 1] = 1;  /* sort([gt; idxNormal(gt2)]) */
+   514	      TRY(runs_of(gt, n, &st, &en));
+   515	      on_interp1_linear(x, y, navail, steps, n, NAN, tsi); /* timeSeries = interp1(avail, ts, timeSteps) */
+   516	      for (int k = 0; k < st.n; k++)
+   517	        if (en.v[k] - st.v[k] + 1 > maxGT)
+   518	          for (int i = st.v[k] + maxGT; i <= en.v[k]; i++) gt[i - 1] = 0;
+   519	      int c = 0;
+   520	      for (int i = 0; i < n; i++) c += gt[i] && !gaps[i];
+   521	      duty = (double)c / n;
+   522	      chunkLen = round(chunkLen / 2);
+   523	      gtv->n = normal->n = 0;
+   524	      for (int i = 0; i < n; i++) {
+   525	        if (gaps[i]) continue;
+   526	        if (gt[i]) TRY(iv_push(gtv, i + 1)); else TRY(iv_push(normal, i + 1));
+   527	      }
+   528	    } else {
+   529	      gtv->n = normal->n = 0;
+   530	      if (ngt == 0) { for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1)); }
+   531	      else { for (int i = 0; i < n; i++) if (!gaps[i] && !gt[i]) TRY(iv_push(normal, i + 1)); }
+   532	      duty = 0;
+   533	    }
+   534	  }
+   535	  *trend_valid = have_trend;
+   536	done:
+   537	  free(ts); free(x); free(y); free(steps); free(tsi); free(sub); free(subtr);
+   538	  free(gaps); free(gt); free(gt2); free(subg); free(nidx);
+   539	  gf_iv_free(&st); gf_iv_free(&en);
+   540	  return rc;
+   541	}
+   542	
+   543	int gf_identify_astrophysical_events(const double *flux_in, const unsigned char *gaps, int n, const gf_params *p,
+   544	                                     double maxDutyCycle, gf_ivec *astro, double *trend, int *trend_valid) {
+   545	  int rc = 0, navail = 0;
+   546	  double *flux = NULL, *zeros = NULL, *tr2 = NULL;
+   547	  gf_ivec gt = {0}, nm = {0}, micro = {0}, nm2 = {0};
+   548	  astro->n = 0;
+   549	  *trend_valid = 0;
+   550	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   551	  if (navail == 0) return 0;
+   552	  ALLOC(flux, n); ALLOC(zeros, n); ALLOC(tr2, n);
+   553	  TRY(gf_identify_giant_transits(flux_in, gaps, n, p, maxDutyCycle, NULL, &gt, &nm, trend, trend_valid));
+   554	  if (!*trend_valid) goto done;
+   555	  for (int i = 0; i < n; i++) flux[i] = flux_in[i] - trend[i];
+   556	  {
+   557	    double s = 0.0; int m = 0;
+   558	    for (int i = 0; i < n; i++) if (!gaps[i]) { s += flux[i]; m++; }
+   559	    double meanFlux = s / m;
+   560	    for (int i = 0; i < n; i++) if (!gaps[i]) flux[i] = 2 * meanFlux - flux[i];
+   561	  }
+   562	  int tv2;
+   563	  TRY(gf_identify_giant_transits(flux, gaps, n, p, maxDutyCycle, zeros, &micro, &nm2, tr2, &tv2));
+   564	  TRY(iv_set(astro, gt.v, gt.n));
+   565	  for (int i = 0; i < micro.n; i++) TRY(iv_push(astro, micro.v[i]));
+   566	  iv_sort_unique(astro);
+   567	done:
+   568	  free(flux); free(zeros); free(tr2);
+   569	  gf_iv_free(&gt); gf_iv_free(&nm); gf_iv_free(&micro); gf_iv_free(&nm2);
+   570	  return rc;
+   571	}
+   572	
+   573	/* ------------------------------------------------------------------ condest / normest1 (Octave 8.4) */
+   574	
+   575	static double sgn(double v) { return (v > 0) - (v < 0); }
+   576	
+   577	/* condest(R) for the upper-triangular R of polyfit (Octave 8.4 condest.m + normest1.m):
+   578	 * lu(R) = I * R, Ainv = R \ I, Ainvt = R', Anorm = norm(R, 1),
+   579	 * est = Anorm * normest1(@(x) Ainv*x, @(x) Ainvt\x, t = min(n, 5)), random starts from rng.
+   580	 * *err = 1 for a failure or for a path where Octave's normest1 itself would raise an error. */
+   581	extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
+   582	                   const double *, const int *, const double *, const int *, const double *, double *,
+   583	                   const int *, size_t, size_t);
+   584	
+   585	static int all_any_abs_eq(const double *A, int ca, const double *B, int cb, int n) {
+   586	  /* all(any(abs(A' * B) == n)) for +-1 / 0 matrices (exact integer products) */
+   587	  for (int c = 0; c < cb; c++) {
+   588	    int any = 0;
+   589	    for (int a = 0; a < ca && !any; a++) {
+   590	      double d = 0.0;
+   591	      for (int r = 0; r < n; r++) d += A[(size_t)a * n + r] * B[(size_t)c * n + r];
+   592	      any = fabs(d) == n;
+   593	    }
+   594	    if (!any) return 0;
+   595	  }
+   596	  return 1;
+   597	}
+   598	
+   599	static int col_hits(const double *v, const double *B, int cb, int n) {
+   600	  /* any(abs(v' * B) == n) */
+   601	  for (int c = 0; c < cb; c++) {
+   602	    double d = 0.0;
+   603	    for (int r = 0; r < n; r++) d += v[r] * B[(size_t)c * n + r];
+   604	    if (fabs(d) == n) return 1;
+   605	  }
+   606	  return 0;
+   607	}
+   608	
+   609	double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err) {
+   610	  *err = 0;
+   611	  if (n == 1) return fabs(R[0]) * fabs(1.0 / R[0]);
+   612	  for (int j = 0; j < n; j++) if (R[(size_t)j * n + j] == 0) return INFINITY;
+   613	  int t = n < 5 ? n : 5, rc = 0;
+   614	  double *Ainv = NULL, *Rt = NULL, *X = NULL, *Y = NULL, *S = NULL, *Sold = NULL, *Z = NULL, *h = NULL, *u = NULL;
+   615	  int *idx = NULL, *idx_hist = NULL, *ord = NULL;
+   616	  double est = NAN;
+   617	  ALLOC(Ainv, (size_t)n * n); ALLOC(Rt, (size_t)n * n); ALLOC(X, (size_t)n * t); ALLOC(Y, (size_t)n * t);
+   618	  ALLOC(S, (size_t)n * t); ALLOC(Sold, (size_t)n * t); ALLOC(Z, (size_t)n * t); ALLOC(h, n); ALLOC(u, (size_t)n * t);
+   619	  ALLOC(idx, n); ALLOC(idx_hist, n); ALLOC(ord, n);
+   620	  for (int j = 0; j < n; j++) Ainv[(size_t)j * n + j] = 1.0;
+   621	  TRY(on_mldivide(R, n, Ainv, n, NULL));                 /* Ainv = U \ (L \ P) */
+   622	  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) Rt[(size_t)j * n + i] = R[(size_t)i * n + j];
+   623	  double Anorm = 0.0;
+   624	  for (int j = 0; j < n; j++) {
+   625	    double s = 0.0;
+   626	    for (int i = 0; i < n; i++) s += fabs(R[(size_t)j * n + i]);
+   627	    if (isnan(s)) { Anorm = NAN; break; }
+   628	    if (s > Anorm) Anorm = s;
+   629	  }
+   630	  /* X = [ones(n,1), sign(2*rand(n,t-1) - 1)] and make its columns non-parallel */
+   631	  for (int i = 0; i < n; i++) X[i] = 1.0;
+   632	  if (t > 1) {
+   633	    TRY(rng->rand(rng, u, n, t - 1));
+   634	    for (int k = 0; k < n * (t - 1); k++) X[n + k] = sgn(2 * u[k] - 1);
+   635	  }
+   636	  {
+   637	    int i = 2;
+   638	    double imax = fmin((double)t, pow(2.0, n - 1));
+   639	    while (i <= imax) {
+   640	      if (col_hits(X + (size_t)(i - 1) * n, X, i - 1, n)) {
+   641	        TRY(rng->rand(rng, u, n, 1));
+   642	        for (int r = 0; r < n; r++) X[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   643	      } else i++;
+   644	    }
+   645	  }
+   646	  for (int k = 0; k < n * t; k++) X[k] /= n;
+   647	  int xc = t, sc = t, soc = t;                           /* columns of X, S, Sold */
+   648	  int it = 0, idx_best = 0, converged = 0, nidx = n;
+   649	  double nest = 0, nest_old = 0;
+   650	  static const double one = 1.0, zero = 0.0;
+   651	  while (!converged && it < 5) {
+   652	    it++;
+   653	    if (xc == 1) on_mv(Ainv, n, n, X, Y);                /* Y = Ainv * X */
+   654	    else dgemm_("N", "N", &n, &xc, &n, &one, Ainv, &n, X, &n, &zero, Y, &n, 1, 1);
+   655	    int j = 0;
+   656	    nest = NAN;
+   657	    for (int c = 0; c < xc; c++) {                       /* [nest, j] = max(sum(abs(Y), 1)) */
+   658	      double s = 0.0;
+   659	      for (int r = 0; r < n; r++) s += fabs(Y[(size_t)c * n + r]);
+   660	      if (!isnan(s) && (isnan(nest) || s > nest)) { nest = s; j = c; }
+   661	    }
+   662	    if (isnan(nest)) j = 0;
+   663	    if ((nest > nest_old) || it == 2) { if (j >= nidx) { rc = -1; goto done; } idx_best = idx[j]; }
+   664	    if (nest <= nest_old && it >= 2) { nest = nest_old; break; }
+   665	    nest_old = nest;
+   666	    memcpy(Sold, S, (size_t)n * sc * sizeof(double));
+   667	    soc = sc;
+   668	    for (int k = 0; k < n * xc; k++) { double v = sgn(Y[k]); S[k] = v == 0 ? 1 : v; }
+   669	    sc = xc;
+   670	    int possible_break = 0;
+   671	    if (all_any_abs_eq(Sold, soc, S, sc, n)) { possible_break = 1; converged = 1; }
+   672	    else if (t > 1) {
+   673	      int i = 1;
+   674	      double imax = fmin((double)t, pow(2.0, n - 1) - n);
+   675	      while (i <= imax) {
+   676	        if (i > sc) { rc = -2; goto done; }              /* Octave would index S out of bounds */
+   677	        const double *v = S + (size_t)(i - 1) * n;
+   678	        if (col_hits(v, S, i - 1, n) || col_hits(v, Sold, soc, n)) {
+   679	          TRY(rng->rand(rng, u, n, 1));
+   680	          for (int r = 0; r < n; r++) S[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   681	        } else i++;
+   682	      }
+   683	    }
+   684	    if (!possible_break) {
+   685	      memcpy(Z, S, (size_t)n * sc * sizeof(double));
+   686	      TRY(on_mldivide(Rt, n, Z, sc, NULL));              /* Z = Ainvt \ S */
+   687	      for (int r = 0; r < n; r++) {                       /* h = max(abs(Z), [], 2) */
+   688	        double m = NAN;
+   689	        for (int c = 0; c < sc; c++) { double v = fabs(Z[(size_t)c * n + r]); if (!isnan(v) && (isnan(m) || v > m)) m = v; }
+   690	        h[r] = m;
+   691	      }
+   692	      if (it >= 2) {
+   693	        double hm = NAN;
+   694	        for (int r = 0; r < n; r++) if (!isnan(h[r]) && (isnan(hm) || h[r] > hm)) hm = h[r];
+   695	        if (idx_best < 1 || idx_best > n) { rc = -1; goto done; }
+   696	        if (hm == h[idx_best - 1]) break;
+   697	      }
+   698	      for (int r = 0; r < n; r++) ord[r] = r;             /* [h, idx] = sort(h, "descend"), stable */
+   699	      for (int a = 1; a < n; a++) {
+   700	        int v = ord[a], b = a - 1;
+   701	        while (b >= 0) {
+   702	          double hb = h[ord[b]], hv = h[v];
+   703	          int before = isnan(hv) ? !isnan(hb) : (!isnan(hb) && hv > hb);
+   704	          if (!before) break;
+   705	          ord[b + 1] = ord[b]; b--;
+   706	        }
+   707	        ord[b + 1] = v;
+   708	      }
+   709	      int tmax;
+   710	      if (t > 1) {
+   711	        int allused = 1;
+   712	        for (int k = 0; k < t; k++) allused = allused && idx_hist[ord[k]];
+   713	        if (allused) break;
+   714	        int m = 0;
+   715	        for (int k = 0; k < n; k++) if (!idx_hist[ord[k]]) idx[m++] = ord[k] + 1;
+   716	        nidx = m;
+   717	        tmax = m < t ? m : t;
+   718	        nidx = tmax;
+   719	      } else {
+   720	        for (int k = 0; k < n; k++) idx[k] = ord[k] + 1;
+   721	        nidx = n;
+   722	        tmax = 1;
+   723	      }
+   724	      if (tmax < 1) { rc = -1; goto done; }
+   725	      memset(X, 0, (size_t)n * t * sizeof(double));
+   726	      for (int k = 0; k < tmax; k++) X[(size_t)k * n + (idx[k] - 1)] = 1;
+   727	      for (int k = 0; k < tmax; k++) idx_hist[idx[k] - 1] = 1;
+   728	      xc = tmax;
+   729	    }
+   730	  }
+   731	  est = Anorm * nest;
+   732	done:
+   733	  free(Ainv); free(Rt); free(X); free(Y); free(S); free(Sold); free(Z); free(h); free(u);
+   734	  free(idx); free(idx_hist); free(ord);
+   735	  if (rc) *err = 1;
+   736	  return est;
+   737	}
+   738	
+   739	/* ------------------------------------------------------------------ fit_trend */
+   740	
+   741	typedef struct { double p[64]; int nc; double mu[2]; } poly_t;
+   742	
+   743	static int fit_poly(const double *x, const double *y, int nx, int order, const double *steps, int ns, poly_t *P,
+   744	                    on_polyfit_s *S, double *trend, double *delta) {
+   745	  if (order + 1 > 64) return -1;
+   746	  if (on_polyfit(x, y, nx, order, 1, P->p, S)) return -1;
+   747	  P->nc = order + 1; P->mu[0] = S->mu[0]; P->mu[1] = S->mu[1];
+   748	  return on_polyconf(P->p, steps, ns, S, trend, delta);
+   749	}
+   750	
+   751	int gf_fit_trend(const int *steps_i, int nsteps, const int *avail, int navail, const double *ts, double maxOrderIn,
+   752	                 gf_rng *rng, double *trend, int *order_out, double *pcoef, double *mu) {
+   753	  int rc = 0;
+   754	  double *x = NULL, *y = NULL, *steps = NULL, *delta = NULL, *aic = NULL, *tmp = NULL;
+   755	  on_polyfit_s S;
+   756	  poly_t P;
+   757	  memset(&S, 0, sizeof S);
+   758	  int maxOrder = (int)(maxOrderIn < navail - 1 ? maxOrderIn : navail - 1);
+   759	  ALLOC(x, navail); ALLOC(y, navail); ALLOC(steps, nsteps); ALLOC(delta, nsteps); ALLOC(aic, maxOrder + 1);
+   760	  ALLOC(tmp, nsteps);
+   761	  for (int k = 0; k < navail; k++) { x[k] = avail[k]; y[k] = ts[avail[k] - 1]; }
+   762	  for (int k = 0; k < nsteps; k++) steps[k] = steps_i[k];
+   763	  int bad = 0, order = 0;
+   764	  double prevCI = 1e9;
+   765	  for (;;) {
+   766	    on_polyfit_free(&S);
+   767	    TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, delta));
+   768	    if (S.df == 0) {
+   769	      order = order - 1 > 0 ? order - 1 : 0;
+   770	      on_polyfit_free(&S);
+   771	      TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   772	      break;
+   773	    }
+   774	    int K = P.nc;
+   775	    /* n = length(intersect(nTimeSteps, indexOfAvailable)) */
+   776	    int ncom = 0;
+   777	    for (int a = 0, b = 0; a < nsteps && b < navail;) {
+   778	      if (steps_i[a] == avail[b]) { ncom++; a++; b++; } else if (steps_i[a] < avail[b]) a++; else b++;
+   779	    }
+   780	    double n = ncom, mse = pow(S.normr, 2.0) / n;
+   781	    if (avail[navail - 1] < steps_i[nsteps - 1] || avail[0] > steps_i[0]) {
+   782	      on_interp1_nearest_extrap(x, y, navail, steps, nsteps, tmp);
+   783	      double s = 0.0;
+   784	      for (int k = 0; k < nsteps; k++) { double d = tmp[k] - trend[k]; s += sq_el(d, nsteps); }
+   785	      mse = s / nsteps;
+   786	    }
+   787	    if (K != ncom - 1) {
+   788	      if (mse > 0) {
+   789	        if (log(mse) >= 0) aic[order] = 2 * K + n * log(mse) + 2 * K * (K + 1) / (n - K - 1);
+   790	        else aic[order] = log(n * mse) + 2 * K * (K + 1) / (n - K - 1);
+   791	      } else { aic[order] = INFINITY; break; }
+   792	    } else aic[order] = INFINITY;
+   793	    int cerr = 0;
+   794	    double ce = gf_condest_upper(S.R, S.nc, rng, &cerr);
+   795	    if (cerr) { rc = -1; goto done; }
+   796	    if (ce > 1e6) bad = 1;
+   797	    double mci = on_mean(delta, nsteps);
+   798	    if (order >= maxOrder || bad || mci > prevCI) {
+   799	      if (bad) {
+   800	        order = order - 1;
+   801	        if (order < 0) { rc = -4; goto done; }
+   802	        on_polyfit_free(&S);
+   803	        TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   804	      }
+   805	      break;
+   806	    }
+   807	    order = order + 1;
+   808	    prevCI = mci;
+   809	  }
+   810	  int fitted = order;
+   811	  if (order > 0) {
+   812	    int m = argmin_first(aic, order + 1);
+   813	    if (m < fitted) fitted = m;
+   814	    on_polyfit_free(&S);
+   815	    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   816	  } else if (order == 0) {
+   817	    on_polyfit_free(&S);
+   818	    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   819	  }
+   820	  int anynan = 0;
+   821	  for (int k = 0; k < nsteps; k++) anynan = anynan || isnan(trend[k]);
+   822	  if (anynan) {
+   823	    fitted = 0;
+   824	    on_polyfit_free(&S);
+   825	    TRY(fit_poly(x, y, navail, 0, steps, nsteps, &P, &S, trend, NULL));
+   826	  }
+   827	  *order_out = fitted;
+   828	  if (pcoef) memcpy(pcoef, P.p, (size_t)P.nc * sizeof(double));
+   829	  if (mu) { mu[0] = P.mu[0]; mu[1] = P.mu[1]; }
+   830	done:
+   831	  on_polyfit_free(&S);
+   832	  free(x); free(y); free(steps); free(delta); free(aic); free(tmp);
+   833	  return rc;
+   834	}
+   835	
+   836	/* ------------------------------------------------------------------ fill_short_gaps */
+   837	
+   838	static int acw_size(const double *tsac, int n, double thr, const unsigned char *zero_mask, int *out) {
+   839	  double *x = malloc((size_t)n * sizeof(double)), *r = malloc((size_t)n * sizeof(double));
+   840	  if (!x || !r) { free(x); free(r); return -1; }
+   841	  for (int i = 0; i < n; i++) x[i] = zero_mask[i] ? 0 : tsac[i];
+   842	  if (on_xcorr_biased_pos(x, n, r)) { free(x); free(r); return -1; }
+   843	  double mx = NAN;
+   844	  for (int i = 0; i < n; i++) { r[i] = fabs(r[i]); if (!isnan(r[i]) && (isnan(mx) || r[i] > mx)) mx = r[i]; }
+   845	  int last = 0;
+   846	  for (int i = 0; i < n; i++) if (r[i] / mx >= thr) last = i + 1;
+   847	  *out = last ? last + 1 : 0;
+   848	  free(x); free(r);
+   849	  return 0;
+   850	}
+   851	
+   852	/* run (maximal block of set mask bits) containing x (1-based); returns length, sets [a, b] */
+   853	static int run_at(const unsigned char *m, int n, int x, int *a, int *b) {
+   854	  if (x < 1 || x > n || !m[x - 1]) return 0;
+   855	  int lo = x, hi = x;
+   856	  while (lo > 1 && m[lo - 2]) lo--;
+   857	  while (hi < n && m[hi]) hi++;
+   858	  *a = lo; *b = hi;
+   859	  return hi - lo + 1;
+   860	}
+   861	
+   862	/* assess_giant_transit_association */
+   863	static void assess(const unsigned char *avail, int anyavail, const unsigned char *astro, int n_astro_set, int n,
+   864	                   int i, const double *ts, double *work, int *isMiddle, int *isPart) {
+   865	  *isMiddle = 0; *isPart = 0;
+   866	  if (!anyavail || !n_astro_set) return;
+   867	  int left = i - 1, right = -1;
+   868	  for (int k = i + 1; k <= n; k++) if (avail[k - 1]) { right = k; break; }
+   869	  int inL = left >= 1 && left <= n && astro[left - 1];
+   870	  int inR = right >= 1 && right <= n && astro[right - 1];
+   871	  if (!inL && !inR) return;
+   872	  if (inL && inR) { *isMiddle = 1; *isPart = 1; return; }
+   873	  int a, b, x = inR ? right : left;
+   874	  int len = run_at(astro, n, x, &a, &b);
+   875	  for (int k = 0; k < len; k++) work[k] = ts[a - 1 + k];
+   876	  on_sort_descend(work, len);
+   877	  double ref = ts[x - 1];
+   878	  int pos = 0;
+   879	  for (int k = 0; k < len; k++) if (work[k] <= ref) { pos = k + 1; break; }
+   880	  if (inR) {
+   881	    if (pos == 0) *isPart = 0;
+   882	    else *isPart = !((right - i) >= pos);
+   883	  } else {
+   884	    if (pos == 0) *isPart = 0;
+   885	    else *isPart = (pos - 1) > 2;
+   886	  }
+   887	}
+   888	
+   889	int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, const int *astro_in, int n_astro,
+   890	                       int astro_compute, const double *unc_in, const double *trend_in, int nargout,
+   891	                       const gf_params *p, gf_rng *rng, double *ts, gf_ivec *astro_out, unsigned char *long_gaps,
+   892	                       double *unc, double *trend, int *trend_valid) {
+   893	  int rc = 0;
+   894	  const int MAX_ADAPT_X = 25;
+   895	  double maxCWLimit = p->maxCorrelationWindowXFactor * p->maxArOrderLimit;
+   896	  double polyChunk = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / p->cadenceDurationInMinutes);
+   897	  double maxAdapt = maxCWLimit * MAX_ADAPT_X;
+   898	  unsigned char *avail = NULL, *astro = NULL, *upward = NULL, *isEnd = NULL, *zm = NULL, *cwmask = NULL;
+   899	  double *tsac = NULL, *work = NULL, *trcw = NULL, *tscw = NULL, *r = NULL, *fpe = NULL, *Ri = NULL, *ri = NULL;
+   900	  double *xa = NULL, *ya = NULL, *stp = NULL, *dd = NULL, *aar = NULL;
+   901	  int *gapcad = NULL, *gst = NULL, *gen = NULL, *cw = NULL, *ar = NULL, *lags = NULL, *keep = NULL, *steps = NULL;
+   902	  int ncw = 0, nar = 0, lo = 0, hi = 0, len = 0, nfpe = 0, have_cw = 0;
+   903	  gf_ivec av = {0};
+   904	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   905	  *trend_valid = 0;
+   906	  if (unc_in) memcpy(unc, unc_in, (size_t)n * sizeof(double));
+   907	  ALLOC(avail, n); ALLOC(astro, n); ALLOC(upward, n); ALLOC(isEnd, n); ALLOC(zm, n); ALLOC(cwmask, n);
+   908	  for (int i = 0; i < n; i++) avail[i] = !gaps[i];
+   909	  if (trend_in) { memcpy(trend, trend_in, (size_t)n * sizeof(double)); *trend_valid = 1; }
+   910	  if (astro_compute) {
+   911	    gf_ivec ae = {0};
+   912	    int tv = 0;
+   913	    TRY(gf_identify_astrophysical_events(ts_in, gaps, n, p, 0.2, &ae, trend, &tv));
+   914	    *trend_valid = tv;
+   915	    iv_to_mask(ae.v, ae.n, astro, n, 1);
+   916	    gf_iv_free(&ae);
+   917	  } else iv_to_mask(astro_in, n_astro, astro, n, 1);
+   918	  int nun = 0;
+   919	  for (int i = 0; i < n; i++) nun += gaps[i] != 0;
+   920	  if (nun == 0) {
+   921	    memcpy(long_gaps, gaps, (size_t)n);
+   922	    if (nargout == 5 && !*trend_valid) {
+   923	      TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   924	      *trend_valid = 1;
+   925	    }
+   926	    TRY(mask_to_iv(astro, n, astro_out));
+   927	    goto done;
+   928	  }
+   929	  for (int i = 0; i < n; i++) if (gaps[i]) astro[i] = 0;    /* setdiff(astro, find(gaps)) */
+   930	  if (!*trend_valid) {
+   931	    TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   932	    *trend_valid = 1;
+   933	  }
+   934	  ALLOC(tsac, n);
+   935	  for (int i = 0; i < n; i++) tsac[i] = ts_in[i] - trend[i];
+   936	  int wWith, wNo;
+   937	  for (int i = 0; i < n; i++) zm[i] = gaps[i] != 0;
+   938	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wWith));
+   939	  for (int i = 0; i < n; i++) zm[i] = gaps[i] || astro[i];
+   940	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wNo));
+   941	  if (wWith > maxAdapt) wWith = (int)maxAdapt;
+   942	  if (wNo > maxAdapt) wNo = (int)maxAdapt;
+   943	  /* gaps as runs; the first is walked backwards when it starts at cadence 1 */
+   944	  ALLOC(gst, n); ALLOC(gen, n); ALLOC(gapcad, n);
+   945	  int ng = 0;
+   946	  for (int i = 0; i < n;) {
+   947	    if (!gaps[i]) { i++; continue; }
+   948	    int j = i;
+   949	    while (j + 1 < n && gaps[j + 1]) j++;
+   950	    gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+   951	    i = j + 1;
+   952	  }
+   953	  int firstFlipped = gst[0] == 1;
+   954	  if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   955	  {
+   956	    int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+   957	    if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   958	  }
+   959	  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
+   960	  ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   961	  ALLOC(aar, n);
+   962	  int n_astro_set = 0, anyavail = 0;
+   963	  for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   964	  for (int g = 0; g < ng; g++) {
+   965	    int gsize = gen[g] - gst[g] + 1;
+   966	    int flip = g == 0 && firstFlipped;
+   967	    int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+   968	    int wasPart = 0, needNew = 0;
+   969	    if (gsize > maxCWLimit) continue;
+   970	    for (int s = 0; s < gsize; s++) {
+   971	      int i = flip ? gen[g] - s : gst[g] + s;
+   972	      int isMiddle, isPart;
+   973	      assess(avail, anyavail, astro, n_astro_set, n, i, ts, work, &isMiddle, &isPart);
+   974	      if (isPart != wasPart) needNew = 1;
+   975	      if (i != gfirst) {
+   976	        /* iLags = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) */
+   977	        int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+   978	        int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+   979	        int cnt = 0;
+   980	        for (int k = 0; k < nar; k++) {
+   981	          int lg = ar[k] - i, kp;
+   982	          if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+   983	          cnt += kp;
+   984	        }
+   985	        if (cnt == 0) needNew = 1;
+   986	      }
+   987	      if (i == gfirst || isEnd[i - 1] || needNew) {
+   988	        needNew = 0;
+   989	        wasPart = isPart;
+   990	        double corrLen = fmax(2.0 * gsize, maxCWLimit);
+   991	        corrLen = fmax(corrLen, isPart ? wWith : wNo);
+   992	        int attempt = 0;
+   993	        ncw = 0;
+   994	        while (ncw <= 2 && attempt < 5) {
+   995	          attempt++;
+   996	          long a, b;
+   997	          if (i <= glast) { a = (long)(i - attempt * corrLen); b = (long)(glast + attempt * corrLen); }
+   998	          else { a = i; b = (long)(i + attempt * corrLen); }
+   999	          if (a < 1) a = 1;
+  1000	          if (b > n) b = n;
+  1001	          ncw = 0;
+  1002	          for (long c = a; c <= b; c++)
+  1003	            if (avail[c - 1] && (isPart || !astro[c - 1])) cw[ncw++] = (int)c;
+  1004	        }
+  1005	        if (ncw <= 2) break;
+  1006	        have_cw = 1;
+  1007	        lo = cw[0]; hi = cw[ncw - 1]; len = hi - lo + 1;
+  1008	        for (int k = 0; k < len; k++) steps[k] = lo + k;
+  1009	        if (isEnd[i - 1]) {
+  1010	          int ord;
+  1011	          double pc[64], mu2[2];
+  1012	          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1013	        } else memcpy(trcw, trend + lo - 1, (size_t)len * sizeof(double));
+  1014	        memset(cwmask + lo - 1, 0, (size_t)len);
+  1015	        for (int k = 0; k < ncw; k++) cwmask[cw[k] - 1] = 1;
+  1016	        for (int k = 0; k < len; k++) tscw[k] = cwmask[lo - 1 + k] ? ts[lo - 1 + k] - trcw[k] : 0;
+  1017	        if (isMiddle) {
+  1018	          for (int k = 0; k < ncw; k++) { xa[k] = cw[k]; ya[k] = ts[cw[k] - 1]; }
+  1019	          for (int k = 0; k < len; k++) stp[k] = steps[k];
+  1020	          on_interp1_linear(xa, ya, ncw, stp, len, NAN, tscw);
+  1021	        }
+  1022	        TRY(on_xcorr_biased_pos(tscw, len, r));
+  1023	        int maxAR = len / 2 < p->maxArOrderLimit ? len / 2 : (int)p->maxArOrderLimit;
+  1024	        /* choose_fpe_model_order */
+  1025	        {
+  1026	          double m = on_mean(tscw, len);
+  1027	          for (int k = 0; k < len; k++) dd[k] = tscw[k] - m;
+  1028	          double E[64];
+  1029	          if (maxAR < 1 || maxAR > 60) { rc = -5; goto done; }
+  1030	          TRY(on_burg_energy(dd, len, maxAR, E));   /* only E is used */
+  1031	          for (int k = 1; k <= maxAR; k++) fpe[k - 1] = E[k] * (len + k) / (len - k);
+  1032	          nfpe = maxAR;
+  1033	        }
+  1034	        int mo = argmin_first(fpe, nfpe) + 1;
+  1035	        int rightStart = -1, leftStart = -1;
+  1036	        for (int k = 0; k < ncw; k++) if (cw[k] > i) { rightStart = cw[k]; break; }
+  1037	        for (int k = ncw - 1; k >= 0; k--) if (cw[k] < i) { leftStart = cw[k]; break; }
+  1038	        int jatt = 1;
+  1039	        for (;;) {
+  1040	          nar = 0;
+  1041	          int w = mo * jatt;
+  1042	          for (int k = 0; k < ncw; k++) {
+  1043	            int c = cw[k];
+  1044	            int inl = leftStart > 0 && c >= leftStart - w + 1 && c <= leftStart;
+  1045	            int inr = rightStart > 0 && c >= rightStart && c <= rightStart + w - 1;
+  1046	            if (inl || inr) ar[nar++] = c;
+  1047	          }
+  1048	          if (nar > 0) break;
+  1049	          jatt++;
+  1050	          if (jatt > n) { rc = -6; goto done; }
+  1051	        }
+  1052	      }
+  1053	      /* lags */
+  1054	      int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+  1055	      int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+  1056	      int nk = 0;
+  1057	      for (int k = 0; k < nar; k++) {
+  1058	        int lg = ar[k] - i, kp;
+  1059	        if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+  1060	        if (kp) { lags[nk] = lg; keep[nk] = k; nk++; }
+  1061	      }
+  1062	      double fitValue, trendValue;
+  1063	      int useFallback = nk == 0;
+  1064	      double *avec = NULL;
+  1065	      if (!useFallback) {
+  1066	        free(Ri); free(ri);
+  1067	        Ri = malloc((size_t)nk * nk * sizeof(double)); ri = malloc((size_t)nk * sizeof(double));
+  1068	        if (!Ri || !ri) { rc = -1; goto done; }
+  1069	        for (int a = 0; a < nk; a++) {
+  1070	          ri[a] = r[abs(lags[a])];
+  1071	          for (int b = 0; b < nk; b++) Ri[(size_t)b * nk + a] = r[abs(lags[a] - lags[b])];
+  1072	        }
+  1073	        TRY(on_mldivide(Ri, nk, ri, 1, NULL));
+  1074	        avec = ri;
+  1075	        for (int a = 0; a < nk && !useFallback; a++) useFallback = isnan(avec[a]);
+  1076	      }
+  1077	      if (useFallback) {
+  1078	        int ord;
+  1079	        double pc[64], mu2[2];
+  1080	        TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1081	        if (unc) { for (int k = 0; k < nk; k++) fpe[k] = sq_el(unc[ar[keep[k]] - 1], nk); nfpe = nk; }
+  1082	        else { for (int k = 0; k < nk; k++) fpe[k] = 0; nfpe = nk; }
+  1083	        on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1084	        fitValue = tsac[i - 1];
+  1085	        needNew = 1;
+  1086	        if (nfpe == 0) { fpe[0] = 1; nfpe = 1; }
+  1087	      } else {
+  1088	        if (i >= lo && i <= hi) trendValue = trcw[i - lo];
+  1089	        else {
+  1090	          int ord;
+  1091	          double pc[64], mu2[2];
+  1092	          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1093	          on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1094	        }
+  1095	        for (int k = 0; k < nk; k++) aar[k] = ts[ar[keep[k]] - 1] - trcw[ar[keep[k]] - lo];
+  1096	        on_mtv(avec, nk, 1, aar, &fitValue);            /* a' * (...) */
+  1097	      }
+  1098	      if (unc) {
+  1099	        double s2 = 0.0;
+  1100	        for (int k = 0; k < nk; k++) s2 += sq_el(unc[ar[keep[k]] - 1], nk);
+  1101	        unc[i - 1] = sqrt(nk ? s2 / nk : NAN);
+  1102	      }
+  1103	      if (p->gapFillModeIsAddBackPredictionError) {
+  1104	        double wv;
+  1105	        TRY(rng->randn1(rng, &wv));
+  1106	        wv = fmax(fmin(wv, 3), -3);
+  1107	        ts[i - 1] = fitValue + trendValue + sqrt(vmin_nan(fpe, nfpe)) * wv;
+  1108	      } else ts[i - 1] = fitValue + trendValue;
+  1109	      if (isPart) {
+  1110	        int m = 0;
+  1111	        for (int k = 0; k < len; k++) if (!astro[lo - 1 + k] && tscw[k] != 0) work[m++] = tscw[k];
+  1112	        double cmad = on_mad1(work, m);
+  1113	        if (ts[i - 1] < (trendValue - p->madXFactor * cmad)) {
+  1114	          if (!astro[i - 1]) { astro[i - 1] = 1; n_astro_set++; }
+  1115	        } else {
+  1116	          int first = -1;
+  1117	          for (int k = glast + 1; k <= n; k++) if (astro[k - 1]) { first = k; break; }
+  1118	          if (first > 0 && first - 1 == glast && !isEnd[i - 1]) {
+  1119	            /* first chunk of astroEventsRight = astro(astro > glast): the run starting at first */
+  1120	            int b = first;
+  1121	            while (b < n && astro[b]) b++;
+  1122	            for (int k = first; k <= b; k++) { upward[k - 1] = 1; if (astro[k - 1]) { astro[k - 1] = 0; n_astro_set--; } }
+  1123	          }
+  1124	        }
+  1125	      }
+  1126	      avail[i - 1] = 1;
+  1127	    }
+  1128	  }
+  1129	  (void)have_cw;
+  1130	  for (int i = 0; i < n; i++) long_gaps[i] = !avail[i];
+  1131	  for (int i = 0; i < n; i++) if (upward[i]) astro[i] = 1;
+  1132	  TRY(mask_to_iv(astro, n, astro_out));
+  1133	done:
+  1134	  free(avail); free(astro); free(upward); free(isEnd); free(zm); free(cwmask);
+  1135	  free(tsac); free(work); free(trcw); free(tscw); free(r); free(fpe); free(Ri); free(ri);
+  1136	  free(xa); free(ya); free(stp); free(dd); free(aar);
+  1137	  free(gapcad); free(gst); free(gen); free(cw); free(ar); free(lags); free(keep); free(steps);
+  1138	  gf_iv_free(&av);
+  1139	  return rc;
+  1140	}
+
+
+===== FILE: src/gapfill.c (1187 lines) =====
+     1	/* gapfill.c - C port of NASA's TPS short-gap filling. See gapfill.h. Each function names the
+     2	 * m-file it mirrors; comments quote the MATLAB where the operation order matters. */
+     3	#include <float.h>
+     4	#include <math.h>
+     5	#include <stdlib.h>
+     6	#include <string.h>
+     7	
+     8	#include "gapfill.h"
+     9	#include "octnum.h"
+    10	
+    11	#define EPS DBL_EPSILON
+    12	#define TRY(x) do { if ((x) != 0) { rc = -1; goto done; } } while (0)
+    13	#define ALLOC(p, n) do { (p) = calloc((size_t)((n) > 0 ? (n) : 1), sizeof *(p)); if (!(p)) { rc = -1; goto done; } } while (0)
+    14	
+    15	/* ------------------------------------------------------------------ int vectors / sets */
+    16	
+    17	void gf_iv_free(gf_ivec *a) { if (a) { free(a->v); a->v = NULL; a->n = a->cap = 0; } }
+    18	
+    19	static int iv_reserve(gf_ivec *a, int cap) {
+    20	  if (cap <= a->cap) return 0;
+    21	  int c = a->cap ? a->cap : 16;
+    22	  while (c < cap) c *= 2;
+    23	  int *v = realloc(a->v, (size_t)c * sizeof(int));
+    24	  if (!v) return -1;
+    25	  a->v = v; a->cap = c;
+    26	  return 0;
+    27	}
+    28	static int iv_push(gf_ivec *a, int x) {
+    29	  if (iv_reserve(a, a->n + 1)) return -1;
+    30	  a->v[a->n++] = x;
+    31	  return 0;
+    32	}
+    33	static int iv_set(gf_ivec *a, const int *x, int n) {
+    34	  if (iv_reserve(a, n)) return -1;
+    35	  if (n) memcpy(a->v, x, (size_t)n * sizeof(int));
+    36	  a->n = n;
+    37	  return 0;
+    38	}
+    39	static int cmp_int(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
+    40	static void iv_sort_unique(gf_ivec *a) {
+    41	  if (a->n < 2) return;
+    42	  qsort(a->v, (size_t)a->n, sizeof(int), cmp_int);
+    43	  int k = 1;
+    44	  for (int i = 1; i < a->n; i++) if (a->v[i] != a->v[k - 1]) a->v[k++] = a->v[i];
+    45	  a->n = k;
+    46	}
+    47	/* mask[x - 1] for x in a (values outside 1..n ignored) */
+    48	static void iv_to_mask(const int *a, int na, unsigned char *mask, int n, unsigned char val) {
+    49	  for (int i = 0; i < na; i++) if (a[i] >= 1 && a[i] <= n) mask[a[i] - 1] = val;
+    50	}
+    51	static int mask_to_iv(const unsigned char *mask, int n, gf_ivec *out) {
+    52	  out->n = 0;
+    53	  for (int i = 0; i < n; i++) if (mask[i] && iv_push(out, i + 1)) return -1;
+    54	  return 0;
+    55	}
+    56	
+    57	/* ------------------------------------------------------------------ small statistics helpers */
+    58	
+    59	static double vmin_nan(const double *x, int n) {     /* min(x): NaN ignored, NaN if all NaN */
+    60	  double m = NAN;
+    61	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (isnan(m) || x[i] < m)) m = x[i];
+    62	  return m;
+    63	}
+    64	static int argmin_first(const double *x, int n) {   /* [~, i] = min(x), 0-based, NaN ignored */
+    65	  int b = -1;
+    66	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (b < 0 || x[i] < x[b])) b = i;
+    67	  return b < 0 ? 0 : b;
+    68	}
+    69	static double max_nan(double a, double b) {          /* max(a, b) for scalars, NaN ignored */
+    70	  if (isnan(a)) return b;
+    71	  if (isnan(b)) return a;
+    72	  return a >= b ? a : b;
+    73	}
+    74	/* elementwise square as Octave: x .^ 2 is x * x for arrays, std::pow for a 1x1 value */
+    75	static double sq_el(double x, int numel) { return numel == 1 ? pow(x, 2.0) : x * x; }
+    76	
+    77	/* ------------------------------------------------------------------ robustfit (our stand-in, bisquare) */
+    78	
+    79	static double bisq(double u) { double v = 1 - u * u; return (fabs(u) < 1 ? 1.0 : 0.0) * (v * v); }
+    80	
+    81	/* madsigma: rs = sort(abs(r)); median(rs(max(1,p):end)) / 0.6745 */
+    82	static double madsigma(const double *r, int n, int p, double *work) {
+    83	  int s0 = (p > 1 ? p : 1) - 1, L = n - s0, nan = 0;
+    84	  for (int i = 0; i < n; i++) { work[i] = fabs(r[i]); nan = nan || isnan(work[i]); }
+    85	  /* speed: the median of the sorted suffix rs(s0+1:end) is the order statistic(s) s0+k (and s0+k+1) of |r|:
+    86	     selection gives the same values with no sort (|r| has no -0). NaN sorts last, so it is always in the
+    87	     suffix and the old path returned NaN: same here. */
+    88	  if (L <= 0 || nan) return NAN / 0.6745;
+    89	  if (L == 1) return on_select(work, n, n - 1) / 0.6745;
+    90	  int k = (L + 1) / 2;
+    91	  double m = on_select(work, n, s0 + k - 1);
+    92	  if (L % 2 == 0) { double h = work[s0 + k]; for (int i = s0 + k + 1; i < n; i++) if (work[i] < h) h = work[i]; m += (h - m) / 2; }
+    93	  return m / 0.6745;
+    94	}
+    95	
+    96	/* b(perm(1:r)) = R(1:r,1:r) \ (Q(:,1:r)' * y) with tol = |R(1)| * maxdim * eps; returns rank */
+    97	static int qr_solve_rank(const double *X, int n, int p, const double *y, double *b, on_qr_t *keep, int maxdim) {
+    98	  on_qr_t qr;
+    99	  if (on_qr_econ(X, n, p, 1, 1, &qr)) return -1;
+   100	  double tol = fabs(qr.R[0]) * maxdim * EPS;
+   101	  int r = 0;
+   102	  for (int j = 0; j < p; j++) if (fabs(qr.R[(size_t)j * p + j]) > tol) r++;
+   103	  for (int j = 0; j < p; j++) b[j] = 0.0;
+   104	  if (r > 0) {
+   105	    double *qty = malloc((size_t)r * sizeof(double)), *Rs = malloc((size_t)r * r * sizeof(double));
+   106	    if (!qty || !Rs) { free(qty); free(Rs); on_qr_free(&qr); return -1; }
+   107	    on_mtv(qr.Q, n, r, y, qty);
+   108	    for (int j = 0; j < r; j++) for (int i = 0; i < r; i++) Rs[(size_t)j * r + i] = qr.R[(size_t)j * p + i];
+   109	    int e = on_mldivide(Rs, r, qty, 1, NULL);
+   110	    for (int j = 0; j < r && !e; j++) b[qr.perm[j]] = qty[j];
+   111	    free(qty); free(Rs);
+   112	    if (e) { on_qr_free(&qr); return -1; }
+   113	  }
+   114	  if (keep) *keep = qr; else on_qr_free(&qr);
+   115	  return r;
+   116	}
+   117	
+   118	/* [b, stats] = robustfit(X, y) with X = n x k (no constant column), bisquare, tune 4.685.
+   119	 * Returns b (k + 1 values, constant first) and stats.s. Rows with NaN are dropped first. */
+   120	int gf_robustfit(const double *Xin, int n0, int k, const double *y0, double *b, double *s_out) {
+   121	  const double tune = 4.685, D = sqrt(EPS);
+   122	  int rc = 0, p = k + 1, n = 0;
+   123	  double *X = NULL, *y = NULL, *E = NULL, *h = NULL, *adj = NULL, *r = NULL, *w = NULL, *b0 = NULL;
+   124	  double *xw = NULL, *yw = NULL, *work = NULL, *Xp = NULL, *Rs = NULL;
+   125	  on_qr_t qr;
+   126	  memset(&qr, 0, sizeof qr);
+   127	  ALLOC(X, (size_t)n0 * p); ALLOC(y, n0);
+   128	  for (int i = 0; i < n0; i++) {
+   129	    int ok = !isnan(y0[i]);
+   130	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   131	    if (!ok) continue;
+   132	    y[n] = y0[i];
+   133	    n++;
+   134	  }
+   135	  for (int i = 0, m = 0; i < n0; i++) {               /* X = [ones X] over kept rows */
+   136	    int ok = !isnan(y0[i]);
+   137	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   138	    if (!ok) continue;
+   139	    X[m] = 1.0;
+   140	    for (int j = 0; j < k; j++) X[(size_t)(j + 1) * n + m] = Xin[(size_t)j * n0 + i];
+   141	    m++;
+   142	  }
+   143	  if (n <= p) { rc = -2; goto done; }                 /* stats:robustfit:NotEnoughData */
+   144	  ALLOC(E, (size_t)n * p); ALLOC(h, n); ALLOC(adj, n); ALLOC(r, n); ALLOC(w, n); ALLOC(b0, p);
+   145	  ALLOC(xw, (size_t)n * p); ALLOC(yw, n); ALLOC(work, n); ALLOC(Xp, (size_t)n * p); ALLOC(Rs, (size_t)p * p);
+   146	  int xrank = qr_solve_rank(X, n, p, y, b, &qr, n > p ? n : p);
+   147	  if (xrank <= 0) { rc = -3; goto done; }             /* rank zero or failure */
+   148	  /* E = X(:, perm(1:xrank)) / R(1:xrank, 1:xrank);  h = min(.9999, sum(E.*E, 2)) */
+   149	  for (int j = 0; j < xrank; j++) memcpy(Xp + (size_t)j * n, X + (size_t)qr.perm[j] * n, (size_t)n * sizeof(double));
+   150	  for (int j = 0; j < xrank; j++) for (int i = 0; i < xrank; i++) Rs[(size_t)j * xrank + i] = qr.R[(size_t)j * p + i];
+   151	  TRY(on_mrdivide(Xp, n, xrank, Rs, E));
+   152	  for (int i = 0; i < n; i++) {
+   153	    double s = 0.0;
+   154	    for (int j = 0; j < xrank; j++) { double e = E[(size_t)j * n + i]; s += e * e; }
+   155	    h[i] = s < 0.9999 ? s : 0.9999;                    /* min(0.9999, s), NaN ignored */
+   156	    adj[i] = 1 / sqrt(1 - h[i]);
+   157	  }
+   158	  int dfe = n - xrank;
+   159	  on_mv(X, n, p, b, r);
+   160	  for (int i = 0; i < n; i++) r[i] = y[i] - r[i];
+   161	  double ols_s = on_norm2(r, n) / sqrt((double)dfe);
+   162	  int iter = 0, wxrank = xrank;
+   163	  for (int j = 0; j < p; j++) b0[j] = 0.0;
+   164	  for (int i = 0; i < n; i++) w[i] = 1.0;
+   165	  for (;;) {
+   166	    int go = iter == 0;
+   167	    if (!go) for (int j = 0; j < p && !go; j++) go = fabs(b[j] - b0[j]) > D * max_nan(fabs(b[j]), fabs(b0[j]));
+   168	    if (!go || iter >= 50) break;
+   169	    iter++;
+   170	    if (iter == 1) {                                     /* speed: r = y - X*b from just above, b unchanged */
+   171	      for (int i = 0; i < n; i++) r[i] = r[i] * adj[i];
+   172	    } else {
+   173	      on_mv(X, n, p, b, r);
+   174	      for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];     /* radj = r .* adjfactor */
+   175	    }
+   176	    double s = madsigma(r, n, wxrank, work);
+   177	    if (s == 0) s = 1;
+   178	    double st = s * tune;
+   179	    for (int i = 0; i < n; i++) w[i] = bisq(r[i] / st);
+   180	    memcpy(b0, b, (size_t)p * sizeof(double));
+   181	    /* wfit: sw = sqrt(w); yw = y .* sw; xw = x .* sw */
+   182	    for (int i = 0; i < n; i++) { double sw = sqrt(w[i]); yw[i] = y[i] * sw; for (int j = 0; j < p; j++) xw[(size_t)j * n + i] = X[(size_t)j * n + i] * sw; }
+   183	    wxrank = qr_solve_rank(xw, n, p, yw, b, NULL, n > p ? n : p);
+   184	    if (wxrank < 0) { rc = -1; goto done; }
+   185	  }
+   186	  /* stats.s */
+   187	  on_mv(X, n, p, b, r);
+   188	  for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];
+   189	  double mad_s = madsigma(r, n, xrank, work);
+   190	  double sig = max_nan(mad_s, EPS), st = sig * tune;
+   191	  /* robust_sigma */
+   192	  double sum_d = 0.0, m2 = 0.0;
+   193	  double *dphi = work;                                /* reuse */
+   194	  for (int i = 0; i < n; i++) {
+   195	    double u = r[i] / st, phi = u * bisq(u);
+   196	    double up = u + 0.0001, um = u - 0.0001;
+   197	    dphi[i] = (up * bisq(up) - um * bisq(um)) / (2 * 0.0001);
+   198	    sum_d += dphi[i];
+   199	    m2 += (1 - h[i]) * (phi * phi);
+   200	  }
+   201	  double m1 = sum_d / n;
+   202	  m2 = m2 / (n - xrank);
+   203	  double K = 1 + ((double)xrank / n) * on_var(dphi, n) / pow(m1, 2.0);
+   204	  double robust_s = K * sqrt(m2) * st / fabs(m1);
+   205	  double xr2 = pow((double)xrank, 2.0);
+   206	  *s_out = max_nan(robust_s, sqrt((pow(ols_s, 2.0) * xr2 + pow(robust_s, 2.0) * n) / (xr2 + n)));
+   207	done:
+   208	  free(X); free(y); free(E); free(h); free(adj); free(r); free(w); free(b0); free(xw); free(yw); free(work);
+   209	  free(Xp); free(Rs);
+   210	  on_qr_free(&qr);
+   211	  return rc;
+   212	}
+   213	
+   214	/* ------------------------------------------------------------------ piecewise_robustfit_timeseries */
+   215	
+   216	/* robust_poly_fit_chunk: polyFit (len L), fittedPolyOrder, minAIC */
+   217	static int robust_poly_fit_chunk(const double *ts, const unsigned char *gaps, int L, double madX, double maxOrder,
+   218	                                 double *fit, int *order_out, double *minAIC_out) {
+   219	  int rc = 0, ngap = 0, nf = 0;
+   220	  double *tmp = NULL, *dev = NULL, *D = NULL, *Xs = NULL, *ys = NULL, **coef = NULL;
+   221	  int *idx = NULL, P = 0;
+   222	  int fitted = 0;
+   223	  double minAIC = 1e16;
+   224	  int have_fit = 0;
+   225	  for (int i = 0; i < L; i++) ngap += gaps[i] != 0;
+   226	  if (L - ngap < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   227	  ALLOC(tmp, L); ALLOC(dev, L); ALLOC(idx, L);
+   228	  {
+   229	    int m = 0;
+   230	    for (int i = 0; i < L; i++) if (!gaps[i]) tmp[m++] = ts[i];
+   231	    double med = on_median(tmp, m);
+   232	    for (int i = 0; i < L; i++) dev[i] = fabs(ts[i] - med);
+   233	    double mad = on_median(dev, L);
+   234	    for (int i = 0; i < L; i++) if (dev[i] <= madX * mad && !gaps[i]) idx[nf++] = i;   /* setdiff(find(..), gaps) */
+   235	  }
+   236	  if (nf < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   237	  P = (int)(maxOrder < nf - 2 ? maxOrder : nf - 2);
+   238	  ALLOC(D, (size_t)L * (P + 1));
+   239	  for (int j = 0; j <= P; j++)                         /* (x/L) .^ j, x = 1..L */
+   240	    for (int i = 0; i < L; i++) D[(size_t)j * L + i] = pow((double)(i + 1) / L, (double)j);
+   241	  ALLOC(ys, nf);
+   242	  for (int i = 0; i < nf; i++) ys[i] = ts[idx[i]];
+   243	  if (on_var(ys, nf) < 1e-9) {                         /* polyfit((1:nf)', y, 0) */
+   244	    double *xx = malloc((size_t)nf * sizeof(double)), c;
+   245	    on_polyfit_s S;
+   246	    if (!xx) { rc = -1; goto done; }
+   247	    for (int i = 0; i < nf; i++) xx[i] = i + 1;
+   248	    int e = on_polyfit(xx, ys, nf, 0, 0, &c, &S);
+   249	    free(xx); on_polyfit_free(&S);
+   250	    if (e) { rc = -1; goto done; }
+   251	    for (int i = 0; i < L; i++) fit[i] = D[i] * c;
+   252	    goto out;
+   253	  }
+   254	  ALLOC(coef, P + 1);
+   255	  ALLOC(Xs, (size_t)nf * (P > 0 ? P : 1));
+   256	  for (int j = 0; j <= P && j <= fitted + 2; j++) {
+   257	    /* robustfit(designMatrix(indexForFit, 2:j+1), y) */
+   258	    for (int c = 0; c < j; c++) for (int i = 0; i < nf; i++) Xs[(size_t)c * nf + i] = D[(size_t)(c + 1) * L + idx[i]];
+   259	    coef[j] = malloc((size_t)(j + 1) * sizeof(double));
+   260	    if (!coef[j]) { rc = -1; goto done; }
+   261	    double s;
+   262	    if (gf_robustfit(Xs, nf, j, ys, coef[j], &s)) { rc = -1; goto done; }
+   263	    int K = j + 1;
+   264	    double aic = 2 * K + 0.5 * nf * log(s) + 2 * K * (K + 1) / (double)(nf - K - 1);
+   265	    if (aic < minAIC) { minAIC = aic; fitted = j; }
+   266	    if (j == fitted + 2) {                             /* designMatrix(:,1:f+1) * coeffs{f+1} */
+   267	      on_mv(D, L, fitted + 1, coef[fitted], fit);
+   268	      have_fit = 1;
+   269	    }
+   270	  }
+   271	  if (!have_fit) {                                     /* designMatrix(:,1) * robustPolyCoeffs{1} */
+   272	    for (int i = 0; i < L; i++) fit[i] = D[i] * coef[0][0];
+   273	    minAIC = 0;
+   274	  }
+   275	out:
+   276	  *order_out = fitted;
+   277	  *minAIC_out = minAIC;
+   278	done:
+   279	  if (coef) for (int j = 0; j <= P; j++) free(coef[j]);
+   280	  free(coef); free(tmp); free(dev); free(D); free(Xs); free(ys); free(idx);
+   281	  return rc;
+   282	}
+   283	
+   284	/* generate_timeseries_chunks: chunk [start, end] (1-based) and pads */
+   285	static int generate_chunks(const unsigned char *gaps, int n, int chunk, double offset, int **cs, int **ce, int **p1,
+   286	                           int **p2, int *nch) {
+   287	  int numChunks = n / chunk, rem = n - numChunks * chunk;
+   288	  int first = chunk + (int)ceil(rem / 2.0);
+   289	  if (offset != 0) { numChunks += 1; first -= (int)floor(offset * chunk); }
+   290	  *cs = calloc((size_t)numChunks + 1, sizeof(int)); *ce = calloc((size_t)numChunks + 1, sizeof(int));
+   291	  *p1 = calloc((size_t)numChunks + 1, sizeof(int)); *p2 = calloc((size_t)numChunks + 1, sizeof(int));
+   292	  if (!*cs || !*ce || !*p1 || !*p2) return -1;
+   293	  int navail = 0;
+   294	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   295	  for (int c = 1; c <= numChunks; c++) {
+   296	    int start = 1 + (c > 1) * first + (c - 2 > 0 ? c - 2 : 0) * chunk;
+   297	    int end = (c < numChunks) * (first + (c - 1) * chunk) + (c == numChunks) * n;
+   298	    int ngap = 0;
+   299	    for (int i = start; i <= end; i++) ngap += gaps[i - 1] != 0;
+   300	    (*cs)[c - 1] = start; (*ce)[c - 1] = end;
+   301	    if (gaps[start - 1] && start != 1) {
+   302	      int nleft = 0;
+   303	      for (int i = 1; i < start; i++) nleft += !gaps[i - 1];
+   304	      if (nleft) {
+   305	        int want = nleft - (nleft < ngap ? nleft : ngap) + 1, cnt = 0, li = 0;  /* leftIndex(end-min+1) */
+   306	        for (int i = 1; i < start; i++) if (!gaps[i - 1] && ++cnt == want) { li = i; break; }
+   307	        (*cs)[c - 1] = li; (*p1)[c - 1] = start - li;
+   308	      }
+   309	    }
+   310	    if (gaps[end - 1] && end != n) {
+   311	      int nright = 0;
+   312	      for (int i = end + 1; i <= n; i++) nright += !gaps[i - 1];
+   313	      if (nright) {
+   314	        int want = nright < ngap ? nright : ngap, cnt = 0, ri = 0;
+   315	        for (int i = end + 1; i <= n; i++) if (!gaps[i - 1] && ++cnt == want) { ri = i; break; }
+   316	        (*ce)[c - 1] = ri; (*p2)[c - 1] = ri - end;
+   317	      }
+   318	    }
+   319	  }
+   320	  *nch = numChunks;
+   321	  return 0;
+   322	}
+   323	
+   324	static int fit_chunks(const double *ts, const unsigned char *gaps, int n, int chunk, double madX, double maxOrder,
+   325	                      double offset, double *fits, int *maxorder) {
+   326	  int *cs = NULL, *ce = NULL, *p1 = NULL, *p2 = NULL, nch = 0, rc = 0, pos = 0;
+   327	  double *f = NULL;
+   328	  *maxorder = -1;
+   329	  TRY(generate_chunks(gaps, n, chunk, offset, &cs, &ce, &p1, &p2, &nch));
+   330	  ALLOC(f, n);
+   331	  for (int c = 0; c < nch; c++) {
+   332	    int L = ce[c] - cs[c] + 1, ord;
+   333	    double aic;
+   334	    if (L > n) { rc = -1; goto done; }
+   335	    TRY(robust_poly_fit_chunk(ts + cs[c] - 1, gaps + cs[c] - 1, L, madX, maxOrder, f, &ord, &aic));
+   336	    int keep = L - p1[c] - p2[c];
+   337	    if (keep < 0 || pos + keep > n) { rc = -1; goto done; }
+   338	    memcpy(fits + pos, f + p1[c], (size_t)keep * sizeof(double));
+   339	    pos += keep;
+   340	    if (ord > *maxorder) *maxorder = ord;
+   341	  }
+   342	  if (pos != n) rc = -1;                               /* vertcat must give n values */
+   343	done:
+   344	  free(cs); free(ce); free(p1); free(p2); free(f);
+   345	  return rc;
+   346	}
+   347	
+   348	int gf_piecewise_robustfit(const double *ts_in, int n, double chunkIn, double madX, double maxOrder,
+   349	                           const unsigned char *gaps, double *out) {
+   350	  int rc = 0, navail = 0;
+   351	  double *ts = NULL, *pf = NULL, *pfs = NULL, *xa = NULL, *ya = NULL, *xg = NULL, *yg = NULL, *tr = NULL;
+   352	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   353	  if (navail < 2) { memcpy(out, ts_in, (size_t)n * sizeof(double)); return 0; }
+   354	  int chunk = (int)round(chunkIn);
+   355	  if (n < 11) {
+   356	    int ord; double aic;
+   357	    return robust_poly_fit_chunk(ts_in, gaps, n, madX, maxOrder, out, &ord, &aic);
+   358	  }
+   359	  int numChunks = n / chunk;
+   360	  if (chunk < 5) chunk = 5;
+   361	  if (chunk > n) { chunk = n; numChunks = 1; }
+   362	  if (numChunks == 1) chunk = n;
+   363	  ALLOC(ts, n); ALLOC(pf, n); ALLOC(pfs, n); ALLOC(tr, n);
+   364	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   365	  int o1, o2;
+   366	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0, pf, &o1));
+   367	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0.5, pfs, &o2));
+   368	  int ng = n - navail;
+   369	  if (ng > 0) {                                        /* spline-fill the gaps of ts and both fits */
+   370	    ALLOC(xa, navail); ALLOC(ya, navail); ALLOC(xg, ng); ALLOC(yg, ng);
+   371	    for (int i = 0, a = 0, g = 0; i < n; i++) { if (gaps[i]) xg[g++] = i + 1; else xa[a++] = i + 1; }
+   372	    double *arr[3] = {ts, pf, pfs};
+   373	    for (int t = 0; t < 3; t++) {
+   374	      for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) ya[a++] = arr[t][i];
+   375	      TRY(on_interp1_spline_extrap(xa, ya, navail, xg, ng, yg));
+   376	      for (int i = 0, g = 0; i < n; i++) if (gaps[i]) arr[t][i] = yg[g++];
+   377	    }
+   378	  }
+   379	  for (int i = 0; i < n; i++) {
+   380	    double r1 = fabs(ts[i] - pf[i]), r2 = fabs(ts[i] - pfs[i]);
+   381	    double a1 = r1 * r1, a2 = r2 * r2;
+   382	    double t1 = a2 / ((a1 + a2)), t2 = a1 / ((a1 + a2));
+   383	    if (isnan(t1)) t1 = 0.5;
+   384	    if (isnan(t2)) t2 = 0.5;
+   385	    tr[i] = pf[i] * t1 + pfs[i] * t2;
+   386	  }
+   387	  int sgOrder = o1 > o2 ? o1 : o2, sgWin = chunk / 2;
+   388	  if (sgWin % 2 == 0) sgWin += 1;
+   389	  if (sgOrder > sgWin - 2) sgOrder = sgWin - 2;
+   390	  TRY(on_sgolayfilt(tr, n, sgOrder, sgWin, out));
+   391	done:
+   392	  free(ts); free(pf); free(pfs); free(xa); free(ya); free(xg); free(yg); free(tr);
+   393	  return rc;
+   394	}
+   395	
+   396	/* ------------------------------------------------------------------ giant transits */
+   397	
+   398	/* find_datagap_locations on a mask: run starts/ends (1-based) */
+   399	static int runs_of(const unsigned char *m, int n, gf_ivec *st, gf_ivec *en) {
+   400	  st->n = en->n = 0;
+   401	  for (int i = 0; i < n;) {
+   402	    if (!m[i]) { i++; continue; }
+   403	    int j = i;
+   404	    while (j + 1 < n && m[j + 1]) j++;
+   405	    if (iv_push(st, i + 1) || iv_push(en, j + 1)) return -1;
+   406	    i = j + 1;
+   407	  }
+   408	  return 0;
+   409	}
+   410	
+   411	/* isolate_giant_transits (long cadence: pad 2). Fills gt mask (n), returns mad. */
+   412	static int isolate_giant_transits(const double *ts, int n, double madX, double madXScale, double maxOrder,
+   413	                                  double chunkLen, const unsigned char *gaps, double *trend, int *have_trend,
+   414	                                  unsigned char *gt, int *n_gt, double *mad_out) {
+   415	  int rc = 0;
+   416	  double *res = NULL, *tmp = NULL;
+   417	  gf_ivec st = {0}, en = {0};
+   418	  ALLOC(res, n); ALLOC(tmp, n);
+   419	  if (!*have_trend) {
+   420	    TRY(gf_piecewise_robustfit(ts, n, chunkLen, madX, maxOrder, gaps, trend));
+   421	    *have_trend = 1;
+   422	  }
+   423	  for (int i = 0; i < n; i++) res[i] = ts[i] - trend[i];
+   424	  int m = 0;
+   425	  for (int i = 0; i < n; i++) if (!gaps[i]) tmp[m++] = res[i];
+   426	  double med = on_median(tmp, m);
+   427	  /* right side: residual > med */
+   428	  m = 0;
+   429	  for (int i = 0; i < n; i++) if (res[i] > med && !gaps[i]) tmp[m++] = res[i];
+   430	  double medR = on_median(tmp, m);
+   431	  m = 0;
+   432	  for (int i = 0; i < n; i++) if (res[i] > med) tmp[m++] = fabs(res[i] - medR);
+   433	  double mad = on_median(tmp, m);
+   434	  if (madXScale != 1) {
+   435	    madXScale = mad / madXScale;
+   436	    if (madXScale > 1) madXScale = 1;
+   437	    if (madXScale < 0.5) madXScale = 0.5;
+   438	  }
+   439	  double thr = -madX * madXScale * mad;
+   440	  memset(gt, 0, (size_t)n);
+   441	  int nout = 0;
+   442	  for (int i = 0; i < n; i++) if (res[i] < med && (res[i] - med) < thr) { gt[i] = 1; nout++; }
+   443	  if (nout > 1) {
+   444	    TRY(runs_of(gt, n, &st, &en));
+   445	    for (int k = 0; k < st.n; k++) {
+   446	      int nvalid = 0;
+   447	      for (int i = st.v[k]; i <= en.v[k]; i++) nvalid += !gaps[i - 1];
+   448	      int a = st.v[k], b = en.v[k];
+   449	      if (nvalid > 1) { a -= 2; b += 2; if (a < 1) a = 1; if (b > n) b = n; }
+   450	      for (int i = a; i <= b; i++) gt[i - 1] = 1;
+   451	    }
+   452	  }
+   453	  int c = 0;
+   454	  for (int i = 0; i < n; i++) c += gt[i];
+   455	  *n_gt = c;
+   456	  *mad_out = mad;
+   457	done:
+   458	  free(res); free(tmp); gf_iv_free(&st); gf_iv_free(&en);
+   459	  return rc;
+   460	}
+   461	
+   462	int gf_identify_giant_transits(const double *ts_in, const unsigned char *gaps_in, int n, const gf_params *p,
+   463	                               double maxDutyCycle, const double *trend_in, gf_ivec *gtv, gf_ivec *normal,
+   464	                               double *trend_out, int *trend_valid) {
+   465	  int rc = 0;
+   466	  double *ts = NULL, *x = NULL, *y = NULL, *steps = NULL, *tsi = NULL, *sub = NULL, *subtr = NULL;
+   467	  unsigned char *gaps = NULL, *gt = NULL, *gt2 = NULL, *subg = NULL;
+   468	  int *nidx = NULL;
+   469	  gf_ivec st = {0}, en = {0};
+   470	  gtv->n = normal->n = 0;
+   471	  *trend_valid = 0;
+   472	  ALLOC(ts, n); ALLOC(gaps, n); ALLOC(gt, n); ALLOC(gt2, n); ALLOC(tsi, n); ALLOC(steps, n); ALLOC(nidx, n);
+   473	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   474	  memcpy(gaps, gaps_in, (size_t)n);
+   475	  for (int i = 0; i < n; i++) if (isnan(ts[i])) { gaps[i] = 1; ts[i] = 0; }
+   476	  if (maxDutyCycle < 0) maxDutyCycle = 1;
+   477	  double cad = p->cadenceDurationInMinutes;
+   478	  int maxGT = (int)trunc(p->maxGiantTransitDurationInHours * 60 / cad);
+   479	  double chunkLen = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / cad);
+   480	  int navail = 0;
+   481	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   482	  if (navail < 4) {
+   483	    for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1));
+   484	    goto done;
+   485	  }
+   486	  ALLOC(x, navail); ALLOC(y, navail);
+   487	  for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) { x[a] = i + 1; y[a] = ts[i]; a++; }
+   488	  for (int i = 0; i < n; i++) steps[i] = i + 1;
+   489	  int anygap = navail < n;
+   490	  if (anygap) {
+   491	    if (gaps[0] || gaps[n - 1]) on_interp1_linear(x, y, navail, steps, n, on_median(y, navail), tsi);
+   492	    else on_interp1_linear(x, y, navail, steps, n, NAN, tsi);
+   493	  } else memcpy(tsi, ts, (size_t)n * sizeof(double));
+   494	  int have_trend = trend_in != NULL;
+   495	  if (have_trend) memcpy(trend_out, trend_in, (size_t)n * sizeof(double));
+   496	  double duty = 2, mad1;
+   497	  int ngt;
+   498	  while (duty > maxDutyCycle && chunkLen > p->maxDetrendPolyOrder + 1) {
+   499	    TRY(isolate_giant_transits(tsi, n, p->madXFactor, 1, p->maxDetrendPolyOrder, chunkLen, gaps, trend_out,
+   500	                               &have_trend, gt, &ngt, &mad1));
+   501	    int nnorm = n - ngt;
+   502	    if (ngt > 0 && nnorm > 0) {
+   503	      int m = 0;
+   504	      for (int i = 0; i < n; i++) if (!gt[i]) nidx[m++] = i + 1;
+   505	      free(sub); free(subtr); free(subg);
+   506	      sub = malloc((size_t)m * sizeof(double)); subtr = malloc((size_t)m * sizeof(double)); subg = malloc((size_t)m);
+   507	      if (!sub || !subtr || !subg) { rc = -1; goto done; }
+   508	      for (int k = 0; k < m; k++) { sub[k] = tsi[nidx[k] - 1]; subg[k] = gaps[nidx[k] - 1]; subtr[k] = trend_out[nidx[k] - 1]; }
+   509	      int ht2 = 1, ngt2;
+   510	      double mad2;
+   511	      TRY(isolate_giant_transits(sub, m, p->madXFactor, mad1, p->maxDetrendPolyOrder, chunkLen, subg, subtr, &ht2,
+   512	                                 gt2, &ngt2, &mad2));
+   513	      for (int k = 0; k < m; k++) if (gt2[k]) gt[nidx[k] - 1] = 1;  /* sort([gt; idxNormal(gt2)]) */
+   514	      TRY(runs_of(gt, n, &st, &en));
+   515	      on_interp1_linear(x, y, navail, steps, n, NAN, tsi); /* timeSeries = interp1(avail, ts, timeSteps) */
+   516	      for (int k = 0; k < st.n; k++)
+   517	        if (en.v[k] - st.v[k] + 1 > maxGT)
+   518	          for (int i = st.v[k] + maxGT; i <= en.v[k]; i++) gt[i - 1] = 0;
+   519	      int c = 0;
+   520	      for (int i = 0; i < n; i++) c += gt[i] && !gaps[i];
+   521	      duty = (double)c / n;
+   522	      chunkLen = round(chunkLen / 2);
+   523	      gtv->n = normal->n = 0;
+   524	      for (int i = 0; i < n; i++) {
+   525	        if (gaps[i]) continue;
+   526	        if (gt[i]) TRY(iv_push(gtv, i + 1)); else TRY(iv_push(normal, i + 1));
+   527	      }
+   528	    } else {
+   529	      gtv->n = normal->n = 0;
+   530	      if (ngt == 0) { for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1)); }
+   531	      else { for (int i = 0; i < n; i++) if (!gaps[i] && !gt[i]) TRY(iv_push(normal, i + 1)); }
+   532	      duty = 0;
+   533	    }
+   534	  }
+   535	  *trend_valid = have_trend;
+   536	done:
+   537	  free(ts); free(x); free(y); free(steps); free(tsi); free(sub); free(subtr);
+   538	  free(gaps); free(gt); free(gt2); free(subg); free(nidx);
+   539	  gf_iv_free(&st); gf_iv_free(&en);
+   540	  return rc;
+   541	}
+   542	
+   543	int gf_identify_astrophysical_events(const double *flux_in, const unsigned char *gaps, int n, const gf_params *p,
+   544	                                     double maxDutyCycle, gf_ivec *astro, double *trend, int *trend_valid) {
+   545	  int rc = 0, navail = 0;
+   546	  double *flux = NULL, *zeros = NULL, *tr2 = NULL;
+   547	  gf_ivec gt = {0}, nm = {0}, micro = {0}, nm2 = {0};
+   548	  astro->n = 0;
+   549	  *trend_valid = 0;
+   550	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   551	  if (navail == 0) return 0;
+   552	  ALLOC(flux, n); ALLOC(zeros, n); ALLOC(tr2, n);
+   553	  TRY(gf_identify_giant_transits(flux_in, gaps, n, p, maxDutyCycle, NULL, &gt, &nm, trend, trend_valid));
+   554	  if (!*trend_valid) goto done;
+   555	  for (int i = 0; i < n; i++) flux[i] = flux_in[i] - trend[i];
+   556	  {
+   557	    double s = 0.0; int m = 0;
+   558	    for (int i = 0; i < n; i++) if (!gaps[i]) { s += flux[i]; m++; }
+   559	    double meanFlux = s / m;
+   560	    for (int i = 0; i < n; i++) if (!gaps[i]) flux[i] = 2 * meanFlux - flux[i];
+   561	  }
+   562	  int tv2;
+   563	  TRY(gf_identify_giant_transits(flux, gaps, n, p, maxDutyCycle, zeros, &micro, &nm2, tr2, &tv2));
+   564	  TRY(iv_set(astro, gt.v, gt.n));
+   565	  for (int i = 0; i < micro.n; i++) TRY(iv_push(astro, micro.v[i]));
+   566	  iv_sort_unique(astro);
+   567	done:
+   568	  free(flux); free(zeros); free(tr2);
+   569	  gf_iv_free(&gt); gf_iv_free(&nm); gf_iv_free(&micro); gf_iv_free(&nm2);
+   570	  return rc;
+   571	}
+   572	
+   573	/* ------------------------------------------------------------------ condest / normest1 (Octave 8.4) */
+   574	
+   575	static double sgn(double v) { return (v > 0) - (v < 0); }
+   576	
+   577	/* condest(R) for the upper-triangular R of polyfit (Octave 8.4 condest.m + normest1.m):
+   578	 * lu(R) = I * R, Ainv = R \ I, Ainvt = R', Anorm = norm(R, 1),
+   579	 * est = Anorm * normest1(@(x) Ainv*x, @(x) Ainvt\x, t = min(n, 5)), random starts from rng.
+   580	 * *err = 1 for a failure or for a path where Octave's normest1 itself would raise an error. */
+   581	extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
+   582	                   const double *, const int *, const double *, const int *, const double *, double *,
+   583	                   const int *, size_t, size_t);
+   584	
+   585	static int all_any_abs_eq(const double *A, int ca, const double *B, int cb, int n) {
+   586	  /* all(any(abs(A' * B) == n)) for +-1 / 0 matrices (exact integer products) */
+   587	  for (int c = 0; c < cb; c++) {
+   588	    int any = 0;
+   589	    for (int a = 0; a < ca && !any; a++) {
+   590	      double d = 0.0;
+   591	      for (int r = 0; r < n; r++) d += A[(size_t)a * n + r] * B[(size_t)c * n + r];
+   592	      any = fabs(d) == n;
+   593	    }
+   594	    if (!any) return 0;
+   595	  }
+   596	  return 1;
+   597	}
+   598	
+   599	static int col_hits(const double *v, const double *B, int cb, int n) {
+   600	  /* any(abs(v' * B) == n) */
+   601	  for (int c = 0; c < cb; c++) {
+   602	    double d = 0.0;
+   603	    for (int r = 0; r < n; r++) d += v[r] * B[(size_t)c * n + r];
+   604	    if (fabs(d) == n) return 1;
+   605	  }
+   606	  return 0;
+   607	}
+   608	
+   609	double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err) {
+   610	  *err = 0;
+   611	  if (n == 1) return fabs(R[0]) * fabs(1.0 / R[0]);
+   612	  for (int j = 0; j < n; j++) if (R[(size_t)j * n + j] == 0) return INFINITY;
+   613	  int t = n < 5 ? n : 5, rc = 0;
+   614	  double *Ainv = NULL, *Rt = NULL, *X = NULL, *Y = NULL, *S = NULL, *Sold = NULL, *Z = NULL, *h = NULL, *u = NULL;
+   615	  int *idx = NULL, *idx_hist = NULL, *ord = NULL;
+   616	  double est = NAN;
+   617	  ALLOC(Ainv, (size_t)n * n); ALLOC(Rt, (size_t)n * n); ALLOC(X, (size_t)n * t); ALLOC(Y, (size_t)n * t);
+   618	  ALLOC(S, (size_t)n * t); ALLOC(Sold, (size_t)n * t); ALLOC(Z, (size_t)n * t); ALLOC(h, n); ALLOC(u, (size_t)n * t);
+   619	  ALLOC(idx, n); ALLOC(idx_hist, n); ALLOC(ord, n);
+   620	  for (int j = 0; j < n; j++) Ainv[(size_t)j * n + j] = 1.0;
+   621	  TRY(on_mldivide(R, n, Ainv, n, NULL));                 /* Ainv = U \ (L \ P) */
+   622	  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) Rt[(size_t)j * n + i] = R[(size_t)i * n + j];
+   623	  double Anorm = 0.0;
+   624	  for (int j = 0; j < n; j++) {
+   625	    double s = 0.0;
+   626	    for (int i = 0; i < n; i++) s += fabs(R[(size_t)j * n + i]);
+   627	    if (isnan(s)) { Anorm = NAN; break; }
+   628	    if (s > Anorm) Anorm = s;
+   629	  }
+   630	  /* X = [ones(n,1), sign(2*rand(n,t-1) - 1)] and make its columns non-parallel */
+   631	  for (int i = 0; i < n; i++) X[i] = 1.0;
+   632	  if (t > 1) {
+   633	    TRY(rng->rand(rng, u, n, t - 1));
+   634	    for (int k = 0; k < n * (t - 1); k++) X[n + k] = sgn(2 * u[k] - 1);
+   635	  }
+   636	  {
+   637	    int i = 2;
+   638	    double imax = fmin((double)t, pow(2.0, n - 1));
+   639	    while (i <= imax) {
+   640	      if (col_hits(X + (size_t)(i - 1) * n, X, i - 1, n)) {
+   641	        TRY(rng->rand(rng, u, n, 1));
+   642	        for (int r = 0; r < n; r++) X[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   643	      } else i++;
+   644	    }
+   645	  }
+   646	  for (int k = 0; k < n * t; k++) X[k] /= n;
+   647	  int xc = t, sc = t, soc = t;                           /* columns of X, S, Sold */
+   648	  int it = 0, idx_best = 0, converged = 0, nidx = n;
+   649	  double nest = 0, nest_old = 0;
+   650	  static const double one = 1.0, zero = 0.0;
+   651	  while (!converged && it < 5) {
+   652	    it++;
+   653	    if (xc == 1) on_mv(Ainv, n, n, X, Y);                /* Y = Ainv * X */
+   654	    else dgemm_("N", "N", &n, &xc, &n, &one, Ainv, &n, X, &n, &zero, Y, &n, 1, 1);
+   655	    int j = 0;
+   656	    nest = NAN;
+   657	    for (int c = 0; c < xc; c++) {                       /* [nest, j] = max(sum(abs(Y), 1)) */
+   658	      double s = 0.0;
+   659	      for (int r = 0; r < n; r++) s += fabs(Y[(size_t)c * n + r]);
+   660	      if (!isnan(s) && (isnan(nest) || s > nest)) { nest = s; j = c; }
+   661	    }
+   662	    if (isnan(nest)) j = 0;
+   663	    if ((nest > nest_old) || it == 2) { if (j >= nidx) { rc = -1; goto done; } idx_best = idx[j]; }
+   664	    if (nest <= nest_old && it >= 2) { nest = nest_old; break; }
+   665	    nest_old = nest;
+   666	    memcpy(Sold, S, (size_t)n * sc * sizeof(double));
+   667	    soc = sc;
+   668	    for (int k = 0; k < n * xc; k++) { double v = sgn(Y[k]); S[k] = v == 0 ? 1 : v; }
+   669	    sc = xc;
+   670	    int possible_break = 0;
+   671	    if (all_any_abs_eq(Sold, soc, S, sc, n)) { possible_break = 1; converged = 1; }
+   672	    else if (t > 1) {
+   673	      int i = 1;
+   674	      double imax = fmin((double)t, pow(2.0, n - 1) - n);
+   675	      while (i <= imax) {
+   676	        if (i > sc) { rc = -2; goto done; }              /* Octave would index S out of bounds */
+   677	        const double *v = S + (size_t)(i - 1) * n;
+   678	        if (col_hits(v, S, i - 1, n) || col_hits(v, Sold, soc, n)) {
+   679	          TRY(rng->rand(rng, u, n, 1));
+   680	          for (int r = 0; r < n; r++) S[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   681	        } else i++;
+   682	      }
+   683	    }
+   684	    if (!possible_break) {
+   685	      memcpy(Z, S, (size_t)n * sc * sizeof(double));
+   686	      TRY(on_mldivide(Rt, n, Z, sc, NULL));              /* Z = Ainvt \ S */
+   687	      for (int r = 0; r < n; r++) {                       /* h = max(abs(Z), [], 2) */
+   688	        double m = NAN;
+   689	        for (int c = 0; c < sc; c++) { double v = fabs(Z[(size_t)c * n + r]); if (!isnan(v) && (isnan(m) || v > m)) m = v; }
+   690	        h[r] = m;
+   691	      }
+   692	      if (it >= 2) {
+   693	        double hm = NAN;
+   694	        for (int r = 0; r < n; r++) if (!isnan(h[r]) && (isnan(hm) || h[r] > hm)) hm = h[r];
+   695	        if (idx_best < 1 || idx_best > n) { rc = -1; goto done; }
+   696	        if (hm == h[idx_best - 1]) break;
+   697	      }
+   698	      for (int r = 0; r < n; r++) ord[r] = r;             /* [h, idx] = sort(h, "descend"), stable */
+   699	      for (int a = 1; a < n; a++) {
+   700	        int v = ord[a], b = a - 1;
+   701	        while (b >= 0) {
+   702	          double hb = h[ord[b]], hv = h[v];
+   703	          int before = isnan(hv) ? !isnan(hb) : (!isnan(hb) && hv > hb);
+   704	          if (!before) break;
+   705	          ord[b + 1] = ord[b]; b--;
+   706	        }
+   707	        ord[b + 1] = v;
+   708	      }
+   709	      int tmax;
+   710	      if (t > 1) {
+   711	        int allused = 1;
+   712	        for (int k = 0; k < t; k++) allused = allused && idx_hist[ord[k]];
+   713	        if (allused) break;
+   714	        int m = 0;
+   715	        for (int k = 0; k < n; k++) if (!idx_hist[ord[k]]) idx[m++] = ord[k] + 1;
+   716	        nidx = m;
+   717	        tmax = m < t ? m : t;
+   718	        nidx = tmax;
+   719	      } else {
+   720	        for (int k = 0; k < n; k++) idx[k] = ord[k] + 1;
+   721	        nidx = n;
+   722	        tmax = 1;
+   723	      }
+   724	      if (tmax < 1) { rc = -1; goto done; }
+   725	      memset(X, 0, (size_t)n * t * sizeof(double));
+   726	      for (int k = 0; k < tmax; k++) X[(size_t)k * n + (idx[k] - 1)] = 1;
+   727	      for (int k = 0; k < tmax; k++) idx_hist[idx[k] - 1] = 1;
+   728	      xc = tmax;
+   729	    }
+   730	  }
+   731	  est = Anorm * nest;
+   732	done:
+   733	  free(Ainv); free(Rt); free(X); free(Y); free(S); free(Sold); free(Z); free(h); free(u);
+   734	  free(idx); free(idx_hist); free(ord);
+   735	  if (rc) *err = 1;
+   736	  return est;
+   737	}
+   738	
+   739	/* ------------------------------------------------------------------ fit_trend */
+   740	
+   741	enum { TREND_ORDERS = 64 };
+   742	
+   743	typedef struct {
+   744	  double p[TREND_ORDERS], mu[2];
+   745	  double *trend, *R, mci;
+   746	  int nc, df, stop;
+   747	} trend_row;
+   748	
+   749	/* One immutable input window. Only orders [0, nrows) have been visited. */
+   750	typedef struct {
+   751	  double *x, *y, *steps, *delta, *nearest;
+   752	  trend_row *rows;
+   753	  int nrows;
+   754	  double aic[TREND_ORDERS];
+   755	} trend_cache;
+   756	
+   757	static void trend_clear(trend_cache *c) {
+   758	  if (!c->rows) return;
+   759	  for (int j = 0; j < c->nrows; j++) {
+   760	    free(c->rows[j].trend);
+   761	    free(c->rows[j].R);
+   762	  }
+   763	  free(c->rows);
+   764	  free(c->x); free(c->y); free(c->steps); free(c->delta); free(c->nearest);
+   765	  *c = (trend_cache){0};
+   766	}
+   767	
+   768	/* Append just the next order; count even a partial row for error cleanup. */
+   769	static int trend_append(trend_cache *c, int navail, int nsteps, int ncom) {
+   770	  int rc = 0, order = c->nrows++;
+   771	  trend_row *row = &c->rows[order];
+   772	  on_polyfit_s S = {0};
+   773	  ALLOC(row->trend, nsteps);
+   774	  TRY(on_polyfit(c->x, c->y, navail, order, 1, row->p, &S));
+   775	  row->nc = S.nc; row->df = S.df;
+   776	  memcpy(row->mu, S.mu, sizeof row->mu);
+   777	  TRY(on_polyconf(row->p, c->steps, nsteps, &S, row->trend, c->delta));
+   778	  if (!S.df) goto done;
+   779	
+   780	  int K = row->nc;
+   781	  double n = ncom, mse = pow(S.normr, 2.0) / n;
+   782	  if (c->nearest) {
+   783	    double s = 0.0;
+   784	    for (int k = 0; k < nsteps; k++) { double d = c->nearest[k] - row->trend[k]; s += sq_el(d, nsteps); }
+   785	    mse = s / nsteps;
+   786	  }
+   787	  if (K != ncom - 1) {
+   788	    if (mse > 0) {
+   789	      if (log(mse) >= 0) c->aic[order] = 2 * K + n * log(mse) + 2 * K * (K + 1) / (n - K - 1);
+   790	      else c->aic[order] = log(n * mse) + 2 * K * (K + 1) / (n - K - 1);
+   791	    } else {
+   792	      c->aic[order] = INFINITY;
+   793	      row->stop = 1;  /* break before condest, unlike K == ncom - 1 */
+   794	      goto done;
+   795	    }
+   796	  } else c->aic[order] = INFINITY;
+   797	  row->R = S.R;       /* pivoted R from polyfit, not polyconf's R0 */
+   798	  S.R = NULL;
+   799	done:
+   800	  on_polyfit_free(&S);
+   801	  return rc;
+   802	}
+   803	
+   804	/* All visits before trend_clear must have identical inputs (except rng and outputs). */
+   805	static int fit_trend_cached(trend_cache *c, int ncom, const int *steps_i, int nsteps, const int *avail, int navail,
+   806	                            const double *ts, double maxOrderIn, gf_rng *rng, double *trend, int *order_out,
+   807	                            double *pcoef, double *mu) {
+   808	  int rc = 0;
+   809	  if (navail < 1 || nsteps < 0) return -1;
+   810	  int maxOrder = (int)(maxOrderIn < navail - 1 ? maxOrderIn : navail - 1);
+   811	  if (!c->rows) {
+   812	    int cap = maxOrder >= TREND_ORDERS ? TREND_ORDERS : (maxOrder > 0 ? maxOrder + 1 : 1);
+   813	    ALLOC(c->rows, cap);
+   814	    ALLOC(c->x, navail); ALLOC(c->y, navail);
+   815	    ALLOC(c->steps, nsteps); ALLOC(c->delta, nsteps);
+   816	    for (int k = 0; k < navail; k++) { c->x[k] = avail[k]; c->y[k] = ts[avail[k] - 1]; }
+   817	    for (int k = 0; k < nsteps; k++) c->steps[k] = steps_i[k];
+   818	    if (navail > 1 && nsteps > 0 &&
+   819	        (avail[navail - 1] < steps_i[nsteps - 1] || avail[0] > steps_i[0])) {
+   820	      ALLOC(c->nearest, nsteps);
+   821	      on_interp1_nearest_extrap(c->x, c->y, navail, c->steps, nsteps, c->nearest);
+   822	    }
+   823	  }
+   824	
+   825	  int order = 0;
+   826	  double prevCI = 1e9;
+   827	  for (;;) {
+   828	    if (order >= TREND_ORDERS) return -1;  /* old fit_poly limit, only if reached */
+   829	    int fresh = order == c->nrows;
+   830	    if (fresh) TRY(trend_append(c, navail, nsteps, ncom));
+   831	    trend_row *row = &c->rows[order];
+   832	    if (row->df == 0) {
+   833	      if (order > 0) order--;
+   834	      break;
+   835	    }
+   836	    if (row->stop) break;
+   837	    /* Replay condest even on hits. A different result can expose new orders. */
+   838	    int cerr = 0;
+   839	    double ce = gf_condest_upper(row->R, row->nc, rng, &cerr);
+   840	    if (cerr) { rc = -1; goto done; }
+   841	    if (fresh) row->mci = on_mean(c->delta, nsteps);
+   842	    if (ce > 1e6) {
+   843	      if (--order < 0) return -4;
+   844	      break;
+   845	    }
+   846	    if (order >= maxOrder || row->mci > prevCI) break;
+   847	    prevCI = row->mci;
+   848	    order++;
+   849	  }
+   850	  int fitted = order > 0 ? argmin_first(c->aic, order + 1) : 0;
+   851	  const trend_row *selected = &c->rows[fitted];
+   852	  for (int k = 0; k < nsteps; k++) {
+   853	    if (isnan(selected->trend[k])) { fitted = 0; selected = &c->rows[0]; break; }
+   854	  }
+   855	  if (nsteps) memcpy(trend, selected->trend, (size_t)nsteps * sizeof(double));
+   856	  *order_out = fitted;
+   857	  if (pcoef) memcpy(pcoef, selected->p, (size_t)selected->nc * sizeof(double));
+   858	  if (mu) memcpy(mu, selected->mu, sizeof selected->mu);
+   859	done:
+   860	  return rc;
+   861	}
+   862	
+   863	int gf_fit_trend(const int *steps_i, int nsteps, const int *avail, int navail, const double *ts, double maxOrderIn,
+   864	                 gf_rng *rng, double *trend, int *order_out, double *pcoef, double *mu) {
+   865	  trend_cache c = {0};
+   866	  int ncom = 0;
+   867	  for (int a = 0, b = 0; a < nsteps && b < navail;) {
+   868	    if (steps_i[a] == avail[b]) { ncom++; a++; b++; } else if (steps_i[a] < avail[b]) a++; else b++;
+   869	  }
+   870	  int rc = fit_trend_cached(&c, ncom, steps_i, nsteps, avail, navail, ts, maxOrderIn, rng,
+   871	                            trend, order_out, pcoef, mu);
+   872	  trend_clear(&c);
+   873	  return rc;
+   874	}
+   875	
+   876	/* ------------------------------------------------------------------ fill_short_gaps */
+   877	
+   878	static int acw_size(const double *tsac, int n, double thr, const unsigned char *zero_mask, int *out) {
+   879	  double *x = malloc((size_t)n * sizeof(double)), *r = malloc((size_t)n * sizeof(double));
+   880	  if (!x || !r) { free(x); free(r); return -1; }
+   881	  for (int i = 0; i < n; i++) x[i] = zero_mask[i] ? 0 : tsac[i];
+   882	  if (on_xcorr_biased_pos(x, n, r)) { free(x); free(r); return -1; }
+   883	  double mx = NAN;
+   884	  for (int i = 0; i < n; i++) { r[i] = fabs(r[i]); if (!isnan(r[i]) && (isnan(mx) || r[i] > mx)) mx = r[i]; }
+   885	  int last = 0;
+   886	  for (int i = 0; i < n; i++) if (r[i] / mx >= thr) last = i + 1;
+   887	  *out = last ? last + 1 : 0;
+   888	  free(x); free(r);
+   889	  return 0;
+   890	}
+   891	
+   892	/* run (maximal block of set mask bits) containing x (1-based); returns length, sets [a, b] */
+   893	static int run_at(const unsigned char *m, int n, int x, int *a, int *b) {
+   894	  if (x < 1 || x > n || !m[x - 1]) return 0;
+   895	  int lo = x, hi = x;
+   896	  while (lo > 1 && m[lo - 2]) lo--;
+   897	  while (hi < n && m[hi]) hi++;
+   898	  *a = lo; *b = hi;
+   899	  return hi - lo + 1;
+   900	}
+   901	
+   902	/* assess_giant_transit_association */
+   903	static void assess(const unsigned char *avail, int anyavail, const unsigned char *astro, int n_astro_set, int n,
+   904	                   int i, const double *ts, double *work, int *isMiddle, int *isPart) {
+   905	  *isMiddle = 0; *isPart = 0;
+   906	  if (!anyavail || !n_astro_set) return;
+   907	  int left = i - 1, right = -1;
+   908	  for (int k = i + 1; k <= n; k++) if (avail[k - 1]) { right = k; break; }
+   909	  int inL = left >= 1 && left <= n && astro[left - 1];
+   910	  int inR = right >= 1 && right <= n && astro[right - 1];
+   911	  if (!inL && !inR) return;
+   912	  if (inL && inR) { *isMiddle = 1; *isPart = 1; return; }
+   913	  int a, b, x = inR ? right : left;
+   914	  int len = run_at(astro, n, x, &a, &b);
+   915	  for (int k = 0; k < len; k++) work[k] = ts[a - 1 + k];
+   916	  on_sort_descend(work, len);
+   917	  double ref = ts[x - 1];
+   918	  int pos = 0;
+   919	  for (int k = 0; k < len; k++) if (work[k] <= ref) { pos = k + 1; break; }
+   920	  if (inR) {
+   921	    if (pos == 0) *isPart = 0;
+   922	    else *isPart = !((right - i) >= pos);
+   923	  } else {
+   924	    if (pos == 0) *isPart = 0;
+   925	    else *isPart = (pos - 1) > 2;
+   926	  }
+   927	}
+   928	
+   929	int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, const int *astro_in, int n_astro,
+   930	                       int astro_compute, const double *unc_in, const double *trend_in, int nargout,
+   931	                       const gf_params *p, gf_rng *rng, double *ts, gf_ivec *astro_out, unsigned char *long_gaps,
+   932	                       double *unc, double *trend, int *trend_valid) {
+   933	  int rc = 0;
+   934	  const int MAX_ADAPT_X = 25;
+   935	  double maxCWLimit = p->maxCorrelationWindowXFactor * p->maxArOrderLimit;
+   936	  double polyChunk = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / p->cadenceDurationInMinutes);
+   937	  double maxAdapt = maxCWLimit * MAX_ADAPT_X;
+   938	  unsigned char *avail = NULL, *astro = NULL, *upward = NULL, *isEnd = NULL, *zm = NULL, *cwmask = NULL;
+   939	  double *tsac = NULL, *work = NULL, *trcw = NULL, *tscw = NULL, *r = NULL, *fpe = NULL, *Ri = NULL, *ri = NULL;
+   940	  double *xa = NULL, *ya = NULL, *stp = NULL, *dd = NULL, *aar = NULL;
+   941	  int *gapcad = NULL, *gst = NULL, *gen = NULL, *cw = NULL, *ar = NULL, *lags = NULL, *keep = NULL, *steps = NULL;
+   942	  int ncw = 0, nar = 0, lo = 0, hi = 0, len = 0, nfpe = 0, have_cw = 0;
+   943	  gf_ivec av = {0};
+   944	  trend_cache tc = {0};
+   945	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   946	  *trend_valid = 0;
+   947	  if (unc_in) memcpy(unc, unc_in, (size_t)n * sizeof(double));
+   948	  ALLOC(avail, n); ALLOC(astro, n); ALLOC(upward, n); ALLOC(isEnd, n); ALLOC(zm, n); ALLOC(cwmask, n);
+   949	  for (int i = 0; i < n; i++) avail[i] = !gaps[i];
+   950	  if (trend_in) { memcpy(trend, trend_in, (size_t)n * sizeof(double)); *trend_valid = 1; }
+   951	  if (astro_compute) {
+   952	    gf_ivec ae = {0};
+   953	    int tv = 0;
+   954	    TRY(gf_identify_astrophysical_events(ts_in, gaps, n, p, 0.2, &ae, trend, &tv));
+   955	    *trend_valid = tv;
+   956	    iv_to_mask(ae.v, ae.n, astro, n, 1);
+   957	    gf_iv_free(&ae);
+   958	  } else iv_to_mask(astro_in, n_astro, astro, n, 1);
+   959	  int nun = 0;
+   960	  for (int i = 0; i < n; i++) nun += gaps[i] != 0;
+   961	  if (nun == 0) {
+   962	    memcpy(long_gaps, gaps, (size_t)n);
+   963	    if (nargout == 5 && !*trend_valid) {
+   964	      TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   965	      *trend_valid = 1;
+   966	    }
+   967	    TRY(mask_to_iv(astro, n, astro_out));
+   968	    goto done;
+   969	  }
+   970	  for (int i = 0; i < n; i++) if (gaps[i]) astro[i] = 0;    /* setdiff(astro, find(gaps)) */
+   971	  if (!*trend_valid) {
+   972	    TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   973	    *trend_valid = 1;
+   974	  }
+   975	  ALLOC(tsac, n);
+   976	  for (int i = 0; i < n; i++) tsac[i] = ts_in[i] - trend[i];
+   977	  int wWith, wNo;
+   978	  for (int i = 0; i < n; i++) zm[i] = gaps[i] != 0;
+   979	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wWith));
+   980	  for (int i = 0; i < n; i++) zm[i] = gaps[i] || astro[i];
+   981	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wNo));
+   982	  if (wWith > maxAdapt) wWith = (int)maxAdapt;
+   983	  if (wNo > maxAdapt) wNo = (int)maxAdapt;
+   984	  /* gaps as runs; the first is walked backwards when it starts at cadence 1 */
+   985	  ALLOC(gst, n); ALLOC(gen, n); ALLOC(gapcad, n);
+   986	  int ng = 0;
+   987	  for (int i = 0; i < n;) {
+   988	    if (!gaps[i]) { i++; continue; }
+   989	    int j = i;
+   990	    while (j + 1 < n && gaps[j + 1]) j++;
+   991	    gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+   992	    i = j + 1;
+   993	  }
+   994	  int firstFlipped = gst[0] == 1;
+   995	  if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   996	  {
+   997	    int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+   998	    if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   999	  }
+  1000	  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
+  1001	  ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+  1002	  ALLOC(aar, n);
+  1003	  int n_astro_set = 0, anyavail = 0;
+  1004	  for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+  1005	  for (int g = 0; g < ng; g++) {
+  1006	    int gsize = gen[g] - gst[g] + 1;
+  1007	    int flip = g == 0 && firstFlipped;
+  1008	    int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+  1009	    int wasPart = 0, needNew = 0;
+  1010	    if (gsize > maxCWLimit) continue;
+  1011	    for (int s = 0; s < gsize; s++) {
+  1012	      int i = flip ? gen[g] - s : gst[g] + s;
+  1013	      int isMiddle, isPart;
+  1014	      assess(avail, anyavail, astro, n_astro_set, n, i, ts, work, &isMiddle, &isPart);
+  1015	      if (isPart != wasPart) needNew = 1;
+  1016	      if (i != gfirst) {
+  1017	        /* iLags = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) */
+  1018	        int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+  1019	        int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+  1020	        int cnt = 0;
+  1021	        for (int k = 0; k < nar; k++) {
+  1022	          int lg = ar[k] - i, kp;
+  1023	          if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+  1024	          cnt += kp;
+  1025	        }
+  1026	        if (cnt == 0) needNew = 1;
+  1027	      }
+  1028	      if (i == gfirst || isEnd[i - 1] || needNew) {
+  1029	        needNew = 0;
+  1030	        wasPart = isPart;
+  1031	        double corrLen = fmax(2.0 * gsize, maxCWLimit);
+  1032	        corrLen = fmax(corrLen, isPart ? wWith : wNo);
+  1033	        int attempt = 0;
+  1034	        ncw = 0;
+  1035	        while (ncw <= 2 && attempt < 5) {
+  1036	          attempt++;
+  1037	          long a, b;
+  1038	          if (i <= glast) { a = (long)(i - attempt * corrLen); b = (long)(glast + attempt * corrLen); }
+  1039	          else { a = i; b = (long)(i + attempt * corrLen); }
+  1040	          if (a < 1) a = 1;
+  1041	          if (b > n) b = n;
+  1042	          ncw = 0;
+  1043	          for (long c = a; c <= b; c++)
+  1044	            if (avail[c - 1] && (isPart || !astro[c - 1])) cw[ncw++] = (int)c;
+  1045	        }
+  1046	        if (ncw <= 2) break;
+  1047	        have_cw = 1;
+  1048	        lo = cw[0]; hi = cw[ncw - 1]; len = hi - lo + 1;
+  1049	        for (int k = 0; k < len; k++) steps[k] = lo + k;
+  1050	        if (isEnd[i - 1]) {
+  1051	          int ord;
+  1052	          double pc[64], mu2[2];
+  1053	          /* cw is sorted and contained in steps = lo:hi, so ncom == ncw. */
+  1054	          TRY(fit_trend_cached(&tc, ncw, steps, len, cw, ncw, ts, p->maxDetrendPolyOrder,
+  1055	                               rng, trcw, &ord, pc, mu2));
+  1056	        } else memcpy(trcw, trend + lo - 1, (size_t)len * sizeof(double));
+  1057	        memset(cwmask + lo - 1, 0, (size_t)len);
+  1058	        for (int k = 0; k < ncw; k++) cwmask[cw[k] - 1] = 1;
+  1059	        for (int k = 0; k < len; k++) tscw[k] = cwmask[lo - 1 + k] ? ts[lo - 1 + k] - trcw[k] : 0;
+  1060	        if (isMiddle) {
+  1061	          for (int k = 0; k < ncw; k++) { xa[k] = cw[k]; ya[k] = ts[cw[k] - 1]; }
+  1062	          for (int k = 0; k < len; k++) stp[k] = steps[k];
+  1063	          on_interp1_linear(xa, ya, ncw, stp, len, NAN, tscw);
+  1064	        }
+  1065	        TRY(on_xcorr_biased_pos(tscw, len, r));
+  1066	        int maxAR = len / 2 < p->maxArOrderLimit ? len / 2 : (int)p->maxArOrderLimit;
+  1067	        /* choose_fpe_model_order */
+  1068	        {
+  1069	          double m = on_mean(tscw, len);
+  1070	          for (int k = 0; k < len; k++) dd[k] = tscw[k] - m;
+  1071	          double E[64];
+  1072	          if (maxAR < 1 || maxAR > 60) { rc = -5; goto done; }
+  1073	          TRY(on_burg_energy(dd, len, maxAR, E));   /* only E is used */
+  1074	          for (int k = 1; k <= maxAR; k++) fpe[k - 1] = E[k] * (len + k) / (len - k);
+  1075	          nfpe = maxAR;
+  1076	        }
+  1077	        int mo = argmin_first(fpe, nfpe) + 1;
+  1078	        int rightStart = -1, leftStart = -1;
+  1079	        for (int k = 0; k < ncw; k++) if (cw[k] > i) { rightStart = cw[k]; break; }
+  1080	        for (int k = ncw - 1; k >= 0; k--) if (cw[k] < i) { leftStart = cw[k]; break; }
+  1081	        int jatt = 1;
+  1082	        for (;;) {
+  1083	          nar = 0;
+  1084	          int w = mo * jatt;
+  1085	          for (int k = 0; k < ncw; k++) {
+  1086	            int c = cw[k];
+  1087	            int inl = leftStart > 0 && c >= leftStart - w + 1 && c <= leftStart;
+  1088	            int inr = rightStart > 0 && c >= rightStart && c <= rightStart + w - 1;
+  1089	            if (inl || inr) ar[nar++] = c;
+  1090	          }
+  1091	          if (nar > 0) break;
+  1092	          jatt++;
+  1093	          if (jatt > n) { rc = -6; goto done; }
+  1094	        }
+  1095	      }
+  1096	      /* lags */
+  1097	      int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+  1098	      int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+  1099	      int nk = 0;
+  1100	      for (int k = 0; k < nar; k++) {
+  1101	        int lg = ar[k] - i, kp;
+  1102	        if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+  1103	        if (kp) { lags[nk] = lg; keep[nk] = k; nk++; }
+  1104	      }
+  1105	      double fitValue, trendValue;
+  1106	      int useFallback = nk == 0;
+  1107	      double *avec = NULL;
+  1108	      if (!useFallback) {
+  1109	        free(Ri); free(ri);
+  1110	        Ri = malloc((size_t)nk * nk * sizeof(double)); ri = malloc((size_t)nk * sizeof(double));
+  1111	        if (!Ri || !ri) { rc = -1; goto done; }
+  1112	        for (int a = 0; a < nk; a++) {
+  1113	          ri[a] = r[abs(lags[a])];
+  1114	          for (int b = 0; b < nk; b++) Ri[(size_t)b * nk + a] = r[abs(lags[a] - lags[b])];
+  1115	        }
+  1116	        TRY(on_mldivide(Ri, nk, ri, 1, NULL));
+  1117	        avec = ri;
+  1118	        for (int a = 0; a < nk && !useFallback; a++) useFallback = isnan(avec[a]);
+  1119	      }
+  1120	      if (useFallback) {
+  1121	        int ord;
+  1122	        double pc[64], mu2[2];
+  1123	        TRY(fit_trend_cached(&tc, ncw, steps, len, cw, ncw, ts, p->maxDetrendPolyOrder,
+  1124	                             rng, trcw, &ord, pc, mu2));
+  1125	        if (unc) { for (int k = 0; k < nk; k++) fpe[k] = sq_el(unc[ar[keep[k]] - 1], nk); nfpe = nk; }
+  1126	        else { for (int k = 0; k < nk; k++) fpe[k] = 0; nfpe = nk; }
+  1127	        on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1128	        fitValue = tsac[i - 1];
+  1129	        needNew = 1;
+  1130	        if (nfpe == 0) { fpe[0] = 1; nfpe = 1; }
+  1131	      } else {
+  1132	        if (i >= lo && i <= hi) trendValue = trcw[i - lo];
+  1133	        else {
+  1134	          int ord;
+  1135	          double pc[64], mu2[2];
+  1136	          TRY(fit_trend_cached(&tc, ncw, steps, len, cw, ncw, ts, p->maxDetrendPolyOrder,
+  1137	                               rng, trcw, &ord, pc, mu2));
+  1138	          on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1139	        }
+  1140	        for (int k = 0; k < nk; k++) aar[k] = ts[ar[keep[k]] - 1] - trcw[ar[keep[k]] - lo];
+  1141	        on_mtv(avec, nk, 1, aar, &fitValue);            /* a' * (...) */
+  1142	      }
+  1143	      trend_clear(&tc);  /* never reuse across a cadence write or window change */
+  1144	      if (unc) {
+  1145	        double s2 = 0.0;
+  1146	        for (int k = 0; k < nk; k++) s2 += sq_el(unc[ar[keep[k]] - 1], nk);
+  1147	        unc[i - 1] = sqrt(nk ? s2 / nk : NAN);
+  1148	      }
+  1149	      if (p->gapFillModeIsAddBackPredictionError) {
+  1150	        double wv;
+  1151	        TRY(rng->randn1(rng, &wv));
+  1152	        wv = fmax(fmin(wv, 3), -3);
+  1153	        ts[i - 1] = fitValue + trendValue + sqrt(vmin_nan(fpe, nfpe)) * wv;
+  1154	      } else ts[i - 1] = fitValue + trendValue;
+  1155	      if (isPart) {
+  1156	        int m = 0;
+  1157	        for (int k = 0; k < len; k++) if (!astro[lo - 1 + k] && tscw[k] != 0) work[m++] = tscw[k];
+  1158	        double cmad = on_mad1(work, m);
+  1159	        if (ts[i - 1] < (trendValue - p->madXFactor * cmad)) {
+  1160	          if (!astro[i - 1]) { astro[i - 1] = 1; n_astro_set++; }
+  1161	        } else {
+  1162	          int first = -1;
+  1163	          for (int k = glast + 1; k <= n; k++) if (astro[k - 1]) { first = k; break; }
+  1164	          if (first > 0 && first - 1 == glast && !isEnd[i - 1]) {
+  1165	            /* first chunk of astroEventsRight = astro(astro > glast): the run starting at first */
+  1166	            int b = first;
+  1167	            while (b < n && astro[b]) b++;
+  1168	            for (int k = first; k <= b; k++) { upward[k - 1] = 1; if (astro[k - 1]) { astro[k - 1] = 0; n_astro_set--; } }
+  1169	          }
+  1170	        }
+  1171	      }
+  1172	      avail[i - 1] = 1;
+  1173	    }
+  1174	  }
+  1175	  (void)have_cw;
+  1176	  for (int i = 0; i < n; i++) long_gaps[i] = !avail[i];
+  1177	  for (int i = 0; i < n; i++) if (upward[i]) astro[i] = 1;
+  1178	  TRY(mask_to_iv(astro, n, astro_out));
+  1179	done:
+  1180	  trend_clear(&tc);
+  1181	  free(avail); free(astro); free(upward); free(isEnd); free(zm); free(cwmask);
+  1182	  free(tsac); free(work); free(trcw); free(tscw); free(r); free(fpe); free(Ri); free(ri);
+  1183	  free(xa); free(ya); free(stp); free(dd); free(aar);
+  1184	  free(gapcad); free(gst); free(gen); free(cw); free(ar); free(lags); free(keep); free(steps);
+  1185	  gf_iv_free(&av);
+  1186	  return rc;
+  1187	}
