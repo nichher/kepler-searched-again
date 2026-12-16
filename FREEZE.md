@@ -708,3 +708,10 @@ with their date and reason; results are reported against the plan below, not a p
   before the 360-min job limit. Before this it copied only at the end, the failure that lost main06 on RunPod.
 - main08: 20,000 stars on 12 machines (run 49739077718). main09: 9,938 stars on 6 machines (run 49739605352).
   Vast credit $44.12 after the last Vast run (Dec 15 21:53 UTC); expected cost about $16.
+- 07:20 UTC: two main08 machines (hosts in China) could not reach GitHub/apt and searched nothing; their 3,334
+  stars run as main08r1 (data/lists/main08_retry1.txt on vast-run, 2 machines). vast_bench.sh now skips hosts
+  in China and exits 3 when setup fails, so vast_machine.sh replaces the machine. Nick (07:05-07:10 UTC):
+  finish fast, small savings don't matter, consider 8-GPU machines. Not taken: the search uses one GPU per
+  machine and those offers have 12 CPUs per GPU (runs use 24), so 8 single-GPU machines are faster. Instead
+  main07 moves from RunPod to Vast now (12 machines, MAX_RATE $0.45/h, run 49741530847); main06 stays on
+  RunPod (saving every 10 min).
