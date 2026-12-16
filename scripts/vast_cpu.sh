@@ -15,10 +15,12 @@ log() { echo "[$LABEL] $*"; }
 REPO_URL=https://github.com/${GITHUB_REPOSITORY:-nichher/kepler-tps-rewrite}.git
 q="cpu_cores_effective>=${MIN_CPU:-64} reliability>0.97 inet_down>=500 disk_space>=60 dph_total<=${MAX_RATE:-0.60} verified=true rentable=true"
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
-# most CPUs per dollar among the offers under MAX_RATE (not mainland China: no GitHub / apt there, main08)
+# most CPUs per dollar among the offers under MAX_RATE (not mainland China: no GitHub / apt there, main08); US/CA hosts
+# only unless CPU_ANY_GEO=1 (the light curves are on S3 us-east-1; distant hosts ran glow at 700-4,000 stars/h)
 offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "${RANK:-0}" --arg skip "$SKIP_IPS" \
   '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
-       | select((.geolocation // "") | test(", (CN)$") | not)] | sort_by(-(.cpu_cores_effective / .dph_total)) | .[$r] // empty')
+       | select((.geolocation // "") | test(", (CN)$") | not)
+       | select(env.CPU_ANY_GEO == "1" or ((.geolocation // "") | test(", (US|CA)$")))] | sort_by(-(.cpu_cores_effective / .dph_total)) | .[$r] // empty')
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r '.inet_down | floor') Mb/s, $(echo "$offer" | jq -r .geolocation)"
@@ -53,6 +55,8 @@ cat > /tmp/$LABEL.run <<RUN
 set -u
 end() { echo "\$1" > /root/exit_status; touch /root/done; exit 0; }
 export DEBIAN_FRONTEND=noninteractive
+# public resolvers: glowv2f/h hosts failed most S3 lookups ("Temporary failure in name resolution") on the host's DNS
+cp /etc/resolv.conf /root/resolv.conf.host 2>/dev/null; printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions attempts:3 timeout:2\n' > /etc/resolv.conf
 timeout 1200 apt-get -q -o DPkg::Lock::Timeout=600 update > /root/apt.log 2>&1 || end apt-update-failed
 timeout 1200 apt-get -q -y -o DPkg::Lock::Timeout=600 install --no-install-recommends git ca-certificates curl gawk \
   python3 python3-numpy python3-scipy python3-astropy python3-matplotlib >> /root/apt.log 2>&1 || end apt-install-failed
