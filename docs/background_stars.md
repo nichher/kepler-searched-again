@@ -154,7 +154,7 @@ quarters, pilot excluded, seed 20261216). Each run on one 8x RTX 3090 Vast machi
 | Machine cost (setup, search, vet attempt) | ~$1.50 | ~$3.10 |
 | Searched / < 2 good quarters / Octave failure | 5,773 / 4,034 / 193 | 5,771 / 4,034 / 192 |
 | Detections MES >= 7.1, P < 30 d: leak / systematic / new | 230 / 6,319 / 1,126 | 177 / 11,274 / 984 |
-| **Vetted PASS** (`vet_periodic --kbonus`, all rows vetted, 0 errors) | **28 on 26 sources** | **0** |
+| **Vetted PASS** (`vet_periodic --kbonus`, all rows vetted, 0 errors) | **28 on 26 sources (2.5 %)** | **23 (2.3 %)**, corrected; first reported as 0, see below |
 
 The search is CPU-bound (Octave stitch), so the 96-CPU machine was ~1.7x faster per source. Prefer the most vCPUs
 per dollar for the full run. 40 % of usable sources fail the PSFFRAC >= 0.5 gate, so only ~60 % are searched.
@@ -171,8 +171,14 @@ The 28 real passes, by eye and by ephemeris match (`candidates/kbonus/kbs2_passe
 - **20 noise**: the vetter passes them, but per-transit depths scatter or the phase curve is systematics. The vetter
   needs a KBonus-specific per-transit consistency cut before it can run unattended.
 
-So the flipped control holds (0 of 984): this is not inverted-systematics noise. Real dips yield ~5 strong
-unexplained signals per ~5,800 searched sources, i.e. ~80-100 on the full 168k sample before attribution.
+**Correction (2026-12-16, whole-repo review): the first flipped vetting was invalid.** `kbonus_to_llc.py --invert`
+inverted the flux after writing the file, so the flipped candidates were vetted against the real light curves (where
+their "dips" are brightenings) and all failed trivially. Fixed (`8442c70`, with a test) and re-vetted: **23 of 984
+flipped candidates pass (2.3 %), the same rate as the real run (28 of 1,126, 2.5 %).** As a group the real passes are
+consistent with false alarms. Flipped passes reach clipped SNR 41.5 and MES 29.4, and 900359581 passes in both runs
+at P = 11.2575 d (a systematic). Only **900488157** (P 3.722 d, 590 ppm, clipped SNR 62, MES 53) is stronger than every
+flipped false alarm. The other four "strong" signals are matched or exceeded by flipped false alarms and are
+downgraded to weak in `candidates/kbonus/kbs2_passes.csv`. Flipped metrics: `candidates/kbonus/kbs2i_vet_metrics.csv`.
 
 Lessons: on-machine vetting died on missing Python modules (scipy, then pandas) while exiting 0. Both are now
 installed and checked up front, and `vet_pilot.sh` fails on any per-candidate error. Matching known signals by
@@ -225,10 +231,11 @@ Updated after the control (2026-12-16):
   calibrated run (~$55) only if flipped survivors stay ~0 per 10k and the real ones are not all artifacts.
 - Offer Betka our leak/systematic lists and TPS results as a cross-check rather than racing his v3.
 
-**Go/no-go after stage 1 (2026-12-16): GO, pending Nick's approval of the spend.** The flipped control is clean
-(0 vs 28 passes) and 5 strong unexplained signals came out of 10k. Measured cost is higher than the $55 above,
-because the stitch is CPU-bound and the flipped light curves give more detections. Budget ~$70-90 for the
-calibrated 168k run (normal + flipped + 25 % injections), ~35 machine-hours, or ~18 h wall on two 8x3090
-machines with >= 96 vCPUs, in ~5 h chunks with retry lists. Before launching: (1) add a per-transit consistency
-cut for KBonus to the vetter, (2) add the tight field-wide ephemeris match to `pilot_summary.py`, (3) difference-
-image attribution for the 5 strong stage-1 signals, to see whether they hold up at pixel level.
+**Go/no-go after stage 1, corrected (2026-12-16): NOT YET.** An earlier version of this section said GO, based on
+a flipped control that turned out to be invalid (see 5c). With the corrected control, the vetter passes ~2.4 % of
+detections whether or not the light curve is flipped. Stage 1 gives one signal above the false-alarm tail out of
+10,000 sources. At that rate the full 168k run (~$70-90) would give roughly 10-20 such signals, each still needing
+pixel-level attribution. Before spending it: (1) use the 23 flipped passes as negative examples to tighten the
+KBonus vetter (per-transit consistency, a threshold set from the flipped tail), re-vet both stage-1 sets, and check
+that the flipped passes go to ~0 while 900488157 survives; (2) difference-image attribution of 900488157 (cheap, one
+TPF); (3) then decide the full run on the measured yield per dollar.
