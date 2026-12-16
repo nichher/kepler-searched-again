@@ -230,6 +230,29 @@ targets, not faint background sources, so completeness on real background planet
 Next stage lists drop DR25 targets except KOI hosts (`make_stage_list.py --targets`): the rest of the G < 18 sample
 is 141,784 sources (16,823 DR25 targets dropped; pilot and stage 1 excluded).
 
+## 5e. Stage 2: 10,000 fresh background sources, real vs flipped (kbs3 / kbs3i, 2026-12-16)
+
+List `data/lists/kbonus_stage2_10k.txt` (seed 20261217; pilot and stage 1 excluded; 16,823 DR25 targets dropped,
+53 KOI hosts kept as a completeness check). Two 8x RTX 3090 Vast machines, ~93 min each, **~$4.70 in total**. The
+on-machine vetting ran out of machine time, so the 'new' candidates were vetted on free GitHub runners with the
+`--kbonus` v1 cuts (runs 49885715938 and 49885822634).
+
+| | Real (kbs3) | Flipped (kbs3i) |
+|---|---:|---:|
+| Searched / with a result | 5,256 / 10,000 | same sources |
+| pilot_summary classes: new / leak / systematic / target | 1,185 / 228 / 5,313 / 49 | 1,037 / 149 / 10,262 / 88 |
+| Vetted (errors / no-data) | 1,185 (0 / 40) | 1,037 (0 / 46) |
+| **Passes on background sources** | **1** | **2** |
+
+The one real pass, 900193943 (P 19.563 d, 125 ppm, snr_clip 11.1), carries `centroid-check` and `wide-dip`
+warnings: a weak lead, not a candidate. **Completeness:** 38 of the 50 searchable KOI hosts in the list had their KOI
+found on their own KBonus light curve. Real and flipped are equal, as in stage 1: **the stop rule is hit**, and the full
+run is not started. Nick's decision (2026-12-16): the goal stays open; improve the method on free runners and the
+stage-1/2 data until real beats flipped by a clear margin at a known completeness, then plan a run (cap $30).
+
+Lesson for any later run: vet on free runners, not on the rented machines (the vetting step used ~15 % of the
+machine time and hit the time guard).
+
 ## 6. Cost of a full run (measured, 2026-12-16)
 
 GPU benchmarks on Vast (`.github/workflows/kbonus-vast.yml`, research budget, ~$0.15-0.30 each), all 512 pilot
