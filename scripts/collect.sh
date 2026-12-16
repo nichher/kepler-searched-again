@@ -8,8 +8,11 @@
 #   4. a pod seen done before step 2 is complete once all its batches are here: its missing stars
 #      (no result file: not started before STOP_NEW, or lost) go to missing.txt (the retry list).
 # Everything is committed and pushed; only after a successful push are complete pods released
-# (/root/collected) and deleted. Pods running the old result format (no pod_batch.sh) are not
-# copied (the old collector did that); they are released once done.
+# (/root/collected) and deleted. A pod whose container already exited (stopAt reached) holds nothing we
+# can read: its shard's stars that are not in a copied batch are written to missing.txt (from
+# results/<stage>/shards.conf) and pushed BEFORE the pod is deleted; without shards.conf it is kept.
+# Pods running the old result format (no pod_batch.sh) are reported and never deleted here.
+# ONLY_STAGE (env): collect only that stage's pods (the launcher's own collect rounds).
 set -u -o pipefail
 # STOP_STAGES (env, or stop.conf in the repo root): stages to end now; their pods are collected like
 # finished ones and then deleted, whatever their state (stars not yet done go to missing.txt)
@@ -17,7 +20,8 @@ set -u -o pipefail
 STOP_STAGES=${STOP_STAGES:-}
 source scripts/runpod_lib.sh
 source scripts/res_git.sh
-pods=$(rp_pods | awk 'index($2, "kepler-pilot-") == 1')
+pods=$(rp_pods) || { echo "cannot list pods"; exit 1; }
+pods=$(echo "$pods" | awk -v s="${ONLY_STAGE:-}" 'index($2, "kepler-pilot-") == 1 && (s == "" || index($2, "kepler-pilot-" s "-") == 1)')
 echo "Runpod: $(rp_balance)"
 [ -n "$pods" ] || { echo "no kepler-pilot pods"; exit 0; }
 res_setup
@@ -29,8 +33,33 @@ while read -r id name cost status; do
   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
   if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
     echo "not reachable: $(echo "$r" | head -c 200)"
-    # a pod whose container has exited holds nothing we can still read: release it
-    echo "$r" | grep -qi 'container is not running\|pod is not running' && { echo "container exited: deleting"; echo "$id" >> /tmp/deletable; }
+    # a pod whose container has exited holds nothing we can still read: write its unfinished stars down
+    # as missing (pushed before the delete), then release it
+    # (a pod still being provisioned can answer the same way: only one older than 60 min by the ledger, or
+    # one the API lists as EXITED, counts as exited)
+    born=$(awk -F, -v i="$id" '$4 == i && $8 + 0 > 0 { print $1; exit }' res/ledger.csv 2>/dev/null)
+    age=$(( $(date +%s) - $(date -d "${born:-now}" +%s 2>/dev/null || date +%s) ))
+    if echo "$r" | grep -qi 'container is not running\|pod is not running' && { [ "$age" -gt 3600 ] || [ "$status" = EXITED ]; }; then
+      conf=res/results/$stage/shards.conf; k=${name##*-}
+      if [ -f "$conf" ]; then
+        read -r l p <<< "$(sed -n '1s/^LIST=\(.*\) PODS=\(.*\)$/\1 \2/p' "$conf")"
+        if [ ! -f "$l" ]; then   # this checkout (e.g. branch pilot-collect) may lack the lists: take it from the launch commit
+          c=$(sed -n '2s/^commit //p' "$conf"); mkdir -p "$(dirname "$l")"
+          git fetch -q --depth=1 origin "$c" 2>/dev/null && git show "$c:$l" > "$l" 2>/dev/null || rm -f "$l"
+        fi
+        if [ -f "$l" ] && [ -n "$p" ]; then
+          mkdir -p "$dir/batches"
+          grep -E '^[0-9]+$' "$l" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' | awk -v p="$p" -v k="$k" '(NR - 1) % p == k' | sort -u > /tmp/shard
+          [ -s "$dir/expected.txt" ] || cp /tmp/shard "$dir/expected.txt"
+          for d in res/results/$stage/$name-*/batches; do for t in "$d"/*.tgz; do [ -e "$t" ] && tar tzf "$t"; done; done \
+            | sed -n 's,^stars/\([0-9]*\)\.txt$,\1,p' | sort -u > /tmp/got
+          comm -23 /tmp/shard /tmp/got > "$dir/missing.txt"
+          echo "lost: container exited before collection; $(wc -l < "$dir/missing.txt") of $(wc -l < /tmp/shard) shard stars go to $dir/missing.txt"
+          echo "$(date -u +%FT%TZ) container exited before collection: $(wc -l < "$dir/missing.txt") stars to retry" > "$dir/LOST.txt"
+          echo "$id" >> /tmp/deletable
+        else echo "container exited, but $l is not in this checkout: kept"; bad=1; fi
+      else echo "container exited, no $conf: kept (its shard cannot be listed)"; bad=1; fi
+    fi
     continue
   fi
   state=$(echo "$r" | jq -r .stdout | head -n 1)
@@ -45,10 +74,8 @@ while read -r id name cost status; do
     nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null; uptime; free -g | sed -n 2p' \
     | jq -r .stdout
   if [ "$(rp_ex "$id" 'test -f /root/kepler/scripts/pod_batch.sh' | jq -r '.exitCode // 1')" != 0 ]; then
-    # old result format (no pod_batch.sh): collected by the old collector; release it once done
-    if [ "$(rp_ex "$id" 'test -f /root/done' | jq -r '.exitCode // 1')" = 0 ]; then
-      echo "old result format, done: released without copying"; echo "$id" >> /tmp/deletable
-    else echo "old result format: skipped"; fi
+    # old result format (no pod_batch.sh): this collector cannot copy it, so it never deletes it either
+    echo "old result format: not copied and not deleted (collect it by hand)"; bad=1
     continue
   fi
   mkdir -p "$dir/batches"
