@@ -1,0 +1,76 @@
+name: K2 transit search (spends money when ACTION=bench or LLM_JOBS is set)
+# push to branch k2-run -> settings in tools/k2/run.conf. LLM jobs go through OpenRouter (llm/run.sh);
+# ACTION=bench rents one Vast.ai machine per GPU type (scripts/vast_gpu_test.sh with
+# TEST_SCRIPT=scripts/k2/k2_gpu_bench.sh) and destroys it afterwards. Everything is committed to branch
+# k2-results under runs/<UTC>-<run id>/. Machines are labelled k2r<run id>-... and only those are cleaned up.
+on:
+  push:
+    branches: [k2-run]
+permissions:
+  contents: write
+concurrency:
+  group: k2-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  k2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      KLAB: k2r${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start LLM jobs (background)
+        run: |
+          source tools/k2/run.conf; mkdir -p llm/out
+          for j in ${LLM_JOBS:-}; do nohup bash -c "llm/run.sh $j > llm/out/$j.log 2>&1; echo \$? > llm/out/$j.rc" >/dev/null 2>&1 & done
+          echo started
+      - name: Vast CLI and SSH key
+        if: always()
+        run: |
+          source tools/k2/run.conf; [ "$ACTION" = bench ] || exit 0
+          pip install -q vastai==1.14.0
+          vastai set api-key "$VAST_API_KEY" > /dev/null
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-k2-$GITHUB_RUN_ID"
+          r=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true)
+          echo "ssh key: ${kid:-not parsed}"; echo "$kid" > /tmp/ssh_key_id
+      - name: Bench (ACTION=bench)
+        if: always()
+        run: |
+          set -u; source tools/k2/run.conf; [ "$ACTION" = bench ] || { echo "ACTION=$ACTION"; exit 0; }
+          # the machine runs TEST_SCRIPT from the uploaded commit; pass the bench settings through a wrapper
+          printf '#!/bin/bash\nexport %s\nexec bash scripts/k2/k2_gpu_bench.sh\n' "$K2B_ENV" > scripts/k2/_bench_wrap.sh
+          git -c user.name=ci -c user.email=ci@x add -f scripts/k2/_bench_wrap.sh && git -c user.name=ci -c user.email=ci@x commit -qm wrap
+          export TEST_SCRIPT=scripts/k2/_bench_wrap.sh MAX_RATE MIN_CPU
+          declare -A rank; i=0
+          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/k2bench_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
+          mkdir -p llm/out/bench; for j in $(seq 0 $((i - 1))); do cat /tmp/k2bench_$j.log; cp /tmp/k2bench_$j.log llm/out/bench/; done
+      - name: Wait for LLM jobs
+        if: always()
+        timeout-minutes: 60
+        run: |
+          source tools/k2/run.conf; status=0
+          for j in ${LLM_JOBS:-}; do while [ ! -f "llm/out/$j.rc" ]; do sleep 10; done
+            echo "################ $j (exit $(cat llm/out/$j.rc))"; cat "llm/out/$j.log"; [ "$(cat llm/out/$j.rc)" = 0 ] || status=1
+            echo "================ $j output"; cat "llm/out/$j.md" 2>/dev/null || true; done
+          exit $status
+      - name: Clean up (machines of this run destroyed, SSH key removed)
+        if: always()
+        run: |
+          command -v vastai >/dev/null || exit 0
+          for id in $(vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'); do
+            echo "destroying leftover $id"; vastai destroy instance "$id" -y || vastai destroy instance "$id"
+          done
+          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); [ -n "$kid" ] && vastai delete ssh-key "$kid" -y 2>/dev/null || true
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"; true
+      - name: Commit outputs to branch k2-results
+        if: always()
+        run: |
+          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+          mkdir -p /tmp/o && cp -r llm/out/. /tmp/o/ 2>/dev/null || true; rm -f /tmp/o/*.input.txt
+          if git fetch -q origin k2-results; then git checkout -q -f -B k2-results origin/k2-results
+          else git checkout -q -f --orphan k2-results && git rm -rqf . >/dev/null; fi
+          d=runs/$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_RUN_ID; mkdir -p "$d" && cp -r /tmp/o/. "$d/"
+          git add runs && git commit -qm "K2 run outputs $(date -u +%FT%TZ)" && git push -q origin HEAD:k2-results
