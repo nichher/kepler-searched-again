@@ -688,11 +688,15 @@ struct DeviceBuffer {
             return allocate(n);
         size_t bytes = (n ? n : 1) * sizeof(T);
         if (g_reuse->cap[slot] < bytes) {
-            if (g_reuse->p[slot]) cudaFree(g_reuse->p[slot]);
+            if (g_reuse->p[slot]) {
+                cudaError_t f = cudaFree(g_reuse->p[slot]);
+                if (f != cudaSuccess) { (void)cudaGetLastError(); return f; }   // keep ownership; report
+            }
             g_reuse->p[slot] = nullptr;
             g_reuse->cap[slot] = 0;
             cudaError_t e = cudaMalloc(&g_reuse->p[slot], bytes);
-            if (e != cudaSuccess) { g_reuse->p[slot] = nullptr; return e; }
+            // consume the error so a later star's fold does not see it (a failed fold is reported anyway)
+            if (e != cudaSuccess) { g_reuse->p[slot] = nullptr; (void)cudaGetLastError(); return e; }
             g_reuse->cap[slot] = bytes;
         }
         p = static_cast<T *>(g_reuse->p[slot]);

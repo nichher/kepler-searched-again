@@ -802,8 +802,8 @@ extern "C" void kfg_screen_reuse(int on);
    write per-star side files or read per-star inputs from the environment are refused. */
 int main(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "--k2-batch")) {
-    if (argc < 3) { fprintf(stderr, "usage: %s --k2-batch threshold dir...\n", argv[0]); return 2; }
-    if ((getenv("KR_DUMP_FOLD") && *getenv("KR_DUMP_FOLD")) || (getenv("KR_INJ_FILE") && *getenv("KR_INJ_FILE"))) {
+    if (argc < 4) { fprintf(stderr, "usage: %s --k2-batch threshold dir...\n", argv[0]); return 2; }
+    if (getenv("KR_DUMP_FOLD") || (getenv("KR_INJ_FILE") && *getenv("KR_INJ_FILE"))) {
       fprintf(stderr, "kr_search: --k2-batch does not take KR_DUMP_FOLD or KR_INJ_FILE\n"); return 2;
     }
     g_batch = 1;

@@ -16,7 +16,7 @@ CH=${K2_CHUNK:-400}; ND=${K2_DUMPERS:-$(( (NJOBS + 1) / 2 ))}
 split -l "$CH" -d -a 5 "$JOBS" $W/chunk.
 fetch() {   # $1 = chunk file -> $1.d/fits/
   local d=$1.d; mkdir -p $d/fits
-  awk '{for (i = 3; i <= NF; i++) print $i}' "$1" | xargs -P 32 -I{} sh -c 'f='"$d"'/fits/$(basename {}); [ -s $f ] || curl -sf --retry 4 --retry-delay 5 -o $f https://stpubdata.s3.amazonaws.com/k2/public/lightcurves/{} || echo "nofile {}"' > $d/fetch.log 2>&1
+  awk '{for (i = 3; i <= NF; i++) print $i}' "$1" | xargs -P "${K2_DL_P:-128}" -I{} sh -c 'f='"$d"'/fits/$(basename {}); [ -s $f ] || curl -sf --retry 4 --retry-delay 5 -o $f https://stpubdata.s3.amazonaws.com/k2/public/lightcurves/{} || echo "nofile {}"' > $d/fetch.log 2>&1
   touch $d/fetched
 }
 search1() { d=$1; b=$(basename $d)
@@ -29,19 +29,19 @@ searchb() {   # $1 = list of dump dirs; per star, its lines go to <dir>.res; k2d
 }
 export -f search1 searchb; export R K2_SEARCH_BIN
 chunks=$(ls $W/chunk.* | grep -v '\.d$')
-first=$(echo "$chunks" | head -1); fetch "$first"
-prev=""
+# downloads run ahead in the background (the bottleneck on most hosts), at most K2_AHEAD chunks ahead
+( for c in $chunks; do n=$(basename $c); [ -f $O/$n.done ] && continue
+    while [ "$(ls -d $W/chunk.*.d 2>/dev/null | wc -l)" -gt "${K2_AHEAD:-3}" ]; do sleep 2; done
+    fetch "$c"; done ) & fpid=$!
 for c in $chunks; do
   n=$(basename $c); [ -f $O/$n.done ] && continue
   if [ "$STOP" -gt 0 ] && [ "$(date +%s)" -ge "$STOP" ]; then echo "stop time reached before $n"; break; fi
-  nxt=$(echo "$chunks" | grep -A1 -x "$c" | tail -n +2)
-  [ -f $c.d/fetched ] || fetch "$c"
-  [ -n "$nxt" ] && { fetch "$nxt" & fpid=$!; } || fpid=""
+  tw=$(date +%s); while [ ! -f $c.d/fetched ]; do sleep 1; done
   t0=$(date +%s)
   d=$c.d; mkdir -p $d/dump
   awk -v d="$d" '{ f = ""; for (i = 3; i <= NF; i++) { k = $i; sub(/.*\//, "", k); f = f " " d "/fits/" k }; printf "%s/dump/%s-c%s %s%s\n", d, $1, $2, $1, f }' $c > $d/dumpjobs
   split -n r/$ND $d/dumpjobs $d/dj.
-  for j in $d/dj.*; do python3 $R/tools/k2/k2_dump.py --batch < $j > $j.out 2>&1 & done; wait $(jobs -p | grep -vx "${fpid:-x}") 2>/dev/null
+  dp=""; for j in $d/dj.*; do python3 $R/tools/k2/k2_dump.py --batch < $j > $j.out 2>&1 & dp="$dp $!"; done; wait $dp
   t1=$(date +%s)
   ls -d $d/dump/*/ 2>/dev/null | sed 's#/$##' > $d/dirs; split -l "${K2_BATCH_N:-16}" $d/dirs $d/bl.
   ls $d/bl.* | xargs -P "$NJOBS" -I{} bash -c 'searchb {}'
@@ -50,8 +50,8 @@ for c in $chunks; do
   t2=$(date +%s)
   { cat $d/dj.*.out; cat $d/dump/*.res 2>/dev/null; } | gzip -c > $O/$n.txt.gz.tmp && mv $O/$n.txt.gz.tmp $O/$n.txt.gz
   nok=$(zcat $O/$n.txt.gz | grep -c '^star .* ok'); nj=$(wc -l < $c)
-  echo "$n jobs $nj searched_ok $nok dump_s $((t1 - t0)) search_s $((t2 - t1)) missing_files $(grep -c nofile $d/fetch.log)" | tee $O/$n.done
+  echo "$n jobs $nj searched_ok $nok dump_s $((t1 - t0)) search_s $((t2 - t1)) missing_files $(grep -c nofile $d/fetch.log) waited_for_download_s $((t0 - tw))" | tee $O/$n.done
   rm -rf $d
-  [ -n "$fpid" ] && wait $fpid
 done
+kill $fpid 2>/dev/null; rm -rf $W/chunk.*.d
 touch /root/k2.done
