@@ -16,7 +16,8 @@ search was not built to find.**
 > under 50 days, the same search on noise-only light curves passed nothing, against 27 new signals in the real
 > data. The two leading signals of interest are a 24.25-day, about Earth-sized signal beside NASA candidate
 > K04815.01 on KIC 7287677, and a single 15-hour transit on KIC 10284655 (NASA's search needs three transits).
-> LITSTATUS **Neither is a confirmed planet or a planet candidate yet.** Criticism welcome:
+> A check against the NASA archive, ExoFOP, SIMBAD, arXiv and OpenAlex found no earlier report of either
+> signal ([details](docs/literature_check.md)). **Neither is a confirmed planet or a planet candidate yet.** Criticism welcome:
 > [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
 
 | | |
@@ -108,9 +109,14 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
 - **TESS (done):** `tools/analysis/tess_check.py`. The leading signals are too shallow for TESS to see. TESS
   rules out one weaker signal (KIC 9291618) and marks another (KIC 7258889) as a likely eclipsing binary.
 - **Literature and archive check (new stage):** `tools/analysis/lit_check.py` checks every candidate against the
-  NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, ADS, Semantic Scholar, arXiv and
-  OpenAlex, matching by star and period, and labels each one KNOWN, EB_STAR, IN_PAPERS or NEW. It runs on free
-  GitHub runners (see "Literature check" under Run). LITRESULT
+  NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, arXiv, OpenAlex and the candidate
+  tables of independent Kepler searches, matching by star and period (ADS and Semantic Scholar join when their
+  keys are set), and labels each one KNOWN, EB_STAR, IN_PAPERS or NEW. It runs on free GitHub runners (see
+  "Literature check" under Run). First run, 245 signals: none of the five leading signals has an earlier report;
+  5 signals were already reported (KIC 7037405, a known eclipsing binary; KIC 8867434 and 7592165, candidates
+  from the ARPS search of 2019; KIC 5566612, a phase-curve hot Jupiter candidate from 2017). It also found a bug
+  that hid 2,494 known eclipsing binaries from our earlier cross-matches (fixed).
+  [Full results](docs/literature_check.md).
 - **Running now:** a K2 search, a 1-minute-cadence search, and the rerun of the phase-curve ("glow") search for
   reflected light and beaming, which NASA's pipeline never ran (`tools/analysis/glow_search.py`). A self-lensing
   search on the pilot found no candidate.
@@ -165,7 +171,8 @@ KR_PASSES=4 build/kr_search DUMPDIR   # DUMPDIR from stitch_dump.m; up to 4 sear
 
 Every vetter pass goes through `tools/analysis/lit_check.py` before it is called new. It reads any CSV with
 columns `kic` and `period_d` (empty for a single transit), asks each source about the star, and adds
-`lit_status` (KNOWN: a KOI, TCE, TOI, planet or eclipsing binary at this period or x2, /2, x3, /3; EB_STAR: a
+`lit_status` (KNOWN: a KOI, TCE, TOI, planet, eclipsing binary or independent-search candidate at this period or
+x2, /2, x3, /3, x4, /4; EB_STAR: a
 catalogued eclipsing binary at another period; IN_PAPERS: papers mention the star but not this period, so
 someone reads them; NEW: nothing found), `lit_matches`, `lit_papers` and `lit_sources`. A trailing `?` means a
 source failed for that star. It is its own stage, so it does not touch the vetter's code.
@@ -175,10 +182,14 @@ python3 tools/analysis/lit_check.py --offline PASSES.csv --out lit.csv          
 python3 tools/analysis/lit_check.py PASSES.csv --out lit.csv --md lit.md        # all sources (needs internet)
 ```
 
-On GitHub: list the CSVs in `lit.conf` and push to branch `lit-check-run` (or call
-`.github/workflows/lit-check.yml` from another workflow after a vet run). Results go to branch `lit-check-out`.
-ADS full-text search runs only if the repository has an `ADS_TOKEN` secret (a free ADS account gives one);
-without it, ADS papers still come in through SIMBAD's links to ADS.
+On GitHub: list the CSVs in `lit.conf` and push to branch `lit-check-run`, start the workflow by hand
+(`gh workflow run lit-check.yml -f inputs=PASSES.csv -f name=NAME`), or call `.github/workflows/lit-check.yml`
+from another workflow after a vet run. Results go to branch `lit-check-out` under `NAME/latest/`; answers are
+saved there too (`cache/`, kept 30 days), so reruns are fast and stay inside OpenAlex's free limit of about 100
+searches a day. Optional repository secrets: `ADS_TOKEN` (free ADS account) turns on ADS full-text search
+(without it, ADS papers still come in through SIMBAD's links); `S2_API_KEY` turns on Semantic Scholar;
+`OPENALEX_API_KEY` raises the OpenAlex limit. SIMBAD is read through the Harvard mirror, because the CDS host
+turns GitHub's runners away. Candidate tables of other searches live in `data/known/independent_searches.csv`.
 
 Environment variables for the gapfill mex files (`fill_short_gaps.mex`,
 `identify_astrophysical_events.mex`, built by `make gapfill-mex` into
