@@ -3,7 +3,7 @@
 # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
 # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
 # (cgroup quota).
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2] [STOP_NEW] [VCPU]
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
@@ -42,6 +42,12 @@ nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfol
 nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke && ./build/cuda_smoke || { echo "CUDA does not work on this pod"; exit 3; }
 nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp \
   && OMP_NUM_THREADS=4 ./build/fold_gpu_check || { echo "GPU fold differs from the CPU reference on this pod"; exit 3; }
+if [ "$PIPE" = nasa ]; then   # NASA's full TPS with the GPU fold and the fast shims (scripts/nasa_star.sh)
+  make mex-gpu >> /root/build.log 2>&1 || { echo "mex-gpu build failed"; tail -20 /root/build.log; exit 1; }
+  ln -sfn "$PWD/third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private" \
+    tests/octave/fast_shims/@waveletClass/private
+  ls build/mex_gpu
+fi
 # gate: the C port must match the m-files bit for bit on this machine's BLAS / FFTW
 OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" > /root/unit.log 2>&1
 urc=$?
@@ -52,6 +58,8 @@ echo "unit check exit $urc"
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
 [ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
 [ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
+# pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
+if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
 NJOBS=${NJOBS:-$Q}
 # canonical decimal KICs, each once
 grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /root/stars_canon.txt
@@ -63,6 +71,16 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+  STAR=scripts/kbonus_star.sh
+  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+  export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+  echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+  KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+  if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
+fi
+[ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
 one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
   timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
   [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
@@ -74,5 +92,18 @@ export -f one
 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
 echo "xargs exit $?"
 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
+  echo "vetting start $(date -u)"
+  mkdir -p "$OUT/vetres"
+  # star results stay usable whatever happens here, so the pod still exits 0; a failed vet leaves vetres/VET_FAILED
+  rm -f "$OUT/vetres/VET_FAILED"
+  if python3 tools/kbonus/pilot_summary.py "${KB_LIST:-data/lists/kbonus_pilot.txt}" "$OUT" --out "$OUT/vetres/cands.csv" > "$OUT/vetres/summary.txt" 2>&1; then
+    cat "$OUT/vetres/summary.txt"
+    if VET_JOBS=$NJOBS KB_LIST=${KB_LIST:-data/lists/kbonus_pilot.txt} bash tools/kbonus/vet_pilot.sh "$OUT/vetres/cands.csv" "$OUT/vetres" \
+         $([ "${KR_INVERT:-0}" = 1 ] && echo invert) > "$OUT/vetres/driver.log" 2>&1; then
+      echo "vetting end $(date -u): $(grep -c ' PASS$' "$OUT/vetres/vet.log") pass of $(($(wc -l < "$OUT/vetres/tovet.csv") - 1)), $(wc -l < "$OUT/vetres/fetch_failed.txt") sources not fetched"
+    else echo "vet_pilot failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED $(date -u)"; tail -20 "$OUT/vetres/driver.log"; fi
+  else echo "pilot_summary failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED (summary) $(date -u)"; tail -20 "$OUT/vetres/summary.txt"; fi
+fi
 echo "end $(date -u)"
 exit 0

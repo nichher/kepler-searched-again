@@ -19,7 +19,14 @@
  *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
  *     needed) | unsupported-zero-crossing. Only "ok" results are final.
  * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold).
- * ses lines (KR_SES_PEAKS=N only): the N strongest single events per duration, see below. */
+ * ses lines (KR_SES_PEAKS=N only): the N strongest single events per duration, see below.
+ * injmes lines (KR_INJ_FILE=<table>.inject only, injection runs): for each "inj kic P t0 depth dur [mes]"
+ *   line j of that file, with the injected signal in <table>.inject.sig<j>.f64 (tools/export_tps.py):
+ *   injmes <kic> <j> <P> <t0> <dur_h> exp <E> exp_dur <d> meas <M> meas_dur <d>
+ *     E: MES of the injected signal alone through this star's whitening coefficients, TPS pulses and
+ *        de-emphasis (the noiseless expectation, the completeness label); M: MES measured on the unmasked
+ *        fold inputs at the injected period and epoch; each the maximum over trial durations and lags
+ *        within one cadence of the injected epoch. E is nan when the signal file is missing or unusable. */
 #include "../src/kfold.h"
 #include "../src/whiten.h"
 #ifndef FOLD_CPU
@@ -66,10 +73,21 @@ static double *grid(double dur_h, double cph, double cpd, int32_t sr, double rho
   const double dur_cad = dur_h * cph * sr;
   /* KR_MIN_PERIOD (days, default 0.5 = DR25): stretch goal 4, ultra-short periods. The duty-cycle limit
      (duration <= 16% of the period) still applies, so short periods need short durations (KR_DURATIONS). */
-  static double minp_d = -1;
-  if (minp_d < 0) { const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5; }
-  double minP = fmax((dur_h / 24.0) / 0.16, minp_d) * cpd * sr;
-  double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
+  /* KR_MAX_PERIOD (days, default none) and KR_DUTY_MAX (default 0.16 = DR25) are for a cheap separate
+     ultra-short-period pass only (Kitty task 15): cap the grid at a few days and let durations up to
+     KR_DUTY_MAX of the period through, since real USP transits reach ~30% of the period. */
+  static double minp_d = -1, maxp_d = 0, duty = 0.16;
+  if (minp_d < 0) {
+    const char *e = getenv("KR_MIN_PERIOD"); minp_d = e ? atof(e) : 0.5; if (!(minp_d > 0.05)) minp_d = 0.5;
+    const char *x = getenv("KR_MAX_PERIOD");
+    if (x && *x) { maxp_d = atof(x); if (!(maxp_d > minp_d)) { fprintf(stderr, "kr_search: ignoring KR_MAX_PERIOD '%s'\n", x); maxp_d = 0; } }
+    const char *y = getenv("KR_DUTY_MAX");
+    if (y && *y) { duty = atof(y); if (!(duty >= 0.01 && duty <= 0.5)) { fprintf(stderr, "kr_search: ignoring KR_DUTY_MAX '%s'\n", y); duty = 0.16; } }
+  }
+  double minP = fmax((dur_h / 24.0) / duty, minp_d) * cpd * sr;
+  double maxP_d = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd);
+  if (maxp_d > 0) maxP_d = fmin(maxP_d, maxp_d);
+  double maxP = maxP_d * cpd * sr;
   double maxSep = 4.0 * (1.0 - rho) * dur_cad;
   *step = fmin((1.0 - rho) * dur_cad, 1.0);
   int32_t cap = 1 << 21, k = 0;
@@ -181,9 +199,98 @@ static void deemphasis(double *dp, int n, const double *gap, long ngap, const do
 
 static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
 
+/* Zero the fold inputs, in every duration, of all samples whose pulse centre lies strictly inside
+   (1.5 D + d)/2 of a transit centre of a detection (duration D at index kd, origin orig[kd], period pc
+   and lag in kd's samples). */
+static void mask_detection(float **cfs, float **nfs, long ndur, const double *durs, const double *orig,
+                           double cph, double cpd, int sr, long nsr, double pc, double lag, long kd, double dd) {
+  for (long k = 0; k < ndur; k++) {
+    if (!cfs[k]) continue;
+    double half = 0.5 * (1.5 * dd + durs[k]) * cph * sr;
+    double c0 = lag + (orig[kd] - orig[k]) * cpd * sr;
+    while (c0 - pc + half > 0) c0 -= pc;
+    for (double c = c0; c < nsr + half; c += pc) {
+      long a = (long)floor(c - half) + 1, b = (long)ceil(c + half) - 1;
+      if (a < 0) a = 0;
+      if (b > nsr - 1) b = nsr - 1;
+      for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+    }
+  }
+}
+
+/* KR_REWHITEN: replace a detection's in-transit cadences (+-0.75 D + 1 cadence around each transit) in
+   the flux by a straight line between the medians of the unreplaced cadences of the same quarter just
+   before and after (max(D, 6 cadences) each side), so that the next pass's whitening no longer sees
+   the removed planet. Returns the number of cadences replaced. */
+static long remove_transits(double *flux, unsigned char *repl, const int *lab, long n, double t0, double cpd,
+                            double cph, double period_d, double epoch_mjd, double dur_h, double *buf) {
+  double hw = 0.75 * dur_h * cph + 1.0;
+  long refw = (long)lround(dur_h * cph); if (refw < 6) refw = 6;
+  long nrep = 0;
+  double c = (epoch_mjd - t0) * cpd, pcad = period_d * cpd;
+  while (c - pcad + hw >= 0) c -= pcad;
+  for (; c - hw < n; c += pcad) {
+    long a = (long)ceil(c - hw), b = (long)floor(c + hw);
+    if (a < 0) a = 0;
+    if (b > n - 1) b = n - 1;
+    if (a > b) continue;
+    int q = lab[(a + b) / 2];
+    double y[2] = {NAN, NAN}, x[2] = {0, 0};
+    for (int side = 0; side < 2; side++) {
+      long m = 0; double xs = 0;
+      for (long j = 1; j <= 4 * refw && m < refw; j++) {
+        long i = side == 0 ? a - j : b + j;
+        if (i < 0 || i >= n) break;
+        if (lab[i] != q || repl[i] || isnan(flux[i])) continue;
+        buf[m++] = flux[i]; xs += i;
+      }
+      if (m == 0) continue;
+      for (long u = 1; u < m; u++) { double v = buf[u]; long w2 = u - 1; while (w2 >= 0 && buf[w2] > v) { buf[w2 + 1] = buf[w2]; w2--; } buf[w2 + 1] = v; }
+      y[side] = m % 2 ? buf[m / 2] : 0.5 * (buf[m / 2 - 1] + buf[m / 2]);
+      x[side] = xs / m;
+    }
+    if (isnan(y[0]) && isnan(y[1])) continue;
+    if (isnan(y[0])) { y[0] = y[1]; x[0] = x[1] - 1; }
+    if (isnan(y[1])) { y[1] = y[0]; x[1] = x[0] + 1; }
+    for (long i = a; i <= b; i++) {
+      if (lab[i] != q) continue;
+      double f = (i - x[0]) / (x[1] - x[0]);
+      flux[i] = y[0] + f * (y[1] - y[0]);
+      if (!repl[i]) { repl[i] = 1; nrep++; }
+    }
+  }
+  return nrep;
+}
+
 /* GPU slots: with KR_GPU_LOCK_DIR set, hold one of KR_GPU_SLOTS (default 2) lock files while folding,
    so that only that many processes use the GPU (and hold a CUDA context) at a time. Returns the
-   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting. */
+   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting.
+   Several GPUs (KR_NGPUS = G > 1, default 1): G x KR_GPU_SLOTS slots, and the process holding slot i folds on
+   GPU i mod G (CUDA_VISIBLE_DEVICES set before the first CUDA call; an existing CUDA_VISIBLE_DEVICES list is
+   indexed into). With KR_NGPUS unset the slots and the device are exactly as before. */
+/* KR_NGPUS: unset -> 1; otherwise must be a whole positive integer (a typo must not silently mean one GPU) */
+static int kr_ngpus(void) {
+  const char *e = getenv("KR_NGPUS"); if (!e || !*e) return 1;
+  char *end; errno = 0; long v = strtol(e, &end, 10);
+  if (errno || *end || v < 1 || v > 64) { fprintf(stderr, "KR_NGPUS='%s' is not an integer in 1..64\n", e); exit(2); }
+  return (int)v;
+}
+static void gpu_pick_device(int slot) {
+  int g = kr_ngpus();
+  if (g <= 1) return;
+  int k = slot % g;
+  const char *vis = getenv("CUDA_VISIBLE_DEVICES");
+  char buf[64];
+  if (vis && *vis) {                                   /* pick the k-th entry of the existing list */
+    const char *q = vis;
+    for (int j = 0; j < k && q; j++) { q = strchr(q, ','); if (q) q++; }
+    if (!q) { fprintf(stderr, "KR_NGPUS=%d but CUDA_VISIBLE_DEVICES=%s has fewer entries\n", g, vis); exit(2); }
+    size_t len = strcspn(q, ","); if (len >= sizeof buf) len = sizeof buf - 1;
+    memcpy(buf, q, len); buf[len] = 0;
+  } else snprintf(buf, sizeof buf, "%d", k);
+  setenv("CUDA_VISIBLE_DEVICES", buf, 1);
+}
+
 static int gpu_slot_acquire(double *wait_s) {
   const char *dir = getenv("KR_GPU_LOCK_DIR");
   *wait_s = 0;
@@ -199,9 +306,11 @@ static int gpu_slot_acquire(double *wait_s) {
     }
     dir = defdir;
   }
-  if (!strcmp(dir, "none")) return -1;
+  if (!strcmp(dir, "none")) { gpu_pick_device(0); return -1; }
   int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
   if (n < 1) n = 1;
+  int ng = kr_ngpus();
+  if (ng > 1) n *= ng;
   double t0 = now_s();
   char p[1024];
   for (;;) {
@@ -209,7 +318,7 @@ static int gpu_slot_acquire(double *wait_s) {
       snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
       int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
       if (fd < 0) { perror(p); exit(2); }                      /* missing or unwritable lock directory */
-      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; gpu_pick_device(i); return fd; }
       int e = errno; close(fd);
       if (e != EWOULDBLOCK && e != EAGAIN) { errno = e; perror(p); exit(2); }
     }
@@ -217,10 +326,69 @@ static int gpu_slot_acquire(double *wait_s) {
   }
 }
 
+/* KR_INJ_FILE: injections of this star ("inj kic P t0 depth dur [mes]" lines) and their signals */
+typedef struct { double P, t0, dur; int have_sig; wh_star st; float **cs; } inj_t;
+
+static int read_injections(const char *file, long n, const int *lab, const wh_ctx *ctx, inj_t **out) {
+  FILE *f = fopen(file, "r");
+  if (!f) { fprintf(stderr, "kr_search: KR_INJ_FILE %s: %s\n", file, strerror(errno)); return 0; }
+  char line[512]; int m = 0, cap = 8;
+  inj_t *v = (inj_t *)xcalloc((size_t)cap, sizeof(inj_t));
+  unsigned char *zero = (unsigned char *)xcalloc((size_t)n, 1);
+  while (fgets(line, sizeof line, f)) {
+    long k; double P, t0, dep, dur;
+    if (sscanf(line, "inj %ld %lf %lf %lf %lf", &k, &P, &t0, &dep, &dur) != 5) continue;
+    if (!(P > 0 && dur > 0 && isfinite(t0))) continue;
+    if (m == cap) { cap *= 2; v = (inj_t *)realloc(v, (size_t)cap * sizeof(inj_t)); if (!v) { fprintf(stderr, "kr_search: out of memory\n"); exit(3); } }
+    inj_t *q = &v[m]; memset(q, 0, sizeof *q);
+    q->P = P; q->t0 = t0; q->dur = dur;
+    char p[1100]; snprintf(p, sizeof p, "%s.sig%d.f64", file, m);
+    FILE *g = fopen(p, "rb");
+    if (g) {
+      double *x = (double *)xmalloc((size_t)n * sizeof(double));
+      fseek(g, 0, SEEK_END); long b = ftell(g); rewind(g);
+      int ok = b == 8 * n && fread(x, 8, (size_t)n, g) == (size_t)n;
+      for (long i = 0; ok && i < n; i++) ok = isfinite(x[i]);
+      if (ok && wh_star_init(&q->st, ctx, x, lab, (int)n, zero, NULL, 0) == 0) q->have_sig = 1;
+      else fprintf(stderr, "kr_search: injection signal %s unusable (size %ld, %ld cadences)\n", p, b, n);
+      free(x); fclose(g);
+    } else fprintf(stderr, "kr_search: no injection signal %s\n", p);
+    m++;
+  }
+  fclose(f); free(zero);
+  *out = v;
+  return m;
+}
+
+/* max over lags within +-3 samples (one cadence) of the injected epoch of kf_find_ses' MES */
+static double mes_at(const float *c, const float *nn, long nsr, double cpd, int sr, double orig_k, double P, double t0) {
+  double ps = P * cpd * sr, c0 = (t0 - orig_k) * cpd * sr, best = -INFINITY;
+  if (!(ps >= 1)) return NAN;
+  double lag0 = fmod(c0, ps); if (lag0 < 0) lag0 += ps;
+  int32_t cap = (int32_t)(nsr / ps) + 3;
+  int32_t *ix = (int32_t *)xmalloc((size_t)cap * sizeof(int32_t)); float *se = (float *)xmalloc((size_t)cap * sizeof(float));
+  for (int d = -3; d <= 3; d++) {
+    double l = fmod(lag0 + d, ps); if (l < 0) l += ps;
+    double m = NAN;
+    if (kf_find_ses(c, nn, (int32_t)nsr, kf_to_q(ps), kf_to_q(l), ix, se, cap, &m) >= 0 && isfinite(m) && m > best) best = m;
+  }
+  free(ix); free(se);
+  return isfinite(best) ? best : NAN;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
   const char *dir = argv[1];
-  double thr = argc > 2 ? atof(argv[2]) : 7.1;
+  /* threshold: a finite number > 0 with nothing after it ("garbage" read as 0 by atof would accept every
+     peak; "nan" would reject all of them) */
+  double thr = 7.1;
+  if (argc > 2) {
+    char *end = NULL; errno = 0;
+    thr = strtod(argv[2], &end);
+    if (end == argv[2] || *end != '\0' || errno == ERANGE || !isfinite(thr) || thr <= 0) {
+      fprintf(stderr, "kr_search: threshold must be a finite number > 0, got '%s'\n", argv[2]); return 2;
+    }
+  }
   char path[1024], key[64], line[512];
   snprintf(path, sizeof path, "%s/meta.txt", dir);
   FILE *m = fopen(path, "r");
@@ -284,6 +452,9 @@ int main(int argc, char **argv) {
   wh_star st;
   if (!ctx || wh_star_init(&st, ctx, flux, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: whitening init failed\n", kic); return 1; }
   int nb = wh_ctx_nbands(ctx), nq = lay.nq, F = lay.F;
+  inj_t *inj = NULL; int ninj = 0;
+  if (getenv("KR_INJ_FILE") && *getenv("KR_INJ_FILE")) ninj = read_injections(getenv("KR_INJ_FILE"), n, lab, ctx, &inj);
+  for (int j = 0; j < ninj; j++) inj[j].cs = (float **)xcalloc((size_t)ndur, sizeof(float *));
   /* de-emphasis weights (independent of the trial duration with DR25's inputs) */
   double *dp = (double *)xmalloc(n * sizeof(double));
   memcpy(dp, dp0, n * sizeof(double));
@@ -339,6 +510,14 @@ int main(int argc, char **argv) {
     /* keep this duration's fold inputs for the search passes below */
     cfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float));
     memcpy(cfs[k], cf, (size_t)3 * n * sizeof(float)); memcpy(nfs[k], nf2, (size_t)3 * n * sizeof(float));
+    /* injected signals through this duration's whitening coefficients and de-emphasis (corr is linear
+       in the flux for fixed coefficients; the normalization depends on the coefficients only) */
+    for (int j = 0; j < ninj; j++) {
+      if (!inj[j].have_sig) continue;
+      if (wh_hires(&inj[j].st, w, width, ch, nh)) continue;     /* ch/nh are rebuilt per duration anyway */
+      inj[j].cs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float));
+      for (long i = 0; i < 3 * n; i++) inj[j].cs[k][i] = (float)(ch[i] * wsr_d[i]);
+    }
     int64_t badin = kf_check_inputs(cf, nf2, (int32_t)(3 * n));
     if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
     else n_valid++;
@@ -434,7 +613,38 @@ int main(int argc, char **argv) {
     memcpy(cfs0[k], cfs[k], (size_t)nsr * sizeof(float)); memcpy(nfs0[k], nfs[k], (size_t)nsr * sizeof(float));
     for (long i = 0; i < nsr; i++) npos0[k] += nfs[k][i] > 0;
   }
+  for (int j = 0; j < ninj; j++) {
+    double E = NAN, M = NAN, dE = 0, dM = 0;
+    for (long k = 0; k < ndur; k++) {
+      if (!cfs0[k]) continue;
+      double m = mes_at(cfs0[k], nfs0[k], nsr, cpd, sr, orig[k], inj[j].P, inj[j].t0);
+      if (isfinite(m) && !(m <= M)) { M = m; dM = durs[k]; }
+      if (inj[j].cs[k]) {
+        double e = mes_at(inj[j].cs[k], nfs0[k], nsr, cpd, sr, orig[k], inj[j].P, inj[j].t0);
+        if (isfinite(e) && !(e <= E)) { E = e; dE = durs[k]; }
+      }
+    }
+    printf("injmes %ld %d %.8f %.6f %.4f exp %.4f exp_dur %.2f meas %.4f meas_dur %.2f\n",
+           kic, j, inj[j].P, inj[j].t0, inj[j].dur, E, dE, M, dM);
+    for (long k = 0; k < ndur; k++) free(inj[j].cs[k]);
+    free(inj[j].cs);
+    if (inj[j].have_sig) wh_star_free(&inj[j].st);
+  }
+  free(inj);
   int grid_fail = 0;
+  /* KR_REWHITEN=1: after each detection, remove its transits from the flux and whiten again (DV's
+     multiple-planet search gaps and refills the flux; masking the fold inputs alone keeps the removed
+     planet in the whitening's noise estimate). Off by default (the frozen configuration). */
+  int rewhite = getenv("KR_REWHITEN") && atoi(getenv("KR_REWHITEN")) > 0;
+  int ndh = 0; long nrep_tot = 0;
+  double *dh_pc = (double *)xcalloc((size_t)maxpass + 1, sizeof(double)), *dh_lag = (double *)xcalloc((size_t)maxpass + 1, sizeof(double));
+  double *dh_d = (double *)xcalloc((size_t)maxpass + 1, sizeof(double));
+  long *dh_k = (long *)xcalloc((size_t)maxpass + 1, sizeof(long));
+  double *fluxm = NULL, *rbuf = NULL; unsigned char *repl = NULL;
+  if (rewhite) {
+    fluxm = (double *)xmalloc((size_t)n * sizeof(double)); memcpy(fluxm, flux, (size_t)n * sizeof(double));
+    repl = (unsigned char *)xcalloc((size_t)n, 1); rbuf = (double *)xmalloc((size_t)n * sizeof(double));
+  }
   for (int pass = 1; pass <= maxpass; pass++) {
     double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
     long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
@@ -523,18 +733,30 @@ int main(int argc, char **argv) {
     /* mask: for trial duration d (origin o_d), a sample i is removed when its pulse centre lies
        strictly inside (1.5 D + d)/2 of a transit centre of the detection (duration D, origin o_D):
        centre in d's samples = lag + j P + (o_D - o_d) cpd sr */
-    for (long k = 0; k < ndur; k++) {
-      if (!cfs[k]) continue;
-      double half = 0.5 * (1.5 * pb_d + durs[k]) * cph * sr;
-      double c0 = pb_lag + (orig[pb_k] - orig[k]) * cpd * sr;
-      while (c0 - pb_pc + half > 0) c0 -= pb_pc;
-      for (double c = c0; c < nsr + half; c += pb_pc) {
-        long a = (long)floor(c - half) + 1, b = (long)ceil(c + half) - 1;
-        if (a < 0) a = 0;
-        if (b > nsr - 1) b = nsr - 1;
-        for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+    dh_pc[ndh] = pb_pc; dh_lag[ndh] = pb_lag; dh_k[ndh] = pb_k; dh_d[ndh] = pb_d; ndh++;
+    if (rewhite) {
+      /* remove the detection's transits from the flux, whiten again, rebuild every duration's fold
+         inputs and mask all detections so far on them */
+      long nrep = remove_transits(fluxm, repl, lab, n, t0, cpd, cph, pb_p, pb_e, pb_d, rbuf);
+      wh_star_free(&st);
+      if (wh_star_init(&st, ctx, fluxm, lab, (int)n, out, ofill, (int)nf)) { fprintf(stderr, "%ld: rewhitening init failed\n", kic); return 1; }
+      int nbad = 0;
+      for (long k = 0; k < ndur; k++) {
+        if (!cfs[k]) continue;
+        int width = wh_pulse_width(cph, durs[k]), vw = wh_variance_window(width, varx);
+        if (wh_whitening_coefficients(&st, vw, w) || wh_hires(&st, w, width, ch, nh)) { nbad++; continue; }
+        for (long i = 0; i < 3 * n; i++) {
+          double wv = wsr_d[i];
+          cfs[k][i] = (float)(ch[i] * wv);
+          nfs[k][i] = wv == 0 ? 0.0f : (float)(nh[i] * nh[i]);
+        }
       }
-    }
+      printf("rewhiten %ld %d cadences %ld total %ld failed_durations %d\n", kic, pass, nrep, (long)0 + nrep_tot + nrep, nbad);
+      nrep_tot += nrep;
+      for (int h = 0; h < ndh; h++)
+        mask_detection(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, dh_pc[h], dh_lag[h], dh_k[h], dh_d[h]);
+    } else
+      mask_detection(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, pb_pc, pb_lag, pb_k, pb_d);
   }
   for (long k = 0; k < ndur; k++) { free(cfs0[k]); free(nfs0[k]); }
   free(cfs0); free(nfs0); free(npos0); free(orig);
