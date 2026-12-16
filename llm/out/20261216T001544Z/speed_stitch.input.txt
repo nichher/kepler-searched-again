@@ -1,0 +1,2466 @@
+You are a performance engineer reviewing a scientific pipeline. Be concrete and skeptical; no generic advice.
+
+Context. We run NASA's Kepler TPS (DR25) MATLAB code unmodified under GNU Octave 8.4 to stitch one star's
+light curve (quarter stitching, gap filling, first CDPP duration), then a C/CUDA search. The GPU fold now
+takes ~3 s per star, so the Octave stitch (~23 s per star, single-threaded) is the bottleneck. Hard rule:
+the stitch output (detrended flux, gap/fill/outlier indices) must stay BIT-IDENTICAL to NASA's m-files,
+including random-number-generator use; any port must be checkable bit-for-bit against the m-file.
+
+Already done: C mex ports of fill_short_gaps (src/gapfill.c, which internally contains a bit-exact C port
+of piecewise_robustfit_timeseries, gf_piecewise_robustfit, and of robustfit, gf_robustfit) and of
+identify_astrophysical_events; median_filter mex; a no-op pause (NASA sleeps 1 s per star in CDPP progress
+reporting). Star type: KBonus background sources, which are off their pixel stamp for whole quarters, so
+~45 % of cadences are gaps (31,927 of 71,427) and long-gap filling is heavy.
+
+Octave profiler, self time (s), calls, function, for one such star (total wall ~23 s):
+PROF     4.11      31  fill_short_gaps
+PROF     2.73   30733  median
+PROF     1.74    2052  robustfit
+PROF     1.64   27296  robustfit>wfit
+PROF     0.68   29348  robustfit>madsigma
+PROF     0.66       5  load
+PROF     0.61    3238  betainc
+PROF     0.61      10  identify_astrophysical_events
+PROF     0.55    7909  repmat
+PROF     0.53     360  median_filter
+PROF     0.51   63955  sort
+PROF     0.39   32937  binary \
+PROF     0.38    2052  tcdf
+PROF     0.32  293585  binary .*
+PROF     0.31    2052  tcdf>tcdf_integer_df
+PROF     0.28    2723  circshift
+PROF     0.28    2567  var
+PROF     0.27   29550  qr
+PROF     0.27    1153  ifft
+PROF     0.26    5006  common_size
+PROF     0.25       1  @quarterStitchingClass/detrend_edges_of_data_blocks
+PROF     0.24   46715  cellfun
+PROF     0.24     433  piecewise_robustfit_timeseries>robust_poly_fit_chunk
+PROF     0.21  347113  binary *
+PROF     0.20      28  addpath
+PROF     0.19  451588  binary -
+PROF     0.18    3107  unique
+PROF     0.18      12  get_segments_and_gap_fill_info>fill_data_or_gap_segments
+PROF     0.17  288832  binary /
+PROF     0.17   33452  anonymous@/home/claude/kepler-rewrite/tests/octave/shims/robustfit.m:0:0
+PROF     0.16  356351  binary >
+PROF     0.16   81451  binary .^
+PROF     0.15    1619  normcdf
+PROF     0.15    3143  isequal
+PROF     0.15  349724  binary ==
+PROF     0.15  190165  false
+PROF     0.14  216084  abs
+PROF     0.14    2175  mean
+PROF     0.14     902  interp1
+PROF     0.13   56382  find
+PROF     0.13    2052  robustfit>robust_sigma
+PROF     0.12  151282  size
+PROF     0.12  149990  any
+PROF     0.12    1228  identify_and_remove_phase_shifting_harmonics>frequency_modulated_signal
+PROF     0.12  101210  max
+
+
+Files attached: fill_gaps_in_time_series.m (long-gap path calls piecewise_robustfit_timeseries at two
+sites), piecewise_robustfit_timeseries.m, perform_quarter_stitching.m, fill_missing_quarters_via_reflection.m,
+our gapfill.c (C port) and gapfill.h.
+
+Answer, in under 1,500 words:
+1. Where the ~23 s actually goes (attribute the leaf costs to NASA call sites: e.g. which callers make the
+   30,733 median calls and 2,052 robustfit calls). Say what you infer vs what the profile shows.
+2. A ranked list of the 5 changes with the best saving per unit of effort that keep bit-exactness, each with:
+   expected seconds saved, how to verify bit-exactness, and risks (e.g. Octave vs MATLAB semantics such as
+   median of even-length vectors, QR/LAPACK differences, RNG state). Include whether exposing
+   gf_piecewise_robustfit as a mex replacing piecewise_robustfit_timeseries.m is safe as called from
+   fill_gaps_in_time_series (argument shapes, the all-false gap vector, chunk length rounding).
+3. Anything structurally wasteful (work repeated across quarters or durations, recomputation, data copies)
+   that a per-star batch mode (one Octave session for many stars) would or would not fix.
+4. Bugs or exactness hazards you see in gapfill.c's piecewise/robustfit port (cite line numbers).
+
+
+===== FILE: tps/search/mfiles/@quarterStitchingClass/fill_gaps_in_time_series.m (393 lines) =====
+     1	function quarterStitchingObject = fill_gaps_in_time_series( quarterStitchingObject )
+     2	%
+     3	% fill_gaps_in_time_series -- fill gaps in multi-quarter time series
+     4	%
+     5	% quarterStitchingObject = fill_gaps_in_time_series( quarterStitchingObject ) performs gap
+     6	%    filling in the time series of a quarterStitchingClass object.  All gaps are
+     7	%    transformed to fills (ie, gapIndicators are set to false and fillIndices are
+     8	%    updated), but the gapSegments vector is left unchanged in case there is later a need
+     9	%    to identify the areas which have been gap-filled by this method.
+    10	%
+    11	%
+    12	%
+    13	% Modification history:
+    14	%
+    15	%    
+    16	%
+    17	%=========================================================================================
+    18	% 
+    19	% Copyright 2017 United States Government as represented by the
+    20	% Administrator of the National Aeronautics and Space Administration.
+    21	% All Rights Reserved.
+    22	% 
+    23	% NASA acknowledges the SETI Institute's primary role in authoring and
+    24	% producing the Kepler Data Processing Pipeline under Cooperative
+    25	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    26	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    27	% 
+    28	% This file is available under the terms of the NASA Open Source Agreement
+    29	% (NOSA). You should have received a copy of this agreement with the
+    30	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    31	% 
+    32	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    33	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    34	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    35	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    36	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    37	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    38	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    39	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    40	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    41	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    42	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    43	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    44	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    45	% AND DISTRIBUTES IT "AS IS."
+    46	% 
+    47	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    48	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    49	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    50	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    51	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    52	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    53	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    54	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    55	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    56	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    57	% TERMINATION OF THIS AGREEMENT.
+    58	%
+    59	
+    60	% unpack stuff
+    61	
+    62	  parametersStruct        = quarterStitchingObject.quarterStitchingParametersStruct ;
+    63	  gapFillParametersStruct = quarterStitchingObject.gapFillParametersStruct ;
+    64	  timeSeriesStruct        = quarterStitchingObject.timeSeriesStruct ;
+    65	  randStreams             = quarterStitchingObject.randStreams ;
+    66	  debugLevel              = parametersStruct.debugLevel ;
+    67	  debugLevel              = max(debugLevel-1,0) ;
+    68	  nTargets                = length( timeSeriesStruct ) ;
+    69	
+    70	  displayProgressInterval        = 0.1 ; % display progress every 10% or so
+    71	  nCallsProgress                 = nTargets * displayProgressInterval ;
+    72	  progressReports                = nCallsProgress:nCallsProgress:nTargets ;
+    73	  progressReports                = unique(floor(progressReports)) ;
+    74	
+    75	% send a message to the log and start the clock ticking
+    76	
+    77	  if debugLevel >= 0
+    78	      disp( ['    Performing gap-filling for ', num2str(nTargets), ' targets ... '] ) ;
+    79	  end
+    80	  startTime = clock ;
+    81	  
+    82	% loop over targets performing gap fills
+    83	
+    84	  for iTarget = 1:nTargets
+    85	      
+    86	      target = timeSeriesStruct( iTarget ) ;
+    87	      lastwarn('') ;
+    88	      
+    89	      randStreams.set_default( target.keplerId ) ;
+    90	      
+    91	      if ismember( iTarget, progressReports ) && debugLevel >= 0
+    92	          disp( [ '       Gap filling:  starting target number ', ...
+    93	              num2str(iTarget), ' out of ', num2str(nTargets), ' total ' ] ) ;
+    94	      end
+    95	      
+    96	      target.fittedTrend = zeros( size(target.values) ) ;
+    97	      
+    98	%     force TPS to redo the intra-quarter PDC gap fills
+    99	
+   100	      target = fill_intra_quarter_gaps( target, gapFillParametersStruct, debugLevel ) ;
+   101	
+   102	%     Now fill all remaining long gaps including missing quarters, unfilled
+   103	%     intra-quarter gaps, and also all the inter-quarter gaps.  Note that
+   104	%     this will cover the targets that were on mod3 when it failed.  Just
+   105	%     leave these uncertainties at zero.  Note also that gaps less than the
+   106	%     long gap length will all be inter-quarter gaps at this point and will
+   107	%     be re-filled with the inter quarter gap filler
+   108	
+   109	      target = fill_long_quarter_gaps( target, gapFillParametersStruct ) ;
+   110	      
+   111	%     fill inter-quarter gaps using the same auto-regressive algorithm from
+   112	%     both the left and right when possible, tapering the results together
+   113	   
+   114	      target = fill_inter_quarter_gaps( target, gapFillParametersStruct, debugLevel ) ;  
+   115	      
+   116	%     update the time series
+   117	
+   118	      medianValue = median( target.values ) ;
+   119	      target.values = target.values - medianValue ;
+   120	      target.outlierFillValues = target.outlierFillValues - medianValue ;
+   121	      target.fittedTrend = target.fittedTrend - medianValue ;
+   122	      timeSeriesStruct( iTarget ) = target ;
+   123	      
+   124	  end
+   125	  
+   126	  quarterStitchingObject.timeSeriesStruct = timeSeriesStruct ;
+   127	  
+   128	% restore default stream - note that it is not necessary to set the 
+   129	% randStreams in the quarterStitchingObject to randStreams since it is a
+   130	% property of a class, it updates automatically.  The same is true for the
+   131	% randStreams in tpsObject
+   132	
+   133	  randStreams.restore_default() ;
+   134	    
+   135	% display the completion message
+   136	
+   137	  if debugLevel >= 0
+   138	      disp( [ '    ... done with gap filling after ', num2str( etime( clock, startTime ) ), ...
+   139	          ' seconds' ] ) ;
+   140	  end
+   141	  
+   142	return
+   143	
+   144	% and that's it!
+   145	
+   146	%--------------------------------------------------------------------------
+   147	% Fill intra-quarter gaps short enough for AR filling
+   148	%--------------------------------------------------------------------------
+   149	
+   150	function timeSeriesStruct = fill_intra_quarter_gaps( timeSeriesStruct, ...
+   151	    gapFillParametersStruct, debugLevel )
+   152	
+   153	  timeSeriesStruct.outlierFillValues = [] ;
+   154	    
+   155	  for iSegment = 1:length( timeSeriesStruct.dataSegments )
+   156	          
+   157	      segmentStart = timeSeriesStruct.dataSegments{iSegment}(1) ;
+   158	      segmentEnd   = timeSeriesStruct.dataSegments{iSegment}(2) ;
+   159	
+   160	      timeSeriesWithGaps = timeSeriesStruct.values(segmentStart:segmentEnd) ;
+   161	      uncertaintiesWithGaps = timeSeriesStruct.uncertainties(segmentStart:segmentEnd) ;
+   162	      gapIndicators = timeSeriesStruct.gapIndicators(segmentStart:segmentEnd) ;
+   163	      fillIndicators = false(length(timeSeriesStruct.values),1) ;
+   164	      fillIndicators(timeSeriesStruct.fillIndices) = true ;
+   165	      fillIndicators = fillIndicators(segmentStart:segmentEnd) ;
+   166	
+   167	      % always identify outliers here since previous steps in the quarter
+   168	      % stitching process can significantly alter the cadences identified
+   169	      
+   170	      indexOfAstroEvents = 0 ;
+   171	      
+   172	      % if there are no gaps then generate the fitted trend and look for
+   173	      % outliers for future use
+   174	      
+   175	      if ( ~any(fillIndicators) )
+   176	          
+   177	          timeSeriesWithGapsFilled = timeSeriesWithGaps ;
+   178	          uncertaintiesWithGapsFilled = uncertaintiesWithGaps ;
+   179	          longDataGapIndicators = gapIndicators ;
+   180	          
+   181	          % still need the fitted trend
+   182	          
+   183	          [~, masterIndexOfAstroEvents, ~, ~, fittedTrend] = fill_short_gaps( timeSeriesWithGaps, ...
+   184	              fillIndicators, indexOfAstroEvents, debugLevel, ...
+   185	              gapFillParametersStruct, uncertaintiesWithGaps ) ;
+   186	
+   187	      else
+   188	          
+   189	          [timeSeriesWithGapsFilled, masterIndexOfAstroEvents, ...
+   190	              longDataGapIndicators, uncertaintiesWithGapsFilled, fittedTrend] = ...
+   191	              fill_short_gaps( timeSeriesWithGaps, fillIndicators, ...
+   192	              indexOfAstroEvents, debugLevel, gapFillParametersStruct, ...
+   193	              uncertaintiesWithGaps ) ;
+   194	          
+   195	      end
+   196	      
+   197	      % record outlier indices in the indicator
+   198	      
+   199	      outlierIndicators = false(length(timeSeriesWithGaps),1) ;
+   200	      outlierIndicators(masterIndexOfAstroEvents) = true ;
+   201	      
+   202	      % now get the fill values for the outlier indices so they can be used
+   203	      % during the long gap fill and the flux extension to save from
+   204	      % calling fill_short_gaps and doing the detrending all over again
+   205	
+   206	      timeSeriesWithOutliersFilled = fill_short_gaps( timeSeriesWithGapsFilled, ...
+   207	          outlierIndicators, [], debugLevel, gapFillParametersStruct,  ...
+   208	          uncertaintiesWithGapsFilled, fittedTrend ) ;
+   209	  
+   210	      outlierFillValues = timeSeriesWithOutliersFilled(outlierIndicators) ;
+   211	      outlierFillValues = outlierFillValues(:);
+   212	      gapIndicators = gapIndicators | longDataGapIndicators ;
+   213	      
+   214	      % record values
+   215	      
+   216	      timeSeriesStruct.outlierFillValues = [timeSeriesStruct.outlierFillValues; outlierFillValues] ;
+   217	      timeSeriesStruct.values(segmentStart:segmentEnd) = timeSeriesWithGapsFilled ;
+   218	      timeSeriesStruct.outlierIndicators(segmentStart:segmentEnd) = outlierIndicators ;
+   219	      timeSeriesStruct.uncertainties(segmentStart:segmentEnd) = uncertaintiesWithGapsFilled ;
+   220	      timeSeriesStruct.gapIndicators(segmentStart:segmentEnd) = gapIndicators ;
+   221	      timeSeriesStruct.fittedTrend(segmentStart:segmentEnd) = fittedTrend ;
+   222	      
+   223	      % if we didnt fill one of the intra-quarter gaps then toss it out of
+   224	      % the fill indices since it should be in the gapIndicators now
+   225	      
+   226	      timeSeriesStruct.fillIndices = setdiff(timeSeriesStruct.fillIndices,find(timeSeriesStruct.gapIndicators)) ;
+   227	
+   228	  end
+   229	  
+   230	  return
+   231	  
+   232	  
+   233	%--------------------------------------------------------------------------
+   234	% Fill long and full quarter gaps by reflection
+   235	%--------------------------------------------------------------------------
+   236	
+   237	function timeSeriesStruct = fill_long_quarter_gaps( timeSeriesStruct, gapFillParametersStruct )   
+   238	
+   239	  maxArOrderLimit = gapFillParametersStruct.maxArOrderLimit; %% max AR model order limit set for choose_fpe_model_order function.
+   240	  maxCorrelationWindowXFactor = gapFillParametersStruct.maxCorrelationWindowXFactor;
+   241	  maxCorrelationWindowLimit = maxCorrelationWindowXFactor*maxArOrderLimit;
+   242	  
+   243	  timeSeriesWithGaps = timeSeriesStruct.values ;
+   244	  outlierIndicators = timeSeriesStruct.outlierIndicators ;
+   245	  gapIndicators = timeSeriesStruct.gapIndicators ;
+   246	  
+   247	  % replace the outliers with their fill values so outliers are supressed
+   248	  % from entering the long gaps
+   249	  
+   250	  timeSeriesWithGaps(outlierIndicators) = timeSeriesStruct.outlierFillValues ;
+   251	  
+   252	  timeSeriesWithGapsFilled = fill_missing_quarters_via_reflection( ...
+   253	      timeSeriesWithGaps, gapIndicators, [], gapFillParametersStruct ) ;
+   254	  
+   255	  % put back the original outlier values before storing
+   256	  
+   257	  timeSeriesWithGapsFilled(outlierIndicators) = timeSeriesStruct.values(outlierIndicators) ;
+   258	  
+   259	  timeSeriesStruct.values = timeSeriesWithGapsFilled ;
+   260	
+   261	  % move the long gaps over to fills, this should just leave the
+   262	  % inter-quarter gaps at this point
+   263	
+   264	  gapIndices = find( timeSeriesStruct.gapIndicators ) ;
+   265	  gapChunks = identify_contiguous_integer_values( gapIndices ) ;
+   266	  chunkLengths = cellfun( @length, gapChunks ) ;
+   267	  longGapIndices = vertcat( gapChunks{chunkLengths > maxCorrelationWindowLimit | chunkLengths == length(gapIndices)} ) ;
+   268	  timeSeriesStruct.fillIndices = union( timeSeriesStruct.fillIndices, longGapIndices ) ;
+   269	  
+   270	  % get the fittedTrend for these long gaps
+   271	  
+   272	  if ~isempty( longGapIndices )
+   273	      maxDetrendPolyOrder                 = gapFillParametersStruct.maxDetrendPolyOrder;
+   274	      madXFactor                          = gapFillParametersStruct.madXFactor;
+   275	      cadenceDurationInMinutes            = gapFillParametersStruct.cadenceDurationInMinutes;
+   276	      giantTransitPolyFitChunkLength      = gapFillParametersStruct.giantTransitPolyFitChunkLengthInHours;
+   277	      polyFitChunkLengthInCadences        = fix(giantTransitPolyFitChunkLength * 60/cadenceDurationInMinutes);
+   278	
+   279	      gapChunks = identify_contiguous_integer_values( longGapIndices ) ;
+   280	      numChunks = length( gapChunks ) ;
+   281	      
+   282	      for i=1:numChunks
+   283	          chunkCadences = gapChunks{i} ;
+   284	          timeSeriesChunk = timeSeriesWithGapsFilled( chunkCadences ) ;
+   285	          fittedTrend = piecewise_robustfit_timeseries(timeSeriesChunk, polyFitChunkLengthInCadences, ...
+   286	              madXFactor, maxDetrendPolyOrder, false(size(timeSeriesChunk))); 
+   287	          timeSeriesStruct.fittedTrend(chunkCadences) = fittedTrend ;
+   288	      end
+   289	  end
+   290	      
+   291	  % set uncertainties for cadences filled by long gap fill to -1
+   292	
+   293	  timeSeriesStruct.uncertainties(longGapIndices) = -1 ;
+   294	      
+   295	  % update gapIndicators
+   296	
+   297	  gapIndices = setdiff( gapIndices, longGapIndices ) ;
+   298	  gapIndicators = false( length(timeSeriesStruct.values),1 ) ;
+   299	  gapIndicators(gapIndices) = true ;
+   300	  timeSeriesStruct.gapIndicators = gapIndicators ;
+   301	
+   302	return
+   303	  
+   304	  
+   305	%--------------------------------------------------------------------------
+   306	% Fill inter-quarter gaps short enough for AR filling
+   307	%--------------------------------------------------------------------------
+   308	
+   309	function timeSeriesStruct = fill_inter_quarter_gaps( timeSeriesStruct, ...
+   310	    gapFillParametersStruct, debugLevel ) 
+   311	
+   312	  gapIndices = find( timeSeriesStruct.gapIndicators ) ;
+   313	  gapSegments = timeSeriesStruct.gapSegments ;
+   314	  dataSegments = timeSeriesStruct.dataSegments ;
+   315	
+   316	  for iSegment = 1:length( gapSegments )
+   317	      
+   318	      segmentIndices = (gapSegments{iSegment}(1):gapSegments{iSegment}(2))' ;
+   319	      gapLength = length(segmentIndices) ;
+   320	      
+   321	      % check if this gapSegment is included in my gapIndices
+   322	      if isequal( sum(ismember(segmentIndices,gapIndices)),length(segmentIndices) )
+   323	          % this gap needs to be filled from left and right so determine
+   324	          % which data segments to use - we are guaranteed to have real
+   325	          % data on both sides
+   326	          dataSegmentEnds = vertcat( dataSegments{:} ) ;
+   327	          dataSegmentEnds = dataSegmentEnds(2:2:end) ;
+   328	          leftDataSegment = find( segmentIndices(1) > dataSegmentEnds, 1, 'last' ) ;
+   329	          dataIndicesLeft = dataSegments{leftDataSegment}(1):dataSegments{leftDataSegment}(2) ;
+   330	          dataIndicesLeft = [dataIndicesLeft(:); segmentIndices(:)] ;
+   331	          dataIndicesRight = dataSegments{leftDataSegment+1}(1):dataSegments{leftDataSegment+1}(2) ;
+   332	          dataIndicesRight = [segmentIndices(:); dataIndicesRight(:)] ;
+   333	          
+   334	          % gather the data needed for the left and right
+   335	          % time series
+   336	          timeSeriesWithGapsLeft = timeSeriesStruct.values(dataIndicesLeft) ;
+   337	          timeSeriesWithGapsRight = timeSeriesStruct.values(dataIndicesRight) ;
+   338	          % gapIndicators
+   339	          gapIndicatorsLeft = false( length(timeSeriesWithGapsLeft), 1 ) ;
+   340	          gapIndicatorsRight = false( length(timeSeriesWithGapsRight), 1 ) ;
+   341	          gapIndicatorsLeft((end-gapLength+1):end) = true ;
+   342	          gapIndicatorsRight(1:gapLength) = true ;
+   343	          % outlierIndicators
+   344	          outlierIndicatorsLeft = timeSeriesStruct.outlierIndicators(dataIndicesLeft) ;
+   345	          outlierIndicatorsRight = timeSeriesStruct.outlierIndicators(dataIndicesRight) ;
+   346	          % uncertainties
+   347	          uncertaintiesWithGapsLeft = timeSeriesStruct.uncertainties(dataIndicesLeft) ;
+   348	          uncertaintiesWithGapsRight = timeSeriesStruct.uncertainties(dataIndicesRight) ;
+   349	          
+   350	          indexOfAstroEventsLeft = find( outlierIndicatorsLeft == true ) ;
+   351	          indexOfAstroEventsRight = find( outlierIndicatorsRight == true ) ;
+   352	      
+   353	          timeSeriesWithGapsFilledLeft = ...
+   354	              fill_short_gaps( timeSeriesWithGapsLeft, gapIndicatorsLeft, ...
+   355	              indexOfAstroEventsLeft, debugLevel, gapFillParametersStruct, ...
+   356	              uncertaintiesWithGapsLeft );
+   357	          
+   358	          timeSeriesWithGapsFilledRight = ...
+   359	              fill_short_gaps( timeSeriesWithGapsRight, gapIndicatorsRight, ...
+   360	              indexOfAstroEventsRight, debugLevel, gapFillParametersStruct, ...
+   361	              uncertaintiesWithGapsRight );
+   362	          
+   363	          taperWeightsRight = linspace(0,1,gapLength) ;
+   364	          taperWeightsRight = taperWeightsRight(:) ;
+   365	          taperWeightsLeft = flipud(taperWeightsRight) ;
+   366	          
+   367	          % taper left and right together and update the gap with filled
+   368	          % values
+   369	          gapFillValues = timeSeriesWithGapsFilledLeft((end-gapLength+1):end).*taperWeightsLeft ...
+   370	              + timeSeriesWithGapsFilledRight(1:gapLength).*taperWeightsRight ;
+   371	          
+   372	          timeSeriesStruct.values(segmentIndices) = gapFillValues ;
+   373	          timeSeriesStruct.uncertainties(segmentIndices) = -1 ;
+   374	          timeSeriesStruct.gapIndicators(segmentIndices) = false ;
+   375	          timeSeriesStruct.fillIndices = union( timeSeriesStruct.fillIndices, segmentIndices ) ;
+   376	          
+   377	          % get the fittedTrend
+   378	          maxDetrendPolyOrder                 = gapFillParametersStruct.maxDetrendPolyOrder;
+   379	          madXFactor                          = gapFillParametersStruct.madXFactor;
+   380	          cadenceDurationInMinutes            = gapFillParametersStruct.cadenceDurationInMinutes;
+   381	          giantTransitPolyFitChunkLength      = gapFillParametersStruct.giantTransitPolyFitChunkLengthInHours;
+   382	          polyFitChunkLengthInCadences        = fix(giantTransitPolyFitChunkLength * 60/cadenceDurationInMinutes);
+   383	
+   384	          fittedTrend = piecewise_robustfit_timeseries(gapFillValues, polyFitChunkLengthInCadences, ...
+   385	              madXFactor, maxDetrendPolyOrder, false(size(gapFillValues)) ); 
+   386	          timeSeriesStruct.fittedTrend(segmentIndices) = fittedTrend ;
+   387	      end       
+   388	  end
+   389	
+   390	return
+   391	
+   392	%
+   393	%
+   394	%
+
+===== FILE: common/mfiles/stat_dsp/piecewise_robustfit_timeseries.m (377 lines) =====
+     1	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     2	% function [fittedTimeSeries] =
+     3	% piecewise_robustfit_timeseries(timeSeries, chunkSize, madXFactor, ...
+     4	% maxFitPolyOrder, dataGapIndicators)
+     5	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     6	% Description:
+     7	% This function chunks up the input time series into chunks the size of
+     8	% chunkSize and robustly estimates the optimal polynomial order for a fit
+     9	% to each chunk using the AI criteria.  It then repeates this for a series
+    10	% of chunks that are shifted by half a chunkSize.  Each chunk in both
+    11	% series is fitted with it's own optimal polynomial.  Each chunk is 
+    12	% triangularly tapered so that the ends have zero weight and the middle has
+    13	% unity weight.  The two chunk series are then added together to form a 
+    14	% robust fit of the input time series.
+    15	%
+    16	% Inputs:
+    17	%       1) timeSeries: A time series
+    18	%       2) chunkSize: The size of chunks to divide the time series into
+    19	%       3) madXFactor:  MAD threshold multiplier for outlier screening
+    20	%          prior to robust estimation/fit.  This can be set relatively high
+    21	%          (10-20) since robustfit mitigates outliers.
+    22	%       4) maxFitPolyOrder:  Set a maximum to the polynomial order being
+    23	%          estimated and used for the fits to each chunk.
+    24	%       5) dataGapIndicators:  optional boolean time series identifying
+    25	%          gaps in the data that should be deweighted when performing 
+    26	%          robust fits
+    27	%
+    28	%         
+    29	% Output:
+    30	%       1) fittedTimeSeries: The stitched together robustly fit polynomial
+    31	%          representation of the original time series.
+    32	%
+    33	%
+    34	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    35	% 
+    36	% Copyright 2017 United States Government as represented by the
+    37	% Administrator of the National Aeronautics and Space Administration.
+    38	% All Rights Reserved.
+    39	% 
+    40	% NASA acknowledges the SETI Institute's primary role in authoring and
+    41	% producing the Kepler Data Processing Pipeline under Cooperative
+    42	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    43	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    44	% 
+    45	% This file is available under the terms of the NASA Open Source Agreement
+    46	% (NOSA). You should have received a copy of this agreement with the
+    47	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    48	% 
+    49	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    50	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    51	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    52	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    53	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    54	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    55	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    56	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    57	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    58	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    59	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    60	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    61	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    62	% AND DISTRIBUTES IT "AS IS."
+    63	% 
+    64	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    65	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    66	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    67	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    68	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    69	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    70	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    71	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    72	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    73	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    74	% TERMINATION OF THIS AGREEMENT.
+    75	%
+    76	
+    77	function [fittedTrend] = ...
+    78	    piecewise_robustfit_timeseries(timeSeries, chunkSize, madXFactor, ...
+    79	    maxFitPolyOrder, gapIndicators)
+    80	
+    81	if ( length( timeSeries(~gapIndicators) ) < 2 )
+    82	    % time series is gapped, aborting fit
+    83	    fittedTrend = timeSeries;
+    84	    return;
+    85	end
+    86	
+    87	chunkSize = round(chunkSize);
+    88	nCadences = length(timeSeries);
+    89	numChunks = floor(nCadences/chunkSize);
+    90	
+    91	if ~exist('gapIndicators', 'var') || isempty(gapIndicators)
+    92	    gapIndicators = false(nCadences,1);
+    93	end
+    94	
+    95	if nCadences < 11
+    96	    %warning('stat_dsp:piecewise_robustfit_timeseries', ...
+    97	    %    'stat_dsp:piecewise_robustfit_timeseries: nCadences is too small for a piecewise robustfit...proceeding with a single robustfit...');
+    98	    fittedTrend = robust_poly_fit_chunk(timeSeries, madXFactor, maxFitPolyOrder, gapIndicators);
+    99	    return;
+   100	end
+   101	
+   102	if chunkSize < 5
+   103	    %warning('stat_dsp:piecewise_robustfit_timeseries', ...
+   104	    %    'stat_dsp:piecewise_robustfit_timeseries:chunkSize must be greater than 4 cadences...setting chunkSize=5...');
+   105	    chunkSize = 5;
+   106	end
+   107	
+   108	if chunkSize > nCadences
+   109	    %warning('stat_dsp:piecewise_robustfit_timeseries', ...
+   110	    %    'stat_dsp:piecewise_robustfit_timeseries:chunkSize is larger than nCadences...setting chunkSize=nCadences...');
+   111	    chunkSize = nCadences;
+   112	    numChunks = 1;
+   113	end
+   114	
+   115	if isequal(numChunks,1)
+   116	    % if there is just one chunk then set the size to nCadences to make
+   117	    % things easier
+   118	    chunkSize = nCadences;
+   119	end
+   120	
+   121	[polyFits, ~, chunkPolyOrder] = fit_timeseries_chunks( timeSeries, gapIndicators, ...
+   122	    chunkSize, madXFactor, maxFitPolyOrder, 0 );
+   123	
+   124	[polyFitsShifted, ~, chunkPolyOrderShifted] = fit_timeseries_chunks( timeSeries, gapIndicators, ...
+   125	    chunkSize, madXFactor, maxFitPolyOrder, 0.5 );
+   126	
+   127	dataIndices = find(~gapIndicators);
+   128	
+   129	polyFits = vertcat(polyFits{:});
+   130	polyFitsShifted = vertcat(polyFitsShifted{:});
+   131	
+   132	% interpolate over gaps in the time series before constructing residual
+   133	timeSeries(gapIndicators) = interp1(dataIndices,timeSeries(dataIndices),find(gapIndicators),'spline');
+   134	polyFits(gapIndicators) = interp1(dataIndices,polyFits(dataIndices),find(gapIndicators),'spline');
+   135	polyFitsShifted(gapIndicators) = interp1(dataIndices,polyFitsShifted(dataIndices),find(gapIndicators),'spline');
+   136	
+   137	% construct absolute residual timeseries
+   138	absResidual = abs(timeSeries - polyFits);
+   139	absResidualShifted = abs(timeSeries - polyFitsShifted);
+   140	
+   141	% construct the taper weights based on the percentage of the total squared
+   142	% residual
+   143	taperSeries = absResidualShifted.^2./((absResidual.^2 + absResidualShifted.^2));
+   144	taperSeriesShifted = absResidual.^2./((absResidual.^2 + absResidualShifted.^2));
+   145	
+   146	% replace NaN's with 0.5 since this is where the total squared residual is
+   147	% zero
+   148	taperSeries(isnan(taperSeries)) = 0.5;
+   149	taperSeriesShifted(isnan(taperSeriesShifted)) = 0.5;
+   150	
+   151	% form the fittedTrend by tapering the two fits together
+   152	fittedTrend = polyFits.*taperSeries + polyFitsShifted.*taperSeriesShifted;
+   153	
+   154	% get the Savitzky-Golay filter parameters from the chunk fits
+   155	sgPolyOrder = max( [chunkPolyOrder;chunkPolyOrderShifted] );
+   156	sgWindowSize = floor( chunkSize / 2 ) ; 
+   157	if isequal( mod(sgWindowSize,2), 0 )
+   158	    sgWindowSize = sgWindowSize + 1;
+   159	end
+   160	
+   161	% make sure the poly order is smaller than the window size
+   162	sgPolyOrder = min( sgPolyOrder, sgWindowSize - 2 );
+   163	
+   164	% now smooth the fittedTrend using a Savitzky-Golay filter
+   165	warning( 'off', 'MATLAB:nearlySingularMatrix' );
+   166	fittedTrend = sgolayfilt( fittedTrend, sgPolyOrder, sgWindowSize );
+   167	warning( 'on', 'MATLAB:nearlySingularMatrix' );
+   168	
+   169	return
+   170	
+   171	
+   172	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+   173	% function to fit the time series chunks
+   174	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+   175	
+   176	function [fittedTrendChunks, chunkAIC, chunkPolyOrder] = fit_timeseries_chunks( timeSeries, ...
+   177	    gapIndicators, chunkSize, madXFactor, maxFitPolyOrder, offsetFactor )
+   178	
+   179	% generate chunks
+   180	[chunkIndices,numPadCadences] = generate_timeseries_chunks( timeSeries, gapIndicators, ...
+   181	    chunkSize, offsetFactor );
+   182	
+   183	% initialize results
+   184	numChunks = size(chunkIndices,1);
+   185	fittedTrendChunks = cell(numChunks,1);
+   186	chunkAIC = cell(numChunks,1);
+   187	chunkPolyOrder = zeros(numChunks,1);
+   188	
+   189	for i=1:numChunks
+   190	    % get the chunk
+   191	    timeSeriesChunk = timeSeries(chunkIndices(i,1):chunkIndices(i,2));
+   192	    gapIndicatorChunk = gapIndicators(chunkIndices(i,1):chunkIndices(i,2));
+   193	    
+   194	    % perform the fit
+   195	    [fittedTrend, fittedPolyOrder, minAIC] = robust_poly_fit_chunk(timeSeriesChunk, madXFactor, ...
+   196	        maxFitPolyOrder, gapIndicatorChunk);
+   197	    
+   198	    % record results for the chunk
+   199	    fittedTrendChunks{i} = fittedTrend((numPadCadences(i,1)+1):(end-numPadCadences(i,2)));   
+   200	    chunkAIC{i} = minAIC * ones( size(fittedTrendChunks{i}) );
+   201	    chunkPolyOrder(i) = fittedPolyOrder;
+   202	end
+   203	
+   204	return
+   205	
+   206	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+   207	% function to do the chunking of the time series
+   208	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+   209	
+   210	function [chunkIndices, numPadCadences] = generate_timeseries_chunks( timeSeries, ...
+   211	    gapIndicators, chunkSize, offsetFactor )
+   212	
+   213	% make sure chunkSize is an integer number of cadences
+   214	chunkSize = round(chunkSize);
+   215	nCadences = length(timeSeries);
+   216	numChunks = floor(nCadences/chunkSize);
+   217	
+   218	remainderPoints = nCadences - numChunks*chunkSize;
+   219	firstChunkSize = chunkSize + ceil(remainderPoints/2);
+   220	
+   221	if ~isequal(offsetFactor,0)
+   222	    % if we are offsetting the chunking then there will be an extra chunk
+   223	    numChunks = numChunks + 1;
+   224	    firstChunkSize = firstChunkSize - floor(offsetFactor * chunkSize);
+   225	end
+   226	
+   227	% allocate memory for chunk indices
+   228	chunkIndices = zeros(numChunks,2);
+   229	numPadCadences = zeros(numChunks,2);
+   230	indexAvailable = find(~gapIndicators);
+   231	
+   232	% This only adds padding if the gap is on the end
+   233	for i=1:numChunks
+   234	    startIndex = 1 + (i>1) * firstChunkSize + max(i-2,0) * chunkSize;
+   235	    endIndex = (i<numChunks) * (firstChunkSize + (i-1) * chunkSize) + (i==numChunks) * nCadences;
+   236	    numGapCadences = sum(gapIndicators(startIndex:endIndex));
+   237	    chunkIndices(i,1) = startIndex;
+   238	    chunkIndices(i,2) = endIndex;
+   239	    if (gapIndicators(startIndex) && ~isequal(startIndex,1))
+   240	        % gap at start, so pad
+   241	        %indexAvailableLeft = (indexAvailable < startIndex) & (indexAvailable > (startIndex - floor(chunkSize/2)));
+   242	        indexAvailableLeft = indexAvailable < startIndex;
+   243	        numAvailableLeft = sum(indexAvailableLeft);
+   244	        if ~isequal(numAvailableLeft,0)
+   245	            leftIndex = indexAvailable(indexAvailableLeft);
+   246	            %leftIndex = leftIndex(end-min(numAvailableLeft,fix(numGapCadences/2)) + 1);
+   247	            leftIndex = leftIndex(end-min(numAvailableLeft,numGapCadences) + 1);
+   248	            chunkIndices(i,1) = leftIndex;
+   249	            numPadCadences(i,1) = startIndex - leftIndex;
+   250	        end
+   251	    end
+   252	    if (gapIndicators(endIndex) && ~isequal(endIndex,nCadences))
+   253	        % gap at end, so pad
+   254	        %indexAvailableRight = (indexAvailable > endIndex) & (indexAvailable < (endIndex + ceil(chunkSize/2)));
+   255	        indexAvailableRight = indexAvailable > endIndex;
+   256	        numAvailableRight = sum(indexAvailableRight);
+   257	        if ~isequal(numAvailableRight,0)
+   258	            rightIndex = indexAvailable(indexAvailableRight);
+   259	            %rightIndex = rightIndex(min(numAvailableRight,fix(numGapCadences/2)));
+   260	            rightIndex = rightIndex(min(numAvailableRight,numGapCadences));
+   261	            chunkIndices(i,2) = rightIndex;
+   262	            numPadCadences(i,2) = rightIndex - endIndex;
+   263	        end
+   264	    end
+   265	end    
+   266	
+   267	return
+   268	
+   269	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+   270	% Function to do the robust fitting of the chunks
+   271	%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+   272	
+   273	function [polyFit, fittedPolyOrder, minAIC] = robust_poly_fit_chunk(timeSeriesChunk, madXFactor, ...
+   274	    maxFitPolyOrder, gapIndicatorChunk)
+   275	
+   276	% initialize output
+   277	polyFit = [];
+   278	fittedPolyOrder = 0;
+   279	minAIC = 1e16;
+   280	
+   281	gapIndices = find(gapIndicatorChunk);
+   282	
+   283	% if there is less than 2 cadences left after ignoring gaps, then do not
+   284	% attempt to fit, just return the input
+   285	if (length(timeSeriesChunk) - length(gapIndices)) < 2
+   286	    polyFit = timeSeriesChunk;
+   287	    return
+   288	end
+   289	
+   290	% get rid of some outliers in chunk and shifted chunk before
+   291	% determining the optimal fit order
+   292	absDeviationFromMedian = abs(timeSeriesChunk - median(timeSeriesChunk(~gapIndicatorChunk)));
+   293	medianAbsDeviation = median(absDeviationFromMedian);
+   294	isCandidateIndexForFit = ...
+   295	    absDeviationFromMedian <= madXFactor * medianAbsDeviation;
+   296	indexForFit = find(isCandidateIndexForFit);
+   297	
+   298	%remove gap cadences so they dont affect the fit
+   299	indexForFit = setdiff(indexForFit,gapIndices);
+   300	
+   301	nCadencesChunk = length(timeSeriesChunk(indexForFit));
+   302	
+   303	if nCadencesChunk < 2
+   304	    polyFit = timeSeriesChunk;
+   305	    return
+   306	end
+   307	
+   308	% restrict polynomial order to avoid order > # samples
+   309	maxChunkDetrendPolyOrder = min(maxFitPolyOrder, nCadencesChunk - 2);
+   310	
+   311	% preallocate storage
+   312	AIC = zeros(maxChunkDetrendPolyOrder + 1, 1);
+   313	robustPolyCoeffs = cell(maxChunkDetrendPolyOrder + 1,1);
+   314	
+   315	% construct design matrices
+   316	x=(1:size(timeSeriesChunk,1))';
+   317	designMatrix = repmat(x(:)/length(x), 1, maxChunkDetrendPolyOrder+1).^repmat(0:maxChunkDetrendPolyOrder,length(x),1); 
+   318	
+   319	% if it is a horizontal line then just fit a zero order to it and exit
+   320	% this keeps robustfit from issuing warnings
+   321	if var(timeSeriesChunk(indexForFit)) < 1e-9
+   322	    fitCoeff = polyfit((1:length(indexForFit))',timeSeriesChunk(indexForFit),0);
+   323	    polyFit = designMatrix(:,1) * fitCoeff;
+   324	    return;
+   325	end
+   326	
+   327	warningMessage = 'stats:statrobustfit:IterationLimit' ;
+   328	warningMessageRank = 'stats:robustfit:RankDeficient' ;
+   329	warningMessageSingular = 'MATLAB:nearlySingularMatrix' ;
+   330	warning( 'off', warningMessage ) ;
+   331	warning( 'off', warningMessageRank ) ;
+   332	warning( 'off', warningMessageSingular ) ;
+   333	
+   334	jPolyOrder = 0;
+   335	while (jPolyOrder <= fittedPolyOrder + 2) && (jPolyOrder <= maxChunkDetrendPolyOrder)
+   336	
+   337	    % perform robust fit.  By default, ROBUSTFIT adds a column of ones to X
+   338	    [robustPolyCoeffs{jPolyOrder+1}, stats] = robustfit(designMatrix(indexForFit, 2:jPolyOrder+1), timeSeriesChunk(indexForFit));
+   339	
+   340	    % extract final estimate of sigma, the larger of robust_s and a weighted
+   341	    % average of ols_s and robust_s, where stats.ols_s is the sigma estimate
+   342	    % (rmse) from least squares fit, and stats.robust_s is the robust estimate of sigma
+   343	    robustSigma = stats.s;
+   344	
+   345	    K = length(robustPolyCoeffs{jPolyOrder+1});
+   346	    n = nCadencesChunk; 
+   347	    AIC(jPolyOrder+1) = 2*K + 0.5*n*log(robustSigma) + 2*K*(K + 1)/(n - K - 1);
+   348	
+   349	    % update bestBlackPolyOrder
+   350	    if AIC(jPolyOrder+1) < minAIC
+   351	        minAIC = AIC(jPolyOrder+1);
+   352	        fittedPolyOrder = jPolyOrder;
+   353	    end
+   354	
+   355	    % If AIC fails to decrease after two attempts past current minimum
+   356	    % then use the poly order corresponding to the current minAIC to 
+   357	    % construct the fit to the chunk
+   358	    if isequal(jPolyOrder, fittedPolyOrder+2)
+   359	       polyFit = designMatrix(:,1:fittedPolyOrder+1) * robustPolyCoeffs{fittedPolyOrder+1};
+   360	    end
+   361	    
+   362	    jPolyOrder = jPolyOrder + 1;
+   363	end
+   364	
+   365	% if no fit succeeded then fit with zero order polynomial
+   366	if isempty(polyFit)
+   367	    polyFit = designMatrix(:,1) * robustPolyCoeffs{1};
+   368	    minAIC = 0;
+   369	end
+   370	
+   371	warning( 'on', warningMessage ) ;
+   372	warning( 'on', warningMessageRank ) ;
+   373	warning( 'on', warningMessageSingular ) ;
+   374	
+   375	return
+   376	
+   377	
+
+
+===== FILE: tps/search/mfiles/@quarterStitchingClass/perform_quarter_stitching.m (92 lines) =====
+     1	function quarterStitchingObject = perform_quarter_stitching( quarterStitchingObject )
+     2	%
+     3	% perform_quarter_stitching -- concatenate and condition multi-quarter time series
+     4	%
+     5	% quarterStitchingObject = perform_quarter_stitching( quarterStitchingObject )
+     6	% concatenates and conditions multi-quarter time series.  The processing performed is as
+     7	% follows:
+     8	%
+     9	% ==> The individual quarters are median-subtracted, and optionally median-divided
+    10	%     depending on the value of the medianNormalizationFlag
+    11	% ==> The edges of each data segment are detrended
+    12	% ==> Harmonics are removed quarter-by-quarter and edge detrending is repeated
+    13	% ==> inter-quarter gaps are filled.
+    14	%
+    15	% Version date:  2011-May-26.
+    16	%
+    17	% 
+    18	% Copyright 2017 United States Government as represented by the
+    19	% Administrator of the National Aeronautics and Space Administration.
+    20	% All Rights Reserved.
+    21	% 
+    22	% NASA acknowledges the SETI Institute's primary role in authoring and
+    23	% producing the Kepler Data Processing Pipeline under Cooperative
+    24	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    25	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    26	% 
+    27	% This file is available under the terms of the NASA Open Source Agreement
+    28	% (NOSA). You should have received a copy of this agreement with the
+    29	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    30	% 
+    31	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    32	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    33	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    34	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    35	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    36	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    37	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    38	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    39	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    40	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    41	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    42	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    43	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    44	% AND DISTRIBUTES IT "AS IS."
+    45	% 
+    46	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    47	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    48	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    49	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    50	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    51	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    52	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    53	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    54	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    55	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    56	% TERMINATION OF THIS AGREEMENT.
+    57	%
+    58	
+    59	% Modification History:
+    60	%
+    61	%    2011-May-26, PT:
+    62	%        remove first detrending (prior to harmonic removal).  
+    63	%    2010-October-22, PT:
+    64	%        add call to undo_median_normalization.
+    65	%
+    66	%=========================================================================================
+    67	
+    68	% all this needs to do is perform the correct steps in the correct order, so:
+    69	
+    70	  quarterStitchingObject = median_correct_time_series( quarterStitchingObject ) ;
+    71	  quarterStitchingObject = correct_attitude_tweak_discontinuities( quarterStitchingObject ) ;
+    72	  
+    73	  harmonicsStruct = quarterStitchingObject.harmonicsIdentificationParametersStruct ;
+    74	  nHarmonics      = harmonicsStruct.maxHarmonicComponents ;
+    75	  if nHarmonics > 0
+    76	      quarterStitchingObject = remove_phase_shifting_harmonics( quarterStitchingObject ) ;
+    77	  else
+    78	      disp(  [ '    Skipping harmonics removal ... ' ] ) ;
+    79	  end
+    80	  
+    81	  quarterStitchingObject = correct_attitude_tweak_discontinuities( quarterStitchingObject ) ;
+    82	  quarterStitchingObject = detrend_edges_of_data_blocks( quarterStitchingObject ) ;
+    83	  quarterStitchingObject = undo_median_normalization( quarterStitchingObject ) ;
+    84	  quarterStitchingObject = fill_gaps_in_time_series( quarterStitchingObject ) ;
+    85	    
+    86	return
+    87	
+    88	% and that's it!
+    89	
+    90	%
+    91	%
+    92	%
+
+
+===== FILE: tps/search/mfiles/fill_missing_quarters_via_reflection.m (312 lines) =====
+     1	function timeSeriesWithGapsFilled = fill_missing_quarters_via_reflection( ...
+     2	    timeSeriesWithGaps, gapIndicators, indexOfAstroEvents, gapFillParametersStruct )
+     3	%
+     4	% fill_missing_quarters_via_reflection -- fill missing quarter-sized gaps by reflecting in
+     5	% data from either side.
+     6	%
+     7	% timeSeriesWithGapsFilled = fill_missing_quarters_via_reflection( timeSeriesWithGaps,
+     8	%    gapIndicators ) performs a simple filling of long gaps using reflected data from both
+     9	%    sides of the gap, if possible.  The gaps can exceed the length of data available, in
+    10	%    which case multiple reflections are used.  If data is available from both sides of
+    11	%    the gap, then the fill uses reflections from both sides, tapered linearly; otherwise,
+    12	%    data from the available side is used.  Fill any astroEvents so they
+    13	%    dont perturb the long gap fill.
+    14	%
+    15	% 
+    16	% Copyright 2017 United States Government as represented by the
+    17	% Administrator of the National Aeronautics and Space Administration.
+    18	% All Rights Reserved.
+    19	% 
+    20	% NASA acknowledges the SETI Institute's primary role in authoring and
+    21	% producing the Kepler Data Processing Pipeline under Cooperative
+    22	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    23	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    24	% 
+    25	% This file is available under the terms of the NASA Open Source Agreement
+    26	% (NOSA). You should have received a copy of this agreement with the
+    27	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    28	% 
+    29	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    30	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    31	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+    32	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+    33	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+    34	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+    35	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+    36	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+    37	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+    38	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+    39	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+    40	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+    41	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+    42	% AND DISTRIBUTES IT "AS IS."
+    43	% 
+    44	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+    45	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+    46	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+    47	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+    48	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+    49	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+    50	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+    51	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+    52	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+    53	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+    54	% TERMINATION OF THIS AGREEMENT.
+    55	%
+    56	
+    57	%=========================================================================================
+    58	
+    59	  timeSeriesWithGapsFilled = timeSeriesWithGaps ;
+    60	  nCadences                = length( timeSeriesWithGaps ) ;
+    61	
+    62	  if(~any(~gapIndicators))
+    63	      return;
+    64	  end  
+    65	  
+    66	  gapLocations = find_datagap_locations(gapIndicators);
+    67	
+    68	  if(isempty(gapLocations))
+    69	      return;
+    70	  end
+    71	  
+    72	% if there are no astro events then set it to empty
+    73	
+    74	  if ~exist('indexOfAstroEvents', 'var')
+    75	      indexOfAstroEvents = [] ;
+    76	  end
+    77	
+    78	% if indexOfAstroEvents is zero then identify them internally
+    79	
+    80	  if isequal(indexOfAstroEvents, 0)
+    81	      indexOfAstroEvents = identify_astrophysical_events(timeSeriesWithGaps, ...
+    82	        gapIndicators, gapFillParametersStruct);
+    83	  end
+    84	  
+    85	% fill outliers so they dont affect the long gap fill
+    86	
+    87	  if ~isempty(indexOfAstroEvents)
+    88	      outlierIndicators = false(nCadences,1) ;
+    89	      outlierIndicators(indexOfAstroEvents) = true ;
+    90	      timeSeriesWithGaps = fill_short_gaps( timeSeriesWithGaps, outlierIndicators, ...
+    91	              [], 0, gapFillParametersStruct, [] );
+    92	  end
+    93	  
+    94	% triplicate the time series and the gap indicators -- this ensures that the filled gaps
+    95	% in the second copy will have proper continuity between the last cadence and the first
+    96	% cadence; this is needed when extending a time series because of all the operations we
+    97	% later do in circular fashion
+    98	  
+    99	  timeSeriesWithGaps       = repmat(timeSeriesWithGaps,3,1) ;
+   100	  timeSeriesWithGapsFilled = repmat(timeSeriesWithGapsFilled,3,1) ;
+   101	  gapIndicators            = repmat(gapIndicators,3,1) ;
+   102	  gapLocations             = find_datagap_locations(gapIndicators);
+   103	  
+   104	  nCadencesOriginal = nCadences ;
+   105	  nCadences         = 3 * nCadences ;
+   106	  
+   107	  middleCopyStart = nCadencesOriginal + 1 ;
+   108	  middleCopyEnd   = nCadencesOriginal * 2 ;
+   109	  
+   110	  gapLengths = gapLocations(:,2) - gapLocations(:,1)+ 1; 
+   111	  numberOfGaps = length(gapLengths);
+   112	
+   113	    
+   114	% define extended gap regions which will permit us to easily find left and right data
+   115	% segments
+   116	
+   117	  extendedGapLocations = [1 1 ; gapLocations ; nCadences nCadences] ;
+   118	
+   119	% loop over gaps
+   120	
+   121	  for iGap = 1:numberOfGaps
+   122	      
+   123	      thisGapLength = gapLengths(iGap) ;
+   124	      leftDataLocation  = [extendedGapLocations(iGap,2) ...
+   125	          extendedGapLocations(iGap+1,1)-1] ;
+   126	      rightDataLocation = [extendedGapLocations(iGap+1,2)+1 ...
+   127	          extendedGapLocations(iGap+2,1)] ;
+   128	            
+   129	%     get fill from left side, if any
+   130	
+   131	      if leftDataLocation(2) >= leftDataLocation(1)
+   132	          
+   133	          leftGapData = timeSeriesWithGaps( leftDataLocation(1):leftDataLocation(2) ) ;
+   134	          leftFill = [] ;
+   135	          while length(leftFill) < thisGapLength
+   136	              
+   137	              leftGapData = flipud(leftGapData) ;
+   138	              leftFill    = [leftFill ; leftGapData] ;
+   139	              
+   140	          end
+   141	          leftFill    = leftFill(1:thisGapLength) ;
+   142	          leftFillOk  = true ;
+   143	          
+   144	      else
+   145	          
+   146	          leftFill   = zeros(thisGapLength, 1) ;
+   147	          leftFillOk = false ;
+   148	          
+   149	      end
+   150	      
+   151	%     get fill from right side, if any -- note that we are constructing the right fill in
+   152	%     reverse, and then flipping it, so we wind up needing 2 extra flips wrt what we did
+   153	%     on the left
+   154	
+   155	      if rightDataLocation(2) >= rightDataLocation(1)
+   156	          
+   157	          rightGapData = flipud( ...
+   158	              timeSeriesWithGaps(rightDataLocation(1):rightDataLocation(2)) ) ;
+   159	          rightFill = [] ;
+   160	          while length(rightFill) < thisGapLength
+   161	              
+   162	              rightGapData = flipud( rightGapData ) ;
+   163	              rightFill    = [rightFill ; rightGapData] ;
+   164	              
+   165	          end
+   166	          rightFill   = flipud( rightFill(1:thisGapLength) ) ;
+   167	          rightFillOk = true ;
+   168	          
+   169	      else
+   170	          
+   171	          rightFill   = zeros( thisGapLength, 1 ) ;
+   172	          rightFillOk = false ;
+   173	          
+   174	      end
+   175	      
+   176	%     depending on whether we have left fill, right fill, or both, we need to adjust the
+   177	%     weights used for the taper
+   178	      
+   179	      if leftFillOk && rightFillOk
+   180	          
+   181	          % KSOC-4934: there are three taper options, we have chosen to use the 10% sigmoid taper.
+   182	          % However, for reference I am keeping the other two taper in here for reference.
+   183	
+   184	          % KSOC-4953: The sigmoid taper needs at least 2 points. 
+   185	          % If thisGapLength is less than 20 then use the linear taper.
+   186	
+   187	          if (thisGapLength < 20)
+   188	              % Option 1: Use linear taper
+   189	              leftWeight  = linspace(1,0,thisGapLength) ;
+   190	              rightWeight = linspace(0,1,thisGapLength) ;
+   191	          else
+   192	              % Option 2: Use sigmoid taper
+   193	              leftWeight  = flipud(narrow_sigmoid(thisGapLength)) ;
+   194	              rightWeight = narrow_sigmoid(thisGapLength) ;
+   195	          end
+   196	          
+   197	      elseif ~leftFillOk
+   198	          
+   199	          leftWeight  = zeros(1,thisGapLength) ;
+   200	          rightWeight = ones(1,thisGapLength) ;
+   201	          
+   202	      else
+   203	          
+   204	          leftWeight  = ones(1,thisGapLength) ;
+   205	          rightWeight = zeros(1,thisGapLength) ;
+   206	          
+   207	      end
+   208	      
+   209	%     perform the tapered fill 
+   210	
+   211	       %if leftFillOk && rightFillOk
+   212	       %    % Option 3: Use phase transition (PT) taper
+   213	       %    % The functional form of this taper is different than 1 or 2 and so we need this conditional to select this taper.
+   214	       %    timeSeriesWithGapsFilled( gapLocations(iGap,1):gapLocations(iGap,2) ) = pt_taper (leftFill, rightFill);
+   215	       %else
+   216	            timeSeriesWithGapsFilled( gapLocations(iGap,1):gapLocations(iGap,2) ) = ...
+   217	                rightFill .* rightWeight(:) + leftFill .* leftWeight(:) ;
+   218	       %end
+   219	      
+   220	  end % loop over gaps
+   221	  
+   222	% discard the first and third copy, preserving only the middle copy
+   223	
+   224	  timeSeriesWithGapsFilled = timeSeriesWithGapsFilled(middleCopyStart:middleCopyEnd) ;
+   225	          
+   226	
+   227	end
+   228	
+   229	%=========================================================================================
+   230	% A sigmoid function only covering the middle 10% of the function of nPoints. The rest is simply either zero of one.
+   231	
+   232	function y = narrow_sigmoid(nPoints)
+   233	
+   234	    % Fraction of full curve that is of a sigmoid
+   235	    sigmoidFraction = 0.1;
+   236	
+   237	    nSigmoidPoints = round(nPoints * sigmoidFraction);
+   238	
+   239	    sigmoidCurve = sigmoid(nSigmoidPoints);
+   240	    
+   241	    onesLength      = round(nPoints * ((1 - sigmoidFraction) / 2.0));
+   242	    onesSection     = ones(onesLength,1);
+   243	    zerosSection    = zeros(onesLength,1);
+   244	    y = [zerosSection' sigmoidCurve onesSection']';
+   245	
+   246	    % Rounding may result in being not the correct data length. Pad alternating the ones and zeros in this case
+   247	    pointsOff = nPoints - length(y);
+   248	    toggle = true;
+   249	    if(pointsOff > 0)
+   250	        for iPoint = 1 : pointsOff
+   251	            if toggle
+   252	                y = [0' y']';
+   253	            else
+   254	                y = [y' 1']';
+   255	            end
+   256	            toggle = ~toggle;
+   257	        end
+   258	    elseif(pointsOff < 0)
+   259	        for iPoint = 1 : abs(pointsOff)
+   260	            if toggle
+   261	                y = y(2:end);
+   262	            else
+   263	                y = y(1:end-1);
+   264	            end
+   265	            toggle = ~toggle;
+   266	        end
+   267	    end
+   268	
+   269	end
+   270	    
+   271	
+   272	%=========================================================================================
+   273	% a Logistic function-based sigmoid curve
+   274	% 
+   275	% Npoints can be as low as 2 but you really want at least 10 points to make a discernable sigmoid shape.
+   276	
+   277	function y = sigmoid(nPoints)
+   278	
+   279	    if (nPoints < 2)
+   280	        error('Too few points to generate sigmoid');
+   281	    end
+   282	
+   283	    step = (10 - (-10)) / (nPoints-1);
+   284	    x= -10:step:10;
+   285	    y = (1 ./ (1 + exp(-x)));
+   286	
+   287	end
+   288	
+   289	%=========================================================================================
+   290	% Phase Transition (PT) taper
+   291	% Blends two signals by placing them 90 degrees apart on a complex plane and then uses a phase rotation to blend the two signals. 
+   292	% It converts the two signal vectors into polar coordinates, then adjusts for the rotating axis of the taper and projects to the x-axis.
+   293	
+   294	function taperedSignal = pt_taper (leftFill, rightFill)
+   295	
+   296	    nPoints = length(leftFill);
+   297	    if (length(rightFill) ~= nPoints)
+   298	        error('pt_taper: Right and Left signals must be the same length');
+   299	    end
+   300	
+   301	    % Linear taper in phase angle
+   302	    phaseAngle = linspace(0,pi/2,nPoints)' ;
+   303	
+   304	    % Convert the two signals into polar coordinates
+   305	    [theta,r] = cart2pol(leftFill, rightFill);
+   306	
+   307	    % Blend the two signals beginning purely with one and then phasing linearly to the other signal.
+   308	    % When phaseAgnle = 0 we are purely using the leftFill vector.
+   309	    % When Phase Angle is pi/2 we are purely using the rightFill vector.
+   310	    taperedSignal = r .* cos(theta-phaseAngle);
+   311	
+   312	end
+
+
+===== FILE: src/gapfill.h (68 lines) =====
+     1	/* gapfill.h - C port of NASA Kepler TPS short-gap filling (tps/search/mfiles/fill_short_gaps.m) and
+     2	 * everything it calls: identify_astrophysical_events, identify_giant_transits / isolate_giant_transits,
+     3	 * piecewise_robustfit_timeseries (with our robustfit stand-in, bisquare), fit_trend (polyfit /
+     4	 * polyconf stand-in / condest), choose_fpe_model_order + autoregressburg_modified, xcorr.
+     5	 *
+     6	 * Goal: identical results to the m-files under Octave 8.4 (statistics + signal packages loaded) given
+     7	 * the same inputs and the same random-number state. All numerics go through octnum.c.
+     8	 * Index vectors hold 1-based cadence numbers, as in MATLAB, because NASA's code uses them as
+     9	 * polynomial abscissae. */
+    10	#ifndef GAPFILL_H
+    11	#define GAPFILL_H
+    12	
+    13	#ifdef __cplusplus
+    14	extern "C" {
+    15	#endif
+    16	
+    17	/* Random numbers from Octave's global generators (randn for the gap noise, rand inside condest).
+    18	 * In a mex file these call back into Octave so both implementations share one stream. */
+    19	typedef struct gf_rng {
+    20	  int (*randn1)(struct gf_rng *r, double *out);                       /* randn(1,1)            */
+    21	  int (*rand)(struct gf_rng *r, double *out, int nrow, int ncol);      /* rand(nrow, ncol)      */
+    22	  void *ctx;
+    23	} gf_rng;
+    24	
+    25	typedef struct {
+    26	  double maxArOrderLimit, maxCorrelationWindowXFactor, maxDetrendPolyOrder, madXFactor;
+    27	  double cadenceDurationInMinutes;              /* 29.4244 when the struct has no such field */
+    28	  double giantTransitPolyFitChunkLengthInHours, arAutoCorrelationThreshold;
+    29	  double maxGiantTransitDurationInHours;
+    30	  int gapFillModeIsAddBackPredictionError;
+    31	} gf_params;
+    32	
+    33	typedef struct { int *v; int n, cap; } gf_ivec;   /* growable int vector (1-based cadences) */
+    34	void gf_iv_free(gf_ivec *a);
+    35	
+    36	/* fill_short_gaps. Inputs mirror the m-file:
+    37	 *   ts[n], gaps[n] (0/1);
+    38	 *   astro: indexOfAstroEvents; astro_compute = 1 when the caller passed 0 (identify them here);
+    39	 *   unc[n] or NULL (uncertaintiesWithGaps absent or empty);
+    40	 *   trend[n] or NULL (fittedTrend absent or empty);
+    41	 *   nargout (only "== 5" matters, for the no-gap early return).
+    42	 * Outputs (caller frees): ts_out[n], astro_out, long_gaps[n], unc_out[n] (if unc), trend_out[n]
+    43	 * (*trend_valid = 0 when the m-file would not define fittedTrend).
+    44	 * Returns 0 on success, < 0 on an internal error or a case the port does not cover; callers then
+    45	 * fall back to the m-file. */
+    46	int gf_fill_short_gaps(const double *ts, const unsigned char *gaps, int n, const int *astro, int n_astro,
+    47	                       int astro_compute, const double *unc, const double *trend, int nargout,
+    48	                       const gf_params *p, gf_rng *rng, double *ts_out, gf_ivec *astro_out,
+    49	                       unsigned char *long_gaps, double *unc_out, double *trend_out, int *trend_valid);
+    50	
+    51	/* Sub-steps, exposed for unit tests against the m-files. */
+    52	int gf_piecewise_robustfit(const double *ts, int n, double chunk, double madX, double maxOrder,
+    53	                           const unsigned char *gaps, double *out);
+    54	int gf_robustfit(const double *X, int n, int k, const double *y, double *b, double *s);
+    55	int gf_identify_giant_transits(const double *ts, const unsigned char *gaps, int n, const gf_params *p,
+    56	                               double maxDutyCycle, const double *trend_in, gf_ivec *gt, gf_ivec *normal,
+    57	                               double *trend_out, int *trend_valid);
+    58	int gf_identify_astrophysical_events(const double *flux, const unsigned char *gaps, int n,
+    59	                                     const gf_params *p, double maxDutyCycle, gf_ivec *astro, double *trend,
+    60	                                     int *trend_valid);
+    61	int gf_fit_trend(const int *steps, int nsteps, const int *avail, int navail, const double *ts,
+    62	                 double maxOrder, gf_rng *rng, double *trend, int *order, double *pcoef, double *mu);
+    63	double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err);
+    64	
+    65	#ifdef __cplusplus
+    66	}
+    67	#endif
+    68	#endif
+
+
+===== FILE: src/gapfill.c (1129 lines) =====
+     1	/* gapfill.c - C port of NASA's TPS short-gap filling. See gapfill.h. Each function names the
+     2	 * m-file it mirrors; comments quote the MATLAB where the operation order matters. */
+     3	#include <float.h>
+     4	#include <math.h>
+     5	#include <stdlib.h>
+     6	#include <string.h>
+     7	
+     8	#include "gapfill.h"
+     9	#include "octnum.h"
+    10	
+    11	#define EPS DBL_EPSILON
+    12	#define TRY(x) do { if ((x) != 0) { rc = -1; goto done; } } while (0)
+    13	#define ALLOC(p, n) do { (p) = calloc((size_t)((n) > 0 ? (n) : 1), sizeof *(p)); if (!(p)) { rc = -1; goto done; } } while (0)
+    14	
+    15	/* ------------------------------------------------------------------ int vectors / sets */
+    16	
+    17	void gf_iv_free(gf_ivec *a) { if (a) { free(a->v); a->v = NULL; a->n = a->cap = 0; } }
+    18	
+    19	static int iv_reserve(gf_ivec *a, int cap) {
+    20	  if (cap <= a->cap) return 0;
+    21	  int c = a->cap ? a->cap : 16;
+    22	  while (c < cap) c *= 2;
+    23	  int *v = realloc(a->v, (size_t)c * sizeof(int));
+    24	  if (!v) return -1;
+    25	  a->v = v; a->cap = c;
+    26	  return 0;
+    27	}
+    28	static int iv_push(gf_ivec *a, int x) {
+    29	  if (iv_reserve(a, a->n + 1)) return -1;
+    30	  a->v[a->n++] = x;
+    31	  return 0;
+    32	}
+    33	static int iv_set(gf_ivec *a, const int *x, int n) {
+    34	  if (iv_reserve(a, n)) return -1;
+    35	  if (n) memcpy(a->v, x, (size_t)n * sizeof(int));
+    36	  a->n = n;
+    37	  return 0;
+    38	}
+    39	static int cmp_int(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
+    40	static void iv_sort_unique(gf_ivec *a) {
+    41	  if (a->n < 2) return;
+    42	  qsort(a->v, (size_t)a->n, sizeof(int), cmp_int);
+    43	  int k = 1;
+    44	  for (int i = 1; i < a->n; i++) if (a->v[i] != a->v[k - 1]) a->v[k++] = a->v[i];
+    45	  a->n = k;
+    46	}
+    47	/* mask[x - 1] for x in a (values outside 1..n ignored) */
+    48	static void iv_to_mask(const int *a, int na, unsigned char *mask, int n, unsigned char val) {
+    49	  for (int i = 0; i < na; i++) if (a[i] >= 1 && a[i] <= n) mask[a[i] - 1] = val;
+    50	}
+    51	static int mask_to_iv(const unsigned char *mask, int n, gf_ivec *out) {
+    52	  out->n = 0;
+    53	  for (int i = 0; i < n; i++) if (mask[i] && iv_push(out, i + 1)) return -1;
+    54	  return 0;
+    55	}
+    56	
+    57	/* ------------------------------------------------------------------ small statistics helpers */
+    58	
+    59	static double vmin_nan(const double *x, int n) {     /* min(x): NaN ignored, NaN if all NaN */
+    60	  double m = NAN;
+    61	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (isnan(m) || x[i] < m)) m = x[i];
+    62	  return m;
+    63	}
+    64	static int argmin_first(const double *x, int n) {   /* [~, i] = min(x), 0-based, NaN ignored */
+    65	  int b = -1;
+    66	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (b < 0 || x[i] < x[b])) b = i;
+    67	  return b < 0 ? 0 : b;
+    68	}
+    69	static double max_nan(double a, double b) {          /* max(a, b) for scalars, NaN ignored */
+    70	  if (isnan(a)) return b;
+    71	  if (isnan(b)) return a;
+    72	  return a >= b ? a : b;
+    73	}
+    74	/* elementwise square as Octave: x .^ 2 is x * x for arrays, std::pow for a 1x1 value */
+    75	static double sq_el(double x, int numel) { return numel == 1 ? pow(x, 2.0) : x * x; }
+    76	
+    77	/* ------------------------------------------------------------------ robustfit (our stand-in, bisquare) */
+    78	
+    79	static double bisq(double u) { double v = 1 - u * u; return (fabs(u) < 1 ? 1.0 : 0.0) * (v * v); }
+    80	
+    81	/* madsigma: rs = sort(abs(r)); median(rs(max(1,p):end)) / 0.6745 */
+    82	static double madsigma(const double *r, int n, int p, double *work) {
+    83	  for (int i = 0; i < n; i++) work[i] = fabs(r[i]);
+    84	  on_sort(work, n);
+    85	  int s0 = (p > 1 ? p : 1) - 1;
+    86	  return on_median(work + s0, n - s0) / 0.6745;
+    87	}
+    88	
+    89	/* b(perm(1:r)) = R(1:r,1:r) \ (Q(:,1:r)' * y) with tol = |R(1)| * maxdim * eps; returns rank */
+    90	static int qr_solve_rank(const double *X, int n, int p, const double *y, double *b, on_qr_t *keep, int maxdim) {
+    91	  on_qr_t qr;
+    92	  if (on_qr_econ(X, n, p, 1, 1, &qr)) return -1;
+    93	  double tol = fabs(qr.R[0]) * maxdim * EPS;
+    94	  int r = 0;
+    95	  for (int j = 0; j < p; j++) if (fabs(qr.R[(size_t)j * p + j]) > tol) r++;
+    96	  for (int j = 0; j < p; j++) b[j] = 0.0;
+    97	  if (r > 0) {
+    98	    double *qty = malloc((size_t)r * sizeof(double)), *Rs = malloc((size_t)r * r * sizeof(double));
+    99	    if (!qty || !Rs) { free(qty); free(Rs); on_qr_free(&qr); return -1; }
+   100	    on_mtv(qr.Q, n, r, y, qty);
+   101	    for (int j = 0; j < r; j++) for (int i = 0; i < r; i++) Rs[(size_t)j * r + i] = qr.R[(size_t)j * p + i];
+   102	    int e = on_mldivide(Rs, r, qty, 1, NULL);
+   103	    for (int j = 0; j < r && !e; j++) b[qr.perm[j]] = qty[j];
+   104	    free(qty); free(Rs);
+   105	    if (e) { on_qr_free(&qr); return -1; }
+   106	  }
+   107	  if (keep) *keep = qr; else on_qr_free(&qr);
+   108	  return r;
+   109	}
+   110	
+   111	/* [b, stats] = robustfit(X, y) with X = n x k (no constant column), bisquare, tune 4.685.
+   112	 * Returns b (k + 1 values, constant first) and stats.s. Rows with NaN are dropped first. */
+   113	int gf_robustfit(const double *Xin, int n0, int k, const double *y0, double *b, double *s_out) {
+   114	  const double tune = 4.685, D = sqrt(EPS);
+   115	  int rc = 0, p = k + 1, n = 0;
+   116	  double *X = NULL, *y = NULL, *E = NULL, *h = NULL, *adj = NULL, *r = NULL, *w = NULL, *b0 = NULL;
+   117	  double *xw = NULL, *yw = NULL, *work = NULL, *Xp = NULL, *Rs = NULL;
+   118	  on_qr_t qr;
+   119	  memset(&qr, 0, sizeof qr);
+   120	  ALLOC(X, (size_t)n0 * p); ALLOC(y, n0);
+   121	  for (int i = 0; i < n0; i++) {
+   122	    int ok = !isnan(y0[i]);
+   123	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   124	    if (!ok) continue;
+   125	    y[n] = y0[i];
+   126	    n++;
+   127	  }
+   128	  for (int i = 0, m = 0; i < n0; i++) {               /* X = [ones X] over kept rows */
+   129	    int ok = !isnan(y0[i]);
+   130	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   131	    if (!ok) continue;
+   132	    X[m] = 1.0;
+   133	    for (int j = 0; j < k; j++) X[(size_t)(j + 1) * n + m] = Xin[(size_t)j * n0 + i];
+   134	    m++;
+   135	  }
+   136	  if (n <= p) { rc = -2; goto done; }                 /* stats:robustfit:NotEnoughData */
+   137	  ALLOC(E, (size_t)n * p); ALLOC(h, n); ALLOC(adj, n); ALLOC(r, n); ALLOC(w, n); ALLOC(b0, p);
+   138	  ALLOC(xw, (size_t)n * p); ALLOC(yw, n); ALLOC(work, n); ALLOC(Xp, (size_t)n * p); ALLOC(Rs, (size_t)p * p);
+   139	  int xrank = qr_solve_rank(X, n, p, y, b, &qr, n > p ? n : p);
+   140	  if (xrank <= 0) { rc = -3; goto done; }             /* rank zero or failure */
+   141	  /* E = X(:, perm(1:xrank)) / R(1:xrank, 1:xrank);  h = min(.9999, sum(E.*E, 2)) */
+   142	  for (int j = 0; j < xrank; j++) memcpy(Xp + (size_t)j * n, X + (size_t)qr.perm[j] * n, (size_t)n * sizeof(double));
+   143	  for (int j = 0; j < xrank; j++) for (int i = 0; i < xrank; i++) Rs[(size_t)j * xrank + i] = qr.R[(size_t)j * p + i];
+   144	  TRY(on_mrdivide(Xp, n, xrank, Rs, E));
+   145	  for (int i = 0; i < n; i++) {
+   146	    double s = 0.0;
+   147	    for (int j = 0; j < xrank; j++) { double e = E[(size_t)j * n + i]; s += e * e; }
+   148	    h[i] = s < 0.9999 ? s : 0.9999;                    /* min(0.9999, s), NaN ignored */
+   149	    adj[i] = 1 / sqrt(1 - h[i]);
+   150	  }
+   151	  int dfe = n - xrank;
+   152	  on_mv(X, n, p, b, r);
+   153	  for (int i = 0; i < n; i++) r[i] = y[i] - r[i];
+   154	  double ols_s = on_norm2(r, n) / sqrt((double)dfe);
+   155	  int iter = 0, wxrank = xrank;
+   156	  for (int j = 0; j < p; j++) b0[j] = 0.0;
+   157	  for (int i = 0; i < n; i++) w[i] = 1.0;
+   158	  for (;;) {
+   159	    int go = iter == 0;
+   160	    if (!go) for (int j = 0; j < p && !go; j++) go = fabs(b[j] - b0[j]) > D * max_nan(fabs(b[j]), fabs(b0[j]));
+   161	    if (!go || iter >= 50) break;
+   162	    iter++;
+   163	    on_mv(X, n, p, b, r);
+   164	    for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];       /* radj = r .* adjfactor */
+   165	    double s = madsigma(r, n, wxrank, work);
+   166	    if (s == 0) s = 1;
+   167	    double st = s * tune;
+   168	    for (int i = 0; i < n; i++) w[i] = bisq(r[i] / st);
+   169	    memcpy(b0, b, (size_t)p * sizeof(double));
+   170	    /* wfit: sw = sqrt(w); yw = y .* sw; xw = x .* sw */
+   171	    for (int i = 0; i < n; i++) { double sw = sqrt(w[i]); yw[i] = y[i] * sw; for (int j = 0; j < p; j++) xw[(size_t)j * n + i] = X[(size_t)j * n + i] * sw; }
+   172	    wxrank = qr_solve_rank(xw, n, p, yw, b, NULL, n > p ? n : p);
+   173	    if (wxrank < 0) { rc = -1; goto done; }
+   174	  }
+   175	  /* stats.s */
+   176	  on_mv(X, n, p, b, r);
+   177	  for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];
+   178	  double mad_s = madsigma(r, n, xrank, work);
+   179	  double sig = max_nan(mad_s, EPS), st = sig * tune;
+   180	  /* robust_sigma */
+   181	  double sum_d = 0.0, m2 = 0.0;
+   182	  double *dphi = work;                                /* reuse */
+   183	  for (int i = 0; i < n; i++) {
+   184	    double u = r[i] / st, phi = u * bisq(u);
+   185	    double up = u + 0.0001, um = u - 0.0001;
+   186	    dphi[i] = (up * bisq(up) - um * bisq(um)) / (2 * 0.0001);
+   187	    sum_d += dphi[i];
+   188	    m2 += (1 - h[i]) * (phi * phi);
+   189	  }
+   190	  double m1 = sum_d / n;
+   191	  m2 = m2 / (n - xrank);
+   192	  double K = 1 + ((double)xrank / n) * on_var(dphi, n) / pow(m1, 2.0);
+   193	  double robust_s = K * sqrt(m2) * st / fabs(m1);
+   194	  double xr2 = pow((double)xrank, 2.0);
+   195	  *s_out = max_nan(robust_s, sqrt((pow(ols_s, 2.0) * xr2 + pow(robust_s, 2.0) * n) / (xr2 + n)));
+   196	done:
+   197	  free(X); free(y); free(E); free(h); free(adj); free(r); free(w); free(b0); free(xw); free(yw); free(work);
+   198	  free(Xp); free(Rs);
+   199	  on_qr_free(&qr);
+   200	  return rc;
+   201	}
+   202	
+   203	/* ------------------------------------------------------------------ piecewise_robustfit_timeseries */
+   204	
+   205	/* robust_poly_fit_chunk: polyFit (len L), fittedPolyOrder, minAIC */
+   206	static int robust_poly_fit_chunk(const double *ts, const unsigned char *gaps, int L, double madX, double maxOrder,
+   207	                                 double *fit, int *order_out, double *minAIC_out) {
+   208	  int rc = 0, ngap = 0, nf = 0;
+   209	  double *tmp = NULL, *dev = NULL, *D = NULL, *Xs = NULL, *ys = NULL, **coef = NULL;
+   210	  int *idx = NULL, P = 0;
+   211	  int fitted = 0;
+   212	  double minAIC = 1e16;
+   213	  int have_fit = 0;
+   214	  for (int i = 0; i < L; i++) ngap += gaps[i] != 0;
+   215	  if (L - ngap < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   216	  ALLOC(tmp, L); ALLOC(dev, L); ALLOC(idx, L);
+   217	  {
+   218	    int m = 0;
+   219	    for (int i = 0; i < L; i++) if (!gaps[i]) tmp[m++] = ts[i];
+   220	    double med = on_median(tmp, m);
+   221	    for (int i = 0; i < L; i++) dev[i] = fabs(ts[i] - med);
+   222	    double mad = on_median(dev, L);
+   223	    for (int i = 0; i < L; i++) if (dev[i] <= madX * mad && !gaps[i]) idx[nf++] = i;   /* setdiff(find(..), gaps) */
+   224	  }
+   225	  if (nf < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   226	  P = (int)(maxOrder < nf - 2 ? maxOrder : nf - 2);
+   227	  ALLOC(D, (size_t)L * (P + 1));
+   228	  for (int j = 0; j <= P; j++)                         /* (x/L) .^ j, x = 1..L */
+   229	    for (int i = 0; i < L; i++) D[(size_t)j * L + i] = pow((double)(i + 1) / L, (double)j);
+   230	  ALLOC(ys, nf);
+   231	  for (int i = 0; i < nf; i++) ys[i] = ts[idx[i]];
+   232	  if (on_var(ys, nf) < 1e-9) {                         /* polyfit((1:nf)', y, 0) */
+   233	    double *xx = malloc((size_t)nf * sizeof(double)), c;
+   234	    on_polyfit_s S;
+   235	    if (!xx) { rc = -1; goto done; }
+   236	    for (int i = 0; i < nf; i++) xx[i] = i + 1;
+   237	    int e = on_polyfit(xx, ys, nf, 0, 0, &c, &S);
+   238	    free(xx); on_polyfit_free(&S);
+   239	    if (e) { rc = -1; goto done; }
+   240	    for (int i = 0; i < L; i++) fit[i] = D[i] * c;
+   241	    goto out;
+   242	  }
+   243	  ALLOC(coef, P + 1);
+   244	  ALLOC(Xs, (size_t)nf * (P > 0 ? P : 1));
+   245	  for (int j = 0; j <= P && j <= fitted + 2; j++) {
+   246	    /* robustfit(designMatrix(indexForFit, 2:j+1), y) */
+   247	    for (int c = 0; c < j; c++) for (int i = 0; i < nf; i++) Xs[(size_t)c * nf + i] = D[(size_t)(c + 1) * L + idx[i]];
+   248	    coef[j] = malloc((size_t)(j + 1) * sizeof(double));
+   249	    if (!coef[j]) { rc = -1; goto done; }
+   250	    double s;
+   251	    if (gf_robustfit(Xs, nf, j, ys, coef[j], &s)) { rc = -1; goto done; }
+   252	    int K = j + 1;
+   253	    double aic = 2 * K + 0.5 * nf * log(s) + 2 * K * (K + 1) / (double)(nf - K - 1);
+   254	    if (aic < minAIC) { minAIC = aic; fitted = j; }
+   255	    if (j == fitted + 2) {                             /* designMatrix(:,1:f+1) * coeffs{f+1} */
+   256	      on_mv(D, L, fitted + 1, coef[fitted], fit);
+   257	      have_fit = 1;
+   258	    }
+   259	  }
+   260	  if (!have_fit) {                                     /* designMatrix(:,1) * robustPolyCoeffs{1} */
+   261	    for (int i = 0; i < L; i++) fit[i] = D[i] * coef[0][0];
+   262	    minAIC = 0;
+   263	  }
+   264	out:
+   265	  *order_out = fitted;
+   266	  *minAIC_out = minAIC;
+   267	done:
+   268	  if (coef) for (int j = 0; j <= P; j++) free(coef[j]);
+   269	  free(coef); free(tmp); free(dev); free(D); free(Xs); free(ys); free(idx);
+   270	  return rc;
+   271	}
+   272	
+   273	/* generate_timeseries_chunks: chunk [start, end] (1-based) and pads */
+   274	static int generate_chunks(const unsigned char *gaps, int n, int chunk, double offset, int **cs, int **ce, int **p1,
+   275	                           int **p2, int *nch) {
+   276	  int numChunks = n / chunk, rem = n - numChunks * chunk;
+   277	  int first = chunk + (int)ceil(rem / 2.0);
+   278	  if (offset != 0) { numChunks += 1; first -= (int)floor(offset * chunk); }
+   279	  *cs = calloc((size_t)numChunks + 1, sizeof(int)); *ce = calloc((size_t)numChunks + 1, sizeof(int));
+   280	  *p1 = calloc((size_t)numChunks + 1, sizeof(int)); *p2 = calloc((size_t)numChunks + 1, sizeof(int));
+   281	  if (!*cs || !*ce || !*p1 || !*p2) return -1;
+   282	  int navail = 0;
+   283	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   284	  for (int c = 1; c <= numChunks; c++) {
+   285	    int start = 1 + (c > 1) * first + (c - 2 > 0 ? c - 2 : 0) * chunk;
+   286	    int end = (c < numChunks) * (first + (c - 1) * chunk) + (c == numChunks) * n;
+   287	    int ngap = 0;
+   288	    for (int i = start; i <= end; i++) ngap += gaps[i - 1] != 0;
+   289	    (*cs)[c - 1] = start; (*ce)[c - 1] = end;
+   290	    if (gaps[start - 1] && start != 1) {
+   291	      int nleft = 0;
+   292	      for (int i = 1; i < start; i++) nleft += !gaps[i - 1];
+   293	      if (nleft) {
+   294	        int want = nleft - (nleft < ngap ? nleft : ngap) + 1, cnt = 0, li = 0;  /* leftIndex(end-min+1) */
+   295	        for (int i = 1; i < start; i++) if (!gaps[i - 1] && ++cnt == want) { li = i; break; }
+   296	        (*cs)[c - 1] = li; (*p1)[c - 1] = start - li;
+   297	      }
+   298	    }
+   299	    if (gaps[end - 1] && end != n) {
+   300	      int nright = 0;
+   301	      for (int i = end + 1; i <= n; i++) nright += !gaps[i - 1];
+   302	      if (nright) {
+   303	        int want = nright < ngap ? nright : ngap, cnt = 0, ri = 0;
+   304	        for (int i = end + 1; i <= n; i++) if (!gaps[i - 1] && ++cnt == want) { ri = i; break; }
+   305	        (*ce)[c - 1] = ri; (*p2)[c - 1] = ri - end;
+   306	      }
+   307	    }
+   308	  }
+   309	  *nch = numChunks;
+   310	  return 0;
+   311	}
+   312	
+   313	static int fit_chunks(const double *ts, const unsigned char *gaps, int n, int chunk, double madX, double maxOrder,
+   314	                      double offset, double *fits, int *maxorder) {
+   315	  int *cs = NULL, *ce = NULL, *p1 = NULL, *p2 = NULL, nch = 0, rc = 0, pos = 0;
+   316	  double *f = NULL;
+   317	  *maxorder = -1;
+   318	  TRY(generate_chunks(gaps, n, chunk, offset, &cs, &ce, &p1, &p2, &nch));
+   319	  ALLOC(f, n);
+   320	  for (int c = 0; c < nch; c++) {
+   321	    int L = ce[c] - cs[c] + 1, ord;
+   322	    double aic;
+   323	    if (L > n) { rc = -1; goto done; }
+   324	    TRY(robust_poly_fit_chunk(ts + cs[c] - 1, gaps + cs[c] - 1, L, madX, maxOrder, f, &ord, &aic));
+   325	    int keep = L - p1[c] - p2[c];
+   326	    if (keep < 0 || pos + keep > n) { rc = -1; goto done; }
+   327	    memcpy(fits + pos, f + p1[c], (size_t)keep * sizeof(double));
+   328	    pos += keep;
+   329	    if (ord > *maxorder) *maxorder = ord;
+   330	  }
+   331	  if (pos != n) rc = -1;                               /* vertcat must give n values */
+   332	done:
+   333	  free(cs); free(ce); free(p1); free(p2); free(f);
+   334	  return rc;
+   335	}
+   336	
+   337	int gf_piecewise_robustfit(const double *ts_in, int n, double chunkIn, double madX, double maxOrder,
+   338	                           const unsigned char *gaps, double *out) {
+   339	  int rc = 0, navail = 0;
+   340	  double *ts = NULL, *pf = NULL, *pfs = NULL, *xa = NULL, *ya = NULL, *xg = NULL, *yg = NULL, *tr = NULL;
+   341	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   342	  if (navail < 2) { memcpy(out, ts_in, (size_t)n * sizeof(double)); return 0; }
+   343	  int chunk = (int)round(chunkIn);
+   344	  if (n < 11) {
+   345	    int ord; double aic;
+   346	    return robust_poly_fit_chunk(ts_in, gaps, n, madX, maxOrder, out, &ord, &aic);
+   347	  }
+   348	  int numChunks = n / chunk;
+   349	  if (chunk < 5) chunk = 5;
+   350	  if (chunk > n) { chunk = n; numChunks = 1; }
+   351	  if (numChunks == 1) chunk = n;
+   352	  ALLOC(ts, n); ALLOC(pf, n); ALLOC(pfs, n); ALLOC(tr, n);
+   353	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   354	  int o1, o2;
+   355	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0, pf, &o1));
+   356	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0.5, pfs, &o2));
+   357	  int ng = n - navail;
+   358	  if (ng > 0) {                                        /* spline-fill the gaps of ts and both fits */
+   359	    ALLOC(xa, navail); ALLOC(ya, navail); ALLOC(xg, ng); ALLOC(yg, ng);
+   360	    for (int i = 0, a = 0, g = 0; i < n; i++) { if (gaps[i]) xg[g++] = i + 1; else xa[a++] = i + 1; }
+   361	    double *arr[3] = {ts, pf, pfs};
+   362	    for (int t = 0; t < 3; t++) {
+   363	      for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) ya[a++] = arr[t][i];
+   364	      TRY(on_interp1_spline_extrap(xa, ya, navail, xg, ng, yg));
+   365	      for (int i = 0, g = 0; i < n; i++) if (gaps[i]) arr[t][i] = yg[g++];
+   366	    }
+   367	  }
+   368	  for (int i = 0; i < n; i++) {
+   369	    double r1 = fabs(ts[i] - pf[i]), r2 = fabs(ts[i] - pfs[i]);
+   370	    double a1 = r1 * r1, a2 = r2 * r2;
+   371	    double t1 = a2 / ((a1 + a2)), t2 = a1 / ((a1 + a2));
+   372	    if (isnan(t1)) t1 = 0.5;
+   373	    if (isnan(t2)) t2 = 0.5;
+   374	    tr[i] = pf[i] * t1 + pfs[i] * t2;
+   375	  }
+   376	  int sgOrder = o1 > o2 ? o1 : o2, sgWin = chunk / 2;
+   377	  if (sgWin % 2 == 0) sgWin += 1;
+   378	  if (sgOrder > sgWin - 2) sgOrder = sgWin - 2;
+   379	  TRY(on_sgolayfilt(tr, n, sgOrder, sgWin, out));
+   380	done:
+   381	  free(ts); free(pf); free(pfs); free(xa); free(ya); free(xg); free(yg); free(tr);
+   382	  return rc;
+   383	}
+   384	
+   385	/* ------------------------------------------------------------------ giant transits */
+   386	
+   387	/* find_datagap_locations on a mask: run starts/ends (1-based) */
+   388	static int runs_of(const unsigned char *m, int n, gf_ivec *st, gf_ivec *en) {
+   389	  st->n = en->n = 0;
+   390	  for (int i = 0; i < n;) {
+   391	    if (!m[i]) { i++; continue; }
+   392	    int j = i;
+   393	    while (j + 1 < n && m[j + 1]) j++;
+   394	    if (iv_push(st, i + 1) || iv_push(en, j + 1)) return -1;
+   395	    i = j + 1;
+   396	  }
+   397	  return 0;
+   398	}
+   399	
+   400	/* isolate_giant_transits (long cadence: pad 2). Fills gt mask (n), returns mad. */
+   401	static int isolate_giant_transits(const double *ts, int n, double madX, double madXScale, double maxOrder,
+   402	                                  double chunkLen, const unsigned char *gaps, double *trend, int *have_trend,
+   403	                                  unsigned char *gt, int *n_gt, double *mad_out) {
+   404	  int rc = 0;
+   405	  double *res = NULL, *tmp = NULL;
+   406	  gf_ivec st = {0}, en = {0};
+   407	  ALLOC(res, n); ALLOC(tmp, n);
+   408	  if (!*have_trend) {
+   409	    TRY(gf_piecewise_robustfit(ts, n, chunkLen, madX, maxOrder, gaps, trend));
+   410	    *have_trend = 1;
+   411	  }
+   412	  for (int i = 0; i < n; i++) res[i] = ts[i] - trend[i];
+   413	  int m = 0;
+   414	  for (int i = 0; i < n; i++) if (!gaps[i]) tmp[m++] = res[i];
+   415	  double med = on_median(tmp, m);
+   416	  /* right side: residual > med */
+   417	  m = 0;
+   418	  for (int i = 0; i < n; i++) if (res[i] > med && !gaps[i]) tmp[m++] = res[i];
+   419	  double medR = on_median(tmp, m);
+   420	  m = 0;
+   421	  for (int i = 0; i < n; i++) if (res[i] > med) tmp[m++] = fabs(res[i] - medR);
+   422	  double mad = on_median(tmp, m);
+   423	  if (madXScale != 1) {
+   424	    madXScale = mad / madXScale;
+   425	    if (madXScale > 1) madXScale = 1;
+   426	    if (madXScale < 0.5) madXScale = 0.5;
+   427	  }
+   428	  double thr = -madX * madXScale * mad;
+   429	  memset(gt, 0, (size_t)n);
+   430	  int nout = 0;
+   431	  for (int i = 0; i < n; i++) if (res[i] < med && (res[i] - med) < thr) { gt[i] = 1; nout++; }
+   432	  if (nout > 1) {
+   433	    TRY(runs_of(gt, n, &st, &en));
+   434	    for (int k = 0; k < st.n; k++) {
+   435	      int nvalid = 0;
+   436	      for (int i = st.v[k]; i <= en.v[k]; i++) nvalid += !gaps[i - 1];
+   437	      int a = st.v[k], b = en.v[k];
+   438	      if (nvalid > 1) { a -= 2; b += 2; if (a < 1) a = 1; if (b > n) b = n; }
+   439	      for (int i = a; i <= b; i++) gt[i - 1] = 1;
+   440	    }
+   441	  }
+   442	  int c = 0;
+   443	  for (int i = 0; i < n; i++) c += gt[i];
+   444	  *n_gt = c;
+   445	  *mad_out = mad;
+   446	done:
+   447	  free(res); free(tmp); gf_iv_free(&st); gf_iv_free(&en);
+   448	  return rc;
+   449	}
+   450	
+   451	int gf_identify_giant_transits(const double *ts_in, const unsigned char *gaps_in, int n, const gf_params *p,
+   452	                               double maxDutyCycle, const double *trend_in, gf_ivec *gtv, gf_ivec *normal,
+   453	                               double *trend_out, int *trend_valid) {
+   454	  int rc = 0;
+   455	  double *ts = NULL, *x = NULL, *y = NULL, *steps = NULL, *tsi = NULL, *sub = NULL, *subtr = NULL;
+   456	  unsigned char *gaps = NULL, *gt = NULL, *gt2 = NULL, *subg = NULL;
+   457	  int *nidx = NULL;
+   458	  gf_ivec st = {0}, en = {0};
+   459	  gtv->n = normal->n = 0;
+   460	  *trend_valid = 0;
+   461	  ALLOC(ts, n); ALLOC(gaps, n); ALLOC(gt, n); ALLOC(gt2, n); ALLOC(tsi, n); ALLOC(steps, n); ALLOC(nidx, n);
+   462	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   463	  memcpy(gaps, gaps_in, (size_t)n);
+   464	  for (int i = 0; i < n; i++) if (isnan(ts[i])) { gaps[i] = 1; ts[i] = 0; }
+   465	  if (maxDutyCycle < 0) maxDutyCycle = 1;
+   466	  double cad = p->cadenceDurationInMinutes;
+   467	  int maxGT = (int)trunc(p->maxGiantTransitDurationInHours * 60 / cad);
+   468	  double chunkLen = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / cad);
+   469	  int navail = 0;
+   470	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   471	  if (navail < 4) {
+   472	    for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1));
+   473	    goto done;
+   474	  }
+   475	  ALLOC(x, navail); ALLOC(y, navail);
+   476	  for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) { x[a] = i + 1; y[a] = ts[i]; a++; }
+   477	  for (int i = 0; i < n; i++) steps[i] = i + 1;
+   478	  int anygap = navail < n;
+   479	  if (anygap) {
+   480	    if (gaps[0] || gaps[n - 1]) on_interp1_linear(x, y, navail, steps, n, on_median(y, navail), tsi);
+   481	    else on_interp1_linear(x, y, navail, steps, n, NAN, tsi);
+   482	  } else memcpy(tsi, ts, (size_t)n * sizeof(double));
+   483	  int have_trend = trend_in != NULL;
+   484	  if (have_trend) memcpy(trend_out, trend_in, (size_t)n * sizeof(double));
+   485	  double duty = 2, mad1;
+   486	  int ngt;
+   487	  while (duty > maxDutyCycle && chunkLen > p->maxDetrendPolyOrder + 1) {
+   488	    TRY(isolate_giant_transits(tsi, n, p->madXFactor, 1, p->maxDetrendPolyOrder, chunkLen, gaps, trend_out,
+   489	                               &have_trend, gt, &ngt, &mad1));
+   490	    int nnorm = n - ngt;
+   491	    if (ngt > 0 && nnorm > 0) {
+   492	      int m = 0;
+   493	      for (int i = 0; i < n; i++) if (!gt[i]) nidx[m++] = i + 1;
+   494	      free(sub); free(subtr); free(subg);
+   495	      sub = malloc((size_t)m * sizeof(double)); subtr = malloc((size_t)m * sizeof(double)); subg = malloc((size_t)m);
+   496	      if (!sub || !subtr || !subg) { rc = -1; goto done; }
+   497	      for (int k = 0; k < m; k++) { sub[k] = tsi[nidx[k] - 1]; subg[k] = gaps[nidx[k] - 1]; subtr[k] = trend_out[nidx[k] - 1]; }
+   498	      int ht2 = 1, ngt2;
+   499	      double mad2;
+   500	      TRY(isolate_giant_transits(sub, m, p->madXFactor, mad1, p->maxDetrendPolyOrder, chunkLen, subg, subtr, &ht2,
+   501	                                 gt2, &ngt2, &mad2));
+   502	      for (int k = 0; k < m; k++) if (gt2[k]) gt[nidx[k] - 1] = 1;  /* sort([gt; idxNormal(gt2)]) */
+   503	      TRY(runs_of(gt, n, &st, &en));
+   504	      on_interp1_linear(x, y, navail, steps, n, NAN, tsi); /* timeSeries = interp1(avail, ts, timeSteps) */
+   505	      for (int k = 0; k < st.n; k++)
+   506	        if (en.v[k] - st.v[k] + 1 > maxGT)
+   507	          for (int i = st.v[k] + maxGT; i <= en.v[k]; i++) gt[i - 1] = 0;
+   508	      int c = 0;
+   509	      for (int i = 0; i < n; i++) c += gt[i] && !gaps[i];
+   510	      duty = (double)c / n;
+   511	      chunkLen = round(chunkLen / 2);
+   512	      gtv->n = normal->n = 0;
+   513	      for (int i = 0; i < n; i++) {
+   514	        if (gaps[i]) continue;
+   515	        if (gt[i]) TRY(iv_push(gtv, i + 1)); else TRY(iv_push(normal, i + 1));
+   516	      }
+   517	    } else {
+   518	      gtv->n = normal->n = 0;
+   519	      if (ngt == 0) { for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1)); }
+   520	      else { for (int i = 0; i < n; i++) if (!gaps[i] && !gt[i]) TRY(iv_push(normal, i + 1)); }
+   521	      duty = 0;
+   522	    }
+   523	  }
+   524	  *trend_valid = have_trend;
+   525	done:
+   526	  free(ts); free(x); free(y); free(steps); free(tsi); free(sub); free(subtr);
+   527	  free(gaps); free(gt); free(gt2); free(subg); free(nidx);
+   528	  gf_iv_free(&st); gf_iv_free(&en);
+   529	  return rc;
+   530	}
+   531	
+   532	int gf_identify_astrophysical_events(const double *flux_in, const unsigned char *gaps, int n, const gf_params *p,
+   533	                                     double maxDutyCycle, gf_ivec *astro, double *trend, int *trend_valid) {
+   534	  int rc = 0, navail = 0;
+   535	  double *flux = NULL, *zeros = NULL, *tr2 = NULL;
+   536	  gf_ivec gt = {0}, nm = {0}, micro = {0}, nm2 = {0};
+   537	  astro->n = 0;
+   538	  *trend_valid = 0;
+   539	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   540	  if (navail == 0) return 0;
+   541	  ALLOC(flux, n); ALLOC(zeros, n); ALLOC(tr2, n);
+   542	  TRY(gf_identify_giant_transits(flux_in, gaps, n, p, maxDutyCycle, NULL, &gt, &nm, trend, trend_valid));
+   543	  if (!*trend_valid) goto done;
+   544	  for (int i = 0; i < n; i++) flux[i] = flux_in[i] - trend[i];
+   545	  {
+   546	    double s = 0.0; int m = 0;
+   547	    for (int i = 0; i < n; i++) if (!gaps[i]) { s += flux[i]; m++; }
+   548	    double meanFlux = s / m;
+   549	    for (int i = 0; i < n; i++) if (!gaps[i]) flux[i] = 2 * meanFlux - flux[i];
+   550	  }
+   551	  int tv2;
+   552	  TRY(gf_identify_giant_transits(flux, gaps, n, p, maxDutyCycle, zeros, &micro, &nm2, tr2, &tv2));
+   553	  TRY(iv_set(astro, gt.v, gt.n));
+   554	  for (int i = 0; i < micro.n; i++) TRY(iv_push(astro, micro.v[i]));
+   555	  iv_sort_unique(astro);
+   556	done:
+   557	  free(flux); free(zeros); free(tr2);
+   558	  gf_iv_free(&gt); gf_iv_free(&nm); gf_iv_free(&micro); gf_iv_free(&nm2);
+   559	  return rc;
+   560	}
+   561	
+   562	/* ------------------------------------------------------------------ condest / normest1 (Octave 8.4) */
+   563	
+   564	static double sgn(double v) { return (v > 0) - (v < 0); }
+   565	
+   566	/* condest(R) for the upper-triangular R of polyfit (Octave 8.4 condest.m + normest1.m):
+   567	 * lu(R) = I * R, Ainv = R \ I, Ainvt = R', Anorm = norm(R, 1),
+   568	 * est = Anorm * normest1(@(x) Ainv*x, @(x) Ainvt\x, t = min(n, 5)), random starts from rng.
+   569	 * *err = 1 for a failure or for a path where Octave's normest1 itself would raise an error. */
+   570	extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
+   571	                   const double *, const int *, const double *, const int *, const double *, double *,
+   572	                   const int *, size_t, size_t);
+   573	
+   574	static int all_any_abs_eq(const double *A, int ca, const double *B, int cb, int n) {
+   575	  /* all(any(abs(A' * B) == n)) for +-1 / 0 matrices (exact integer products) */
+   576	  for (int c = 0; c < cb; c++) {
+   577	    int any = 0;
+   578	    for (int a = 0; a < ca && !any; a++) {
+   579	      double d = 0.0;
+   580	      for (int r = 0; r < n; r++) d += A[(size_t)a * n + r] * B[(size_t)c * n + r];
+   581	      any = fabs(d) == n;
+   582	    }
+   583	    if (!any) return 0;
+   584	  }
+   585	  return 1;
+   586	}
+   587	
+   588	static int col_hits(const double *v, const double *B, int cb, int n) {
+   589	  /* any(abs(v' * B) == n) */
+   590	  for (int c = 0; c < cb; c++) {
+   591	    double d = 0.0;
+   592	    for (int r = 0; r < n; r++) d += v[r] * B[(size_t)c * n + r];
+   593	    if (fabs(d) == n) return 1;
+   594	  }
+   595	  return 0;
+   596	}
+   597	
+   598	double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err) {
+   599	  *err = 0;
+   600	  if (n == 1) return fabs(R[0]) * fabs(1.0 / R[0]);
+   601	  for (int j = 0; j < n; j++) if (R[(size_t)j * n + j] == 0) return INFINITY;
+   602	  int t = n < 5 ? n : 5, rc = 0;
+   603	  double *Ainv = NULL, *Rt = NULL, *X = NULL, *Y = NULL, *S = NULL, *Sold = NULL, *Z = NULL, *h = NULL, *u = NULL;
+   604	  int *idx = NULL, *idx_hist = NULL, *ord = NULL;
+   605	  double est = NAN;
+   606	  ALLOC(Ainv, (size_t)n * n); ALLOC(Rt, (size_t)n * n); ALLOC(X, (size_t)n * t); ALLOC(Y, (size_t)n * t);
+   607	  ALLOC(S, (size_t)n * t); ALLOC(Sold, (size_t)n * t); ALLOC(Z, (size_t)n * t); ALLOC(h, n); ALLOC(u, (size_t)n * t);
+   608	  ALLOC(idx, n); ALLOC(idx_hist, n); ALLOC(ord, n);
+   609	  for (int j = 0; j < n; j++) Ainv[(size_t)j * n + j] = 1.0;
+   610	  TRY(on_mldivide(R, n, Ainv, n, NULL));                 /* Ainv = U \ (L \ P) */
+   611	  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) Rt[(size_t)j * n + i] = R[(size_t)i * n + j];
+   612	  double Anorm = 0.0;
+   613	  for (int j = 0; j < n; j++) {
+   614	    double s = 0.0;
+   615	    for (int i = 0; i < n; i++) s += fabs(R[(size_t)j * n + i]);
+   616	    if (isnan(s)) { Anorm = NAN; break; }
+   617	    if (s > Anorm) Anorm = s;
+   618	  }
+   619	  /* X = [ones(n,1), sign(2*rand(n,t-1) - 1)] and make its columns non-parallel */
+   620	  for (int i = 0; i < n; i++) X[i] = 1.0;
+   621	  if (t > 1) {
+   622	    TRY(rng->rand(rng, u, n, t - 1));
+   623	    for (int k = 0; k < n * (t - 1); k++) X[n + k] = sgn(2 * u[k] - 1);
+   624	  }
+   625	  {
+   626	    int i = 2;
+   627	    double imax = fmin((double)t, pow(2.0, n - 1));
+   628	    while (i <= imax) {
+   629	      if (col_hits(X + (size_t)(i - 1) * n, X, i - 1, n)) {
+   630	        TRY(rng->rand(rng, u, n, 1));
+   631	        for (int r = 0; r < n; r++) X[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   632	      } else i++;
+   633	    }
+   634	  }
+   635	  for (int k = 0; k < n * t; k++) X[k] /= n;
+   636	  int xc = t, sc = t, soc = t;                           /* columns of X, S, Sold */
+   637	  int it = 0, idx_best = 0, converged = 0, nidx = n;
+   638	  double nest = 0, nest_old = 0;
+   639	  static const double one = 1.0, zero = 0.0;
+   640	  while (!converged && it < 5) {
+   641	    it++;
+   642	    if (xc == 1) on_mv(Ainv, n, n, X, Y);                /* Y = Ainv * X */
+   643	    else dgemm_("N", "N", &n, &xc, &n, &one, Ainv, &n, X, &n, &zero, Y, &n, 1, 1);
+   644	    int j = 0;
+   645	    nest = NAN;
+   646	    for (int c = 0; c < xc; c++) {                       /* [nest, j] = max(sum(abs(Y), 1)) */
+   647	      double s = 0.0;
+   648	      for (int r = 0; r < n; r++) s += fabs(Y[(size_t)c * n + r]);
+   649	      if (!isnan(s) && (isnan(nest) || s > nest)) { nest = s; j = c; }
+   650	    }
+   651	    if (isnan(nest)) j = 0;
+   652	    if ((nest > nest_old) || it == 2) { if (j >= nidx) { rc = -1; goto done; } idx_best = idx[j]; }
+   653	    if (nest <= nest_old && it >= 2) { nest = nest_old; break; }
+   654	    nest_old = nest;
+   655	    memcpy(Sold, S, (size_t)n * sc * sizeof(double));
+   656	    soc = sc;
+   657	    for (int k = 0; k < n * xc; k++) { double v = sgn(Y[k]); S[k] = v == 0 ? 1 : v; }
+   658	    sc = xc;
+   659	    int possible_break = 0;
+   660	    if (all_any_abs_eq(Sold, soc, S, sc, n)) { possible_break = 1; converged = 1; }
+   661	    else if (t > 1) {
+   662	      int i = 1;
+   663	      double imax = fmin((double)t, pow(2.0, n - 1) - n);
+   664	      while (i <= imax) {
+   665	        if (i > sc) { rc = -2; goto done; }              /* Octave would index S out of bounds */
+   666	        const double *v = S + (size_t)(i - 1) * n;
+   667	        if (col_hits(v, S, i - 1, n) || col_hits(v, Sold, soc, n)) {
+   668	          TRY(rng->rand(rng, u, n, 1));
+   669	          for (int r = 0; r < n; r++) S[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   670	        } else i++;
+   671	      }
+   672	    }
+   673	    if (!possible_break) {
+   674	      memcpy(Z, S, (size_t)n * sc * sizeof(double));
+   675	      TRY(on_mldivide(Rt, n, Z, sc, NULL));              /* Z = Ainvt \ S */
+   676	      for (int r = 0; r < n; r++) {                       /* h = max(abs(Z), [], 2) */
+   677	        double m = NAN;
+   678	        for (int c = 0; c < sc; c++) { double v = fabs(Z[(size_t)c * n + r]); if (!isnan(v) && (isnan(m) || v > m)) m = v; }
+   679	        h[r] = m;
+   680	      }
+   681	      if (it >= 2) {
+   682	        double hm = NAN;
+   683	        for (int r = 0; r < n; r++) if (!isnan(h[r]) && (isnan(hm) || h[r] > hm)) hm = h[r];
+   684	        if (idx_best < 1 || idx_best > n) { rc = -1; goto done; }
+   685	        if (hm == h[idx_best - 1]) break;
+   686	      }
+   687	      for (int r = 0; r < n; r++) ord[r] = r;             /* [h, idx] = sort(h, "descend"), stable */
+   688	      for (int a = 1; a < n; a++) {
+   689	        int v = ord[a], b = a - 1;
+   690	        while (b >= 0) {
+   691	          double hb = h[ord[b]], hv = h[v];
+   692	          int before = isnan(hv) ? !isnan(hb) : (!isnan(hb) && hv > hb);
+   693	          if (!before) break;
+   694	          ord[b + 1] = ord[b]; b--;
+   695	        }
+   696	        ord[b + 1] = v;
+   697	      }
+   698	      int tmax;
+   699	      if (t > 1) {
+   700	        int allused = 1;
+   701	        for (int k = 0; k < t; k++) allused = allused && idx_hist[ord[k]];
+   702	        if (allused) break;
+   703	        int m = 0;
+   704	        for (int k = 0; k < n; k++) if (!idx_hist[ord[k]]) idx[m++] = ord[k] + 1;
+   705	        nidx = m;
+   706	        tmax = m < t ? m : t;
+   707	        nidx = tmax;
+   708	      } else {
+   709	        for (int k = 0; k < n; k++) idx[k] = ord[k] + 1;
+   710	        nidx = n;
+   711	        tmax = 1;
+   712	      }
+   713	      if (tmax < 1) { rc = -1; goto done; }
+   714	      memset(X, 0, (size_t)n * t * sizeof(double));
+   715	      for (int k = 0; k < tmax; k++) X[(size_t)k * n + (idx[k] - 1)] = 1;
+   716	      for (int k = 0; k < tmax; k++) idx_hist[idx[k] - 1] = 1;
+   717	      xc = tmax;
+   718	    }
+   719	  }
+   720	  est = Anorm * nest;
+   721	done:
+   722	  free(Ainv); free(Rt); free(X); free(Y); free(S); free(Sold); free(Z); free(h); free(u);
+   723	  free(idx); free(idx_hist); free(ord);
+   724	  if (rc) *err = 1;
+   725	  return est;
+   726	}
+   727	
+   728	/* ------------------------------------------------------------------ fit_trend */
+   729	
+   730	typedef struct { double p[64]; int nc; double mu[2]; } poly_t;
+   731	
+   732	static int fit_poly(const double *x, const double *y, int nx, int order, const double *steps, int ns, poly_t *P,
+   733	                    on_polyfit_s *S, double *trend, double *delta) {
+   734	  if (order + 1 > 64) return -1;
+   735	  if (on_polyfit(x, y, nx, order, 1, P->p, S)) return -1;
+   736	  P->nc = order + 1; P->mu[0] = S->mu[0]; P->mu[1] = S->mu[1];
+   737	  return on_polyconf(P->p, steps, ns, S, trend, delta);
+   738	}
+   739	
+   740	int gf_fit_trend(const int *steps_i, int nsteps, const int *avail, int navail, const double *ts, double maxOrderIn,
+   741	                 gf_rng *rng, double *trend, int *order_out, double *pcoef, double *mu) {
+   742	  int rc = 0;
+   743	  double *x = NULL, *y = NULL, *steps = NULL, *delta = NULL, *aic = NULL, *tmp = NULL;
+   744	  on_polyfit_s S;
+   745	  poly_t P;
+   746	  memset(&S, 0, sizeof S);
+   747	  int maxOrder = (int)(maxOrderIn < navail - 1 ? maxOrderIn : navail - 1);
+   748	  ALLOC(x, navail); ALLOC(y, navail); ALLOC(steps, nsteps); ALLOC(delta, nsteps); ALLOC(aic, maxOrder + 1);
+   749	  ALLOC(tmp, nsteps);
+   750	  for (int k = 0; k < navail; k++) { x[k] = avail[k]; y[k] = ts[avail[k] - 1]; }
+   751	  for (int k = 0; k < nsteps; k++) steps[k] = steps_i[k];
+   752	  int bad = 0, order = 0;
+   753	  double prevCI = 1e9;
+   754	  for (;;) {
+   755	    on_polyfit_free(&S);
+   756	    TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, delta));
+   757	    if (S.df == 0) {
+   758	      order = order - 1 > 0 ? order - 1 : 0;
+   759	      on_polyfit_free(&S);
+   760	      TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   761	      break;
+   762	    }
+   763	    int K = P.nc;
+   764	    /* n = length(intersect(nTimeSteps, indexOfAvailable)) */
+   765	    int ncom = 0;
+   766	    for (int a = 0, b = 0; a < nsteps && b < navail;) {
+   767	      if (steps_i[a] == avail[b]) { ncom++; a++; b++; } else if (steps_i[a] < avail[b]) a++; else b++;
+   768	    }
+   769	    double n = ncom, mse = pow(S.normr, 2.0) / n;
+   770	    if (avail[navail - 1] < steps_i[nsteps - 1] || avail[0] > steps_i[0]) {
+   771	      on_interp1_nearest_extrap(x, y, navail, steps, nsteps, tmp);
+   772	      double s = 0.0;
+   773	      for (int k = 0; k < nsteps; k++) { double d = tmp[k] - trend[k]; s += sq_el(d, nsteps); }
+   774	      mse = s / nsteps;
+   775	    }
+   776	    if (K != ncom - 1) {
+   777	      if (mse > 0) {
+   778	        if (log(mse) >= 0) aic[order] = 2 * K + n * log(mse) + 2 * K * (K + 1) / (n - K - 1);
+   779	        else aic[order] = log(n * mse) + 2 * K * (K + 1) / (n - K - 1);
+   780	      } else { aic[order] = INFINITY; break; }
+   781	    } else aic[order] = INFINITY;
+   782	    int cerr = 0;
+   783	    double ce = gf_condest_upper(S.R, S.nc, rng, &cerr);
+   784	    if (cerr) { rc = -1; goto done; }
+   785	    if (ce > 1e6) bad = 1;
+   786	    double mci = on_mean(delta, nsteps);
+   787	    if (order >= maxOrder || bad || mci > prevCI) {
+   788	      if (bad) {
+   789	        order = order - 1;
+   790	        if (order < 0) { rc = -4; goto done; }
+   791	        on_polyfit_free(&S);
+   792	        TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   793	      }
+   794	      break;
+   795	    }
+   796	    order = order + 1;
+   797	    prevCI = mci;
+   798	  }
+   799	  int fitted = order;
+   800	  if (order > 0) {
+   801	    int m = argmin_first(aic, order + 1);
+   802	    if (m < fitted) fitted = m;
+   803	    on_polyfit_free(&S);
+   804	    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   805	  } else if (order == 0) {
+   806	    on_polyfit_free(&S);
+   807	    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   808	  }
+   809	  int anynan = 0;
+   810	  for (int k = 0; k < nsteps; k++) anynan = anynan || isnan(trend[k]);
+   811	  if (anynan) {
+   812	    fitted = 0;
+   813	    on_polyfit_free(&S);
+   814	    TRY(fit_poly(x, y, navail, 0, steps, nsteps, &P, &S, trend, NULL));
+   815	  }
+   816	  *order_out = fitted;
+   817	  if (pcoef) memcpy(pcoef, P.p, (size_t)P.nc * sizeof(double));
+   818	  if (mu) { mu[0] = P.mu[0]; mu[1] = P.mu[1]; }
+   819	done:
+   820	  on_polyfit_free(&S);
+   821	  free(x); free(y); free(steps); free(delta); free(aic); free(tmp);
+   822	  return rc;
+   823	}
+   824	
+   825	/* ------------------------------------------------------------------ fill_short_gaps */
+   826	
+   827	static int acw_size(const double *tsac, int n, double thr, const unsigned char *zero_mask, int *out) {
+   828	  double *x = malloc((size_t)n * sizeof(double)), *r = malloc((size_t)n * sizeof(double));
+   829	  if (!x || !r) { free(x); free(r); return -1; }
+   830	  for (int i = 0; i < n; i++) x[i] = zero_mask[i] ? 0 : tsac[i];
+   831	  if (on_xcorr_biased_pos(x, n, r)) { free(x); free(r); return -1; }
+   832	  double mx = NAN;
+   833	  for (int i = 0; i < n; i++) { r[i] = fabs(r[i]); if (!isnan(r[i]) && (isnan(mx) || r[i] > mx)) mx = r[i]; }
+   834	  int last = 0;
+   835	  for (int i = 0; i < n; i++) if (r[i] / mx >= thr) last = i + 1;
+   836	  *out = last ? last + 1 : 0;
+   837	  free(x); free(r);
+   838	  return 0;
+   839	}
+   840	
+   841	/* run (maximal block of set mask bits) containing x (1-based); returns length, sets [a, b] */
+   842	static int run_at(const unsigned char *m, int n, int x, int *a, int *b) {
+   843	  if (x < 1 || x > n || !m[x - 1]) return 0;
+   844	  int lo = x, hi = x;
+   845	  while (lo > 1 && m[lo - 2]) lo--;
+   846	  while (hi < n && m[hi]) hi++;
+   847	  *a = lo; *b = hi;
+   848	  return hi - lo + 1;
+   849	}
+   850	
+   851	/* assess_giant_transit_association */
+   852	static void assess(const unsigned char *avail, int anyavail, const unsigned char *astro, int n_astro_set, int n,
+   853	                   int i, const double *ts, double *work, int *isMiddle, int *isPart) {
+   854	  *isMiddle = 0; *isPart = 0;
+   855	  if (!anyavail || !n_astro_set) return;
+   856	  int left = i - 1, right = -1;
+   857	  for (int k = i + 1; k <= n; k++) if (avail[k - 1]) { right = k; break; }
+   858	  int inL = left >= 1 && left <= n && astro[left - 1];
+   859	  int inR = right >= 1 && right <= n && astro[right - 1];
+   860	  if (!inL && !inR) return;
+   861	  if (inL && inR) { *isMiddle = 1; *isPart = 1; return; }
+   862	  int a, b, x = inR ? right : left;
+   863	  int len = run_at(astro, n, x, &a, &b);
+   864	  for (int k = 0; k < len; k++) work[k] = ts[a - 1 + k];
+   865	  on_sort_descend(work, len);
+   866	  double ref = ts[x - 1];
+   867	  int pos = 0;
+   868	  for (int k = 0; k < len; k++) if (work[k] <= ref) { pos = k + 1; break; }
+   869	  if (inR) {
+   870	    if (pos == 0) *isPart = 0;
+   871	    else *isPart = !((right - i) >= pos);
+   872	  } else {
+   873	    if (pos == 0) *isPart = 0;
+   874	    else *isPart = (pos - 1) > 2;
+   875	  }
+   876	}
+   877	
+   878	int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, const int *astro_in, int n_astro,
+   879	                       int astro_compute, const double *unc_in, const double *trend_in, int nargout,
+   880	                       const gf_params *p, gf_rng *rng, double *ts, gf_ivec *astro_out, unsigned char *long_gaps,
+   881	                       double *unc, double *trend, int *trend_valid) {
+   882	  int rc = 0;
+   883	  const int MAX_ADAPT_X = 25;
+   884	  double maxCWLimit = p->maxCorrelationWindowXFactor * p->maxArOrderLimit;
+   885	  double polyChunk = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / p->cadenceDurationInMinutes);
+   886	  double maxAdapt = maxCWLimit * MAX_ADAPT_X;
+   887	  unsigned char *avail = NULL, *astro = NULL, *upward = NULL, *isEnd = NULL, *zm = NULL, *cwmask = NULL;
+   888	  double *tsac = NULL, *work = NULL, *trcw = NULL, *tscw = NULL, *r = NULL, *fpe = NULL, *Ri = NULL, *ri = NULL;
+   889	  double *xa = NULL, *ya = NULL, *stp = NULL, *dd = NULL, *aar = NULL;
+   890	  int *gapcad = NULL, *gst = NULL, *gen = NULL, *cw = NULL, *ar = NULL, *lags = NULL, *keep = NULL, *steps = NULL;
+   891	  int ncw = 0, nar = 0, lo = 0, hi = 0, len = 0, nfpe = 0, have_cw = 0;
+   892	  gf_ivec av = {0};
+   893	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   894	  *trend_valid = 0;
+   895	  if (unc_in) memcpy(unc, unc_in, (size_t)n * sizeof(double));
+   896	  ALLOC(avail, n); ALLOC(astro, n); ALLOC(upward, n); ALLOC(isEnd, n); ALLOC(zm, n); ALLOC(cwmask, n);
+   897	  for (int i = 0; i < n; i++) avail[i] = !gaps[i];
+   898	  if (trend_in) { memcpy(trend, trend_in, (size_t)n * sizeof(double)); *trend_valid = 1; }
+   899	  if (astro_compute) {
+   900	    gf_ivec ae = {0};
+   901	    int tv = 0;
+   902	    TRY(gf_identify_astrophysical_events(ts_in, gaps, n, p, 0.2, &ae, trend, &tv));
+   903	    *trend_valid = tv;
+   904	    iv_to_mask(ae.v, ae.n, astro, n, 1);
+   905	    gf_iv_free(&ae);
+   906	  } else iv_to_mask(astro_in, n_astro, astro, n, 1);
+   907	  int nun = 0;
+   908	  for (int i = 0; i < n; i++) nun += gaps[i] != 0;
+   909	  if (nun == 0) {
+   910	    memcpy(long_gaps, gaps, (size_t)n);
+   911	    if (nargout == 5 && !*trend_valid) {
+   912	      TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   913	      *trend_valid = 1;
+   914	    }
+   915	    TRY(mask_to_iv(astro, n, astro_out));
+   916	    goto done;
+   917	  }
+   918	  for (int i = 0; i < n; i++) if (gaps[i]) astro[i] = 0;    /* setdiff(astro, find(gaps)) */
+   919	  if (!*trend_valid) {
+   920	    TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   921	    *trend_valid = 1;
+   922	  }
+   923	  ALLOC(tsac, n);
+   924	  for (int i = 0; i < n; i++) tsac[i] = ts_in[i] - trend[i];
+   925	  int wWith, wNo;
+   926	  for (int i = 0; i < n; i++) zm[i] = gaps[i] != 0;
+   927	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wWith));
+   928	  for (int i = 0; i < n; i++) zm[i] = gaps[i] || astro[i];
+   929	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wNo));
+   930	  if (wWith > maxAdapt) wWith = (int)maxAdapt;
+   931	  if (wNo > maxAdapt) wNo = (int)maxAdapt;
+   932	  /* gaps as runs; the first is walked backwards when it starts at cadence 1 */
+   933	  ALLOC(gst, n); ALLOC(gen, n); ALLOC(gapcad, n);
+   934	  int ng = 0;
+   935	  for (int i = 0; i < n;) {
+   936	    if (!gaps[i]) { i++; continue; }
+   937	    int j = i;
+   938	    while (j + 1 < n && gaps[j + 1]) j++;
+   939	    gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+   940	    i = j + 1;
+   941	  }
+   942	  int firstFlipped = gst[0] == 1;
+   943	  if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   944	  {
+   945	    int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+   946	    if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   947	  }
+   948	  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
+   949	  ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   950	  ALLOC(aar, n);
+   951	  int n_astro_set = 0, anyavail = 0;
+   952	  for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   953	  for (int g = 0; g < ng; g++) {
+   954	    int gsize = gen[g] - gst[g] + 1;
+   955	    int flip = g == 0 && firstFlipped;
+   956	    int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+   957	    int wasPart = 0, needNew = 0;
+   958	    if (gsize > maxCWLimit) continue;
+   959	    for (int s = 0; s < gsize; s++) {
+   960	      int i = flip ? gen[g] - s : gst[g] + s;
+   961	      int isMiddle, isPart;
+   962	      assess(avail, anyavail, astro, n_astro_set, n, i, ts, work, &isMiddle, &isPart);
+   963	      if (isPart != wasPart) needNew = 1;
+   964	      if (i != gfirst) {
+   965	        /* iLags = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) */
+   966	        int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+   967	        int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+   968	        int cnt = 0;
+   969	        for (int k = 0; k < nar; k++) {
+   970	          int lg = ar[k] - i, kp;
+   971	          if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+   972	          cnt += kp;
+   973	        }
+   974	        if (cnt == 0) needNew = 1;
+   975	      }
+   976	      if (i == gfirst || isEnd[i - 1] || needNew) {
+   977	        needNew = 0;
+   978	        wasPart = isPart;
+   979	        double corrLen = fmax(2.0 * gsize, maxCWLimit);
+   980	        corrLen = fmax(corrLen, isPart ? wWith : wNo);
+   981	        int attempt = 0;
+   982	        ncw = 0;
+   983	        while (ncw <= 2 && attempt < 5) {
+   984	          attempt++;
+   985	          long a, b;
+   986	          if (i <= glast) { a = (long)(i - attempt * corrLen); b = (long)(glast + attempt * corrLen); }
+   987	          else { a = i; b = (long)(i + attempt * corrLen); }
+   988	          if (a < 1) a = 1;
+   989	          if (b > n) b = n;
+   990	          ncw = 0;
+   991	          for (long c = a; c <= b; c++)
+   992	            if (avail[c - 1] && (isPart || !astro[c - 1])) cw[ncw++] = (int)c;
+   993	        }
+   994	        if (ncw <= 2) break;
+   995	        have_cw = 1;
+   996	        lo = cw[0]; hi = cw[ncw - 1]; len = hi - lo + 1;
+   997	        for (int k = 0; k < len; k++) steps[k] = lo + k;
+   998	        if (isEnd[i - 1]) {
+   999	          int ord;
+  1000	          double pc[64], mu2[2];
+  1001	          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1002	        } else memcpy(trcw, trend + lo - 1, (size_t)len * sizeof(double));
+  1003	        memset(cwmask + lo - 1, 0, (size_t)len);
+  1004	        for (int k = 0; k < ncw; k++) cwmask[cw[k] - 1] = 1;
+  1005	        for (int k = 0; k < len; k++) tscw[k] = cwmask[lo - 1 + k] ? ts[lo - 1 + k] - trcw[k] : 0;
+  1006	        if (isMiddle) {
+  1007	          for (int k = 0; k < ncw; k++) { xa[k] = cw[k]; ya[k] = ts[cw[k] - 1]; }
+  1008	          for (int k = 0; k < len; k++) stp[k] = steps[k];
+  1009	          on_interp1_linear(xa, ya, ncw, stp, len, NAN, tscw);
+  1010	        }
+  1011	        TRY(on_xcorr_biased_pos(tscw, len, r));
+  1012	        int maxAR = len / 2 < p->maxArOrderLimit ? len / 2 : (int)p->maxArOrderLimit;
+  1013	        /* choose_fpe_model_order */
+  1014	        {
+  1015	          double m = on_mean(tscw, len);
+  1016	          for (int k = 0; k < len; k++) dd[k] = tscw[k] - m;
+  1017	          double E[64], kk[64], aa[64];
+  1018	          if (maxAR < 1 || maxAR > 60) { rc = -5; goto done; }
+  1019	          TRY(on_burg(dd, len, maxAR, aa, E, kk));
+  1020	          for (int k = 1; k <= maxAR; k++) fpe[k - 1] = E[k] * (len + k) / (len - k);
+  1021	          nfpe = maxAR;
+  1022	        }
+  1023	        int mo = argmin_first(fpe, nfpe) + 1;
+  1024	        int rightStart = -1, leftStart = -1;
+  1025	        for (int k = 0; k < ncw; k++) if (cw[k] > i) { rightStart = cw[k]; break; }
+  1026	        for (int k = ncw - 1; k >= 0; k--) if (cw[k] < i) { leftStart = cw[k]; break; }
+  1027	        int jatt = 1;
+  1028	        for (;;) {
+  1029	          nar = 0;
+  1030	          int w = mo * jatt;
+  1031	          for (int k = 0; k < ncw; k++) {
+  1032	            int c = cw[k];
+  1033	            int inl = leftStart > 0 && c >= leftStart - w + 1 && c <= leftStart;
+  1034	            int inr = rightStart > 0 && c >= rightStart && c <= rightStart + w - 1;
+  1035	            if (inl || inr) ar[nar++] = c;
+  1036	          }
+  1037	          if (nar > 0) break;
+  1038	          jatt++;
+  1039	          if (jatt > n) { rc = -6; goto done; }
+  1040	        }
+  1041	      }
+  1042	      /* lags */
+  1043	      int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+  1044	      int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+  1045	      int nk = 0;
+  1046	      for (int k = 0; k < nar; k++) {
+  1047	        int lg = ar[k] - i, kp;
+  1048	        if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+  1049	        if (kp) { lags[nk] = lg; keep[nk] = k; nk++; }
+  1050	      }
+  1051	      double fitValue, trendValue;
+  1052	      int useFallback = nk == 0;
+  1053	      double *avec = NULL;
+  1054	      if (!useFallback) {
+  1055	        free(Ri); free(ri);
+  1056	        Ri = malloc((size_t)nk * nk * sizeof(double)); ri = malloc((size_t)nk * sizeof(double));
+  1057	        if (!Ri || !ri) { rc = -1; goto done; }
+  1058	        for (int a = 0; a < nk; a++) {
+  1059	          ri[a] = r[abs(lags[a])];
+  1060	          for (int b = 0; b < nk; b++) Ri[(size_t)b * nk + a] = r[abs(lags[a] - lags[b])];
+  1061	        }
+  1062	        TRY(on_mldivide(Ri, nk, ri, 1, NULL));
+  1063	        avec = ri;
+  1064	        for (int a = 0; a < nk && !useFallback; a++) useFallback = isnan(avec[a]);
+  1065	      }
+  1066	      if (useFallback) {
+  1067	        int ord;
+  1068	        double pc[64], mu2[2];
+  1069	        TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1070	        if (unc) { for (int k = 0; k < nk; k++) fpe[k] = sq_el(unc[ar[keep[k]] - 1], nk); nfpe = nk; }
+  1071	        else { for (int k = 0; k < nk; k++) fpe[k] = 0; nfpe = nk; }
+  1072	        on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1073	        fitValue = tsac[i - 1];
+  1074	        needNew = 1;
+  1075	        if (nfpe == 0) { fpe[0] = 1; nfpe = 1; }
+  1076	      } else {
+  1077	        if (i >= lo && i <= hi) trendValue = trcw[i - lo];
+  1078	        else {
+  1079	          int ord;
+  1080	          double pc[64], mu2[2];
+  1081	          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1082	          on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1083	        }
+  1084	        for (int k = 0; k < nk; k++) aar[k] = ts[ar[keep[k]] - 1] - trcw[ar[keep[k]] - lo];
+  1085	        on_mtv(avec, nk, 1, aar, &fitValue);            /* a' * (...) */
+  1086	      }
+  1087	      if (unc) {
+  1088	        double s2 = 0.0;
+  1089	        for (int k = 0; k < nk; k++) s2 += sq_el(unc[ar[keep[k]] - 1], nk);
+  1090	        unc[i - 1] = sqrt(nk ? s2 / nk : NAN);
+  1091	      }
+  1092	      if (p->gapFillModeIsAddBackPredictionError) {
+  1093	        double wv;
+  1094	        TRY(rng->randn1(rng, &wv));
+  1095	        wv = fmax(fmin(wv, 3), -3);
+  1096	        ts[i - 1] = fitValue + trendValue + sqrt(vmin_nan(fpe, nfpe)) * wv;
+  1097	      } else ts[i - 1] = fitValue + trendValue;
+  1098	      if (isPart) {
+  1099	        int m = 0;
+  1100	        for (int k = 0; k < len; k++) if (!astro[lo - 1 + k] && tscw[k] != 0) work[m++] = tscw[k];
+  1101	        double cmad = on_mad1(work, m);
+  1102	        if (ts[i - 1] < (trendValue - p->madXFactor * cmad)) {
+  1103	          if (!astro[i - 1]) { astro[i - 1] = 1; n_astro_set++; }
+  1104	        } else {
+  1105	          int first = -1;
+  1106	          for (int k = glast + 1; k <= n; k++) if (astro[k - 1]) { first = k; break; }
+  1107	          if (first > 0 && first - 1 == glast && !isEnd[i - 1]) {
+  1108	            /* first chunk of astroEventsRight = astro(astro > glast): the run starting at first */
+  1109	            int b = first;
+  1110	            while (b < n && astro[b]) b++;
+  1111	            for (int k = first; k <= b; k++) { upward[k - 1] = 1; if (astro[k - 1]) { astro[k - 1] = 0; n_astro_set--; } }
+  1112	          }
+  1113	        }
+  1114	      }
+  1115	      avail[i - 1] = 1;
+  1116	    }
+  1117	  }
+  1118	  (void)have_cw;
+  1119	  for (int i = 0; i < n; i++) long_gaps[i] = !avail[i];
+  1120	  for (int i = 0; i < n; i++) if (upward[i]) astro[i] = 1;
+  1121	  TRY(mask_to_iv(astro, n, astro_out));
+  1122	done:
+  1123	  free(avail); free(astro); free(upward); free(isEnd); free(zm); free(cwmask);
+  1124	  free(tsac); free(work); free(trcw); free(tscw); free(r); free(fpe); free(Ri); free(ri);
+  1125	  free(xa); free(ya); free(stp); free(dd); free(aar);
+  1126	  free(gapcad); free(gst); free(gen); free(cw); free(ar); free(lags); free(keep); free(steps);
+  1127	  gf_iv_free(&av);
+  1128	  return rc;
+  1129	}
