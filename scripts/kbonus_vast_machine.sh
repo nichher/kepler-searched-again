@@ -69,9 +69,9 @@ t0=$(date +%s)
 d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
 lastpull=0; fails=0
 pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
-  if SSH 'cd /root/out && tar czf - stars 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+  if SSH 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
-    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results"
+    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
 }
 while ! SSH 'test -f /root/done' 2>/dev/null; do

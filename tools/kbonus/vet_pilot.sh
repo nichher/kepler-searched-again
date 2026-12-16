@@ -20,5 +20,17 @@ fetch() {   # pid -> converted quarters in the cache
 }
 export -f fetch; export O INV
 tail -n +2 "$O/tovet.csv" | cut -d, -f1 | sort -u | xargs -P 6 -I{} bash -c 'fetch {}'
-python3 tools/analysis/vet_periodic.py "$O/tovet.csv" --outdir "$O/vet" --cache "$O/cache" --kbonus > "$O/vet.log" 2>&1
+# VET_JOBS parallel vetters (default 1), each on every VET_JOBS-th source's rows (vet_periodic.py is serial)
+J=${VET_JOBS:-1}
+for j in $(seq 0 $((J - 1))); do
+  python3 - "$O/tovet.csv" "$O/part$j.csv" "$J" "$j" <<'PY'
+import csv, sys, zlib
+rows = list(csv.DictReader(open(sys.argv[1]))); n, i = int(sys.argv[3]), int(sys.argv[4])
+w = csv.DictWriter(open(sys.argv[2], 'w', newline=''), fieldnames=list(rows[0].keys()) if rows else ['kic']); w.writeheader()
+w.writerows(r for r in rows if zlib.crc32(r['kic'].encode()) % n == i)
+PY
+  python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet" --cache "$O/cache" --kbonus > "$O/vet$j.log" 2>&1 &
+done
+wait
+cat "$O"/vet[0-9]*.log > "$O/vet.log"; rm -f "$O"/part[0-9]*.csv "$O"/vet[0-9]*.log
 [ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
