@@ -734,3 +734,23 @@ with their date and reason; results are reported against the plan below, not a p
 - Retry list data/lists/main0607_retry1.txt (vast-run f53ebcd), stage main0607r1 on 2× RTX 3090, ACTION=offers until launched.
 - Live vetting: all 426 batches vetted, 65 passing rows; 15 match older KOI/DR24/Q1Q16 signals not in the DR25 match tables (e.g. KIC 8474892 = K05520.01 FP, 9147029 = K05626.01, 10743597 = K00989). Final report must cross-match against data/known/all_known_signals.csv, not DR25 only.
 - Vast credit 59.02 at 11:25 UTC; one instance left (main06v-rtx-3090-1, 0.251/h) is removed by its run's cleanup. RunPod 26.77, no pods.
+
+## 2026-12-16 13:20 UTC — main06–09 complete, TESS check, archive lookup
+- main0607r1 (vast-run 22e7c75, run 49796610812): both RTX 3090 machines saved 250 of 250 stars (machine 1 never
+  reported; its share ran on replacement -7). main06–09 now 69,938 of 69,938 stars saved. vet-live picks up the
+  retry batches (VL_STAGES main06v main0607r1).
+- TESS cross-check (tools/analysis/tess_check.py, merged 5dfe572) on the 48 main06–09 vet passes not in any older
+  catalogue (stage main0609b): 46 TESS-silent (too faint, too shallow or too long-period; all the top signals),
+  KIC 9291618 (1.906 d) TESS-contradicts (expected SNR 10.3, nothing at the predicted phase), KIC 7258889 (44.84 d,
+  3.5% deep) TESS-unclear: a 10-sigma dip away from the predicted phase, most likely an eclipsing binary with a
+  drifted ephemeris.
+- Archive lookup (archive-lookup.yml, read-only, GitHub runners; this session cannot reach the archive):
+  K04815.01 on KIC 7287677 is a DR25 and cumulative CANDIDATE, score 0.848, no FP flags, 1.12 Earth radii.
+  DR25 stellar: 7287677 5937 K, logg 4.56, 0.83 Rsun, 0.91 Msun, [Fe/H] -0.42. KIC 7031027 is a red giant
+  (logg 1.36, 46.9 Rsun): its 250.9 d, 1,019 ppm signal would need a star-sized companion, so it is dropped.
+  8056914 is a subgiant (2.25 Rsun, logg 3.69): ~5 Earth radii if real.
+- 7287677 24.25 d vs K04815.01 18.37 d: ratio 1.3198 (1.0% from 4:3, super-period 598 d), not an alias; 3 of 61
+  predicted transits fall within 2.5 h of a K04815.01 transit, and those carry zero weight in the pass-2 search
+  and are masked in vetting. Second-pass MES 7.75, just above 7.1: best guess for why DR25 has no second TCE.
+- Season scramble for TPS false-alarm runs (KR_SCRAMBLE=1, tools/season_scramble.py, branch fa-scramble): years
+  Q1-Q16 reversed in yearly blocks, seasons kept, Q0/Q17 untouched. Not DR25's exact block order.
