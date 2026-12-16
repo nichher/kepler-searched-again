@@ -1,5 +1,20 @@
 # Candidate log
 
+## Update 2026-12-16 14:10 UTC (main06–09 complete; details in FREEZE.md, 13:20 and 14:00 entries)
+- KIC 7287677: NASA's K04815.01 on this star is a DR25 and cumulative CANDIDATE (score 0.848, no false-positive
+  flags, 1.12 Earth radii). The new 24.2479 d signal is not an alias of it (period ratio 1.3198, 1.0% from 4:3).
+  Its second-pass MES is 7.75, just above the 7.1 threshold: the most likely reason DR25 has no second TCE.
+  Only 3 of its 61 predicted transits fall within 2.5 h of a K04815.01 transit. TESS cannot see a signal this
+  shallow (TESS-silent).
+- KIC 7031027 (250.9 d, 1,019 ppm) is dropped: the host is a red giant (DR25 logg 1.36, 46.9 Rsun), so the
+  signal would need a star-sized companion.
+- KIC 8056914: the host is a subgiant (2.25 Rsun, logg 3.69), about 5 Earth radii if real. TESS-silent.
+- TESS cross-check of the 48 new main06–09 vet passes: 46 TESS-silent (all the top signals); KIC 9291618
+  (1.906 d) is contradicted by TESS (expected SNR 10.3, nothing at the predicted phase); KIC 7258889 (44.84 d,
+  3.5% deep) is unclear, most likely an eclipsing binary with a drifted ephemeris.
+- Still to come: the false-alarm runs (inverted and season-scrambled light curves on 10,000 random stars) and the
+  survey-wide threshold they give; every line above is rechecked against it.
+
 ## Current status (2026-12-15 15:10 UTC, after two outside reviews; details in the dated entries below)
 None of these is a planet candidate yet. Each line says what would change that.
 - KIC 7287677 (host of KOI K04815.01, 18.372 d), new signal at 24.2479 d, 130 ppm, 4.5 h (17:06 UTC): the best
