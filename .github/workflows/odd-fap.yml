@@ -1,0 +1,61 @@
+name: odd-transits wobble-search false-alarm test (free GitHub-hosted runners)
+# Push a change to oddfap.conf on branch claude/project-thread-hy3y6t: runs tools/analysis/odd_fap.py on LIST,
+# split across the matrix. Result: one merged artifact oddfap-<STAGE> (fap.jsonl, status.txt); nothing is pushed.
+on:
+  push:
+    branches: [claude/project-thread-hy3y6t]
+    paths: [oddfap.conf]
+permissions:
+  contents: read
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numpy, scipy, astropy
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy python3-scipy python3-astropy > /dev/null
+      - name: Run this part
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set +e -uo pipefail
+          source oddfap.conf
+          n=$(grep -c . "$LIST"); per=$(( (n + JOBS - 1) / JOBS )); start=$(( 1 + PART * per ))
+          OUT=$PWD/out/$STAGE-p$PART; mkdir -p "$OUT"
+          timeout $(( RUN_MIN * 60 )) python3 -I tools/analysis/odd_fap.py --list "$LIST" --start "$start" --count "$per" \
+            --out "$OUT" --tmp /tmp/faptmp --durs "$DURS" --pmin "$PMIN" --pmax "$PMAX" --workers "$(nproc)" > "$OUT/run.log" 2>&1
+          echo "exit $?"; tail -5 "$OUT/run.log"; true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oddfap-part-${{ matrix.part }}
+          path: out/
+          retention-days: 14
+  collect:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: oddfap-part-*
+          path: parts
+          merge-multiple: true
+      - name: Merge
+        run: |
+          source oddfap.conf
+          M=merged/$STAGE; mkdir -p "$M"
+          cat parts/$STAGE-p*/fap.jsonl > "$M/fap.jsonl" 2>/dev/null || true
+          cat parts/$STAGE-p*/status.txt > "$M/status.txt" 2>/dev/null || true
+          wc -l "$M"/*; awk '{print $2}' "$M/status.txt" | cut -d: -f1 | sort | uniq -c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oddfap-merged
+          path: merged/
+          retention-days: 30
