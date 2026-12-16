@@ -330,6 +330,36 @@ void on_qr_free(on_qr_t *q) {
   memset(q, 0, sizeof *q);
 }
 
+/* speed: the stitch makes ~156k small QRs per star. LAPACK's workspace query depends only on the routine and
+ * the shape, so its answer is cached per (routine, m, n) and the same lwork is passed as before (the blocking
+ * LAPACK picks from lwork, and so every number, is unchanged); the work array is one grow-only buffer.
+ * Not thread-safe (one star per process). */
+typedef struct { int kind, m, n, lwork; } qr_lw_t;
+static qr_lw_t qr_lw[16];
+static int qr_nlw;
+static double *qr_work;
+static size_t qr_work_cap;
+static int qr_lwork(int kind, int m, int n, double *A, int *jpvt, double *tau) {   /* kind 0 geqrf, 1 geqp3, 2 orgqr */
+  for (int i = 0; i < qr_nlw; i++) if (qr_lw[i].kind == kind && qr_lw[i].m == m && qr_lw[i].n == n) return qr_lw[i].lwork;
+  int info = 0, lwork = -1;
+  double wq = 0.0;
+  if (kind == 1) dgeqp3_(&m, &n, A, &m, jpvt, tau, &wq, &lwork, &info);
+  else if (kind == 0) dgeqrf_(&m, &n, A, &m, tau, &wq, &lwork, &info);
+  else dorgqr_(&m, &n, &n, A, &m, tau, &wq, &lwork, &info);
+  lwork = (int)wq; if (lwork < 1) lwork = 1;
+  if (qr_nlw == (int)(sizeof qr_lw / sizeof qr_lw[0])) { memmove(qr_lw, qr_lw + 1, sizeof qr_lw - sizeof qr_lw[0]); qr_nlw--; }
+  qr_lw[qr_nlw++] = (qr_lw_t){kind, m, n, lwork};
+  return lwork;
+}
+static double *qr_work_get(int lwork) {
+  if ((size_t)lwork > qr_work_cap) {
+    double *w = realloc(qr_work, (size_t)lwork * sizeof(double));
+    if (!w) return NULL;
+    qr_work = w; qr_work_cap = (size_t)lwork;
+  }
+  return qr_work;
+}
+
 int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *out) {
   memset(out, 0, sizeof *out);
   if (m < n || n < 1) return -1;
@@ -337,26 +367,19 @@ int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *ou
   double *A = malloc((size_t)m * n * sizeof(double)), *tau = malloc((size_t)n * sizeof(double));
   int *jpvt = pivot ? calloc((size_t)n, sizeof(int)) : NULL;
   out->R = calloc((size_t)n * n, sizeof(double));
-  int info = 0, lwork = -1, rc = -1;
-  double wq = 0.0, *work = NULL;
+  int info = 0, lwork, rc = -1;
+  double *work;
   if (!A || !tau || !out->R || (pivot && !jpvt)) goto done;
   memcpy(A, X, (size_t)m * n * sizeof(double));
-  if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, &wq, &lwork, &info);
-  else dgeqrf_(&m, &n, A, &m, tau, &wq, &lwork, &info);
-  lwork = (int)wq; if (lwork < 1) lwork = 1;
-  work = malloc((size_t)lwork * sizeof(double));
-  if (!work) goto done;
+  lwork = qr_lwork(pivot ? 1 : 0, m, n, A, jpvt, tau);
+  if (!(work = qr_work_get(lwork))) goto done;
   if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, work, &lwork, &info);
   else dgeqrf_(&m, &n, A, &m, tau, work, &lwork, &info);
   if (info) goto done;
   for (int j = 0; j < n; j++) for (int i = 0; i <= j; i++) out->R[(size_t)j * n + i] = A[(size_t)j * m + i];
   if (want_q) {
-    free(work); work = NULL;
-    lwork = -1;
-    dorgqr_(&m, &n, &n, A, &m, tau, &wq, &lwork, &info);
-    lwork = (int)wq; if (lwork < 1) lwork = 1;
-    work = malloc((size_t)lwork * sizeof(double));
-    if (!work) goto done;
+    lwork = qr_lwork(2, m, n, A, NULL, tau);
+    if (!(work = qr_work_get(lwork))) goto done;
     dorgqr_(&m, &n, &n, A, &m, tau, work, &lwork, &info);
     if (info) goto done;
     out->Q = A; A = NULL;
@@ -367,7 +390,7 @@ int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *ou
   }
   rc = 0;
 done:
-  free(A); free(tau); free(jpvt); free(work);
+  free(A); free(tau); free(jpvt);
   if (rc) on_qr_free(out);
   return rc;
 }
@@ -672,33 +695,60 @@ done:
  *   post = fft(postpad(x, M)); cor = ifft(post .* conj(post)); R = real(cor) ./ n
  * fft: FFTW r2c (out of place) + conjugate fill; the product is real, so Octave narrows it and
  * ifft runs an in-place complex backward transform, then divides by M. */
+/* speed: FFTW plans are built once per transform size M and reused (the stitch calls this ~3,000 times per star
+ * for a handful of sizes; planning was ~90 % of its cost). Buffers stay malloc'd exactly as before and are kept
+ * with the plan, so FFTW_ESTIMATE sees the same sizes and alignment class and picks the same algorithm; executing
+ * a stored plan on its own arrays gives the same doubles as planning afresh. Not thread-safe (one star per process). */
+typedef struct { int M; double *in; fftw_complex *sp, *z; fftw_plan pf, pb; } xc_cache_t;
+static xc_cache_t xc_cache[8];
+static int xc_ncache;
+static xc_cache_t *xc_get(int M) {
+  for (int i = 0; i < xc_ncache; i++) if (xc_cache[i].M == M) return &xc_cache[i];
+  xc_cache_t c = {0};
+  c.M = M;
+  c.in = malloc((size_t)M * sizeof(double));
+  c.sp = malloc((size_t)M * sizeof(fftw_complex));
+  c.z = malloc((size_t)M * sizeof(fftw_complex));
+  if (!c.in || !c.sp || !c.z) { free(c.in); free(c.sp); free(c.z); return NULL; }
+  int fl = FFTW_ESTIMATE;
+  if (((uintptr_t)c.in & 0xF) || ((uintptr_t)c.sp & 0xF)) fl |= FFTW_UNALIGNED;
+  c.pf = fftw_plan_many_dft_r2c(1, &M, 1, c.in, NULL, 1, M, c.sp, NULL, 1, M, fl);
+  fl = FFTW_ESTIMATE;
+  if ((uintptr_t)c.z & 0xF) fl |= FFTW_UNALIGNED;
+  c.pb = fftw_plan_many_dft(1, &M, 1, c.z, NULL, 1, M, c.z, NULL, 1, M, FFTW_BACKWARD, fl);
+  if (!c.pf || !c.pb) {
+    if (c.pf) fftw_destroy_plan(c.pf);
+    if (c.pb) fftw_destroy_plan(c.pb);
+    free(c.in); free(c.sp); free(c.z); return NULL;
+  }
+  if (xc_ncache == (int)(sizeof xc_cache / sizeof xc_cache[0])) {   /* full: drop the oldest */
+    xc_cache_t *o = &xc_cache[0];
+    fftw_destroy_plan(o->pf); fftw_destroy_plan(o->pb); free(o->in); free(o->sp); free(o->z);
+    memmove(xc_cache, xc_cache + 1, (size_t)(xc_ncache - 1) * sizeof xc_cache[0]);
+    xc_ncache--;
+  }
+  xc_cache[xc_ncache] = c;
+  return &xc_cache[xc_ncache++];
+}
+
 int on_xcorr_biased_pos(const double *x, int n, double *r) {
   if (n < 1) return -1;
   int M = 1;
   while (M < 2 * n - 1) M <<= 1;
-  double *in = malloc((size_t)M * sizeof(double));
-  fftw_complex *sp = malloc((size_t)M * sizeof(fftw_complex));
-  fftw_complex *z = malloc((size_t)M * sizeof(fftw_complex));
-  if (!in || !sp || !z) { free(in); free(sp); free(z); return -1; }
+  xc_cache_t *c = xc_get(M);
+  if (!c) return -1;
+  double *in = c->in;
+  fftw_complex *sp = c->sp, *z = c->z;
   memset(in, 0, (size_t)M * sizeof(double));
   memcpy(in, x, (size_t)n * sizeof(double));
-  int fl = FFTW_ESTIMATE;
-  if (((uintptr_t)in & 0xF) || ((uintptr_t)sp & 0xF)) fl |= FFTW_UNALIGNED;
-  fftw_plan pf = fftw_plan_many_dft_r2c(1, &M, 1, in, NULL, 1, M, sp, NULL, 1, M, fl);
-  fftw_execute(pf);
-  fftw_destroy_plan(pf);
+  fftw_execute(c->pf);
   for (int j = M / 2 + 1; j < M; j++) sp[j] = conj(sp[M - j]);
   for (int j = 0; j < M; j++) {
     double a = creal(sp[j]), b = cimag(sp[j]);
     z[j] = a * a - b * (-b);                             /* (a+bi)(a-bi), imaginary part exactly 0 */
   }
-  fl = FFTW_ESTIMATE;
-  if ((uintptr_t)z & 0xF) fl |= FFTW_UNALIGNED;
-  fftw_plan pb = fftw_plan_many_dft(1, &M, 1, z, NULL, 1, M, z, NULL, 1, M, FFTW_BACKWARD, fl);
-  fftw_execute(pb);
-  fftw_destroy_plan(pb);
+  fftw_execute(c->pb);
   for (int l = 0; l < n; l++) r[l] = (creal(z[l]) / M) / n;
-  free(in); free(sp); free(z);
   return 0;
 }
 
