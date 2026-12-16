@@ -65,3 +65,9 @@ missed: K00191.03 (0.709 d) and K00787.03 (0.589 d). Fold time grows as span^2.7
 - Result: no signal of interest from the 1-minute data.
 - The pile-up at the lower period edge suggests KR_MIN_PERIOD=0.06 sits inside a noise region; a rerun should
   start at 0.07 d or treat the first 10% of the grid separately.
+- Checked against the vet_periodic.py notes from stretch/background-stars (2026-12-16): sc_vet.py does not
+  share them (no clipped SNR, no centroid veto), but it has a cousin of the first one: when the duration is
+  more than about a tenth of the period, the off-transit dip search excludes the whole curve (max_offtransit
+  reads 0) and the phase-0.5 secondary window touches the primary. Only 4 rows failed on the secondary or
+  other-dip flags alone; all 4 sit in the 0.062-0.063 d grid-edge pile-up with a secondary about as deep as the
+  primary, so the result does not change. A fix would narrow both windows to dur/P.
