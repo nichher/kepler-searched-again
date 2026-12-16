@@ -19,7 +19,7 @@ touch /root/started
 cd /root/kepler || exit 1
 LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; VCPU=${5:-0}; OUT=/root/out
 # pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
-[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
+[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env sets: $(cut -d= -f1 pod.env | tr '\n' ' ')"; }
 mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
 echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
@@ -82,7 +82,10 @@ one() {   # one star under an outer deadline; a star that ends without a result 
 }
 export -f one
 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
-echo "xargs exit $?"
+xrc=$?; echo "xargs exit $xrc"
 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
 echo "end $(date -u)"
+# a runner failure (xargs could not run the stars) is not a success; stars without a result file go to the
+# collector's retry list either way
+[ "$xrc" = 0 ] || exit 5
 exit 0
