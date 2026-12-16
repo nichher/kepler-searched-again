@@ -62,8 +62,8 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   them recovered, and 43% of all DR25 TCEs by the frozen rule (most misses are later TCEs of
   multi-planet systems and signals NASA's own vetoes would reject; see [FREEZE.md](FREEZE.md)).
 - **Main run (main01–main09, ~170,000 stars):** done on rented RTX 3090/4090/A4000 machines on
-  RunPod and Vast.ai, saving results to GitHub as they go. For main06–09, 69,292 of 69,938 stars
-  are saved and the last few hundred are being rerun. Every result batch is vetted as it lands
+  RunPod and Vast.ai, saving results to GitHub as they go. For main06–09, all 69,938 stars are
+  saved (after reruns of machines that failed). Every result batch is vetted as it lands
   (`vet-live` workflow) on free GitHub runners and the project's own machines.
 - **Candidates:** a short list of signals that are in no NASA list and pass every check so far is kept in
   [candidates/README.md](candidates/README.md), with what would confirm or kill each one. **None is a
