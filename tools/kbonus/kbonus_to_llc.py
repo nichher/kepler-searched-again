@@ -34,6 +34,8 @@ def main():
     ap.add_argument('--min-quarters', type=int, default=1,
                     help='exit 3 (skip the source) if fewer quarters than this pass the PSFFRAC gate')
     a = ap.parse_args()
+    if not (0 <= a.min_psffrac <= 1) or a.min_quarters < 1:
+        sys.exit('--min-psffrac must be in [0, 1] and --min-quarters >= 1')
     if not (0 < a.pid < 10**9):
         sys.exit('pid must be 1..999999999')
     os.makedirs(a.outdir, exist_ok=True)
@@ -93,7 +95,10 @@ def main():
             name = f'kplr{a.pid:09d}-q{q:02d}_llc.fits'
             fits.HDUList([ph, th]).writeto(os.path.join(a.outdir, name), overwrite=True)
             names.append(name)
-            if use != 'gated' and q >= 1 and np.isfinite(flux).mean() >= 0.5:
+            # good quarter (MAI-2): Q1-Q17 only (export_tps.py drops Q0), and >= 50 % of cadences with finite
+            # positive flux AND finite positive uncertainty (cadences export_tps.py actually keeps)
+            usable = np.isfinite(flux) & (flux > 0) & np.isfinite(ferr) & (ferr > 0)
+            if use != 'gated' and 1 <= q <= 17 and usable.mean() >= 0.5:
                 good += 1
             print(f'q {q} n {n} psffrac {pff:.2f} psf_finite {fpsf:.2f} flux {use}')
     if not names:

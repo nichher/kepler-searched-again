@@ -18,7 +18,13 @@ static int mode_get(void) {
   if (!m || !*m || !strcmp(m, "c")) return 0;
   if (!strcmp(m, "m")) return 1;
   if (!strcmp(m, "check")) return 2;
-  return 0;
+  static int warned = 0;   /* MAI-2: an unknown value (typo) must not silently select the C port */
+  if (!warned) { fprintf(stderr, "piecewise_robustfit_timeseries.mex: unknown KR_GAPFILL_MODE '%s', using the m-file\n", m); warned = 1; }
+  return 1;
+}
+
+static int scalar_ok(const mxArray *a) {
+  return mxIsDouble(a) && !mxIsComplex(a) && !mxIsSparse(a) && mxGetNumberOfElements(a) == 1;
 }
 
 static int run_c(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
@@ -28,10 +34,17 @@ static int run_c(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
   int n = (int)mxGetM(ats);
   if (n < 1) return -2;
   for (int k = 1; k <= 3; k++)
-    if (!(mxIsDouble(prhs[k]) && !mxIsComplex(prhs[k]) && mxGetNumberOfElements(prhs[k]) == 1)) return -3;
+    if (!scalar_ok(prhs[k])) return -3;
   double chunk = mxGetScalar(prhs[1]), madX = mxGetScalar(prhs[2]), maxOrder = mxGetScalar(prhs[3]);
-  if (!(round(chunk) >= 1 && round(chunk) < 1e9) || !isfinite(madX) || !isfinite(maxOrder)) return -4;
-  if ((int)mxGetNumberOfElements(agp) != n || mxIsSparse(agp) || !(mxIsLogical(agp) || (mxIsDouble(agp) && !mxIsComplex(agp)))) return -5;
+  /* MAI-2 (high): a negative maxOrder reached robust_poly_fit_chunk as P = -1 and read coef[0]. Only the values
+     NASA's callers pass take the C port: chunk >= 1 (after rounding), finite madX >= 0, integral maxOrder >= 0. */
+  if (!(isfinite(chunk) && round(chunk) >= 1 && round(chunk) < 1e9)) return -4;
+  if (!(isfinite(madX) && madX >= 0)) return -4;
+  if (!(isfinite(maxOrder) && maxOrder >= 0 && maxOrder == floor(maxOrder) && maxOrder < 64)) return -4;
+  /* gap mask: same shape as the time series (n x 1), logical, or real double without NaN */
+  if (mxGetNumberOfDimensions(agp) != 2 || (int)mxGetM(agp) != n || mxGetN(agp) != 1 || mxIsSparse(agp)
+      || !(mxIsLogical(agp) || (mxIsDouble(agp) && !mxIsComplex(agp)))) return -5;
+  if (mxIsDouble(agp)) { const double *d = mxGetPr(agp); for (int i = 0; i < n; i++) if (isnan(d[i])) return -5; }
   unsigned char *gaps = malloc((size_t)n);
   double *out = malloc((size_t)n * sizeof(double));
   if (!gaps || !out) { free(gaps); free(out); return -6; }
@@ -67,14 +80,18 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
   int n = nrhs > 0 ? (int)mxGetNumberOfElements(prhs[0]) : 0;
   if (rc) { fprintf(stderr, "robustfit-check call %ld n %d: C declined (code %d)\n", ncalls, n, rc); return; }
   const mxArray *a = outc[0], *b = plhs[0];
-  long nd = 0; double md = 0;
+  long nd = 0, nnan = 0, nzero = 0; double md = 0;
   int shape = mxGetClassID(a) != mxGetClassID(b) || mxGetM(a) != mxGetM(b) || mxGetN(a) != mxGetN(b) || mxIsComplex(b);
   if (!shape)
     for (size_t i = 0; i < mxGetNumberOfElements(a); i++) {
       double x = mxGetPr(a)[i], y = mxGetPr(b)[i];
-      if (memcmp(&x, &y, sizeof x) && !(isnan(x) && isnan(y))) { nd++; if (fabs(x - y) > md || isnan(fabs(x - y))) md = fabs(x - y); }
+      if (memcmp(&x, &y, sizeof x)) {   /* bitwise, NaN payload and sign of zero included (MAI-2) */
+        if (isnan(x) && isnan(y)) nnan++; else if (x == y) nzero++; else { nd++; if (fabs(x - y) > md) md = fabs(x - y); }
+      }
     }
-  fprintf(stderr, "robustfit-check call %ld n %d: %s", ncalls, n, (shape || nd) ? "MISMATCH" : "identical");
+  fprintf(stderr, "robustfit-check call %ld n %d: %s", ncalls, n, (shape || nd || nnan || nzero) ? "MISMATCH" : "identical");
+  if (nnan) fprintf(stderr, " %ld NaN-payload", nnan);
+  if (nzero) fprintf(stderr, " %ld signed-zero", nzero);
   if (shape) fprintf(stderr, " shape %dx%d vs %dx%d", (int)mxGetM(a), (int)mxGetN(a), (int)mxGetM(b), (int)mxGetN(b));
   if (nd) fprintf(stderr, " %ld values, max |diff| %.3g", nd, md);
   fprintf(stderr, "\n");
