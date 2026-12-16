@@ -2,7 +2,7 @@
 # scripts/kbonus_star.sh). One KBonus file (~8 MB) -> per-quarter files shaped like Kepler llc files.
 # env: KB_LIST (lines "pid gaia_source_id mast_path ..."), KB_FLUX psf|sap|auto, KB_MIN_PSFFRAC (0.5: quarter gate),
 # KB_MIN_QUARTERS (2: fewer good quarters -> status fail kb-few-good-quarters, no stitch or search),
-# KB_FULL_QUARTERS / KB_SHORT_PMAX (99 / 45: every source capped at 45 d unless it has >= KB_FULL_QUARTERS
+# KB_FULL_QUARTERS / KB_SHORT_PMAX (99 / 30: every source capped at 30 d unless it has >= KB_FULL_QUARTERS
 # good quarters), KB_CACHE (converted
 # quarters kept per source for the vetter; KB_CACHE=none keeps nothing).
 download() {
@@ -27,7 +27,9 @@ download() {
   # targets do without NASA's vetoes (flipped light curves, main run: 48 % of stars any period, 1.7 % at P < 30 d);
   # a background star's long-period candidate could not be confirmed anyway. So every source is capped by
   # default (KB_FULL_QUARTERS=99); the cap also makes each fold pass 37 % faster (40 % fewer trial periods).
-  if [ -z "${KR_MAX_PERIOD:-}" ] && [ "${gq:-0}" -lt "${KB_FULL_QUARTERS:-99}" ]; then export KR_MAX_PERIOD=${KB_SHORT_PMAX:-45}; fi
+  # kbv5 (45-d cap): 'new' detections were flat at ~20 per 5-d bin below 30 d, then 99 / 179 / 353 in 30-35 /
+  # 35-40 / 40-45 d (half-quarter roll systematics, ~46 d), 31 % repeating on >= 3 unrelated sources: cap 30 d.
+  if [ -z "${KR_MAX_PERIOD:-}" ] && [ "${gq:-0}" -lt "${KB_FULL_QUARTERS:-99}" ]; then export KR_MAX_PERIOD=${KB_SHORT_PMAX:-30}; fi
   KB_GOODQ=${gq:-0}
   rm -f "$W/kb.fits"
   c=${KB_CACHE:-/root/kbcache}

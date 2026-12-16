@@ -97,14 +97,22 @@ for pid, ds in det.items():
         rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
                          cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
+# systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
+def _same(a, b):
+    if abs(a['period_d'] / b['period_d'] - 1) > 0.005: return False
+    dd = (a['epoch_mjd'] - b['epoch_mjd']) % a['period_d']
+    return min(dd, a['period_d'] - dd) < 0.5
+for r in rows:
+    r['coinc'] = sum(1 for o in rows if o['pid'] != r['pid'] and _same(r, o))
+    if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
 rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
     w = csv.writer(fh)
     w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
-                'n_events', 'class', 'leak_match', 'betka_match'])
+                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources'])
     for r in rows:
         w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
-                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka']])
+                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc']])
 
 ok = collections.Counter(v for v in st.values())
 print(f'status: {dict(ok)}  (of {len(src)} listed)')
