@@ -167,8 +167,12 @@ int gf_robustfit(const double *Xin, int n0, int k, const double *y0, double *b, 
     if (!go) for (int j = 0; j < p && !go; j++) go = fabs(b[j] - b0[j]) > D * max_nan(fabs(b[j]), fabs(b0[j]));
     if (!go || iter >= 50) break;
     iter++;
-    on_mv(X, n, p, b, r);
-    for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];       /* radj = r .* adjfactor */
+    if (iter == 1) {                                     /* speed: r = y - X*b from just above, b unchanged */
+      for (int i = 0; i < n; i++) r[i] = r[i] * adj[i];
+    } else {
+      on_mv(X, n, p, b, r);
+      for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];     /* radj = r .* adjfactor */
+    }
     double s = madsigma(r, n, wxrank, work);
     if (s == 0) s = 1;
     double st = s * tune;
@@ -1021,9 +1025,9 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
         {
           double m = on_mean(tscw, len);
           for (int k = 0; k < len; k++) dd[k] = tscw[k] - m;
-          double E[64], kk[64], aa[64];
+          double E[64];
           if (maxAR < 1 || maxAR > 60) { rc = -5; goto done; }
-          TRY(on_burg(dd, len, maxAR, aa, E, kk));
+          TRY(on_burg_energy(dd, len, maxAR, E));   /* only E is used */
           for (int k = 1; k <= maxAR; k++) fpe[k - 1] = E[k] * (len + k) / (len - k);
           nfpe = maxAR;
         }

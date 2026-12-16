@@ -207,23 +207,19 @@ double on_dot_same(const double *x, int n) {
 enum { MT_FULL, MT_UPPER, MT_LOWER, MT_HERM };
 static int probe_type(const double *A, int n) {
   int upper = 1, lower = 1, herm = 1;
-  double *dg = malloc((size_t)n * sizeof(double));
-  if (!dg) return MT_FULL;
   for (int j = 0; j < n && upper; j++) {
     double d = A[(size_t)j * n + j];
     upper = upper && (d != 0);
     lower = lower && (d != 0);
     herm = herm && (d > 0);
-    dg[j] = d;
   }
   for (int j = 0; j < n && (upper || lower || herm); j++)
     for (int i = 0; i < j; i++) {
       double aij = A[(size_t)j * n + i], aji = A[(size_t)i * n + j];
       lower = lower && (aij == 0);
       upper = upper && (aji == 0);
-      herm = herm && (aij == aji && aij * aij < dg[i] * dg[j]);
+      herm = herm && (aij == aji && aij * aij < A[(size_t)i * n + i] * A[(size_t)j * n + j]);
     }
-  free(dg);
   return upper ? MT_UPPER : lower ? MT_LOWER : herm ? MT_HERM : MT_FULL;
 }
 
@@ -477,7 +473,7 @@ int on_polyconf(const double *p, const double *x, int n, const on_polyfit_s *S, 
   for (int i = 0; i < n; i++) A[(size_t)(nc - 1) * n + i] = 1.0;
   for (int j = nc - 2; j >= 0; j--)
     for (int i = 0; i < n; i++) A[(size_t)j * n + i] = xs[i] * A[(size_t)(j + 1) * n + i];
-  if (on_qr_econ(S->X, S->nx, nc, 0, 1, &qr)) goto done;      /* [~, R0] = qr(S.X, 0) */
+  if (on_qr_econ(S->X, S->nx, nc, 0, 0, &qr)) goto done;      /* [~, R0] = qr(S.X, 0); speed: R only (taken before dorgqr), Q unused */
   if (on_mrdivide(A, n, nc, qr.R, E)) goto done;               /* E = A / R0 */
   double crit = on_tinv975(S->df), s = S->normr / sqrt((double)S->df), cs = crit * s;
   for (int i = 0; i < n; i++) {
@@ -739,8 +735,8 @@ int on_xcorr_biased_pos(const double *x, int n, double *r) {
   if (!c) return -1;
   double *in = c->in;
   fftw_complex *sp = c->sp, *z = c->z;
-  memset(in, 0, (size_t)M * sizeof(double));
   memcpy(in, x, (size_t)n * sizeof(double));
+  memset(in + n, 0, (size_t)(M - n) * sizeof(double));   /* postpad */
   fftw_execute(c->pf);
   for (int j = M / 2 + 1; j < M; j++) sp[j] = conj(sp[M - j]);
   for (int j = 0; j < M; j++) {
@@ -753,6 +749,41 @@ int on_xcorr_biased_pos(const double *x, int n, double *r) {
 }
 
 /* ------------------------------------------------------------------ Burg AR (autoregressburg_modified.m) */
+
+/* speed: E only (the gap filler uses nothing else). Same operations, in the same order, for E as on_burg; the
+ * AR/reflection recursion and the error update after the last order (neither feeds E) are skipped, and the four
+ * scratch vectors are reused across calls. Not thread-safe (one star per process). */
+int on_burg_energy(const double *x, int n, int p, double *E) {
+  static double *buf;
+  static size_t cap;
+  if (n < 1 || p < 0 || p >= n) return -1;
+  if ((size_t)4 * n > cap) {
+    double *b = realloc(buf, (size_t)4 * n * sizeof(double));
+    if (!b) return -1;
+    buf = b; cap = (size_t)4 * n;
+  }
+  double *ef = buf, *eb = buf + n, *t1 = buf + 2 * (size_t)n, *t2 = buf + 3 * (size_t)n;
+  memcpy(ef, x, (size_t)n * sizeof(double));
+  memcpy(eb, x, (size_t)n * sizeof(double));
+  E[0] = on_dot_same(x, n) / n;
+  int len = n;
+  for (int m = 1; m <= p; m++) {
+    int L = len - 1;
+    const double *efp = ef + 1, *ebp = eb;
+    for (int i = 0; i < L; i++) t1[i] = -2. * ebp[i];
+    double num = L == 1 ? t1[0] * efp[0] : ddot_(&L, t1, &I1, efp, &I1);
+    double den = on_dot_same(efp, L) + on_dot_same(ebp, L);
+    double km = num / den;
+    if (m < p) {
+      for (int i = 0; i < L; i++) t1[i] = efp[i] + km * ebp[i];
+      for (int i = 0; i < L; i++) t2[i] = ebp[i] + km * efp[i];
+      double *u = ef; ef = t1; t1 = u; u = eb; eb = t2; t2 = u;
+      len = L;
+    }
+    E[m] = (1 - km * km) * E[m - 1];
+  }
+  return 0;
+}
 
 int on_burg(const double *x, int n, int p, double *a, double *E, double *k) {
   if (n < 1 || p < 0 || p >= n) return -1;
