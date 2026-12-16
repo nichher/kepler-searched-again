@@ -97,6 +97,27 @@ on a 4-core runner, against ~3 s on a GPU. Free runners are fine for 500 sources
 
 Results: PILOT_RESULTS
 
+## 5b. Making it fast (2026-12-15)
+
+Per-source time on the KBonus path, one source (900095295, G 15.4, 17 quarters), single core, outputs compared
+byte for byte with the previous step unless noted:
+
+| Step | Stitch (Octave) | How |
+|---|---:|---|
+| runner build without the C gap filler | ~120 s | NASA's m-file gap filling (95 s) |
+| pod build (C `fill_short_gaps`) | 23.7 s | `make gapfill-mex` (what the main run's pods use) |
+| no-op `pause` | 22.3 s | NASA's CDPP progress report sleeps `pause(1)` once per star (`tests/octave/kbonus_shims/pause.m`, via `OCTAVE_PATH`) |
+| C `piecewise_robustfit_timeseries` | 11.8 s | `src/mex/piecewise_robustfit_timeseries.c` around the existing bit-exact port `gf_piecewise_robustfit`; check mode 41/41 calls identical. Removed ~30,700 interpreted `median` and 2,052 `robustfit` calls (long-gap filling in `fill_gaps_in_time_series`). GPT-6.3 (OpenRouter, $0.51) ranked it first independently and predicted 13-16 s |
+| C gap-fill internals | 10.9 s | medians by selection instead of copy+qsort (zeros keep the sort path: +0/-0 ties), `madsigma` without its two sorts, Burg AR swaps buffers instead of copying; `test_gapfill_units`: 12/12 bit-identical |
+| **quarter gate** (input change) | **3.7 s** | quarters with header `PSFFRAC` < 0.5 written as gaps; < 2 good quarters -> skipped before stitch and search |
+
+Why the gate: on a Vast RTX 3090 ($0.242/h, 32 CPUs; run kbv1, 248 pilot sources, before the gate) **every**
+source had a detection (1,432 at MES >= 7.1, median 18, mostly P > 100 d), 93 % used all 6 search passes, and
+the GPU fold (21 s per source, 6 passes) was the bottleneck: ~600 sources/hour. A background source falls mostly
+off its stamp in 3 of the 4 seasons (PSFFRAC 0.08-0.18 here); those quarters have 3-9x the scatter and 10 % drifts.
+Keeping only on-stamp quarters halves the stitched flux's robust scatter (0.0051 -> 0.0024) and should bring the
+search back to ~1 pass. Cost: fewer quarters per source (typically one season in four for faint neighbours).
+
 ## 6. Cost of a full run
 
 Main-run price: ~$0.72 per 1,000 stars (RunPod secure RTX 3090, FREEZE 2026-12-15); KBonus sources have
