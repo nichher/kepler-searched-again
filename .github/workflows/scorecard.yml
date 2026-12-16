@@ -1,0 +1,58 @@
+name: vetter scorecard (free runners; injections + inverted false alarms, v2.3 vs v2.4)
+# push to branch vet-scorecard. tools/analysis/vet_scorecard.py plants on-target transits and off-target blends in
+# real light curves of quiet stars (data/lists/scorecard_quiet600.txt); the fa jobs re-vet the fainv10k candidates
+# (inverted light curves: no real transit can pass) with both vetter versions. Nothing is spent.
+on:
+  push:
+    branches: [vet-scorecard]
+permissions:
+  contents: read
+jobs:
+  inj:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - name: Injections (this shard)
+        run: |
+          grep -v '^#' data/lists/scorecard_quiet600.txt | awk -v n=8 -v i=${{ matrix.shard }} '(NR - 1) % n == i' > /tmp/stars.txt
+          python3 tools/analysis/vet_scorecard.py /tmp/stars.txt out/inj${{ matrix.shard }}.csv --seed $((20261216 + ${{ matrix.shard }})) \
+            --cache /tmp/lc_cache --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py 2>&1 | tail -3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inj${{ matrix.shard }}
+          path: out/
+  fa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - name: Inverted false alarms (this shard), both versions on the same cache
+        env:
+          VET_TRANSFORM: invert
+        run: |
+          head -1 data/lists/scorecard_fainv10k_cands.csv > /tmp/in.csv
+          tail -n +2 data/lists/scorecard_fainv10k_cands.csv | awk -v n=4 -v i=${{ matrix.shard }} '(NR - 1) % n == i' >> /tmp/in.csv
+          for v in v23 v24; do
+            f=tools/analysis/vet_periodic.py; [ $v = v23 ] && f=tools/analysis/vet_periodic_v23.py
+            python3 $f /tmp/in.csv --outdir out/fa_$v --cache /tmp/lc_cache --min-events 3 --known data/known/dr25_koi_ephem.csv 2>&1 | tail -1
+          done
+          find out -name '*.png' -delete
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fa${{ matrix.shard }}
+          path: out/
