@@ -16,13 +16,13 @@ CH=${K2_CHUNK:-400}; ND=${K2_DUMPERS:-$(( (NJOBS + 1) / 2 ))}
 split -l "$CH" -d -a 5 "$JOBS" $W/chunk.
 fetch() {   # $1 = chunk file -> $1.d/fits/
   local d=$1.d; mkdir -p $d/fits
-  awk '{for (i = 3; i <= NF; i++) print $i}' "$1" | xargs -P "${K2_DL_P:-128}" -I{} sh -c 'f='"$d"'/fits/$(basename {}); [ -s $f ] || curl -sf --retry 4 --retry-delay 5 -o $f https://stpubdata.s3.amazonaws.com/k2/public/lightcurves/{} || echo "nofile {}"' > $d/fetch.log 2>&1
+  awk '{for (i = 3; i <= NF; i++) print $i}' "$1" | xargs -P "${K2_DL_P:-128}" -I{} sh -c 'f='"$d"'/fits/$(basename {}); [ -s $f ] || curl -sf --retry 4 --retry-delay 5 --connect-timeout 20 --max-time 300 --speed-limit 2000 --speed-time 60 -o $f https://stpubdata.s3.amazonaws.com/k2/public/lightcurves/{} || echo "nofile {}"' > $d/fetch.log 2>&1
   touch $d/fetched
 }
 search1() { d=$1; b=$(basename $d)
-  $R/${K2_SEARCH_BIN:-build/kr_search} $d 2> $d.err | grep -E '^(tce|best|star|fold) ' > $d.res || echo "star ${b%%-*} fail rc $? $(tail -c 200 $d.err | tr '\n' ' ')" >> $d.res; }
+  timeout 600 $R/${K2_SEARCH_BIN:-build/kr_search} $d 2> $d.err | grep -E '^(tce|best|star|fold) ' > $d.res || echo "star ${b%%-*} fail rc $? $(tail -c 200 $d.err | tr '\n' ' ')" >> $d.res; }
 searchb() {   # $1 = list of dump dirs; per star, its lines go to <dir>.res; k2done marks the finished ones
-  $R/${K2_SEARCH_BIN:-build/kr_search} --k2-batch 7.1 $(cat $1) 2> $1.err | awk -v L="$1" '
+  timeout 1200 $R/${K2_SEARCH_BIN:-build/kr_search} --k2-batch 7.1 $(cat $1) 2> $1.err | awk -v L="$1" '
     BEGIN { while ((getline d < L) > 0) dirs[n++] = d }
     $1 == "k2done" { for (j = 0; j < nb; j++) print buf[j] > (dirs[$2] ".res"); close(dirs[$2] ".res"); nb = 0; print dirs[$2] > (L ".ok"); next }
     $1 ~ /^(tce|best|star|fold)$/ { buf[nb++] = $0 }'
@@ -41,7 +41,7 @@ for c in $chunks; do
   d=$c.d; mkdir -p $d/dump
   awk -v d="$d" '{ f = ""; for (i = 3; i <= NF; i++) { k = $i; sub(/.*\//, "", k); f = f " " d "/fits/" k }; printf "%s/dump/%s-c%s %s%s\n", d, $1, $2, $1, f }' $c > $d/dumpjobs
   split -n r/$ND $d/dumpjobs $d/dj.
-  dp=""; for j in $d/dj.*; do python3 $R/tools/k2/k2_dump.py --batch < $j > $j.out 2>&1 & dp="$dp $!"; done; wait $dp
+  dp=""; for j in $d/dj.*; do timeout 1800 python3 $R/tools/k2/k2_dump.py --batch < $j > $j.out 2>&1 & dp="$dp $!"; done; wait $dp
   t1=$(date +%s)
   ls -d $d/dump/*/ 2>/dev/null | sed 's#/$##' > $d/dirs; split -l "${K2_BATCH_N:-16}" $d/dirs $d/bl.
   ls $d/bl.* | xargs -P "$NJOBS" -I{} bash -c 'searchb {}'

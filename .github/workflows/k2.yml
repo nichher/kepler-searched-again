@@ -44,6 +44,12 @@ jobs:
           mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-k2-$GITHUB_RUN_ID"
           r=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true)
           echo "ssh key: ${kid:-not parsed}"; echo "$kid" > /tmp/ssh_key_id
+          # DESTROY_LABELS: machines of an earlier run of this workflow to destroy (exact labels, e.g. stalled ones)
+          for l in ${DESTROY_LABELS:-}; do
+            case "$l" in k2r[0-9]*-*) ;; *) echo "skip label $l (not one of this workflow's)"; continue;; esac
+            for id in $(vastai show instances --raw | jq -r --arg l "$l" '.[] | select(.label == $l) | .id'); do
+              echo "destroying $id ($l)"; vastai destroy instance "$id" -y > /dev/null 2>&1 || vastai destroy instance "$id" > /dev/null 2>&1 || true; done
+          done
       - name: Bench (ACTION=bench)
         if: always()
         run: |
@@ -63,7 +69,10 @@ jobs:
           D=runs/$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_RUN_ID-full; echo "$D" > /tmp/full_dir
           mkdir -p /tmp/sh llm/out/full
           # all jobs (or the first FULL_LIMIT after a fixed shuffle), dealt round-robin to the machines
-          zcat tools/k2/k2_jobs.txt.gz | shuf --random-source=<(yes) | head -n "$( [ "${FULL_LIMIT:-0}" -gt 0 ] && echo $FULL_LIMIT || echo 100000000)" > /tmp/sh/all
+          # FULL_JOBS_FILE (gz, in the repo): run exactly these jobs in this order instead (a mop-up of jobs an
+          # earlier run did not reach)
+          if [ -n "${FULL_JOBS_FILE:-}" ]; then zcat "$FULL_JOBS_FILE" > /tmp/sh/all
+          else zcat tools/k2/k2_jobs.txt.gz | shuf --random-source=<(yes) | head -n "$( [ "${FULL_LIMIT:-0}" -gt 0 ] && echo $FULL_LIMIT || echo 100000000)" > /tmp/sh/all; fi
           split -n r/"$FULL_MACHINES" -d -a 2 /tmp/sh/all /tmp/sh/s
           # FULL_INV_N: that many other random jobs with the flux inverted (false-alarm calibration), own machine
           if [ "${FULL_INV_N:-0}" -gt 0 ]; then zcat tools/k2/k2_jobs.txt.gz | shuf --random-source=<(yes 7) | head -n "$FULL_INV_N" > /tmp/sh/inv; fi
