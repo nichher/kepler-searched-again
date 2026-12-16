@@ -148,6 +148,15 @@ def test_prepare_path_reprocesses_raw_flux():
         assert a['label'] == want, (want, a['note'])
 
 
+def test_short_period_noise_defined():
+    """At P < 2 d every baseline window touches a protected window; the noise must still be measured."""
+    Ps, dur = 0.8375, 1.8 / 24
+    ts = tess(0.0, 300e-6)
+    m = td.windows_mask(ts.t, Ps, T0, 1e-7, 0.002, dur)
+    noise, cad = td.sector_noise(ts, dur, m, np.random.default_rng(0), period=Ps)
+    assert all(np.isfinite(v) for v in noise.values()), noise
+
+
 if __name__ == '__main__':
     for k, v in list(globals().items()):
         if k.startswith('test_'):

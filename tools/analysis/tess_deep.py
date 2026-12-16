@@ -296,10 +296,16 @@ def sector_noise(ser, dur, mask, rng, n=400, period=None):
         d, k, no, _, same, q = measure(ser, tc, dur, period)
         ok = same & (k >= 0.7 * dur / cad) & (no >= 10) & np.isfinite(d)
         if mask is not None:
-            # drop boxes whose whole window (transit + baseline) touches protected points
-            a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+            # drop boxes whose whole window (transit + baseline) touches protected points; for short periods
+            # every window does, so then only the in-transit part (+ gap) must stay clear (a real transit in
+            # the baseline can only make the noise look larger)
             cm = np.concatenate([[0], np.cumsum(mask)])
-            ok &= (cm[b] - cm[a]) == 0
+            a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+            clear = (cm[b] - cm[a]) == 0
+            if (ok & clear).sum() < 20:
+                a = np.searchsorted(ser.t, tc - dur / 2 - gap); b = np.searchsorted(ser.t, tc + dur / 2 + gap)
+                clear = (cm[b] - cm[a]) == 0
+            ok &= clear
         qr = q_ref(dur, cad, period)
         out_noise[s] = robust_std(d[ok] * np.sqrt(qr / q[ok])) if ok.sum() >= 20 else np.nan
     return out_noise, out_cad
