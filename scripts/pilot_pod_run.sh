@@ -3,7 +3,8 @@
 # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
 # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
 # (cgroup quota).
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus|sc] [STOP_NEW] [VCPU]
+#   sc: scripts/sc_star.sh (short-cadence 1-minute light curves, tools/sc/sc_dump.py, then tools/kr_search.cu)
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
@@ -71,6 +72,11 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+if [ "$PIPE" = sc ]; then   # short cadence (scripts/sc_star.sh): GPU-bound, so folds spread over every GPU
+  STAR=scripts/sc_star.sh
+  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}
+  echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+fi
 if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
   STAR=scripts/kbonus_star.sh
   make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
