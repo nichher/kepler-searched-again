@@ -1,0 +1,3334 @@
+# Next round: bit-identical speedups of the Kepler TPS stitch (C gap-filler + Octave)
+
+We rerun NASA's Kepler TPS (an Octave port) on ~170k KBonus background-star light curves. Per star, the Octave
+"stitch" takes ~12 s on one core. It is CPU-bound and limits throughput: ~90 stars run in parallel per machine, and the
+GPU fold waits on it. Our C port of NASA's gap filling (src/gapfill.c, src/octnum.c, mex wrappers in src/mex/) is the
+largest single cost.
+
+Facts measured on one representative star (17 quarters, 71k cadences; Octave 8.4, OpenBLAS 0.3.26 single thread):
+- callgrind before my changes (llm/facts/stitch/callgrind_ours_before.txt, % of 83.8 G instructions, inclusive):
+  identify_astrophysical_events mex 39 %, gf_fill_short_gaps 34 % (gf_fit_trend 10 %, on_burg 9 %,
+  on_xcorr_biased_pos 7 %, on_polyconf 5 %), gf_piecewise_robustfit 11 %, gf_robustfit 9 %, on_qr_econ 8 %.
+  Whole run: memset 8.5 % self, malloc/free ~8 % self (callers unresolved, PLT), dgemm_kernel 3 %.
+- Call counts: gf_fill_short_gaps 31 calls -> on_burg 3,072 and on_xcorr_biased_pos 3,072 (one per gap filled);
+  on_burg -> on_dot_same 156,672; gf_robustfit 10,281 (from robust_poly_fit_chunk) -> qr_solve_rank 145,604 ->
+  on_qr_econ (156,490 calls total) and on_mldivide 167,964; gf_fit_trend 906 -> on_polyfit/on_polyconf 5,936,
+  gf_condest_upper 4,950.
+- Octave profiler self time, total 12.9 s (llm/facts/stitch/octave_profile.txt): fill_short_gaps mex 3.9 s, load 0.8 s,
+  repmat 0.62 s (7,004 calls), median_filter 0.53 s, circshift 0.39 s (2,723), identify_astrophysical_events 0.37 s,
+  mldivide 0.33 s, ifft 0.32 s.
+
+Already done (llm/facts/stitch/applied_changes.patch; verified bit-identical): FFTW plans cached per size in
+on_xcorr_biased_pos; LAPACK workspace size cached per (routine, m, n) with one grow-only work buffer in on_qr_econ;
+the input table read as binary instead of Octave's ASCII load (KR_TABLE_BIN). Built -O2 -ffp-contract=off.
+
+## Hard constraints
+- Bit-identical output: dump files are compared bytewise, and a check mode compares the C bitwise against NASA's
+  m-code. So: no change to floating-point operation order, no FMA, no different BLAS/LAPACK routine or argument shapes
+  for any computed value (on_dot_same must keep its dsyrk call: OpenBLAS's kernel sets the summation order), and no
+  FFT in place of a direct sum. The RNG draw order in gf_condest_upper must stay the same.
+- Allowed: removing repeated work on identical inputs (caching or reusing results that provably equal a recomputation),
+  hoisting allocations, reusing workspaces, skipping zero-fills of buffers that are fully written before any read,
+  early exits that cannot change results, and data-layout changes.
+- Single-threaded per star (one star per core). C99/gnu11.
+
+## What I want (concise; working diffs, not essays)
+1. Inside gf_fill_short_gaps: for each of the ~3,000 gaps it runs xcorr + Burg on a window, and gf_fit_trend polyfits.
+   Read the code (and NASA's fill_short_gaps.m) and find any repeated work on identical inputs across gaps or loop
+   iterations (same window, same series, same trend fit), or work whose result is then discarded. Cite file:line.
+2. The memset and malloc/free churn: name the specific allocations (file:line) that run per gap or per robustfit
+   iteration, and the zero-fills that are fully overwritten.
+3. gf_robustfit / qr_solve_rank: 145k QR solves. Anything bit-identical to cut, e.g. reusing the QR when the weighted
+   matrix is unchanged, or avoiding a second factorisation that equals the first?
+4. Give the 3-6 best changes ranked by expected saving of total stitch time. For each: why it is bit-identical, the
+   estimated saving, and a unified diff against the files given (apply-able, self-contained, compiles).
+5. Octave side (NASA m-code, e.g. repmat/circshift): which NASA function calls these 7,000 / 2,700 times, and is a
+   bit-identical shim worth it? One paragraph.
+
+
+===== FILE: llm/facts/stitch/applied_changes.patch (207 lines) =====
+     1	diff --git a/scripts/pilot_pod_run.sh b/scripts/pilot_pod_run.sh
+     2	index d176ee4..e2c0da6 100755
+     3	--- a/scripts/pilot_pod_run.sh
+     4	+++ b/scripts/pilot_pod_run.sh
+     5	@@ -78,6 +78,7 @@ if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_sta
+     6	   python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
+     7	   make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+     8	   export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+     9	+  export KR_TABLE_BIN=${KR_TABLE_BIN:-1}   # speed only: binary copy of the parsed table (tools/export_tps.py), same doubles
+    10	   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+    11	   echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+    12	   KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+    13	diff --git a/src/octnum.c b/src/octnum.c
+    14	index 0f60a40..8cd0780 100644
+    15	--- a/src/octnum.c
+    16	+++ b/src/octnum.c
+    17	@@ -330,6 +330,36 @@ void on_qr_free(on_qr_t *q) {
+    18	   memset(q, 0, sizeof *q);
+    19	 }
+    20	 
+    21	+/* speed: the stitch makes ~156k small QRs per star. LAPACK's workspace query depends only on the routine and
+    22	+ * the shape, so its answer is cached per (routine, m, n) and the same lwork is passed as before (the blocking
+    23	+ * LAPACK picks from lwork, and so every number, is unchanged); the work array is one grow-only buffer.
+    24	+ * Not thread-safe (one star per process). */
+    25	+typedef struct { int kind, m, n, lwork; } qr_lw_t;
+    26	+static qr_lw_t qr_lw[16];
+    27	+static int qr_nlw;
+    28	+static double *qr_work;
+    29	+static size_t qr_work_cap;
+    30	+static int qr_lwork(int kind, int m, int n, double *A, int *jpvt, double *tau) {   /* kind 0 geqrf, 1 geqp3, 2 orgqr */
+    31	+  for (int i = 0; i < qr_nlw; i++) if (qr_lw[i].kind == kind && qr_lw[i].m == m && qr_lw[i].n == n) return qr_lw[i].lwork;
+    32	+  int info = 0, lwork = -1;
+    33	+  double wq = 0.0;
+    34	+  if (kind == 1) dgeqp3_(&m, &n, A, &m, jpvt, tau, &wq, &lwork, &info);
+    35	+  else if (kind == 0) dgeqrf_(&m, &n, A, &m, tau, &wq, &lwork, &info);
+    36	+  else dorgqr_(&m, &n, &n, A, &m, tau, &wq, &lwork, &info);
+    37	+  lwork = (int)wq; if (lwork < 1) lwork = 1;
+    38	+  if (qr_nlw == (int)(sizeof qr_lw / sizeof qr_lw[0])) { memmove(qr_lw, qr_lw + 1, sizeof qr_lw - sizeof qr_lw[0]); qr_nlw--; }
+    39	+  qr_lw[qr_nlw++] = (qr_lw_t){kind, m, n, lwork};
+    40	+  return lwork;
+    41	+}
+    42	+static double *qr_work_get(int lwork) {
+    43	+  if ((size_t)lwork > qr_work_cap) {
+    44	+    double *w = realloc(qr_work, (size_t)lwork * sizeof(double));
+    45	+    if (!w) return NULL;
+    46	+    qr_work = w; qr_work_cap = (size_t)lwork;
+    47	+  }
+    48	+  return qr_work;
+    49	+}
+    50	+
+    51	 int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *out) {
+    52	   memset(out, 0, sizeof *out);
+    53	   if (m < n || n < 1) return -1;
+    54	@@ -337,26 +367,19 @@ int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *ou
+    55	   double *A = malloc((size_t)m * n * sizeof(double)), *tau = malloc((size_t)n * sizeof(double));
+    56	   int *jpvt = pivot ? calloc((size_t)n, sizeof(int)) : NULL;
+    57	   out->R = calloc((size_t)n * n, sizeof(double));
+    58	-  int info = 0, lwork = -1, rc = -1;
+    59	-  double wq = 0.0, *work = NULL;
+    60	+  int info = 0, lwork, rc = -1;
+    61	+  double *work;
+    62	   if (!A || !tau || !out->R || (pivot && !jpvt)) goto done;
+    63	   memcpy(A, X, (size_t)m * n * sizeof(double));
+    64	-  if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, &wq, &lwork, &info);
+    65	-  else dgeqrf_(&m, &n, A, &m, tau, &wq, &lwork, &info);
+    66	-  lwork = (int)wq; if (lwork < 1) lwork = 1;
+    67	-  work = malloc((size_t)lwork * sizeof(double));
+    68	-  if (!work) goto done;
+    69	+  lwork = qr_lwork(pivot ? 1 : 0, m, n, A, jpvt, tau);
+    70	+  if (!(work = qr_work_get(lwork))) goto done;
+    71	   if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, work, &lwork, &info);
+    72	   else dgeqrf_(&m, &n, A, &m, tau, work, &lwork, &info);
+    73	   if (info) goto done;
+    74	   for (int j = 0; j < n; j++) for (int i = 0; i <= j; i++) out->R[(size_t)j * n + i] = A[(size_t)j * m + i];
+    75	   if (want_q) {
+    76	-    free(work); work = NULL;
+    77	-    lwork = -1;
+    78	-    dorgqr_(&m, &n, &n, A, &m, tau, &wq, &lwork, &info);
+    79	-    lwork = (int)wq; if (lwork < 1) lwork = 1;
+    80	-    work = malloc((size_t)lwork * sizeof(double));
+    81	-    if (!work) goto done;
+    82	+    lwork = qr_lwork(2, m, n, A, NULL, tau);
+    83	+    if (!(work = qr_work_get(lwork))) goto done;
+    84	     dorgqr_(&m, &n, &n, A, &m, tau, work, &lwork, &info);
+    85	     if (info) goto done;
+    86	     out->Q = A; A = NULL;
+    87	@@ -367,7 +390,7 @@ int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *ou
+    88	   }
+    89	   rc = 0;
+    90	 done:
+    91	-  free(A); free(tau); free(jpvt); free(work);
+    92	+  free(A); free(tau); free(jpvt);
+    93	   if (rc) on_qr_free(out);
+    94	   return rc;
+    95	 }
+    96	@@ -672,33 +695,60 @@ done:
+    97	  *   post = fft(postpad(x, M)); cor = ifft(post .* conj(post)); R = real(cor) ./ n
+    98	  * fft: FFTW r2c (out of place) + conjugate fill; the product is real, so Octave narrows it and
+    99	  * ifft runs an in-place complex backward transform, then divides by M. */
+   100	+/* speed: FFTW plans are built once per transform size M and reused (the stitch calls this ~3,000 times per star
+   101	+ * for a handful of sizes; planning was ~90 % of its cost). Buffers stay malloc'd exactly as before and are kept
+   102	+ * with the plan, so FFTW_ESTIMATE sees the same sizes and alignment class and picks the same algorithm; executing
+   103	+ * a stored plan on its own arrays gives the same doubles as planning afresh. Not thread-safe (one star per process). */
+   104	+typedef struct { int M; double *in; fftw_complex *sp, *z; fftw_plan pf, pb; } xc_cache_t;
+   105	+static xc_cache_t xc_cache[8];
+   106	+static int xc_ncache;
+   107	+static xc_cache_t *xc_get(int M) {
+   108	+  for (int i = 0; i < xc_ncache; i++) if (xc_cache[i].M == M) return &xc_cache[i];
+   109	+  xc_cache_t c = {0};
+   110	+  c.M = M;
+   111	+  c.in = malloc((size_t)M * sizeof(double));
+   112	+  c.sp = malloc((size_t)M * sizeof(fftw_complex));
+   113	+  c.z = malloc((size_t)M * sizeof(fftw_complex));
+   114	+  if (!c.in || !c.sp || !c.z) { free(c.in); free(c.sp); free(c.z); return NULL; }
+   115	+  int fl = FFTW_ESTIMATE;
+   116	+  if (((uintptr_t)c.in & 0xF) || ((uintptr_t)c.sp & 0xF)) fl |= FFTW_UNALIGNED;
+   117	+  c.pf = fftw_plan_many_dft_r2c(1, &M, 1, c.in, NULL, 1, M, c.sp, NULL, 1, M, fl);
+   118	+  fl = FFTW_ESTIMATE;
+   119	+  if ((uintptr_t)c.z & 0xF) fl |= FFTW_UNALIGNED;
+   120	+  c.pb = fftw_plan_many_dft(1, &M, 1, c.z, NULL, 1, M, c.z, NULL, 1, M, FFTW_BACKWARD, fl);
+   121	+  if (!c.pf || !c.pb) {
+   122	+    if (c.pf) fftw_destroy_plan(c.pf);
+   123	+    if (c.pb) fftw_destroy_plan(c.pb);
+   124	+    free(c.in); free(c.sp); free(c.z); return NULL;
+   125	+  }
+   126	+  if (xc_ncache == (int)(sizeof xc_cache / sizeof xc_cache[0])) {   /* full: drop the oldest */
+   127	+    xc_cache_t *o = &xc_cache[0];
+   128	+    fftw_destroy_plan(o->pf); fftw_destroy_plan(o->pb); free(o->in); free(o->sp); free(o->z);
+   129	+    memmove(xc_cache, xc_cache + 1, (size_t)(xc_ncache - 1) * sizeof xc_cache[0]);
+   130	+    xc_ncache--;
+   131	+  }
+   132	+  xc_cache[xc_ncache] = c;
+   133	+  return &xc_cache[xc_ncache++];
+   134	+}
+   135	+
+   136	 int on_xcorr_biased_pos(const double *x, int n, double *r) {
+   137	   if (n < 1) return -1;
+   138	   int M = 1;
+   139	   while (M < 2 * n - 1) M <<= 1;
+   140	-  double *in = malloc((size_t)M * sizeof(double));
+   141	-  fftw_complex *sp = malloc((size_t)M * sizeof(fftw_complex));
+   142	-  fftw_complex *z = malloc((size_t)M * sizeof(fftw_complex));
+   143	-  if (!in || !sp || !z) { free(in); free(sp); free(z); return -1; }
+   144	+  xc_cache_t *c = xc_get(M);
+   145	+  if (!c) return -1;
+   146	+  double *in = c->in;
+   147	+  fftw_complex *sp = c->sp, *z = c->z;
+   148	   memset(in, 0, (size_t)M * sizeof(double));
+   149	   memcpy(in, x, (size_t)n * sizeof(double));
+   150	-  int fl = FFTW_ESTIMATE;
+   151	-  if (((uintptr_t)in & 0xF) || ((uintptr_t)sp & 0xF)) fl |= FFTW_UNALIGNED;
+   152	-  fftw_plan pf = fftw_plan_many_dft_r2c(1, &M, 1, in, NULL, 1, M, sp, NULL, 1, M, fl);
+   153	-  fftw_execute(pf);
+   154	-  fftw_destroy_plan(pf);
+   155	+  fftw_execute(c->pf);
+   156	   for (int j = M / 2 + 1; j < M; j++) sp[j] = conj(sp[M - j]);
+   157	   for (int j = 0; j < M; j++) {
+   158	     double a = creal(sp[j]), b = cimag(sp[j]);
+   159	     z[j] = a * a - b * (-b);                             /* (a+bi)(a-bi), imaginary part exactly 0 */
+   160	   }
+   161	-  fl = FFTW_ESTIMATE;
+   162	-  if ((uintptr_t)z & 0xF) fl |= FFTW_UNALIGNED;
+   163	-  fftw_plan pb = fftw_plan_many_dft(1, &M, 1, z, NULL, 1, M, z, NULL, 1, M, FFTW_BACKWARD, fl);
+   164	-  fftw_execute(pb);
+   165	-  fftw_destroy_plan(pb);
+   166	+  fftw_execute(c->pb);
+   167	   for (int l = 0; l < n; l++) r[l] = (creal(z[l]) / M) / n;
+   168	-  free(in); free(sp); free(z);
+   169	   return 0;
+   170	 }
+   171	 
+   172	diff --git a/tests/octave/gate3b/make_tps_input.m b/tests/octave/gate3b/make_tps_input.m
+   173	index 910d9fd..1cce1a9 100644
+   174	--- a/tests/octave/gate3b/make_tps_input.m
+   175	+++ b/tests/octave/gate3b/make_tps_input.m
+   176	@@ -3,7 +3,13 @@ function s = make_tps_input(table_file, report_file, kepler_id)
+   177	 %   table_file : output of tools/export_tps.py (one row per cadence)
+   178	 %   report_file: NASA's Q01-to-Q17_TPS pipeline report (parameter values)
+   179	 % Indices are 0-based, as the Java side would send them; validate_tps_input_structure adds 1.
+   180	-  T = load(table_file);
+   181	+  T = [];
+   182	+  fb = [table_file '.f64'];   % speed (KR_TABLE_BIN=1, tools/export_tps.py): the same doubles, written as binary
+   183	+  if exist(fb, 'file') == 2
+   184	+    fid = fopen(fb, 'r'); B = fread(fid, Inf, 'double', 0, 'ieee-le'); fclose(fid);
+   185	+    if mod(numel(B), 10) == 0 && ~isempty(B), T = reshape(B, [], 10); end
+   186	+  end
+   187	+  if isempty(T), T = load(table_file); end
+   188	   cad = T(:,1); t0 = T(:,2); tm = T(:,3); t1 = T(:,4);
+   189	   flux = T(:,5); sig = T(:,6); tgap = T(:,7) ~= 0; cgap = T(:,8) ~= 0; q = T(:,9); qual = T(:,10);
+   190	   n = numel(cad);
+   191	diff --git a/tools/export_tps.py b/tools/export_tps.py
+   192	index 3e47420..ebd8460 100644
+   193	--- a/tools/export_tps.py
+   194	+++ b/tools/export_tps.py
+   195	@@ -132,5 +132,12 @@ tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid
+   196	 # inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
+   197	 ffmt = '%.17g' if INVERT else '%.6f'
+   198	 np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
+   199	+# KR_TABLE_BIN=1 (speed, KBonus): also write OUT.f64, the text above parsed back (column-major float64), which
+   200	+# make_tps_input.m reads in place of Octave's ASCII load (~0.8 s per star). numpy's loadtxt parses with correct
+   201	+# rounding, as Octave's load does: bitwise equal on real and synthetic tables (%.8f, %.6f, %.17g).
+   202	+if os.environ.get('KR_TABLE_BIN') == '1':
+   203	+    np.asfortranarray(np.loadtxt(out, dtype='<f8', ndmin=2)).T.tofile(out + '.f64')
+   204	+elif os.path.exists(out + '.f64'):
+   205	+    os.remove(out + '.f64')                                  # never leave a sidecar from an older table
+   206	 assert okt.sum() >= 2, 'need at least two valid timestamps'
+   207	 print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')
+
+
+===== FILE: llm/facts/stitch/callgrind_ours_before.txt (21 lines) =====
+     1	 32,983,268,086 (39.35%)  ???:mexFunction [build/mex_gapfill/identify_astrophysical_events.mex]
+     2	 32,981,802,467 (39.35%)  ???:run_c [build/mex_gapfill/identify_astrophysical_events.mex]
+     3	 28,275,450,723 (33.74%)  ???:gf_fill_short_gaps [build/mex_gapfill/fill_short_gaps.mex]
+     4	  9,507,854,336 (11.34%)  ???:gf_piecewise_robustfit [build/mex_gapfill/identify_astrophysical_events.mex]
+     5	  8,864,890,583 (10.58%)  ???:fit_chunks [build/mex_gapfill/identify_astrophysical_events.mex]
+     6	  8,854,673,339 (10.56%)  ???:robust_poly_fit_chunk [build/mex_gapfill/identify_astrophysical_events.mex]
+     7	  8,662,058,961 (10.33%)  ???:gf_fit_trend [build/mex_gapfill/fill_short_gaps.mex]
+     8	  7,744,874,326 ( 9.24%)  ???:on_burg [build/mex_gapfill/fill_short_gaps.mex]
+     9	  7,436,873,309 ( 8.87%)  ???:gf_robustfit [build/mex_gapfill/identify_astrophysical_events.mex]
+    10	  6,983,117,781 ( 8.33%)  ???:on_qr_econ [build/mex_gapfill/identify_astrophysical_events.mex]
+    11	  5,805,838,986 ( 6.93%)  ???:gf_identify_astrophysical_events [build/mex_gapfill/identify_astrophysical_events.mex]
+    12	  5,801,391,498 ( 6.92%)  ???:gf_identify_giant_transits [build/mex_gapfill/identify_astrophysical_events.mex]
+    13	  5,731,778,415 ( 6.84%)  ???:isolate_giant_transits [build/mex_gapfill/identify_astrophysical_events.mex]
+    14	  5,568,696,703 ( 6.64%)  ???:on_xcorr_biased_pos [build/mex_gapfill/fill_short_gaps.mex]
+    15	  4,515,461,655 ( 5.39%)  ???:on_polyconf [build/mex_gapfill/fill_short_gaps.mex]
+    16	  4,198,458,569 ( 5.01%)  ???:qr_solve_rank [build/mex_gapfill/identify_astrophysical_events.mex]
+    17	  3,791,198,280 ( 4.52%)  ???:on_dot_same [build/mex_gapfill/fill_short_gaps.mex]
+    18	  3,204,873,967 ( 3.82%)  src/mex/median_filter_fast.c:mexFunction [/home/claude/kepler-rewrite/build/mex_fast/median_filter.mex]
+    19	  3,083,604,050 ( 3.68%)  ???:on_polyfit [build/mex_gapfill/fill_short_gaps.mex]
+    20	  2,316,463,393 ( 2.76%)  ???:on_mrdivide [build/mex_gapfill/identify_astrophysical_events.mex]
+    21	    928,079,146 ( 1.11%)  ???:gf_condest_upper [build/mex_gapfill/fill_short_gaps.mex]
+
+
+===== FILE: src/gapfill.h (68 lines) =====
+     1	/* gapfill.h - C port of NASA Kepler TPS short-gap filling (tps/search/mfiles/fill_short_gaps.m) and
+     2	 * everything it calls: identify_astrophysical_events, identify_giant_transits / isolate_giant_transits,
+     3	 * piecewise_robustfit_timeseries (with our robustfit stand-in, bisquare), fit_trend (polyfit /
+     4	 * polyconf stand-in / condest), choose_fpe_model_order + autoregressburg_modified, xcorr.
+     5	 *
+     6	 * Goal: identical results to the m-files under Octave 8.4 (statistics + signal packages loaded) given
+     7	 * the same inputs and the same random-number state. All numerics go through octnum.c.
+     8	 * Index vectors hold 1-based cadence numbers, as in MATLAB, because NASA's code uses them as
+     9	 * polynomial abscissae. */
+    10	#ifndef GAPFILL_H
+    11	#define GAPFILL_H
+    12	
+    13	#ifdef __cplusplus
+    14	extern "C" {
+    15	#endif
+    16	
+    17	/* Random numbers from Octave's global generators (randn for the gap noise, rand inside condest).
+    18	 * In a mex file these call back into Octave so both implementations share one stream. */
+    19	typedef struct gf_rng {
+    20	  int (*randn1)(struct gf_rng *r, double *out);                       /* randn(1,1)            */
+    21	  int (*rand)(struct gf_rng *r, double *out, int nrow, int ncol);      /* rand(nrow, ncol)      */
+    22	  void *ctx;
+    23	} gf_rng;
+    24	
+    25	typedef struct {
+    26	  double maxArOrderLimit, maxCorrelationWindowXFactor, maxDetrendPolyOrder, madXFactor;
+    27	  double cadenceDurationInMinutes;              /* 29.4244 when the struct has no such field */
+    28	  double giantTransitPolyFitChunkLengthInHours, arAutoCorrelationThreshold;
+    29	  double maxGiantTransitDurationInHours;
+    30	  int gapFillModeIsAddBackPredictionError;
+    31	} gf_params;
+    32	
+    33	typedef struct { int *v; int n, cap; } gf_ivec;   /* growable int vector (1-based cadences) */
+    34	void gf_iv_free(gf_ivec *a);
+    35	
+    36	/* fill_short_gaps. Inputs mirror the m-file:
+    37	 *   ts[n], gaps[n] (0/1);
+    38	 *   astro: indexOfAstroEvents; astro_compute = 1 when the caller passed 0 (identify them here);
+    39	 *   unc[n] or NULL (uncertaintiesWithGaps absent or empty);
+    40	 *   trend[n] or NULL (fittedTrend absent or empty);
+    41	 *   nargout (only "== 5" matters, for the no-gap early return).
+    42	 * Outputs (caller frees): ts_out[n], astro_out, long_gaps[n], unc_out[n] (if unc), trend_out[n]
+    43	 * (*trend_valid = 0 when the m-file would not define fittedTrend).
+    44	 * Returns 0 on success, < 0 on an internal error or a case the port does not cover; callers then
+    45	 * fall back to the m-file. */
+    46	int gf_fill_short_gaps(const double *ts, const unsigned char *gaps, int n, const int *astro, int n_astro,
+    47	                       int astro_compute, const double *unc, const double *trend, int nargout,
+    48	                       const gf_params *p, gf_rng *rng, double *ts_out, gf_ivec *astro_out,
+    49	                       unsigned char *long_gaps, double *unc_out, double *trend_out, int *trend_valid);
+    50	
+    51	/* Sub-steps, exposed for unit tests against the m-files. */
+    52	int gf_piecewise_robustfit(const double *ts, int n, double chunk, double madX, double maxOrder,
+    53	                           const unsigned char *gaps, double *out);
+    54	int gf_robustfit(const double *X, int n, int k, const double *y, double *b, double *s);
+    55	int gf_identify_giant_transits(const double *ts, const unsigned char *gaps, int n, const gf_params *p,
+    56	                               double maxDutyCycle, const double *trend_in, gf_ivec *gt, gf_ivec *normal,
+    57	                               double *trend_out, int *trend_valid);
+    58	int gf_identify_astrophysical_events(const double *flux, const unsigned char *gaps, int n,
+    59	                                     const gf_params *p, double maxDutyCycle, gf_ivec *astro, double *trend,
+    60	                                     int *trend_valid);
+    61	int gf_fit_trend(const int *steps, int nsteps, const int *avail, int navail, const double *ts,
+    62	                 double maxOrder, gf_rng *rng, double *trend, int *order, double *pcoef, double *mu);
+    63	double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err);
+    64	
+    65	#ifdef __cplusplus
+    66	}
+    67	#endif
+    68	#endif
+
+
+===== FILE: src/gapfill.c (1136 lines) =====
+     1	/* gapfill.c - C port of NASA's TPS short-gap filling. See gapfill.h. Each function names the
+     2	 * m-file it mirrors; comments quote the MATLAB where the operation order matters. */
+     3	#include <float.h>
+     4	#include <math.h>
+     5	#include <stdlib.h>
+     6	#include <string.h>
+     7	
+     8	#include "gapfill.h"
+     9	#include "octnum.h"
+    10	
+    11	#define EPS DBL_EPSILON
+    12	#define TRY(x) do { if ((x) != 0) { rc = -1; goto done; } } while (0)
+    13	#define ALLOC(p, n) do { (p) = calloc((size_t)((n) > 0 ? (n) : 1), sizeof *(p)); if (!(p)) { rc = -1; goto done; } } while (0)
+    14	
+    15	/* ------------------------------------------------------------------ int vectors / sets */
+    16	
+    17	void gf_iv_free(gf_ivec *a) { if (a) { free(a->v); a->v = NULL; a->n = a->cap = 0; } }
+    18	
+    19	static int iv_reserve(gf_ivec *a, int cap) {
+    20	  if (cap <= a->cap) return 0;
+    21	  int c = a->cap ? a->cap : 16;
+    22	  while (c < cap) c *= 2;
+    23	  int *v = realloc(a->v, (size_t)c * sizeof(int));
+    24	  if (!v) return -1;
+    25	  a->v = v; a->cap = c;
+    26	  return 0;
+    27	}
+    28	static int iv_push(gf_ivec *a, int x) {
+    29	  if (iv_reserve(a, a->n + 1)) return -1;
+    30	  a->v[a->n++] = x;
+    31	  return 0;
+    32	}
+    33	static int iv_set(gf_ivec *a, const int *x, int n) {
+    34	  if (iv_reserve(a, n)) return -1;
+    35	  if (n) memcpy(a->v, x, (size_t)n * sizeof(int));
+    36	  a->n = n;
+    37	  return 0;
+    38	}
+    39	static int cmp_int(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
+    40	static void iv_sort_unique(gf_ivec *a) {
+    41	  if (a->n < 2) return;
+    42	  qsort(a->v, (size_t)a->n, sizeof(int), cmp_int);
+    43	  int k = 1;
+    44	  for (int i = 1; i < a->n; i++) if (a->v[i] != a->v[k - 1]) a->v[k++] = a->v[i];
+    45	  a->n = k;
+    46	}
+    47	/* mask[x - 1] for x in a (values outside 1..n ignored) */
+    48	static void iv_to_mask(const int *a, int na, unsigned char *mask, int n, unsigned char val) {
+    49	  for (int i = 0; i < na; i++) if (a[i] >= 1 && a[i] <= n) mask[a[i] - 1] = val;
+    50	}
+    51	static int mask_to_iv(const unsigned char *mask, int n, gf_ivec *out) {
+    52	  out->n = 0;
+    53	  for (int i = 0; i < n; i++) if (mask[i] && iv_push(out, i + 1)) return -1;
+    54	  return 0;
+    55	}
+    56	
+    57	/* ------------------------------------------------------------------ small statistics helpers */
+    58	
+    59	static double vmin_nan(const double *x, int n) {     /* min(x): NaN ignored, NaN if all NaN */
+    60	  double m = NAN;
+    61	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (isnan(m) || x[i] < m)) m = x[i];
+    62	  return m;
+    63	}
+    64	static int argmin_first(const double *x, int n) {   /* [~, i] = min(x), 0-based, NaN ignored */
+    65	  int b = -1;
+    66	  for (int i = 0; i < n; i++) if (!isnan(x[i]) && (b < 0 || x[i] < x[b])) b = i;
+    67	  return b < 0 ? 0 : b;
+    68	}
+    69	static double max_nan(double a, double b) {          /* max(a, b) for scalars, NaN ignored */
+    70	  if (isnan(a)) return b;
+    71	  if (isnan(b)) return a;
+    72	  return a >= b ? a : b;
+    73	}
+    74	/* elementwise square as Octave: x .^ 2 is x * x for arrays, std::pow for a 1x1 value */
+    75	static double sq_el(double x, int numel) { return numel == 1 ? pow(x, 2.0) : x * x; }
+    76	
+    77	/* ------------------------------------------------------------------ robustfit (our stand-in, bisquare) */
+    78	
+    79	static double bisq(double u) { double v = 1 - u * u; return (fabs(u) < 1 ? 1.0 : 0.0) * (v * v); }
+    80	
+    81	/* madsigma: rs = sort(abs(r)); median(rs(max(1,p):end)) / 0.6745 */
+    82	static double madsigma(const double *r, int n, int p, double *work) {
+    83	  int s0 = (p > 1 ? p : 1) - 1, L = n - s0, nan = 0;
+    84	  for (int i = 0; i < n; i++) { work[i] = fabs(r[i]); nan = nan || isnan(work[i]); }
+    85	  /* speed: the median of the sorted suffix rs(s0+1:end) is the order statistic(s) s0+k (and s0+k+1) of |r|:
+    86	     selection gives the same values with no sort (|r| has no -0). NaN sorts last, so it is always in the
+    87	     suffix and the old path returned NaN: same here. */
+    88	  if (L <= 0 || nan) return NAN / 0.6745;
+    89	  if (L == 1) return on_select(work, n, n - 1) / 0.6745;
+    90	  int k = (L + 1) / 2;
+    91	  double m = on_select(work, n, s0 + k - 1);
+    92	  if (L % 2 == 0) { double h = work[s0 + k]; for (int i = s0 + k + 1; i < n; i++) if (work[i] < h) h = work[i]; m += (h - m) / 2; }
+    93	  return m / 0.6745;
+    94	}
+    95	
+    96	/* b(perm(1:r)) = R(1:r,1:r) \ (Q(:,1:r)' * y) with tol = |R(1)| * maxdim * eps; returns rank */
+    97	static int qr_solve_rank(const double *X, int n, int p, const double *y, double *b, on_qr_t *keep, int maxdim) {
+    98	  on_qr_t qr;
+    99	  if (on_qr_econ(X, n, p, 1, 1, &qr)) return -1;
+   100	  double tol = fabs(qr.R[0]) * maxdim * EPS;
+   101	  int r = 0;
+   102	  for (int j = 0; j < p; j++) if (fabs(qr.R[(size_t)j * p + j]) > tol) r++;
+   103	  for (int j = 0; j < p; j++) b[j] = 0.0;
+   104	  if (r > 0) {
+   105	    double *qty = malloc((size_t)r * sizeof(double)), *Rs = malloc((size_t)r * r * sizeof(double));
+   106	    if (!qty || !Rs) { free(qty); free(Rs); on_qr_free(&qr); return -1; }
+   107	    on_mtv(qr.Q, n, r, y, qty);
+   108	    for (int j = 0; j < r; j++) for (int i = 0; i < r; i++) Rs[(size_t)j * r + i] = qr.R[(size_t)j * p + i];
+   109	    int e = on_mldivide(Rs, r, qty, 1, NULL);
+   110	    for (int j = 0; j < r && !e; j++) b[qr.perm[j]] = qty[j];
+   111	    free(qty); free(Rs);
+   112	    if (e) { on_qr_free(&qr); return -1; }
+   113	  }
+   114	  if (keep) *keep = qr; else on_qr_free(&qr);
+   115	  return r;
+   116	}
+   117	
+   118	/* [b, stats] = robustfit(X, y) with X = n x k (no constant column), bisquare, tune 4.685.
+   119	 * Returns b (k + 1 values, constant first) and stats.s. Rows with NaN are dropped first. */
+   120	int gf_robustfit(const double *Xin, int n0, int k, const double *y0, double *b, double *s_out) {
+   121	  const double tune = 4.685, D = sqrt(EPS);
+   122	  int rc = 0, p = k + 1, n = 0;
+   123	  double *X = NULL, *y = NULL, *E = NULL, *h = NULL, *adj = NULL, *r = NULL, *w = NULL, *b0 = NULL;
+   124	  double *xw = NULL, *yw = NULL, *work = NULL, *Xp = NULL, *Rs = NULL;
+   125	  on_qr_t qr;
+   126	  memset(&qr, 0, sizeof qr);
+   127	  ALLOC(X, (size_t)n0 * p); ALLOC(y, n0);
+   128	  for (int i = 0; i < n0; i++) {
+   129	    int ok = !isnan(y0[i]);
+   130	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   131	    if (!ok) continue;
+   132	    y[n] = y0[i];
+   133	    n++;
+   134	  }
+   135	  for (int i = 0, m = 0; i < n0; i++) {               /* X = [ones X] over kept rows */
+   136	    int ok = !isnan(y0[i]);
+   137	    for (int j = 0; j < k && ok; j++) ok = !isnan(Xin[(size_t)j * n0 + i]);
+   138	    if (!ok) continue;
+   139	    X[m] = 1.0;
+   140	    for (int j = 0; j < k; j++) X[(size_t)(j + 1) * n + m] = Xin[(size_t)j * n0 + i];
+   141	    m++;
+   142	  }
+   143	  if (n <= p) { rc = -2; goto done; }                 /* stats:robustfit:NotEnoughData */
+   144	  ALLOC(E, (size_t)n * p); ALLOC(h, n); ALLOC(adj, n); ALLOC(r, n); ALLOC(w, n); ALLOC(b0, p);
+   145	  ALLOC(xw, (size_t)n * p); ALLOC(yw, n); ALLOC(work, n); ALLOC(Xp, (size_t)n * p); ALLOC(Rs, (size_t)p * p);
+   146	  int xrank = qr_solve_rank(X, n, p, y, b, &qr, n > p ? n : p);
+   147	  if (xrank <= 0) { rc = -3; goto done; }             /* rank zero or failure */
+   148	  /* E = X(:, perm(1:xrank)) / R(1:xrank, 1:xrank);  h = min(.9999, sum(E.*E, 2)) */
+   149	  for (int j = 0; j < xrank; j++) memcpy(Xp + (size_t)j * n, X + (size_t)qr.perm[j] * n, (size_t)n * sizeof(double));
+   150	  for (int j = 0; j < xrank; j++) for (int i = 0; i < xrank; i++) Rs[(size_t)j * xrank + i] = qr.R[(size_t)j * p + i];
+   151	  TRY(on_mrdivide(Xp, n, xrank, Rs, E));
+   152	  for (int i = 0; i < n; i++) {
+   153	    double s = 0.0;
+   154	    for (int j = 0; j < xrank; j++) { double e = E[(size_t)j * n + i]; s += e * e; }
+   155	    h[i] = s < 0.9999 ? s : 0.9999;                    /* min(0.9999, s), NaN ignored */
+   156	    adj[i] = 1 / sqrt(1 - h[i]);
+   157	  }
+   158	  int dfe = n - xrank;
+   159	  on_mv(X, n, p, b, r);
+   160	  for (int i = 0; i < n; i++) r[i] = y[i] - r[i];
+   161	  double ols_s = on_norm2(r, n) / sqrt((double)dfe);
+   162	  int iter = 0, wxrank = xrank;
+   163	  for (int j = 0; j < p; j++) b0[j] = 0.0;
+   164	  for (int i = 0; i < n; i++) w[i] = 1.0;
+   165	  for (;;) {
+   166	    int go = iter == 0;
+   167	    if (!go) for (int j = 0; j < p && !go; j++) go = fabs(b[j] - b0[j]) > D * max_nan(fabs(b[j]), fabs(b0[j]));
+   168	    if (!go || iter >= 50) break;
+   169	    iter++;
+   170	    on_mv(X, n, p, b, r);
+   171	    for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];       /* radj = r .* adjfactor */
+   172	    double s = madsigma(r, n, wxrank, work);
+   173	    if (s == 0) s = 1;
+   174	    double st = s * tune;
+   175	    for (int i = 0; i < n; i++) w[i] = bisq(r[i] / st);
+   176	    memcpy(b0, b, (size_t)p * sizeof(double));
+   177	    /* wfit: sw = sqrt(w); yw = y .* sw; xw = x .* sw */
+   178	    for (int i = 0; i < n; i++) { double sw = sqrt(w[i]); yw[i] = y[i] * sw; for (int j = 0; j < p; j++) xw[(size_t)j * n + i] = X[(size_t)j * n + i] * sw; }
+   179	    wxrank = qr_solve_rank(xw, n, p, yw, b, NULL, n > p ? n : p);
+   180	    if (wxrank < 0) { rc = -1; goto done; }
+   181	  }
+   182	  /* stats.s */
+   183	  on_mv(X, n, p, b, r);
+   184	  for (int i = 0; i < n; i++) r[i] = (y[i] - r[i]) * adj[i];
+   185	  double mad_s = madsigma(r, n, xrank, work);
+   186	  double sig = max_nan(mad_s, EPS), st = sig * tune;
+   187	  /* robust_sigma */
+   188	  double sum_d = 0.0, m2 = 0.0;
+   189	  double *dphi = work;                                /* reuse */
+   190	  for (int i = 0; i < n; i++) {
+   191	    double u = r[i] / st, phi = u * bisq(u);
+   192	    double up = u + 0.0001, um = u - 0.0001;
+   193	    dphi[i] = (up * bisq(up) - um * bisq(um)) / (2 * 0.0001);
+   194	    sum_d += dphi[i];
+   195	    m2 += (1 - h[i]) * (phi * phi);
+   196	  }
+   197	  double m1 = sum_d / n;
+   198	  m2 = m2 / (n - xrank);
+   199	  double K = 1 + ((double)xrank / n) * on_var(dphi, n) / pow(m1, 2.0);
+   200	  double robust_s = K * sqrt(m2) * st / fabs(m1);
+   201	  double xr2 = pow((double)xrank, 2.0);
+   202	  *s_out = max_nan(robust_s, sqrt((pow(ols_s, 2.0) * xr2 + pow(robust_s, 2.0) * n) / (xr2 + n)));
+   203	done:
+   204	  free(X); free(y); free(E); free(h); free(adj); free(r); free(w); free(b0); free(xw); free(yw); free(work);
+   205	  free(Xp); free(Rs);
+   206	  on_qr_free(&qr);
+   207	  return rc;
+   208	}
+   209	
+   210	/* ------------------------------------------------------------------ piecewise_robustfit_timeseries */
+   211	
+   212	/* robust_poly_fit_chunk: polyFit (len L), fittedPolyOrder, minAIC */
+   213	static int robust_poly_fit_chunk(const double *ts, const unsigned char *gaps, int L, double madX, double maxOrder,
+   214	                                 double *fit, int *order_out, double *minAIC_out) {
+   215	  int rc = 0, ngap = 0, nf = 0;
+   216	  double *tmp = NULL, *dev = NULL, *D = NULL, *Xs = NULL, *ys = NULL, **coef = NULL;
+   217	  int *idx = NULL, P = 0;
+   218	  int fitted = 0;
+   219	  double minAIC = 1e16;
+   220	  int have_fit = 0;
+   221	  for (int i = 0; i < L; i++) ngap += gaps[i] != 0;
+   222	  if (L - ngap < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   223	  ALLOC(tmp, L); ALLOC(dev, L); ALLOC(idx, L);
+   224	  {
+   225	    int m = 0;
+   226	    for (int i = 0; i < L; i++) if (!gaps[i]) tmp[m++] = ts[i];
+   227	    double med = on_median(tmp, m);
+   228	    for (int i = 0; i < L; i++) dev[i] = fabs(ts[i] - med);
+   229	    double mad = on_median(dev, L);
+   230	    for (int i = 0; i < L; i++) if (dev[i] <= madX * mad && !gaps[i]) idx[nf++] = i;   /* setdiff(find(..), gaps) */
+   231	  }
+   232	  if (nf < 2) { memcpy(fit, ts, (size_t)L * sizeof(double)); goto out; }
+   233	  P = (int)(maxOrder < nf - 2 ? maxOrder : nf - 2);
+   234	  ALLOC(D, (size_t)L * (P + 1));
+   235	  for (int j = 0; j <= P; j++)                         /* (x/L) .^ j, x = 1..L */
+   236	    for (int i = 0; i < L; i++) D[(size_t)j * L + i] = pow((double)(i + 1) / L, (double)j);
+   237	  ALLOC(ys, nf);
+   238	  for (int i = 0; i < nf; i++) ys[i] = ts[idx[i]];
+   239	  if (on_var(ys, nf) < 1e-9) {                         /* polyfit((1:nf)', y, 0) */
+   240	    double *xx = malloc((size_t)nf * sizeof(double)), c;
+   241	    on_polyfit_s S;
+   242	    if (!xx) { rc = -1; goto done; }
+   243	    for (int i = 0; i < nf; i++) xx[i] = i + 1;
+   244	    int e = on_polyfit(xx, ys, nf, 0, 0, &c, &S);
+   245	    free(xx); on_polyfit_free(&S);
+   246	    if (e) { rc = -1; goto done; }
+   247	    for (int i = 0; i < L; i++) fit[i] = D[i] * c;
+   248	    goto out;
+   249	  }
+   250	  ALLOC(coef, P + 1);
+   251	  ALLOC(Xs, (size_t)nf * (P > 0 ? P : 1));
+   252	  for (int j = 0; j <= P && j <= fitted + 2; j++) {
+   253	    /* robustfit(designMatrix(indexForFit, 2:j+1), y) */
+   254	    for (int c = 0; c < j; c++) for (int i = 0; i < nf; i++) Xs[(size_t)c * nf + i] = D[(size_t)(c + 1) * L + idx[i]];
+   255	    coef[j] = malloc((size_t)(j + 1) * sizeof(double));
+   256	    if (!coef[j]) { rc = -1; goto done; }
+   257	    double s;
+   258	    if (gf_robustfit(Xs, nf, j, ys, coef[j], &s)) { rc = -1; goto done; }
+   259	    int K = j + 1;
+   260	    double aic = 2 * K + 0.5 * nf * log(s) + 2 * K * (K + 1) / (double)(nf - K - 1);
+   261	    if (aic < minAIC) { minAIC = aic; fitted = j; }
+   262	    if (j == fitted + 2) {                             /* designMatrix(:,1:f+1) * coeffs{f+1} */
+   263	      on_mv(D, L, fitted + 1, coef[fitted], fit);
+   264	      have_fit = 1;
+   265	    }
+   266	  }
+   267	  if (!have_fit) {                                     /* designMatrix(:,1) * robustPolyCoeffs{1} */
+   268	    for (int i = 0; i < L; i++) fit[i] = D[i] * coef[0][0];
+   269	    minAIC = 0;
+   270	  }
+   271	out:
+   272	  *order_out = fitted;
+   273	  *minAIC_out = minAIC;
+   274	done:
+   275	  if (coef) for (int j = 0; j <= P; j++) free(coef[j]);
+   276	  free(coef); free(tmp); free(dev); free(D); free(Xs); free(ys); free(idx);
+   277	  return rc;
+   278	}
+   279	
+   280	/* generate_timeseries_chunks: chunk [start, end] (1-based) and pads */
+   281	static int generate_chunks(const unsigned char *gaps, int n, int chunk, double offset, int **cs, int **ce, int **p1,
+   282	                           int **p2, int *nch) {
+   283	  int numChunks = n / chunk, rem = n - numChunks * chunk;
+   284	  int first = chunk + (int)ceil(rem / 2.0);
+   285	  if (offset != 0) { numChunks += 1; first -= (int)floor(offset * chunk); }
+   286	  *cs = calloc((size_t)numChunks + 1, sizeof(int)); *ce = calloc((size_t)numChunks + 1, sizeof(int));
+   287	  *p1 = calloc((size_t)numChunks + 1, sizeof(int)); *p2 = calloc((size_t)numChunks + 1, sizeof(int));
+   288	  if (!*cs || !*ce || !*p1 || !*p2) return -1;
+   289	  int navail = 0;
+   290	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   291	  for (int c = 1; c <= numChunks; c++) {
+   292	    int start = 1 + (c > 1) * first + (c - 2 > 0 ? c - 2 : 0) * chunk;
+   293	    int end = (c < numChunks) * (first + (c - 1) * chunk) + (c == numChunks) * n;
+   294	    int ngap = 0;
+   295	    for (int i = start; i <= end; i++) ngap += gaps[i - 1] != 0;
+   296	    (*cs)[c - 1] = start; (*ce)[c - 1] = end;
+   297	    if (gaps[start - 1] && start != 1) {
+   298	      int nleft = 0;
+   299	      for (int i = 1; i < start; i++) nleft += !gaps[i - 1];
+   300	      if (nleft) {
+   301	        int want = nleft - (nleft < ngap ? nleft : ngap) + 1, cnt = 0, li = 0;  /* leftIndex(end-min+1) */
+   302	        for (int i = 1; i < start; i++) if (!gaps[i - 1] && ++cnt == want) { li = i; break; }
+   303	        (*cs)[c - 1] = li; (*p1)[c - 1] = start - li;
+   304	      }
+   305	    }
+   306	    if (gaps[end - 1] && end != n) {
+   307	      int nright = 0;
+   308	      for (int i = end + 1; i <= n; i++) nright += !gaps[i - 1];
+   309	      if (nright) {
+   310	        int want = nright < ngap ? nright : ngap, cnt = 0, ri = 0;
+   311	        for (int i = end + 1; i <= n; i++) if (!gaps[i - 1] && ++cnt == want) { ri = i; break; }
+   312	        (*ce)[c - 1] = ri; (*p2)[c - 1] = ri - end;
+   313	      }
+   314	    }
+   315	  }
+   316	  *nch = numChunks;
+   317	  return 0;
+   318	}
+   319	
+   320	static int fit_chunks(const double *ts, const unsigned char *gaps, int n, int chunk, double madX, double maxOrder,
+   321	                      double offset, double *fits, int *maxorder) {
+   322	  int *cs = NULL, *ce = NULL, *p1 = NULL, *p2 = NULL, nch = 0, rc = 0, pos = 0;
+   323	  double *f = NULL;
+   324	  *maxorder = -1;
+   325	  TRY(generate_chunks(gaps, n, chunk, offset, &cs, &ce, &p1, &p2, &nch));
+   326	  ALLOC(f, n);
+   327	  for (int c = 0; c < nch; c++) {
+   328	    int L = ce[c] - cs[c] + 1, ord;
+   329	    double aic;
+   330	    if (L > n) { rc = -1; goto done; }
+   331	    TRY(robust_poly_fit_chunk(ts + cs[c] - 1, gaps + cs[c] - 1, L, madX, maxOrder, f, &ord, &aic));
+   332	    int keep = L - p1[c] - p2[c];
+   333	    if (keep < 0 || pos + keep > n) { rc = -1; goto done; }
+   334	    memcpy(fits + pos, f + p1[c], (size_t)keep * sizeof(double));
+   335	    pos += keep;
+   336	    if (ord > *maxorder) *maxorder = ord;
+   337	  }
+   338	  if (pos != n) rc = -1;                               /* vertcat must give n values */
+   339	done:
+   340	  free(cs); free(ce); free(p1); free(p2); free(f);
+   341	  return rc;
+   342	}
+   343	
+   344	int gf_piecewise_robustfit(const double *ts_in, int n, double chunkIn, double madX, double maxOrder,
+   345	                           const unsigned char *gaps, double *out) {
+   346	  int rc = 0, navail = 0;
+   347	  double *ts = NULL, *pf = NULL, *pfs = NULL, *xa = NULL, *ya = NULL, *xg = NULL, *yg = NULL, *tr = NULL;
+   348	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   349	  if (navail < 2) { memcpy(out, ts_in, (size_t)n * sizeof(double)); return 0; }
+   350	  int chunk = (int)round(chunkIn);
+   351	  if (n < 11) {
+   352	    int ord; double aic;
+   353	    return robust_poly_fit_chunk(ts_in, gaps, n, madX, maxOrder, out, &ord, &aic);
+   354	  }
+   355	  int numChunks = n / chunk;
+   356	  if (chunk < 5) chunk = 5;
+   357	  if (chunk > n) { chunk = n; numChunks = 1; }
+   358	  if (numChunks == 1) chunk = n;
+   359	  ALLOC(ts, n); ALLOC(pf, n); ALLOC(pfs, n); ALLOC(tr, n);
+   360	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   361	  int o1, o2;
+   362	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0, pf, &o1));
+   363	  TRY(fit_chunks(ts, gaps, n, chunk, madX, maxOrder, 0.5, pfs, &o2));
+   364	  int ng = n - navail;
+   365	  if (ng > 0) {                                        /* spline-fill the gaps of ts and both fits */
+   366	    ALLOC(xa, navail); ALLOC(ya, navail); ALLOC(xg, ng); ALLOC(yg, ng);
+   367	    for (int i = 0, a = 0, g = 0; i < n; i++) { if (gaps[i]) xg[g++] = i + 1; else xa[a++] = i + 1; }
+   368	    double *arr[3] = {ts, pf, pfs};
+   369	    for (int t = 0; t < 3; t++) {
+   370	      for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) ya[a++] = arr[t][i];
+   371	      TRY(on_interp1_spline_extrap(xa, ya, navail, xg, ng, yg));
+   372	      for (int i = 0, g = 0; i < n; i++) if (gaps[i]) arr[t][i] = yg[g++];
+   373	    }
+   374	  }
+   375	  for (int i = 0; i < n; i++) {
+   376	    double r1 = fabs(ts[i] - pf[i]), r2 = fabs(ts[i] - pfs[i]);
+   377	    double a1 = r1 * r1, a2 = r2 * r2;
+   378	    double t1 = a2 / ((a1 + a2)), t2 = a1 / ((a1 + a2));
+   379	    if (isnan(t1)) t1 = 0.5;
+   380	    if (isnan(t2)) t2 = 0.5;
+   381	    tr[i] = pf[i] * t1 + pfs[i] * t2;
+   382	  }
+   383	  int sgOrder = o1 > o2 ? o1 : o2, sgWin = chunk / 2;
+   384	  if (sgWin % 2 == 0) sgWin += 1;
+   385	  if (sgOrder > sgWin - 2) sgOrder = sgWin - 2;
+   386	  TRY(on_sgolayfilt(tr, n, sgOrder, sgWin, out));
+   387	done:
+   388	  free(ts); free(pf); free(pfs); free(xa); free(ya); free(xg); free(yg); free(tr);
+   389	  return rc;
+   390	}
+   391	
+   392	/* ------------------------------------------------------------------ giant transits */
+   393	
+   394	/* find_datagap_locations on a mask: run starts/ends (1-based) */
+   395	static int runs_of(const unsigned char *m, int n, gf_ivec *st, gf_ivec *en) {
+   396	  st->n = en->n = 0;
+   397	  for (int i = 0; i < n;) {
+   398	    if (!m[i]) { i++; continue; }
+   399	    int j = i;
+   400	    while (j + 1 < n && m[j + 1]) j++;
+   401	    if (iv_push(st, i + 1) || iv_push(en, j + 1)) return -1;
+   402	    i = j + 1;
+   403	  }
+   404	  return 0;
+   405	}
+   406	
+   407	/* isolate_giant_transits (long cadence: pad 2). Fills gt mask (n), returns mad. */
+   408	static int isolate_giant_transits(const double *ts, int n, double madX, double madXScale, double maxOrder,
+   409	                                  double chunkLen, const unsigned char *gaps, double *trend, int *have_trend,
+   410	                                  unsigned char *gt, int *n_gt, double *mad_out) {
+   411	  int rc = 0;
+   412	  double *res = NULL, *tmp = NULL;
+   413	  gf_ivec st = {0}, en = {0};
+   414	  ALLOC(res, n); ALLOC(tmp, n);
+   415	  if (!*have_trend) {
+   416	    TRY(gf_piecewise_robustfit(ts, n, chunkLen, madX, maxOrder, gaps, trend));
+   417	    *have_trend = 1;
+   418	  }
+   419	  for (int i = 0; i < n; i++) res[i] = ts[i] - trend[i];
+   420	  int m = 0;
+   421	  for (int i = 0; i < n; i++) if (!gaps[i]) tmp[m++] = res[i];
+   422	  double med = on_median(tmp, m);
+   423	  /* right side: residual > med */
+   424	  m = 0;
+   425	  for (int i = 0; i < n; i++) if (res[i] > med && !gaps[i]) tmp[m++] = res[i];
+   426	  double medR = on_median(tmp, m);
+   427	  m = 0;
+   428	  for (int i = 0; i < n; i++) if (res[i] > med) tmp[m++] = fabs(res[i] - medR);
+   429	  double mad = on_median(tmp, m);
+   430	  if (madXScale != 1) {
+   431	    madXScale = mad / madXScale;
+   432	    if (madXScale > 1) madXScale = 1;
+   433	    if (madXScale < 0.5) madXScale = 0.5;
+   434	  }
+   435	  double thr = -madX * madXScale * mad;
+   436	  memset(gt, 0, (size_t)n);
+   437	  int nout = 0;
+   438	  for (int i = 0; i < n; i++) if (res[i] < med && (res[i] - med) < thr) { gt[i] = 1; nout++; }
+   439	  if (nout > 1) {
+   440	    TRY(runs_of(gt, n, &st, &en));
+   441	    for (int k = 0; k < st.n; k++) {
+   442	      int nvalid = 0;
+   443	      for (int i = st.v[k]; i <= en.v[k]; i++) nvalid += !gaps[i - 1];
+   444	      int a = st.v[k], b = en.v[k];
+   445	      if (nvalid > 1) { a -= 2; b += 2; if (a < 1) a = 1; if (b > n) b = n; }
+   446	      for (int i = a; i <= b; i++) gt[i - 1] = 1;
+   447	    }
+   448	  }
+   449	  int c = 0;
+   450	  for (int i = 0; i < n; i++) c += gt[i];
+   451	  *n_gt = c;
+   452	  *mad_out = mad;
+   453	done:
+   454	  free(res); free(tmp); gf_iv_free(&st); gf_iv_free(&en);
+   455	  return rc;
+   456	}
+   457	
+   458	int gf_identify_giant_transits(const double *ts_in, const unsigned char *gaps_in, int n, const gf_params *p,
+   459	                               double maxDutyCycle, const double *trend_in, gf_ivec *gtv, gf_ivec *normal,
+   460	                               double *trend_out, int *trend_valid) {
+   461	  int rc = 0;
+   462	  double *ts = NULL, *x = NULL, *y = NULL, *steps = NULL, *tsi = NULL, *sub = NULL, *subtr = NULL;
+   463	  unsigned char *gaps = NULL, *gt = NULL, *gt2 = NULL, *subg = NULL;
+   464	  int *nidx = NULL;
+   465	  gf_ivec st = {0}, en = {0};
+   466	  gtv->n = normal->n = 0;
+   467	  *trend_valid = 0;
+   468	  ALLOC(ts, n); ALLOC(gaps, n); ALLOC(gt, n); ALLOC(gt2, n); ALLOC(tsi, n); ALLOC(steps, n); ALLOC(nidx, n);
+   469	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   470	  memcpy(gaps, gaps_in, (size_t)n);
+   471	  for (int i = 0; i < n; i++) if (isnan(ts[i])) { gaps[i] = 1; ts[i] = 0; }
+   472	  if (maxDutyCycle < 0) maxDutyCycle = 1;
+   473	  double cad = p->cadenceDurationInMinutes;
+   474	  int maxGT = (int)trunc(p->maxGiantTransitDurationInHours * 60 / cad);
+   475	  double chunkLen = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / cad);
+   476	  int navail = 0;
+   477	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   478	  if (navail < 4) {
+   479	    for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1));
+   480	    goto done;
+   481	  }
+   482	  ALLOC(x, navail); ALLOC(y, navail);
+   483	  for (int i = 0, a = 0; i < n; i++) if (!gaps[i]) { x[a] = i + 1; y[a] = ts[i]; a++; }
+   484	  for (int i = 0; i < n; i++) steps[i] = i + 1;
+   485	  int anygap = navail < n;
+   486	  if (anygap) {
+   487	    if (gaps[0] || gaps[n - 1]) on_interp1_linear(x, y, navail, steps, n, on_median(y, navail), tsi);
+   488	    else on_interp1_linear(x, y, navail, steps, n, NAN, tsi);
+   489	  } else memcpy(tsi, ts, (size_t)n * sizeof(double));
+   490	  int have_trend = trend_in != NULL;
+   491	  if (have_trend) memcpy(trend_out, trend_in, (size_t)n * sizeof(double));
+   492	  double duty = 2, mad1;
+   493	  int ngt;
+   494	  while (duty > maxDutyCycle && chunkLen > p->maxDetrendPolyOrder + 1) {
+   495	    TRY(isolate_giant_transits(tsi, n, p->madXFactor, 1, p->maxDetrendPolyOrder, chunkLen, gaps, trend_out,
+   496	                               &have_trend, gt, &ngt, &mad1));
+   497	    int nnorm = n - ngt;
+   498	    if (ngt > 0 && nnorm > 0) {
+   499	      int m = 0;
+   500	      for (int i = 0; i < n; i++) if (!gt[i]) nidx[m++] = i + 1;
+   501	      free(sub); free(subtr); free(subg);
+   502	      sub = malloc((size_t)m * sizeof(double)); subtr = malloc((size_t)m * sizeof(double)); subg = malloc((size_t)m);
+   503	      if (!sub || !subtr || !subg) { rc = -1; goto done; }
+   504	      for (int k = 0; k < m; k++) { sub[k] = tsi[nidx[k] - 1]; subg[k] = gaps[nidx[k] - 1]; subtr[k] = trend_out[nidx[k] - 1]; }
+   505	      int ht2 = 1, ngt2;
+   506	      double mad2;
+   507	      TRY(isolate_giant_transits(sub, m, p->madXFactor, mad1, p->maxDetrendPolyOrder, chunkLen, subg, subtr, &ht2,
+   508	                                 gt2, &ngt2, &mad2));
+   509	      for (int k = 0; k < m; k++) if (gt2[k]) gt[nidx[k] - 1] = 1;  /* sort([gt; idxNormal(gt2)]) */
+   510	      TRY(runs_of(gt, n, &st, &en));
+   511	      on_interp1_linear(x, y, navail, steps, n, NAN, tsi); /* timeSeries = interp1(avail, ts, timeSteps) */
+   512	      for (int k = 0; k < st.n; k++)
+   513	        if (en.v[k] - st.v[k] + 1 > maxGT)
+   514	          for (int i = st.v[k] + maxGT; i <= en.v[k]; i++) gt[i - 1] = 0;
+   515	      int c = 0;
+   516	      for (int i = 0; i < n; i++) c += gt[i] && !gaps[i];
+   517	      duty = (double)c / n;
+   518	      chunkLen = round(chunkLen / 2);
+   519	      gtv->n = normal->n = 0;
+   520	      for (int i = 0; i < n; i++) {
+   521	        if (gaps[i]) continue;
+   522	        if (gt[i]) TRY(iv_push(gtv, i + 1)); else TRY(iv_push(normal, i + 1));
+   523	      }
+   524	    } else {
+   525	      gtv->n = normal->n = 0;
+   526	      if (ngt == 0) { for (int i = 0; i < n; i++) if (!gaps[i]) TRY(iv_push(normal, i + 1)); }
+   527	      else { for (int i = 0; i < n; i++) if (!gaps[i] && !gt[i]) TRY(iv_push(normal, i + 1)); }
+   528	      duty = 0;
+   529	    }
+   530	  }
+   531	  *trend_valid = have_trend;
+   532	done:
+   533	  free(ts); free(x); free(y); free(steps); free(tsi); free(sub); free(subtr);
+   534	  free(gaps); free(gt); free(gt2); free(subg); free(nidx);
+   535	  gf_iv_free(&st); gf_iv_free(&en);
+   536	  return rc;
+   537	}
+   538	
+   539	int gf_identify_astrophysical_events(const double *flux_in, const unsigned char *gaps, int n, const gf_params *p,
+   540	                                     double maxDutyCycle, gf_ivec *astro, double *trend, int *trend_valid) {
+   541	  int rc = 0, navail = 0;
+   542	  double *flux = NULL, *zeros = NULL, *tr2 = NULL;
+   543	  gf_ivec gt = {0}, nm = {0}, micro = {0}, nm2 = {0};
+   544	  astro->n = 0;
+   545	  *trend_valid = 0;
+   546	  for (int i = 0; i < n; i++) navail += !gaps[i];
+   547	  if (navail == 0) return 0;
+   548	  ALLOC(flux, n); ALLOC(zeros, n); ALLOC(tr2, n);
+   549	  TRY(gf_identify_giant_transits(flux_in, gaps, n, p, maxDutyCycle, NULL, &gt, &nm, trend, trend_valid));
+   550	  if (!*trend_valid) goto done;
+   551	  for (int i = 0; i < n; i++) flux[i] = flux_in[i] - trend[i];
+   552	  {
+   553	    double s = 0.0; int m = 0;
+   554	    for (int i = 0; i < n; i++) if (!gaps[i]) { s += flux[i]; m++; }
+   555	    double meanFlux = s / m;
+   556	    for (int i = 0; i < n; i++) if (!gaps[i]) flux[i] = 2 * meanFlux - flux[i];
+   557	  }
+   558	  int tv2;
+   559	  TRY(gf_identify_giant_transits(flux, gaps, n, p, maxDutyCycle, zeros, &micro, &nm2, tr2, &tv2));
+   560	  TRY(iv_set(astro, gt.v, gt.n));
+   561	  for (int i = 0; i < micro.n; i++) TRY(iv_push(astro, micro.v[i]));
+   562	  iv_sort_unique(astro);
+   563	done:
+   564	  free(flux); free(zeros); free(tr2);
+   565	  gf_iv_free(&gt); gf_iv_free(&nm); gf_iv_free(&micro); gf_iv_free(&nm2);
+   566	  return rc;
+   567	}
+   568	
+   569	/* ------------------------------------------------------------------ condest / normest1 (Octave 8.4) */
+   570	
+   571	static double sgn(double v) { return (v > 0) - (v < 0); }
+   572	
+   573	/* condest(R) for the upper-triangular R of polyfit (Octave 8.4 condest.m + normest1.m):
+   574	 * lu(R) = I * R, Ainv = R \ I, Ainvt = R', Anorm = norm(R, 1),
+   575	 * est = Anorm * normest1(@(x) Ainv*x, @(x) Ainvt\x, t = min(n, 5)), random starts from rng.
+   576	 * *err = 1 for a failure or for a path where Octave's normest1 itself would raise an error. */
+   577	extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
+   578	                   const double *, const int *, const double *, const int *, const double *, double *,
+   579	                   const int *, size_t, size_t);
+   580	
+   581	static int all_any_abs_eq(const double *A, int ca, const double *B, int cb, int n) {
+   582	  /* all(any(abs(A' * B) == n)) for +-1 / 0 matrices (exact integer products) */
+   583	  for (int c = 0; c < cb; c++) {
+   584	    int any = 0;
+   585	    for (int a = 0; a < ca && !any; a++) {
+   586	      double d = 0.0;
+   587	      for (int r = 0; r < n; r++) d += A[(size_t)a * n + r] * B[(size_t)c * n + r];
+   588	      any = fabs(d) == n;
+   589	    }
+   590	    if (!any) return 0;
+   591	  }
+   592	  return 1;
+   593	}
+   594	
+   595	static int col_hits(const double *v, const double *B, int cb, int n) {
+   596	  /* any(abs(v' * B) == n) */
+   597	  for (int c = 0; c < cb; c++) {
+   598	    double d = 0.0;
+   599	    for (int r = 0; r < n; r++) d += v[r] * B[(size_t)c * n + r];
+   600	    if (fabs(d) == n) return 1;
+   601	  }
+   602	  return 0;
+   603	}
+   604	
+   605	double gf_condest_upper(const double *R, int n, gf_rng *rng, int *err) {
+   606	  *err = 0;
+   607	  if (n == 1) return fabs(R[0]) * fabs(1.0 / R[0]);
+   608	  for (int j = 0; j < n; j++) if (R[(size_t)j * n + j] == 0) return INFINITY;
+   609	  int t = n < 5 ? n : 5, rc = 0;
+   610	  double *Ainv = NULL, *Rt = NULL, *X = NULL, *Y = NULL, *S = NULL, *Sold = NULL, *Z = NULL, *h = NULL, *u = NULL;
+   611	  int *idx = NULL, *idx_hist = NULL, *ord = NULL;
+   612	  double est = NAN;
+   613	  ALLOC(Ainv, (size_t)n * n); ALLOC(Rt, (size_t)n * n); ALLOC(X, (size_t)n * t); ALLOC(Y, (size_t)n * t);
+   614	  ALLOC(S, (size_t)n * t); ALLOC(Sold, (size_t)n * t); ALLOC(Z, (size_t)n * t); ALLOC(h, n); ALLOC(u, (size_t)n * t);
+   615	  ALLOC(idx, n); ALLOC(idx_hist, n); ALLOC(ord, n);
+   616	  for (int j = 0; j < n; j++) Ainv[(size_t)j * n + j] = 1.0;
+   617	  TRY(on_mldivide(R, n, Ainv, n, NULL));                 /* Ainv = U \ (L \ P) */
+   618	  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) Rt[(size_t)j * n + i] = R[(size_t)i * n + j];
+   619	  double Anorm = 0.0;
+   620	  for (int j = 0; j < n; j++) {
+   621	    double s = 0.0;
+   622	    for (int i = 0; i < n; i++) s += fabs(R[(size_t)j * n + i]);
+   623	    if (isnan(s)) { Anorm = NAN; break; }
+   624	    if (s > Anorm) Anorm = s;
+   625	  }
+   626	  /* X = [ones(n,1), sign(2*rand(n,t-1) - 1)] and make its columns non-parallel */
+   627	  for (int i = 0; i < n; i++) X[i] = 1.0;
+   628	  if (t > 1) {
+   629	    TRY(rng->rand(rng, u, n, t - 1));
+   630	    for (int k = 0; k < n * (t - 1); k++) X[n + k] = sgn(2 * u[k] - 1);
+   631	  }
+   632	  {
+   633	    int i = 2;
+   634	    double imax = fmin((double)t, pow(2.0, n - 1));
+   635	    while (i <= imax) {
+   636	      if (col_hits(X + (size_t)(i - 1) * n, X, i - 1, n)) {
+   637	        TRY(rng->rand(rng, u, n, 1));
+   638	        for (int r = 0; r < n; r++) X[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   639	      } else i++;
+   640	    }
+   641	  }
+   642	  for (int k = 0; k < n * t; k++) X[k] /= n;
+   643	  int xc = t, sc = t, soc = t;                           /* columns of X, S, Sold */
+   644	  int it = 0, idx_best = 0, converged = 0, nidx = n;
+   645	  double nest = 0, nest_old = 0;
+   646	  static const double one = 1.0, zero = 0.0;
+   647	  while (!converged && it < 5) {
+   648	    it++;
+   649	    if (xc == 1) on_mv(Ainv, n, n, X, Y);                /* Y = Ainv * X */
+   650	    else dgemm_("N", "N", &n, &xc, &n, &one, Ainv, &n, X, &n, &zero, Y, &n, 1, 1);
+   651	    int j = 0;
+   652	    nest = NAN;
+   653	    for (int c = 0; c < xc; c++) {                       /* [nest, j] = max(sum(abs(Y), 1)) */
+   654	      double s = 0.0;
+   655	      for (int r = 0; r < n; r++) s += fabs(Y[(size_t)c * n + r]);
+   656	      if (!isnan(s) && (isnan(nest) || s > nest)) { nest = s; j = c; }
+   657	    }
+   658	    if (isnan(nest)) j = 0;
+   659	    if ((nest > nest_old) || it == 2) { if (j >= nidx) { rc = -1; goto done; } idx_best = idx[j]; }
+   660	    if (nest <= nest_old && it >= 2) { nest = nest_old; break; }
+   661	    nest_old = nest;
+   662	    memcpy(Sold, S, (size_t)n * sc * sizeof(double));
+   663	    soc = sc;
+   664	    for (int k = 0; k < n * xc; k++) { double v = sgn(Y[k]); S[k] = v == 0 ? 1 : v; }
+   665	    sc = xc;
+   666	    int possible_break = 0;
+   667	    if (all_any_abs_eq(Sold, soc, S, sc, n)) { possible_break = 1; converged = 1; }
+   668	    else if (t > 1) {
+   669	      int i = 1;
+   670	      double imax = fmin((double)t, pow(2.0, n - 1) - n);
+   671	      while (i <= imax) {
+   672	        if (i > sc) { rc = -2; goto done; }              /* Octave would index S out of bounds */
+   673	        const double *v = S + (size_t)(i - 1) * n;
+   674	        if (col_hits(v, S, i - 1, n) || col_hits(v, Sold, soc, n)) {
+   675	          TRY(rng->rand(rng, u, n, 1));
+   676	          for (int r = 0; r < n; r++) S[(size_t)(i - 1) * n + r] = sgn(2 * u[r] - 1);
+   677	        } else i++;
+   678	      }
+   679	    }
+   680	    if (!possible_break) {
+   681	      memcpy(Z, S, (size_t)n * sc * sizeof(double));
+   682	      TRY(on_mldivide(Rt, n, Z, sc, NULL));              /* Z = Ainvt \ S */
+   683	      for (int r = 0; r < n; r++) {                       /* h = max(abs(Z), [], 2) */
+   684	        double m = NAN;
+   685	        for (int c = 0; c < sc; c++) { double v = fabs(Z[(size_t)c * n + r]); if (!isnan(v) && (isnan(m) || v > m)) m = v; }
+   686	        h[r] = m;
+   687	      }
+   688	      if (it >= 2) {
+   689	        double hm = NAN;
+   690	        for (int r = 0; r < n; r++) if (!isnan(h[r]) && (isnan(hm) || h[r] > hm)) hm = h[r];
+   691	        if (idx_best < 1 || idx_best > n) { rc = -1; goto done; }
+   692	        if (hm == h[idx_best - 1]) break;
+   693	      }
+   694	      for (int r = 0; r < n; r++) ord[r] = r;             /* [h, idx] = sort(h, "descend"), stable */
+   695	      for (int a = 1; a < n; a++) {
+   696	        int v = ord[a], b = a - 1;
+   697	        while (b >= 0) {
+   698	          double hb = h[ord[b]], hv = h[v];
+   699	          int before = isnan(hv) ? !isnan(hb) : (!isnan(hb) && hv > hb);
+   700	          if (!before) break;
+   701	          ord[b + 1] = ord[b]; b--;
+   702	        }
+   703	        ord[b + 1] = v;
+   704	      }
+   705	      int tmax;
+   706	      if (t > 1) {
+   707	        int allused = 1;
+   708	        for (int k = 0; k < t; k++) allused = allused && idx_hist[ord[k]];
+   709	        if (allused) break;
+   710	        int m = 0;
+   711	        for (int k = 0; k < n; k++) if (!idx_hist[ord[k]]) idx[m++] = ord[k] + 1;
+   712	        nidx = m;
+   713	        tmax = m < t ? m : t;
+   714	        nidx = tmax;
+   715	      } else {
+   716	        for (int k = 0; k < n; k++) idx[k] = ord[k] + 1;
+   717	        nidx = n;
+   718	        tmax = 1;
+   719	      }
+   720	      if (tmax < 1) { rc = -1; goto done; }
+   721	      memset(X, 0, (size_t)n * t * sizeof(double));
+   722	      for (int k = 0; k < tmax; k++) X[(size_t)k * n + (idx[k] - 1)] = 1;
+   723	      for (int k = 0; k < tmax; k++) idx_hist[idx[k] - 1] = 1;
+   724	      xc = tmax;
+   725	    }
+   726	  }
+   727	  est = Anorm * nest;
+   728	done:
+   729	  free(Ainv); free(Rt); free(X); free(Y); free(S); free(Sold); free(Z); free(h); free(u);
+   730	  free(idx); free(idx_hist); free(ord);
+   731	  if (rc) *err = 1;
+   732	  return est;
+   733	}
+   734	
+   735	/* ------------------------------------------------------------------ fit_trend */
+   736	
+   737	typedef struct { double p[64]; int nc; double mu[2]; } poly_t;
+   738	
+   739	static int fit_poly(const double *x, const double *y, int nx, int order, const double *steps, int ns, poly_t *P,
+   740	                    on_polyfit_s *S, double *trend, double *delta) {
+   741	  if (order + 1 > 64) return -1;
+   742	  if (on_polyfit(x, y, nx, order, 1, P->p, S)) return -1;
+   743	  P->nc = order + 1; P->mu[0] = S->mu[0]; P->mu[1] = S->mu[1];
+   744	  return on_polyconf(P->p, steps, ns, S, trend, delta);
+   745	}
+   746	
+   747	int gf_fit_trend(const int *steps_i, int nsteps, const int *avail, int navail, const double *ts, double maxOrderIn,
+   748	                 gf_rng *rng, double *trend, int *order_out, double *pcoef, double *mu) {
+   749	  int rc = 0;
+   750	  double *x = NULL, *y = NULL, *steps = NULL, *delta = NULL, *aic = NULL, *tmp = NULL;
+   751	  on_polyfit_s S;
+   752	  poly_t P;
+   753	  memset(&S, 0, sizeof S);
+   754	  int maxOrder = (int)(maxOrderIn < navail - 1 ? maxOrderIn : navail - 1);
+   755	  ALLOC(x, navail); ALLOC(y, navail); ALLOC(steps, nsteps); ALLOC(delta, nsteps); ALLOC(aic, maxOrder + 1);
+   756	  ALLOC(tmp, nsteps);
+   757	  for (int k = 0; k < navail; k++) { x[k] = avail[k]; y[k] = ts[avail[k] - 1]; }
+   758	  for (int k = 0; k < nsteps; k++) steps[k] = steps_i[k];
+   759	  int bad = 0, order = 0;
+   760	  double prevCI = 1e9;
+   761	  for (;;) {
+   762	    on_polyfit_free(&S);
+   763	    TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, delta));
+   764	    if (S.df == 0) {
+   765	      order = order - 1 > 0 ? order - 1 : 0;
+   766	      on_polyfit_free(&S);
+   767	      TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   768	      break;
+   769	    }
+   770	    int K = P.nc;
+   771	    /* n = length(intersect(nTimeSteps, indexOfAvailable)) */
+   772	    int ncom = 0;
+   773	    for (int a = 0, b = 0; a < nsteps && b < navail;) {
+   774	      if (steps_i[a] == avail[b]) { ncom++; a++; b++; } else if (steps_i[a] < avail[b]) a++; else b++;
+   775	    }
+   776	    double n = ncom, mse = pow(S.normr, 2.0) / n;
+   777	    if (avail[navail - 1] < steps_i[nsteps - 1] || avail[0] > steps_i[0]) {
+   778	      on_interp1_nearest_extrap(x, y, navail, steps, nsteps, tmp);
+   779	      double s = 0.0;
+   780	      for (int k = 0; k < nsteps; k++) { double d = tmp[k] - trend[k]; s += sq_el(d, nsteps); }
+   781	      mse = s / nsteps;
+   782	    }
+   783	    if (K != ncom - 1) {
+   784	      if (mse > 0) {
+   785	        if (log(mse) >= 0) aic[order] = 2 * K + n * log(mse) + 2 * K * (K + 1) / (n - K - 1);
+   786	        else aic[order] = log(n * mse) + 2 * K * (K + 1) / (n - K - 1);
+   787	      } else { aic[order] = INFINITY; break; }
+   788	    } else aic[order] = INFINITY;
+   789	    int cerr = 0;
+   790	    double ce = gf_condest_upper(S.R, S.nc, rng, &cerr);
+   791	    if (cerr) { rc = -1; goto done; }
+   792	    if (ce > 1e6) bad = 1;
+   793	    double mci = on_mean(delta, nsteps);
+   794	    if (order >= maxOrder || bad || mci > prevCI) {
+   795	      if (bad) {
+   796	        order = order - 1;
+   797	        if (order < 0) { rc = -4; goto done; }
+   798	        on_polyfit_free(&S);
+   799	        TRY(fit_poly(x, y, navail, order, steps, nsteps, &P, &S, trend, NULL));
+   800	      }
+   801	      break;
+   802	    }
+   803	    order = order + 1;
+   804	    prevCI = mci;
+   805	  }
+   806	  int fitted = order;
+   807	  if (order > 0) {
+   808	    int m = argmin_first(aic, order + 1);
+   809	    if (m < fitted) fitted = m;
+   810	    on_polyfit_free(&S);
+   811	    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   812	  } else if (order == 0) {
+   813	    on_polyfit_free(&S);
+   814	    TRY(fit_poly(x, y, navail, fitted, steps, nsteps, &P, &S, trend, NULL));
+   815	  }
+   816	  int anynan = 0;
+   817	  for (int k = 0; k < nsteps; k++) anynan = anynan || isnan(trend[k]);
+   818	  if (anynan) {
+   819	    fitted = 0;
+   820	    on_polyfit_free(&S);
+   821	    TRY(fit_poly(x, y, navail, 0, steps, nsteps, &P, &S, trend, NULL));
+   822	  }
+   823	  *order_out = fitted;
+   824	  if (pcoef) memcpy(pcoef, P.p, (size_t)P.nc * sizeof(double));
+   825	  if (mu) { mu[0] = P.mu[0]; mu[1] = P.mu[1]; }
+   826	done:
+   827	  on_polyfit_free(&S);
+   828	  free(x); free(y); free(steps); free(delta); free(aic); free(tmp);
+   829	  return rc;
+   830	}
+   831	
+   832	/* ------------------------------------------------------------------ fill_short_gaps */
+   833	
+   834	static int acw_size(const double *tsac, int n, double thr, const unsigned char *zero_mask, int *out) {
+   835	  double *x = malloc((size_t)n * sizeof(double)), *r = malloc((size_t)n * sizeof(double));
+   836	  if (!x || !r) { free(x); free(r); return -1; }
+   837	  for (int i = 0; i < n; i++) x[i] = zero_mask[i] ? 0 : tsac[i];
+   838	  if (on_xcorr_biased_pos(x, n, r)) { free(x); free(r); return -1; }
+   839	  double mx = NAN;
+   840	  for (int i = 0; i < n; i++) { r[i] = fabs(r[i]); if (!isnan(r[i]) && (isnan(mx) || r[i] > mx)) mx = r[i]; }
+   841	  int last = 0;
+   842	  for (int i = 0; i < n; i++) if (r[i] / mx >= thr) last = i + 1;
+   843	  *out = last ? last + 1 : 0;
+   844	  free(x); free(r);
+   845	  return 0;
+   846	}
+   847	
+   848	/* run (maximal block of set mask bits) containing x (1-based); returns length, sets [a, b] */
+   849	static int run_at(const unsigned char *m, int n, int x, int *a, int *b) {
+   850	  if (x < 1 || x > n || !m[x - 1]) return 0;
+   851	  int lo = x, hi = x;
+   852	  while (lo > 1 && m[lo - 2]) lo--;
+   853	  while (hi < n && m[hi]) hi++;
+   854	  *a = lo; *b = hi;
+   855	  return hi - lo + 1;
+   856	}
+   857	
+   858	/* assess_giant_transit_association */
+   859	static void assess(const unsigned char *avail, int anyavail, const unsigned char *astro, int n_astro_set, int n,
+   860	                   int i, const double *ts, double *work, int *isMiddle, int *isPart) {
+   861	  *isMiddle = 0; *isPart = 0;
+   862	  if (!anyavail || !n_astro_set) return;
+   863	  int left = i - 1, right = -1;
+   864	  for (int k = i + 1; k <= n; k++) if (avail[k - 1]) { right = k; break; }
+   865	  int inL = left >= 1 && left <= n && astro[left - 1];
+   866	  int inR = right >= 1 && right <= n && astro[right - 1];
+   867	  if (!inL && !inR) return;
+   868	  if (inL && inR) { *isMiddle = 1; *isPart = 1; return; }
+   869	  int a, b, x = inR ? right : left;
+   870	  int len = run_at(astro, n, x, &a, &b);
+   871	  for (int k = 0; k < len; k++) work[k] = ts[a - 1 + k];
+   872	  on_sort_descend(work, len);
+   873	  double ref = ts[x - 1];
+   874	  int pos = 0;
+   875	  for (int k = 0; k < len; k++) if (work[k] <= ref) { pos = k + 1; break; }
+   876	  if (inR) {
+   877	    if (pos == 0) *isPart = 0;
+   878	    else *isPart = !((right - i) >= pos);
+   879	  } else {
+   880	    if (pos == 0) *isPart = 0;
+   881	    else *isPart = (pos - 1) > 2;
+   882	  }
+   883	}
+   884	
+   885	int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, const int *astro_in, int n_astro,
+   886	                       int astro_compute, const double *unc_in, const double *trend_in, int nargout,
+   887	                       const gf_params *p, gf_rng *rng, double *ts, gf_ivec *astro_out, unsigned char *long_gaps,
+   888	                       double *unc, double *trend, int *trend_valid) {
+   889	  int rc = 0;
+   890	  const int MAX_ADAPT_X = 25;
+   891	  double maxCWLimit = p->maxCorrelationWindowXFactor * p->maxArOrderLimit;
+   892	  double polyChunk = trunc(p->giantTransitPolyFitChunkLengthInHours * 60 / p->cadenceDurationInMinutes);
+   893	  double maxAdapt = maxCWLimit * MAX_ADAPT_X;
+   894	  unsigned char *avail = NULL, *astro = NULL, *upward = NULL, *isEnd = NULL, *zm = NULL, *cwmask = NULL;
+   895	  double *tsac = NULL, *work = NULL, *trcw = NULL, *tscw = NULL, *r = NULL, *fpe = NULL, *Ri = NULL, *ri = NULL;
+   896	  double *xa = NULL, *ya = NULL, *stp = NULL, *dd = NULL, *aar = NULL;
+   897	  int *gapcad = NULL, *gst = NULL, *gen = NULL, *cw = NULL, *ar = NULL, *lags = NULL, *keep = NULL, *steps = NULL;
+   898	  int ncw = 0, nar = 0, lo = 0, hi = 0, len = 0, nfpe = 0, have_cw = 0;
+   899	  gf_ivec av = {0};
+   900	  memcpy(ts, ts_in, (size_t)n * sizeof(double));
+   901	  *trend_valid = 0;
+   902	  if (unc_in) memcpy(unc, unc_in, (size_t)n * sizeof(double));
+   903	  ALLOC(avail, n); ALLOC(astro, n); ALLOC(upward, n); ALLOC(isEnd, n); ALLOC(zm, n); ALLOC(cwmask, n);
+   904	  for (int i = 0; i < n; i++) avail[i] = !gaps[i];
+   905	  if (trend_in) { memcpy(trend, trend_in, (size_t)n * sizeof(double)); *trend_valid = 1; }
+   906	  if (astro_compute) {
+   907	    gf_ivec ae = {0};
+   908	    int tv = 0;
+   909	    TRY(gf_identify_astrophysical_events(ts_in, gaps, n, p, 0.2, &ae, trend, &tv));
+   910	    *trend_valid = tv;
+   911	    iv_to_mask(ae.v, ae.n, astro, n, 1);
+   912	    gf_iv_free(&ae);
+   913	  } else iv_to_mask(astro_in, n_astro, astro, n, 1);
+   914	  int nun = 0;
+   915	  for (int i = 0; i < n; i++) nun += gaps[i] != 0;
+   916	  if (nun == 0) {
+   917	    memcpy(long_gaps, gaps, (size_t)n);
+   918	    if (nargout == 5 && !*trend_valid) {
+   919	      TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   920	      *trend_valid = 1;
+   921	    }
+   922	    TRY(mask_to_iv(astro, n, astro_out));
+   923	    goto done;
+   924	  }
+   925	  for (int i = 0; i < n; i++) if (gaps[i]) astro[i] = 0;    /* setdiff(astro, find(gaps)) */
+   926	  if (!*trend_valid) {
+   927	    TRY(gf_piecewise_robustfit(ts_in, n, polyChunk, p->madXFactor, p->maxDetrendPolyOrder, gaps, trend));
+   928	    *trend_valid = 1;
+   929	  }
+   930	  ALLOC(tsac, n);
+   931	  for (int i = 0; i < n; i++) tsac[i] = ts_in[i] - trend[i];
+   932	  int wWith, wNo;
+   933	  for (int i = 0; i < n; i++) zm[i] = gaps[i] != 0;
+   934	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wWith));
+   935	  for (int i = 0; i < n; i++) zm[i] = gaps[i] || astro[i];
+   936	  TRY(acw_size(tsac, n, p->arAutoCorrelationThreshold, zm, &wNo));
+   937	  if (wWith > maxAdapt) wWith = (int)maxAdapt;
+   938	  if (wNo > maxAdapt) wNo = (int)maxAdapt;
+   939	  /* gaps as runs; the first is walked backwards when it starts at cadence 1 */
+   940	  ALLOC(gst, n); ALLOC(gen, n); ALLOC(gapcad, n);
+   941	  int ng = 0;
+   942	  for (int i = 0; i < n;) {
+   943	    if (!gaps[i]) { i++; continue; }
+   944	    int j = i;
+   945	    while (j + 1 < n && gaps[j + 1]) j++;
+   946	    gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+   947	    i = j + 1;
+   948	  }
+   949	  int firstFlipped = gst[0] == 1;
+   950	  if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   951	  {
+   952	    int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+   953	    if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   954	  }
+   955	  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
+   956	  ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   957	  ALLOC(aar, n);
+   958	  int n_astro_set = 0, anyavail = 0;
+   959	  for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   960	  for (int g = 0; g < ng; g++) {
+   961	    int gsize = gen[g] - gst[g] + 1;
+   962	    int flip = g == 0 && firstFlipped;
+   963	    int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+   964	    int wasPart = 0, needNew = 0;
+   965	    if (gsize > maxCWLimit) continue;
+   966	    for (int s = 0; s < gsize; s++) {
+   967	      int i = flip ? gen[g] - s : gst[g] + s;
+   968	      int isMiddle, isPart;
+   969	      assess(avail, anyavail, astro, n_astro_set, n, i, ts, work, &isMiddle, &isPart);
+   970	      if (isPart != wasPart) needNew = 1;
+   971	      if (i != gfirst) {
+   972	        /* iLags = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) */
+   973	        int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+   974	        int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+   975	        int cnt = 0;
+   976	        for (int k = 0; k < nar; k++) {
+   977	          int lg = ar[k] - i, kp;
+   978	          if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+   979	          cnt += kp;
+   980	        }
+   981	        if (cnt == 0) needNew = 1;
+   982	      }
+   983	      if (i == gfirst || isEnd[i - 1] || needNew) {
+   984	        needNew = 0;
+   985	        wasPart = isPart;
+   986	        double corrLen = fmax(2.0 * gsize, maxCWLimit);
+   987	        corrLen = fmax(corrLen, isPart ? wWith : wNo);
+   988	        int attempt = 0;
+   989	        ncw = 0;
+   990	        while (ncw <= 2 && attempt < 5) {
+   991	          attempt++;
+   992	          long a, b;
+   993	          if (i <= glast) { a = (long)(i - attempt * corrLen); b = (long)(glast + attempt * corrLen); }
+   994	          else { a = i; b = (long)(i + attempt * corrLen); }
+   995	          if (a < 1) a = 1;
+   996	          if (b > n) b = n;
+   997	          ncw = 0;
+   998	          for (long c = a; c <= b; c++)
+   999	            if (avail[c - 1] && (isPart || !astro[c - 1])) cw[ncw++] = (int)c;
+  1000	        }
+  1001	        if (ncw <= 2) break;
+  1002	        have_cw = 1;
+  1003	        lo = cw[0]; hi = cw[ncw - 1]; len = hi - lo + 1;
+  1004	        for (int k = 0; k < len; k++) steps[k] = lo + k;
+  1005	        if (isEnd[i - 1]) {
+  1006	          int ord;
+  1007	          double pc[64], mu2[2];
+  1008	          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1009	        } else memcpy(trcw, trend + lo - 1, (size_t)len * sizeof(double));
+  1010	        memset(cwmask + lo - 1, 0, (size_t)len);
+  1011	        for (int k = 0; k < ncw; k++) cwmask[cw[k] - 1] = 1;
+  1012	        for (int k = 0; k < len; k++) tscw[k] = cwmask[lo - 1 + k] ? ts[lo - 1 + k] - trcw[k] : 0;
+  1013	        if (isMiddle) {
+  1014	          for (int k = 0; k < ncw; k++) { xa[k] = cw[k]; ya[k] = ts[cw[k] - 1]; }
+  1015	          for (int k = 0; k < len; k++) stp[k] = steps[k];
+  1016	          on_interp1_linear(xa, ya, ncw, stp, len, NAN, tscw);
+  1017	        }
+  1018	        TRY(on_xcorr_biased_pos(tscw, len, r));
+  1019	        int maxAR = len / 2 < p->maxArOrderLimit ? len / 2 : (int)p->maxArOrderLimit;
+  1020	        /* choose_fpe_model_order */
+  1021	        {
+  1022	          double m = on_mean(tscw, len);
+  1023	          for (int k = 0; k < len; k++) dd[k] = tscw[k] - m;
+  1024	          double E[64], kk[64], aa[64];
+  1025	          if (maxAR < 1 || maxAR > 60) { rc = -5; goto done; }
+  1026	          TRY(on_burg(dd, len, maxAR, aa, E, kk));
+  1027	          for (int k = 1; k <= maxAR; k++) fpe[k - 1] = E[k] * (len + k) / (len - k);
+  1028	          nfpe = maxAR;
+  1029	        }
+  1030	        int mo = argmin_first(fpe, nfpe) + 1;
+  1031	        int rightStart = -1, leftStart = -1;
+  1032	        for (int k = 0; k < ncw; k++) if (cw[k] > i) { rightStart = cw[k]; break; }
+  1033	        for (int k = ncw - 1; k >= 0; k--) if (cw[k] < i) { leftStart = cw[k]; break; }
+  1034	        int jatt = 1;
+  1035	        for (;;) {
+  1036	          nar = 0;
+  1037	          int w = mo * jatt;
+  1038	          for (int k = 0; k < ncw; k++) {
+  1039	            int c = cw[k];
+  1040	            int inl = leftStart > 0 && c >= leftStart - w + 1 && c <= leftStart;
+  1041	            int inr = rightStart > 0 && c >= rightStart && c <= rightStart + w - 1;
+  1042	            if (inl || inr) ar[nar++] = c;
+  1043	          }
+  1044	          if (nar > 0) break;
+  1045	          jatt++;
+  1046	          if (jatt > n) { rc = -6; goto done; }
+  1047	        }
+  1048	      }
+  1049	      /* lags */
+  1050	      int spanL = i - lo < 0 ? 0 : (i - lo > len ? len : i - lo);
+  1051	      int spanR = hi - i < 0 ? 0 : (hi - i > len ? len : hi - i);
+  1052	      int nk = 0;
+  1053	      for (int k = 0; k < nar; k++) {
+  1054	        int lg = ar[k] - i, kp;
+  1055	        if (spanL == 0) kp = lg < spanR; else if (spanR == 0) kp = lg > -spanL; else kp = lg <= spanR && lg >= -spanL;
+  1056	        if (kp) { lags[nk] = lg; keep[nk] = k; nk++; }
+  1057	      }
+  1058	      double fitValue, trendValue;
+  1059	      int useFallback = nk == 0;
+  1060	      double *avec = NULL;
+  1061	      if (!useFallback) {
+  1062	        free(Ri); free(ri);
+  1063	        Ri = malloc((size_t)nk * nk * sizeof(double)); ri = malloc((size_t)nk * sizeof(double));
+  1064	        if (!Ri || !ri) { rc = -1; goto done; }
+  1065	        for (int a = 0; a < nk; a++) {
+  1066	          ri[a] = r[abs(lags[a])];
+  1067	          for (int b = 0; b < nk; b++) Ri[(size_t)b * nk + a] = r[abs(lags[a] - lags[b])];
+  1068	        }
+  1069	        TRY(on_mldivide(Ri, nk, ri, 1, NULL));
+  1070	        avec = ri;
+  1071	        for (int a = 0; a < nk && !useFallback; a++) useFallback = isnan(avec[a]);
+  1072	      }
+  1073	      if (useFallback) {
+  1074	        int ord;
+  1075	        double pc[64], mu2[2];
+  1076	        TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1077	        if (unc) { for (int k = 0; k < nk; k++) fpe[k] = sq_el(unc[ar[keep[k]] - 1], nk); nfpe = nk; }
+  1078	        else { for (int k = 0; k < nk; k++) fpe[k] = 0; nfpe = nk; }
+  1079	        on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1080	        fitValue = tsac[i - 1];
+  1081	        needNew = 1;
+  1082	        if (nfpe == 0) { fpe[0] = 1; nfpe = 1; }
+  1083	      } else {
+  1084	        if (i >= lo && i <= hi) trendValue = trcw[i - lo];
+  1085	        else {
+  1086	          int ord;
+  1087	          double pc[64], mu2[2];
+  1088	          TRY(gf_fit_trend(steps, len, cw, ncw, ts, p->maxDetrendPolyOrder, rng, trcw, &ord, pc, mu2));
+  1089	          on_polyval(pc, ord + 1, &(double){(double)i}, 1, mu2, &trendValue);
+  1090	        }
+  1091	        for (int k = 0; k < nk; k++) aar[k] = ts[ar[keep[k]] - 1] - trcw[ar[keep[k]] - lo];
+  1092	        on_mtv(avec, nk, 1, aar, &fitValue);            /* a' * (...) */
+  1093	      }
+  1094	      if (unc) {
+  1095	        double s2 = 0.0;
+  1096	        for (int k = 0; k < nk; k++) s2 += sq_el(unc[ar[keep[k]] - 1], nk);
+  1097	        unc[i - 1] = sqrt(nk ? s2 / nk : NAN);
+  1098	      }
+  1099	      if (p->gapFillModeIsAddBackPredictionError) {
+  1100	        double wv;
+  1101	        TRY(rng->randn1(rng, &wv));
+  1102	        wv = fmax(fmin(wv, 3), -3);
+  1103	        ts[i - 1] = fitValue + trendValue + sqrt(vmin_nan(fpe, nfpe)) * wv;
+  1104	      } else ts[i - 1] = fitValue + trendValue;
+  1105	      if (isPart) {
+  1106	        int m = 0;
+  1107	        for (int k = 0; k < len; k++) if (!astro[lo - 1 + k] && tscw[k] != 0) work[m++] = tscw[k];
+  1108	        double cmad = on_mad1(work, m);
+  1109	        if (ts[i - 1] < (trendValue - p->madXFactor * cmad)) {
+  1110	          if (!astro[i - 1]) { astro[i - 1] = 1; n_astro_set++; }
+  1111	        } else {
+  1112	          int first = -1;
+  1113	          for (int k = glast + 1; k <= n; k++) if (astro[k - 1]) { first = k; break; }
+  1114	          if (first > 0 && first - 1 == glast && !isEnd[i - 1]) {
+  1115	            /* first chunk of astroEventsRight = astro(astro > glast): the run starting at first */
+  1116	            int b = first;
+  1117	            while (b < n && astro[b]) b++;
+  1118	            for (int k = first; k <= b; k++) { upward[k - 1] = 1; if (astro[k - 1]) { astro[k - 1] = 0; n_astro_set--; } }
+  1119	          }
+  1120	        }
+  1121	      }
+  1122	      avail[i - 1] = 1;
+  1123	    }
+  1124	  }
+  1125	  (void)have_cw;
+  1126	  for (int i = 0; i < n; i++) long_gaps[i] = !avail[i];
+  1127	  for (int i = 0; i < n; i++) if (upward[i]) astro[i] = 1;
+  1128	  TRY(mask_to_iv(astro, n, astro_out));
+  1129	done:
+  1130	  free(avail); free(astro); free(upward); free(isEnd); free(zm); free(cwmask);
+  1131	  free(tsac); free(work); free(trcw); free(tscw); free(r); free(fpe); free(Ri); free(ri);
+  1132	  free(xa); free(ya); free(stp); free(dd); free(aar);
+  1133	  free(gapcad); free(gst); free(gen); free(cw); free(ar); free(lags); free(keep); free(steps);
+  1134	  gf_iv_free(&av);
+  1135	  return rc;
+  1136	}
+
+
+===== FILE: src/octnum.h (108 lines) =====
+     1	/* octnum.h - numerical primitives that reproduce, bit for bit where possible, what GNU Octave 8.4
+     2	 * (with the statistics-1.6.3 and signal-1.4.5 packages loaded, as in our NASA TPS runs) computes
+     3	 * for the expressions used by NASA's gap-filling code.
+     4	 *
+     5	 * Why this matters: the C ports of fill_short_gaps & co. are validated by exact comparison with
+     6	 * NASA's m-files running under Octave. Tiny rounding differences can flip discrete decisions
+     7	 * (AIC model orders, outlier thresholds), so every primitive mirrors the operation order and the
+     8	 * BLAS / LAPACK / FFTW routine that Octave dispatches to for the same expression:
+     9	 *   - A' * y   -> ddot (one column) or dgemv('T');  A * x -> ddot (one row) or dgemv('N')
+    10	 *   - x' * x   -> dsyrk (same operand on both sides)
+    11	 *   - A \ b    -> MatrixType probe; dtrtrs (triangular), dpotrf/dpotrs (symmetric, positive
+    12	 *                 diagonal), dgetrf/dgetrs (full), dgelsd (singular LU); 1x1 -> scalar division
+    13	 *   - A / R    -> transposed solve, dtrtrs(.., 'T', ..) for triangular R
+    14	 *   - qr(X, 0) -> dgeqp3 (3 outputs) or dgeqrf, then dorgqr
+    15	 *   - fft / ifft -> FFTW r2c + conjugate fill, in-place c2c backward, FFTW_ESTIMATE
+    16	 * Link against the same libblas.so.3 / liblapack.so.3 / libfftw3.so.3 as Octave (in a mex file
+    17	 * this is automatic) and run single-threaded (OMP_NUM_THREADS=1) for reproducible BLAS results.
+    18	 *
+    19	 * Statistics follow the statistics package's "shadow9" functions, which replace Octave 8's own
+    20	 * median / mad / mean / var / std when the package is loaded:
+    21	 *   median(vector), n even : a + (b - a) / 2          (a, b the two middle values)
+    22	 *   mad(vector, 1)         : c = (a + b) / 2, then (v_k + v_k+1) / 2 of the sorted |x - c|
+    23	 *   var(vector)            : sumsq(x - sum(x)/n) / (n - 1); 0 for one finite value
+    24	 * All arrays are column-major and indices are 0-based unless stated otherwise. */
+    25	#ifndef OCTNUM_H
+    26	#define OCTNUM_H
+    27	
+    28	#ifdef __cplusplus
+    29	extern "C" {
+    30	#endif
+    31	
+    32	/* ---------------------------------------------------------------- statistics (vectors) */
+    33	double on_sum(const double *x, int n);                 /* sequential sum, as Octave's sum      */
+    34	double on_mean(const double *x, int n);                /* sum(x) / n; NaN for n == 0           */
+    35	double on_var(const double *x, int n);                 /* shadow9 var                          */
+    36	double on_std(const double *x, int n);                 /* sqrt(var)                            */
+    37	double on_median(const double *x, int n);              /* shadow9 median; NaN if empty or NaN  */
+    38	double on_mad1(const double *x, int n);                /* shadow9 mad(x, 1)                    */
+    39	double on_norm2(const double *x, int n);               /* norm(x), Octave's scaled accumulator */
+    40	double on_pow2(double x);                              /* scalar x^2 (Octave: std::pow(x, 2))  */
+    41	double on_select(double *x, int n, int k);            /* k-th smallest (0-based), in place, no NaN */
+    42	void   on_sort(double *x, int n);                      /* ascending, NaN last                  */
+    43	void   on_sort_descend(double *x, int n);              /* descending, NaN first                */
+    44	
+    45	/* ---------------------------------------------------------------- dense linear algebra */
+    46	void on_mtv(const double *A, int m, int k, const double *y, double *out);  /* out = A' * y (k)  */
+    47	void on_mv(const double *A, int m, int k, const double *x, double *out);   /* out = A * x (m)   */
+    48	double on_dot_same(const double *x, int n);            /* x' * x with x the same variable (dsyrk) */
+    49	/* B (n x nrhs) <- A \ B with Octave's dispatch. Returns 0, or -1 on allocation / LAPACK error.
+    50	 * *singular (if non-NULL) is set when Octave would warn that the matrix is singular. */
+    51	int on_mldivide(const double *A, int n, double *B, int nrhs, int *singular);
+    52	/* E (m x n) = A (m x n) / R (n x n), Octave's mrdivide. */
+    53	int on_mrdivide(const double *A, int m, int n, const double *R, double *E);
+    54	
+    55	typedef struct {
+    56	  int m, n;          /* X is m x n, m >= n */
+    57	  double *Q;         /* m x n (economy)     */
+    58	  double *R;         /* n x n upper         */
+    59	  int *perm;         /* 0-based column permutation, X(:, perm) = Q * R; NULL if unpivoted */
+    60	} on_qr_t;
+    61	int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *out);
+    62	void on_qr_free(on_qr_t *q);
+    63	
+    64	/* ---------------------------------------------------------------- polynomials */
+    65	typedef struct {
+    66	  int nx, nc;        /* points, coefficients (order + 1)                         */
+    67	  int df;            /* max(0, nx - nc)                                          */
+    68	  double normr;      /* norm(yf - y)                                             */
+    69	  int use_mu;        /* centred and scaled (three-output polyfit)                */
+    70	  double mu[2];      /* [mean(x), std(x)]                                        */
+    71	  double *X;         /* vander(xs, nc), nx x nc                                  */
+    72	  double *R;         /* R of the pivoted economy QR, nc x nc                     */
+    73	} on_polyfit_s;
+    74	/* [p, S, mu] = polyfit(x, y, order) (use_mu = 1) or [p, S] = polyfit(x, y, order) (use_mu = 0).
+    75	 * p has order + 1 entries, highest power first. Returns 0 on success. */
+    76	int on_polyfit(const double *x, const double *y, int nx, int order, int use_mu, double *p,
+    77	               on_polyfit_s *S);
+    78	void on_polyfit_free(on_polyfit_s *S);
+    79	/* y = polyval(p, x) or, with mu, polyval(p, x, [], mu) */
+    80	void on_polyval(const double *p, int nc, const double *x, int n, const double *mu, double *y);
+    81	/* [y, delta] = polyconf(p, x, S, 'mu', mu, 'alpha', 0.05) as our MATLAB stand-in computes it
+    82	 * (prediction interval for a new observation). delta may be NULL. */
+    83	int on_polyconf(const double *p, const double *x, int n, const on_polyfit_s *S, double *y,
+    84	                double *delta);
+    85	double on_tinv975(int df);                             /* tinv(0.975, df), statistics-1.6.3   */
+    86	
+    87	/* ---------------------------------------------------------------- interpolation */
+    88	/* interp1(x, y, xi, 'linear', extrap): out-of-range points get extrap (NAN for Octave's NA) */
+    89	void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni,
+    90	                       double extrap, double *yi);
+    91	/* interp1(x, y, xi, 'nearest', 'extrap') */
+    92	void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const double *xi, int ni,
+    93	                               double *yi);
+    94	/* interp1(x, y, xi, 'spline') with our stand-in's extrapolation (spline.m, not-a-knot) */
+    95	int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni,
+    96	                             double *yi);
+    97	
+    98	/* ---------------------------------------------------------------- filters, correlation, AR */
+    99	int on_sgolayfilt(const double *x, int len, int p, int n, double *y);  /* sgolayfilt(x, p, n) */
+   100	/* r(1:n) of xcorr(x, 'biased') taken from lag 0: r(l) = autocorrelation at lag l */
+   101	int on_xcorr_biased_pos(const double *x, int n, double *r);
+   102	/* [a, E, k] = autoregressburg_modified(x, p): a has p + 1 entries, E p + 1, k p */
+   103	int on_burg(const double *x, int n, int p, double *a, double *E, double *k);
+   104	
+   105	#ifdef __cplusplus
+   106	}
+   107	#endif
+   108	#endif
+
+
+===== FILE: src/octnum.c (788 lines) =====
+     1	/* octnum.c - Octave-faithful numerical primitives for the C ports of NASA's gap filling.
+     2	 * See octnum.h for the rules each function follows. */
+     3	#include <complex.h>
+     4	#include <fftw3.h>
+     5	#include <float.h>
+     6	#include <math.h>
+     7	#include <stdint.h>
+     8	#include <stdlib.h>
+     9	#include <string.h>
+    10	
+    11	#include "octnum.h"
+    12	
+    13	/* ------------------------------------------------------------------ BLAS / LAPACK prototypes */
+    14	typedef size_t flen; /* hidden Fortran string lengths (gfortran) */
+    15	
+    16	extern double ddot_(const int *n, const double *x, const int *incx, const double *y, const int *incy);
+    17	extern void dgemv_(const char *trans, const int *m, const int *n, const double *alpha, const double *a,
+    18	                   const int *lda, const double *x, const int *incx, const double *beta, double *y,
+    19	                   const int *incy, flen);
+    20	extern void dgemm_(const char *ta, const char *tb, const int *m, const int *n, const int *k,
+    21	                   const double *alpha, const double *a, const int *lda, const double *b, const int *ldb,
+    22	                   const double *beta, double *c, const int *ldc, flen, flen);
+    23	extern void dsyrk_(const char *uplo, const char *trans, const int *n, const int *k, const double *alpha,
+    24	                   const double *a, const int *lda, const double *beta, double *c, const int *ldc, flen,
+    25	                   flen);
+    26	extern void dgeqp3_(const int *m, const int *n, double *a, const int *lda, int *jpvt, double *tau,
+    27	                    double *work, const int *lwork, int *info);
+    28	extern void dgeqrf_(const int *m, const int *n, double *a, const int *lda, double *tau, double *work,
+    29	                    const int *lwork, int *info);
+    30	extern void dorgqr_(const int *m, const int *n, const int *k, double *a, const int *lda, const double *tau,
+    31	                    double *work, const int *lwork, int *info);
+    32	extern void dtrtrs_(const char *uplo, const char *trans, const char *diag, const int *n, const int *nrhs,
+    33	                    const double *a, const int *lda, double *b, const int *ldb, int *info, flen, flen, flen);
+    34	extern void dgetrf_(const int *m, const int *n, double *a, const int *lda, int *ipiv, int *info);
+    35	extern void dgetrs_(const char *t, const int *n, const int *nrhs, const double *a, const int *lda,
+    36	                    const int *ipiv, double *b, const int *ldb, int *info, flen);
+    37	extern void dpotrf_(const char *uplo, const int *n, double *a, const int *lda, int *info, flen);
+    38	extern void dpotrs_(const char *uplo, const int *n, const int *nrhs, const double *a, const int *lda,
+    39	                    double *b, const int *ldb, int *info, flen);
+    40	extern void dgelsd_(const int *m, const int *n, const int *nrhs, double *a, const int *lda, double *b,
+    41	                    const int *ldb, double *s, const double *rcond, int *rank, double *work,
+    42	                    const int *lwork, int *iwork, int *info);
+    43	extern void dgesvd_(const char *jobu, const char *jobvt, const int *m, const int *n, double *a,
+    44	                    const int *lda, double *s, double *u, const int *ldu, double *vt, const int *ldvt,
+    45	                    double *work, const int *lwork, int *info, flen, flen);
+    46	extern void dgtsv_(const int *n, const int *nrhs, double *dl, double *d, double *du, double *b,
+    47	                   const int *ldb, int *info);
+    48	extern void dptsv_(const int *n, const int *nrhs, double *d, double *e, double *b, const int *ldb,
+    49	                   int *info);
+    50	
+    51	static const int I1 = 1;
+    52	static const double D1 = 1.0, D0 = 0.0;
+    53	
+    54	/* ------------------------------------------------------------------ sorting & statistics */
+    55	
+    56	static int cmp_asc(const void *a, const void *b) {
+    57	  double x = *(const double *)a, y = *(const double *)b;
+    58	  int nx = isnan(x), ny = isnan(y);
+    59	  if (nx || ny) return nx - ny;          /* NaN last */
+    60	  return (x > y) - (x < y);
+    61	}
+    62	
+    63	static int cmp_desc(const void *a, const void *b) {
+    64	  double x = *(const double *)a, y = *(const double *)b;
+    65	  int nx = isnan(x), ny = isnan(y);
+    66	  if (nx || ny) return ny - nx;          /* NaN first */
+    67	  return (x < y) - (x > y);
+    68	}
+    69	
+    70	void on_sort(double *x, int n) { if (n > 1) qsort(x, (size_t)n, sizeof(double), cmp_asc); }
+    71	void on_sort_descend(double *x, int n) { if (n > 1) qsort(x, (size_t)n, sizeof(double), cmp_desc); }
+    72	
+    73	double on_sum(const double *x, int n) {
+    74	  double s = 0.0;
+    75	  for (int i = 0; i < n; i++) s += x[i];
+    76	  return s;
+    77	}
+    78	
+    79	double on_mean(const double *x, int n) { return n > 0 ? on_sum(x, n) / n : NAN; }
+    80	
+    81	double on_var(const double *x, int n) {
+    82	  if (n <= 0) return NAN;
+    83	  if (n == 1) return isfinite(x[0]) ? 0.0 : NAN;
+    84	  double m = on_sum(x, n) / n, s = 0.0;
+    85	  for (int i = 0; i < n; i++) { double d = x[i] - m; s += d * d; }
+    86	  return s / (n - 1);
+    87	}
+    88	
+    89	double on_std(const double *x, int n) { return sqrt(on_var(x, n)); }
+    90	
+    91	double on_pow2(double x) { return pow(x, 2.0); }
+    92	
+    93	/* k-th smallest (0-based) of x[0..n-1] in place (Hoare partition; x reordered). No NaNs. Returns the value;
+    94	 * afterwards x[0..k-1] <= x[k] <= x[k+1..n-1]. Used where only order statistics are needed: the value is the
+    95	 * same number a full sort puts at position k (equal values are interchangeable bitwise, except +0/-0, which
+    96	 * callers that care handle). */
+    97	double on_select(double *x, int n, int k) {
+    98	  int lo = 0, hi = n - 1;
+    99	  while (lo < hi) {
+   100	    double pv = x[lo + (hi - lo) / 2];
+   101	    int i = lo, j = hi;
+   102	    while (i <= j) {
+   103	      while (x[i] < pv) i++;
+   104	      while (x[j] > pv) j--;
+   105	      if (i <= j) { double t = x[i]; x[i] = x[j]; x[j] = t; i++; j--; }
+   106	    }
+   107	    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+   108	  }
+   109	  return x[k];
+   110	}
+   111	
+   112	static double min_of(const double *x, int n) { double m = x[0]; for (int i = 1; i < n; i++) if (x[i] < m) m = x[i]; return m; }
+   113	
+   114	double on_median(const double *x, int n) {
+   115	  if (n <= 0) return NAN;
+   116	  if (n == 1) return x[0];
+   117	  double *s = malloc((size_t)n * sizeof(double));
+   118	  if (!s) return NAN;
+   119	  for (int i = 0; i < n; i++) {
+   120	    if (isnan(x[i])) { free(s); return NAN; }
+   121	    s[i] = x[i];
+   122	  }
+   123	  int k = (n + 1) / 2;                  /* 1-based */
+   124	  /* speed: selection instead of a full sort gives the same order statistics; only a zero there could be
+   125	     +0 or -0 depending on the stable sort's order of ties, so zeros take the original full-sort path */
+   126	  double lo = on_select(s, n, k - 1), hi = 0;
+   127	  int sortpath = lo == 0;
+   128	  if (!sortpath && n % 2 == 0) { hi = min_of(s + k, n - k); sortpath = hi == 0; }
+   129	  if (sortpath) {
+   130	    for (int i = 0; i < n; i++) s[i] = x[i];
+   131	    on_sort(s, n);
+   132	    lo = s[k - 1]; hi = n % 2 == 0 ? s[k] : 0;
+   133	  }
+   134	  double m = lo;
+   135	  if (n % 2 == 0) m += (hi - m) / 2;
+   136	  free(s);
+   137	  return m;
+   138	}
+   139	
+   140	double on_mad1(const double *x, int n) {
+   141	  if (n <= 0) return NAN;
+   142	  int allnan = 1, allinf = 1;
+   143	  for (int i = 0; i < n; i++) { allnan = allnan && isnan(x[i]); allinf = allinf && isinf(x[i]); }
+   144	  if (allnan || allinf) return NAN;
+   145	  if (n == 1) return 0.0;
+   146	  double *s = malloc((size_t)n * sizeof(double)), *v = malloc((size_t)n * sizeof(double));
+   147	  if (!s || !v) { free(s); free(v); return NAN; }
+   148	  int nn = 0, anyinf = 0;
+   149	  for (int i = 0; i < n; i++)
+   150	    if (!isnan(x[i])) { s[nn++] = x[i]; anyinf = anyinf || isinf(x[i]); }
+   151	  on_sort(s, nn);
+   152	  int k = (nn + 1) / 2;
+   153	  double c, m;
+   154	  if (nn % 2) {
+   155	    c = s[k - 1];
+   156	    for (int i = 0; i < nn; i++) v[i] = fabs(s[i] - c);
+   157	    on_sort(v, nn);
+   158	    m = v[k - 1];
+   159	  } else {
+   160	    c = (s[k - 1] + s[k]) / 2;
+   161	    for (int i = 0; i < nn; i++) v[i] = fabs(s[i] - c);
+   162	    on_sort(v, nn);
+   163	    m = (v[k - 1] + v[k]) / 2;
+   164	  }
+   165	  if (anyinf) m = INFINITY;
+   166	  free(s); free(v);
+   167	  return m;
+   168	}
+   169	
+   170	double on_norm2(const double *x, int n) { /* liboctave oct-norm.cc, norm_accumulator_2 */
+   171	  double scl = 0.0, sum = 1.0;
+   172	  for (int i = 0; i < n; i++) {
+   173	    double t = fabs(x[i]);
+   174	    if (scl == t) sum += 1;
+   175	    else if (scl < t) { sum *= (scl / t) * (scl / t); sum += 1; scl = t; }
+   176	    else if (t != 0) sum += (t / scl) * (t / scl);
+   177	  }
+   178	  return scl * sqrt(sum);
+   179	}
+   180	
+   181	/* ------------------------------------------------------------------ products with Octave's dispatch */
+   182	
+   183	void on_mtv(const double *A, int m, int k, const double *y, double *out) {
+   184	  if (k <= 0) return;
+   185	  if (m <= 0) { for (int j = 0; j < k; j++) out[j] = 0.0; return; }
+   186	  if (k == 1) { out[0] = m == 1 ? A[0] * y[0] : ddot_(&m, A, &I1, y, &I1); return; }
+   187	  dgemv_("T", &m, &k, &D1, A, &m, y, &I1, &D0, out, &I1, 1);
+   188	}
+   189	
+   190	void on_mv(const double *A, int m, int k, const double *x, double *out) {
+   191	  if (m <= 0) return;
+   192	  if (k <= 0) { for (int i = 0; i < m; i++) out[i] = 0.0; return; }
+   193	  if (k == 1) { for (int i = 0; i < m; i++) out[i] = A[i] * x[0]; return; }   /* matrix * scalar */
+   194	  if (m == 1) { out[0] = ddot_(&k, A, &I1, x, &I1); return; }
+   195	  dgemv_("N", &m, &k, &D1, A, &m, x, &I1, &D0, out, &I1, 1);
+   196	}
+   197	
+   198	double on_dot_same(const double *x, int n) {
+   199	  if (n <= 0) return 0.0;
+   200	  if (n == 1) return x[0] * x[0];
+   201	  double c = 0.0;
+   202	  dsyrk_("U", "T", &I1, &n, &D1, x, &n, &D0, &c, &I1, 1, 1);
+   203	  return c;
+   204	}
+   205	
+   206	/* Octave's MatrixType probe for a full square matrix (MatrixType.cc, matrix_real_probe) */
+   207	enum { MT_FULL, MT_UPPER, MT_LOWER, MT_HERM };
+   208	static int probe_type(const double *A, int n) {
+   209	  int upper = 1, lower = 1, herm = 1;
+   210	  double *dg = malloc((size_t)n * sizeof(double));
+   211	  if (!dg) return MT_FULL;
+   212	  for (int j = 0; j < n && upper; j++) {
+   213	    double d = A[(size_t)j * n + j];
+   214	    upper = upper && (d != 0);
+   215	    lower = lower && (d != 0);
+   216	    herm = herm && (d > 0);
+   217	    dg[j] = d;
+   218	  }
+   219	  for (int j = 0; j < n && (upper || lower || herm); j++)
+   220	    for (int i = 0; i < j; i++) {
+   221	      double aij = A[(size_t)j * n + i], aji = A[(size_t)i * n + j];
+   222	      lower = lower && (aij == 0);
+   223	      upper = upper && (aji == 0);
+   224	      herm = herm && (aij == aji && aij * aij < dg[i] * dg[j]);
+   225	    }
+   226	  free(dg);
+   227	  return upper ? MT_UPPER : lower ? MT_LOWER : herm ? MT_HERM : MT_FULL;
+   228	}
+   229	
+   230	static double norm1(const double *A, int m, int n) {
+   231	  double best = 0.0;
+   232	  for (int j = 0; j < n; j++) {
+   233	    double s = 0.0;
+   234	    for (int i = 0; i < m; i++) s += fabs(A[(size_t)j * m + i]);
+   235	    if (isnan(s)) return NAN;
+   236	    if (s > best) best = s;
+   237	  }
+   238	  return best;
+   239	}
+   240	
+   241	/* Matrix::lssolve (dgelsd, rcond = -1), square case, B (n x nrhs) in place */
+   242	static int lssolve_sq(const double *Ain, int n, double *B, int nrhs) {
+   243	  double anorm = norm1(Ain, n, n);
+   244	  if (isinf(anorm)) { for (int i = 0; i < n * nrhs; i++) B[i] = 0.0; return 0; }
+   245	  if (isnan(anorm)) { for (int i = 0; i < n * nrhs; i++) B[i] = NAN; return 0; }
+   246	  int smlsiz = 25, nlvl = (int)log2((double)n / (smlsiz + 1)) + 1, info = 0, rank = 0, lwork = -1;
+   247	  if (nlvl < 0) nlvl = 0;
+   248	  int liwork = 3 * n * nlvl + 11 * n + 64;
+   249	  double *A = malloc((size_t)n * n * sizeof(double)), *s = malloc((size_t)n * sizeof(double));
+   250	  int *iw = malloc((size_t)liwork * sizeof(int));
+   251	  double rc = -1.0, wq = 0.0;
+   252	  int rcd = -1;
+   253	  if (A && s && iw) {
+   254	    memcpy(A, Ain, (size_t)n * n * sizeof(double));
+   255	    dgelsd_(&n, &n, &nrhs, A, &n, B, &n, s, &rc, &rank, &wq, &lwork, iw, &info);
+   256	    lwork = (int)wq;
+   257	    double *w = malloc((size_t)(lwork > 1 ? lwork : 1) * sizeof(double));
+   258	    if (w) {
+   259	      memcpy(A, Ain, (size_t)n * n * sizeof(double));
+   260	      dgelsd_(&n, &n, &nrhs, A, &n, B, &n, s, &rc, &rank, w, &lwork, iw, &info);
+   261	      rcd = info ? -1 : 0;
+   262	      free(w);
+   263	    }
+   264	  }
+   265	  free(A); free(s); free(iw);
+   266	  return rcd;
+   267	}
+   268	
+   269	int on_mldivide(const double *A, int n, double *B, int nrhs, int *singular) {
+   270	  if (singular) *singular = 0;
+   271	  if (n <= 0 || nrhs <= 0) return 0;
+   272	  if (n == 1) { for (int j = 0; j < nrhs; j++) B[j] = B[j] / A[0]; return 0; }
+   273	  int type = probe_type(A, n), info = 0;
+   274	  if (type == MT_UPPER || type == MT_LOWER) {
+   275	    dtrtrs_(type == MT_UPPER ? "U" : "L", "N", "N", &n, &nrhs, A, &n, B, &n, &info, 1, 1, 1);
+   276	    return info < 0 ? -1 : 0;
+   277	  }
+   278	  double *W = malloc((size_t)n * n * sizeof(double));
+   279	  if (!W) return -1;
+   280	  memcpy(W, A, (size_t)n * n * sizeof(double));
+   281	  if (type == MT_HERM) {
+   282	    dpotrf_("L", &n, W, &n, &info, 1);
+   283	    if (info == 0) {
+   284	      dpotrs_("L", &n, &nrhs, W, &n, B, &n, &info, 1);
+   285	      free(W);
+   286	      return info ? -1 : 0;
+   287	    }
+   288	    memcpy(W, A, (size_t)n * n * sizeof(double));   /* not positive definite: full LU */
+   289	  }
+   290	  int *ipiv = malloc((size_t)n * sizeof(int));
+   291	  if (!ipiv) { free(W); return -1; }
+   292	  dgetrf_(&n, &n, W, &n, ipiv, &info);
+   293	  int rc;
+   294	  if (info != 0) {                                   /* exactly singular: least squares */
+   295	    if (singular) *singular = 1;
+   296	    rc = lssolve_sq(A, n, B, nrhs);
+   297	  } else {
+   298	    dgetrs_("N", &n, &nrhs, W, &n, ipiv, B, &n, &info, 1);
+   299	    rc = info ? -1 : 0;
+   300	  }
+   301	  free(ipiv); free(W);
+   302	  return rc;
+   303	}
+   304	
+   305	int on_mrdivide(const double *A, int m, int n, const double *R, double *E) {
+   306	  if (m <= 0 || n <= 0) return 0;
+   307	  if (n == 1) { for (int i = 0; i < m; i++) E[i] = A[i] / R[0]; return 0; }
+   308	  double *At = malloc((size_t)n * m * sizeof(double));
+   309	  if (!At) return -1;
+   310	  for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) At[(size_t)i * n + j] = A[(size_t)j * m + i];
+   311	  int type = probe_type(R, n), info = 0, rc = 0;
+   312	  if (type == MT_UPPER || type == MT_LOWER) {
+   313	    dtrtrs_(type == MT_UPPER ? "U" : "L", "T", "N", &n, &m, R, &n, At, &n, &info, 1, 1, 1);
+   314	    rc = info < 0 ? -1 : 0;
+   315	  } else {
+   316	    double *Rt = malloc((size_t)n * n * sizeof(double));
+   317	    if (!Rt) { free(At); return -1; }
+   318	    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) Rt[(size_t)i * n + j] = R[(size_t)j * n + i];
+   319	    rc = on_mldivide(Rt, n, At, m, NULL);
+   320	    free(Rt);
+   321	  }
+   322	  for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) E[(size_t)j * m + i] = At[(size_t)i * n + j];
+   323	  free(At);
+   324	  return rc;
+   325	}
+   326	
+   327	void on_qr_free(on_qr_t *q) {
+   328	  if (!q) return;
+   329	  free(q->Q); free(q->R); free(q->perm);
+   330	  memset(q, 0, sizeof *q);
+   331	}
+   332	
+   333	/* speed: the stitch makes ~156k small QRs per star. LAPACK's workspace query depends only on the routine and
+   334	 * the shape, so its answer is cached per (routine, m, n) and the same lwork is passed as before (the blocking
+   335	 * LAPACK picks from lwork, and so every number, is unchanged); the work array is one grow-only buffer.
+   336	 * Not thread-safe (one star per process). */
+   337	typedef struct { int kind, m, n, lwork; } qr_lw_t;
+   338	static qr_lw_t qr_lw[16];
+   339	static int qr_nlw;
+   340	static double *qr_work;
+   341	static size_t qr_work_cap;
+   342	static int qr_lwork(int kind, int m, int n, double *A, int *jpvt, double *tau) {   /* kind 0 geqrf, 1 geqp3, 2 orgqr */
+   343	  for (int i = 0; i < qr_nlw; i++) if (qr_lw[i].kind == kind && qr_lw[i].m == m && qr_lw[i].n == n) return qr_lw[i].lwork;
+   344	  int info = 0, lwork = -1;
+   345	  double wq = 0.0;
+   346	  if (kind == 1) dgeqp3_(&m, &n, A, &m, jpvt, tau, &wq, &lwork, &info);
+   347	  else if (kind == 0) dgeqrf_(&m, &n, A, &m, tau, &wq, &lwork, &info);
+   348	  else dorgqr_(&m, &n, &n, A, &m, tau, &wq, &lwork, &info);
+   349	  lwork = (int)wq; if (lwork < 1) lwork = 1;
+   350	  if (qr_nlw == (int)(sizeof qr_lw / sizeof qr_lw[0])) { memmove(qr_lw, qr_lw + 1, sizeof qr_lw - sizeof qr_lw[0]); qr_nlw--; }
+   351	  qr_lw[qr_nlw++] = (qr_lw_t){kind, m, n, lwork};
+   352	  return lwork;
+   353	}
+   354	static double *qr_work_get(int lwork) {
+   355	  if ((size_t)lwork > qr_work_cap) {
+   356	    double *w = realloc(qr_work, (size_t)lwork * sizeof(double));
+   357	    if (!w) return NULL;
+   358	    qr_work = w; qr_work_cap = (size_t)lwork;
+   359	  }
+   360	  return qr_work;
+   361	}
+   362	
+   363	int on_qr_econ(const double *X, int m, int n, int pivot, int want_q, on_qr_t *out) {
+   364	  memset(out, 0, sizeof *out);
+   365	  if (m < n || n < 1) return -1;
+   366	  out->m = m; out->n = n;
+   367	  double *A = malloc((size_t)m * n * sizeof(double)), *tau = malloc((size_t)n * sizeof(double));
+   368	  int *jpvt = pivot ? calloc((size_t)n, sizeof(int)) : NULL;
+   369	  out->R = calloc((size_t)n * n, sizeof(double));
+   370	  int info = 0, lwork, rc = -1;
+   371	  double *work;
+   372	  if (!A || !tau || !out->R || (pivot && !jpvt)) goto done;
+   373	  memcpy(A, X, (size_t)m * n * sizeof(double));
+   374	  lwork = qr_lwork(pivot ? 1 : 0, m, n, A, jpvt, tau);
+   375	  if (!(work = qr_work_get(lwork))) goto done;
+   376	  if (pivot) dgeqp3_(&m, &n, A, &m, jpvt, tau, work, &lwork, &info);
+   377	  else dgeqrf_(&m, &n, A, &m, tau, work, &lwork, &info);
+   378	  if (info) goto done;
+   379	  for (int j = 0; j < n; j++) for (int i = 0; i <= j; i++) out->R[(size_t)j * n + i] = A[(size_t)j * m + i];
+   380	  if (want_q) {
+   381	    lwork = qr_lwork(2, m, n, A, NULL, tau);
+   382	    if (!(work = qr_work_get(lwork))) goto done;
+   383	    dorgqr_(&m, &n, &n, A, &m, tau, work, &lwork, &info);
+   384	    if (info) goto done;
+   385	    out->Q = A; A = NULL;
+   386	  }
+   387	  if (pivot) {
+   388	    for (int j = 0; j < n; j++) jpvt[j] -= 1;
+   389	    out->perm = jpvt; jpvt = NULL;
+   390	  }
+   391	  rc = 0;
+   392	done:
+   393	  free(A); free(tau); free(jpvt);
+   394	  if (rc) on_qr_free(out);
+   395	  return rc;
+   396	}
+   397	
+   398	/* ------------------------------------------------------------------ polynomials */
+   399	
+   400	void on_polyfit_free(on_polyfit_s *S) {
+   401	  if (!S) return;
+   402	  free(S->X); free(S->R);
+   403	  memset(S, 0, sizeof *S);
+   404	}
+   405	
+   406	int on_polyfit(const double *x, const double *y, int nx, int order, int use_mu, double *p,
+   407	               on_polyfit_s *S) {
+   408	  memset(S, 0, sizeof *S);
+   409	  int nc = order + 1;
+   410	  if (nx < 1 || order < 0 || order >= nx) return -1;  /* Octave's rank-deficient branch not needed */
+   411	  S->nx = nx; S->nc = nc; S->use_mu = use_mu;
+   412	  double *xs = malloc((size_t)nx * sizeof(double)), *d = malloc((size_t)nx * sizeof(double));
+   413	  double *qty = malloc((size_t)nc * sizeof(double)), *yf = malloc((size_t)nx * sizeof(double));
+   414	  S->X = malloc((size_t)nx * nc * sizeof(double));
+   415	  on_qr_t qr;
+   416	  memset(&qr, 0, sizeof qr);
+   417	  int rc = -1;
+   418	  if (!xs || !d || !qty || !yf || !S->X) goto done;
+   419	  if (use_mu) {
+   420	    S->mu[0] = on_mean(x, nx); S->mu[1] = on_std(x, nx);
+   421	    for (int i = 0; i < nx; i++) xs[i] = (x[i] - S->mu[0]) / S->mu[1];
+   422	  } else memcpy(xs, x, (size_t)nx * sizeof(double));
+   423	  for (int i = 0; i < nx; i++) d[i] = 1.0;              /* vander.m: d = 1; d .*= c */
+   424	  for (int j = nc - 1; j >= 0; j--) {
+   425	    memcpy(S->X + (size_t)j * nx, d, (size_t)nx * sizeof(double));
+   426	    for (int i = 0; i < nx; i++) d[i] *= xs[i];
+   427	  }
+   428	  if (on_qr_econ(S->X, nx, nc, 1, 1, &qr)) goto done;
+   429	  on_mtv(qr.Q, nx, nc, y, qty);                         /* q' * y */
+   430	  if (on_mldivide(qr.R, nc, qty, 1, NULL)) goto done;   /* r \ (q' * y) */
+   431	  for (int j = 0; j < nc; j++) p[qr.perm[j]] = qty[j];  /* p(k) = p */
+   432	  S->R = qr.R; qr.R = NULL;
+   433	  on_mv(S->X, nx, nc, p, yf);                           /* yf = v * p */
+   434	  for (int i = 0; i < nx; i++) yf[i] = yf[i] - y[i];
+   435	  S->normr = on_norm2(yf, nx);
+   436	  S->df = nx - nc > 0 ? nx - nc : 0;
+   437	  rc = 0;
+   438	done:
+   439	  free(xs); free(d); free(qty); free(yf);
+   440	  on_qr_free(&qr);
+   441	  if (rc) on_polyfit_free(S);
+   442	  return rc;
+   443	}
+   444	
+   445	void on_polyval(const double *p, int nc, const double *x, int n, const double *mu, double *y) {
+   446	  for (int i = 0; i < n; i++) {
+   447	    double xi = mu ? (x[i] - mu[0]) / mu[1] : x[i];
+   448	    double v = p[0];
+   449	    for (int j = 1; j < nc; j++) v = v * xi + p[j];
+   450	    y[i] = v;
+   451	  }
+   452	}
+   453	
+   454	static const double tinv975_table[9999] = {
+   455	#include "octnum_tinv.inc"
+   456	};
+   457	
+   458	double on_tinv975(int df) {
+   459	  if (df < 1) return NAN;
+   460	  if (df < 10000) return tinv975_table[df - 1];
+   461	  return 1.9599639845400545;
+   462	}
+   463	
+   464	int on_polyconf(const double *p, const double *x, int n, const on_polyfit_s *S, double *y, double *delta) {
+   465	  int nc = S->nc;
+   466	  if (n <= 0) return 0;
+   467	  double *xs = malloc((size_t)n * sizeof(double));
+   468	  if (!xs) return -1;
+   469	  for (int i = 0; i < n; i++) xs[i] = S->use_mu ? (x[i] - S->mu[0]) / S->mu[1] : x[i];
+   470	  on_polyval(p, nc, xs, n, NULL, y);
+   471	  if (!delta) { free(xs); return 0; }
+   472	  int rc = -1;
+   473	  double *A = malloc((size_t)n * nc * sizeof(double)), *E = malloc((size_t)n * nc * sizeof(double));
+   474	  on_qr_t qr;
+   475	  memset(&qr, 0, sizeof qr);
+   476	  if (!A || !E) goto done;
+   477	  for (int i = 0; i < n; i++) A[(size_t)(nc - 1) * n + i] = 1.0;
+   478	  for (int j = nc - 2; j >= 0; j--)
+   479	    for (int i = 0; i < n; i++) A[(size_t)j * n + i] = xs[i] * A[(size_t)(j + 1) * n + i];
+   480	  if (on_qr_econ(S->X, S->nx, nc, 0, 1, &qr)) goto done;      /* [~, R0] = qr(S.X, 0) */
+   481	  if (on_mrdivide(A, n, nc, qr.R, E)) goto done;               /* E = A / R0 */
+   482	  double crit = on_tinv975(S->df), s = S->normr / sqrt((double)S->df), cs = crit * s;
+   483	  for (int i = 0; i < n; i++) {
+   484	    double e2 = 0.0;
+   485	    for (int j = 0; j < nc; j++) { double v = E[(size_t)j * n + i]; e2 += v * v; }
+   486	    double e = sqrt(e2);
+   487	    e = sqrt(1 + (n == 1 ? pow(e, 2.0) : e * e));
+   488	    delta[i] = S->df == 0 ? INFINITY : cs * e;
+   489	  }
+   490	  rc = 0;
+   491	done:
+   492	  free(xs); free(A); free(E);
+   493	  on_qr_free(&qr);
+   494	  return rc;
+   495	}
+   496	
+   497	/* ------------------------------------------------------------------ interpolation */
+   498	
+   499	/* number of t[0..n-1] (ascending) that are <= v, i.e. Octave's lookup(t, v) */
+   500	static int lookup_count(const double *t, int n, double v) {
+   501	  int lo = 0, hi = n;
+   502	  while (lo < hi) { int mid = lo + (hi - lo) / 2; if (t[mid] <= v) lo = mid + 1; else hi = mid; }
+   503	  return lo;
+   504	}
+   505	
+   506	void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni, double extrap,
+   507	                       double *yi) {
+   508	  double minx = x[0] < x[nx - 1] ? x[0] : x[nx - 1], maxx = x[0] < x[nx - 1] ? x[nx - 1] : x[0];
+   509	  for (int k = 0; k < ni; k++) {
+   510	    double v = xi[k];
+   511	    if (v < minx || !(v <= maxx)) { yi[k] = extrap; continue; }
+   512	    int i = lookup_count(x, nx, v);                     /* lookup(x, v, "lr") */
+   513	    if (i < 1) i = 1;
+   514	    if (i > nx - 1) i = nx - 1;
+   515	    i -= 1;
+   516	    /* Octave 8.4 interp1 "linear": pp with coefs [dy./dx, y], evaluated by ppval */
+   517	    double slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+   518	    yi[k] = slope * (v - x[i]) + y[i];
+   519	  }
+   520	}
+   521	
+   522	void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const double *xi, int ni,
+   523	                               double *yi) {
+   524	  if (nx < 2) { for (int k = 0; k < ni; k++) yi[k] = nx == 1 ? y[0] : NAN; return; }
+   525	  double *mid = malloc((size_t)(nx - 1) * sizeof(double));
+   526	  if (!mid) return;
+   527	  for (int i = 0; i < nx - 1; i++) mid[i] = 0.5 * (x[i] + x[i + 1]);
+   528	  for (int k = 0; k < ni; k++) yi[k] = y[lookup_count(mid, nx - 1, xi[k])];
+   529	  free(mid);
+   530	}
+   531	
+   532	/* spline.m (not-a-knot, Octave 8.4) followed by ppval at xi, extrapolating with the end pieces */
+   533	int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni, double *yi) {
+   534	  if (n < 2) return -1;
+   535	  /* spline.m repairs NaN ordinates first (not ported): unsupported, so the caller falls back */
+   536	  for (int i = 0; i < n; i++) if (isnan(y[i])) return -1;
+   537	  if (n == 2) {
+   538	    double b = (y[1] - y[0]) / (x[1] - x[0]);
+   539	    for (int k = 0; k < ni; k++) yi[k] = b * (xi[k] - x[0]) + y[0];
+   540	    return 0;
+   541	  }
+   542	  if (n == 3) {
+   543	    double c = (y[0] - y[2]) / ((x[2] - x[0]) * (x[1] - x[2])) + (y[1] - y[0]) / ((x[1] - x[0]) * (x[1] - x[2]));
+   544	    double b = (y[1] - y[0]) * (x[2] - x[0]) / ((x[1] - x[0]) * (x[2] - x[1])) +
+   545	               (y[0] - y[2]) * (x[1] - x[0]) / ((x[2] - x[0]) * (x[2] - x[1]));
+   546	    for (int k = 0; k < ni; k++) { double t = xi[k] - x[0]; yi[k] = (c * t + b) * t + y[0]; }
+   547	    return 0;
+   548	  }
+   549	  int rc = -1, m = n - 2, info = 0;
+   550	  double *h = malloc((size_t)n * sizeof(double)), *c = calloc((size_t)n, sizeof(double));
+   551	  double *b = malloc((size_t)n * sizeof(double)), *dd = malloc((size_t)n * sizeof(double));
+   552	  double *g = malloc((size_t)n * sizeof(double)), *dg = malloc((size_t)n * sizeof(double));
+   553	  double *ldg = malloc((size_t)n * sizeof(double)), *udg = malloc((size_t)n * sizeof(double));
+   554	  if (!h || !c || !b || !dd || !g || !dg || !ldg || !udg) goto done;
+   555	  for (int i = 0; i < n - 1; i++) h[i] = x[i + 1] - x[i];
+   556	  g[0] = 3 / (h[0] + h[1]) * (y[2] - y[1] - h[1] / h[0] * (y[1] - y[0]));
+   557	  g[n - 3] = 3 / (h[n - 2] + h[n - 3]) * (h[n - 3] / h[n - 2] * (y[n - 1] - y[n - 2]) - (y[n - 2] - y[n - 3]));
+   558	  if (n > 4) {
+   559	    for (int i = 1; i <= n - 4; i++)
+   560	      g[i] = 3 * (y[i + 2] - y[i + 1]) / h[i + 1] - 3 * (y[i + 1] - y[i]) / h[i];
+   561	    for (int i = 0; i < m; i++) dg[i] = 2 * (h[i] + h[i + 1]);
+   562	    dg[0] = dg[0] - h[0];
+   563	    dg[m - 1] = dg[m - 1] - h[n - 2];
+   564	    for (int i = 0; i < m - 1; i++) { ldg[i] = h[i + 1]; udg[i] = h[i + 1]; }
+   565	    udg[0] = udg[0] - h[0];
+   566	    ldg[m - 2] = ldg[m - 2] - h[n - 2];
+   567	    dgtsv_(&m, &I1, ldg, dg, udg, g, &m, &info);         /* sparse tridiagonal \ g */
+   568	    if (info) goto done;
+   569	  } else {                                               /* n == 4: 2 x 2 sparse solve */
+   570	    double d1 = h[0] + 2 * h[1], d2 = 2 * h[1] + h[2], l = h[1] - h[2], u = h[1] - h[0];
+   571	    if (l == 0 && u == 0) { g[0] = g[0] / d1; g[1] = g[1] / d2; }
+   572	    else if (l == 0) { g[1] = g[1] / d2; g[0] = (g[0] - g[1] * u) / d1; }
+   573	    else if (u == 0) { g[0] = g[0] / d1; g[1] = (g[1] - g[0] * l) / d2; }
+   574	    else if (l == u) {
+   575	      double dv[2] = {d1, d2}, ev[1] = {l};
+   576	      dptsv_(&m, &I1, dv, ev, g, &m, &info);
+   577	      if (info) goto done;
+   578	    } else {
+   579	      double dv[2] = {d1, d2}, lv[1] = {l}, uv[1] = {u};
+   580	      dgtsv_(&m, &I1, lv, dv, uv, g, &m, &info);
+   581	      if (info) goto done;
+   582	    }
+   583	  }
+   584	  for (int i = 0; i < m; i++) c[i + 1] = g[i];
+   585	  c[0] = c[1] + h[0] / h[1] * (c[1] - c[2]);
+   586	  c[n - 1] = c[n - 2] + h[n - 2] / h[n - 3] * (c[n - 2] - c[n - 3]);
+   587	  for (int i = 0; i < n - 1; i++) {
+   588	    b[i] = (y[i + 1] - y[i]) / h[i] - h[i] / 3 * (c[i + 1] + 2 * c[i]);
+   589	    dd[i] = (c[i + 1] - c[i]) / (3 * h[i]);
+   590	  }
+   591	  for (int k = 0; k < ni; k++) {
+   592	    int i = lookup_count(x + 1, n - 2, xi[k]);           /* lookup(breaks, xi, "lr") - 1 */
+   593	    double t = xi[k] - x[i];
+   594	    yi[k] = ((dd[i] * t + c[i]) * t + b[i]) * t + y[i];
+   595	  }
+   596	  rc = 0;
+   597	done:
+   598	  free(h); free(c); free(b); free(dd); free(g); free(dg); free(ldg); free(udg);
+   599	  return rc;
+   600	}
+   601	
+   602	/* ------------------------------------------------------------------ Savitzky-Golay */
+   603	
+   604	/* Row 1 of pinv(C), C(i, j) = (i - row)^(j - 1), i = 1..n, j = 1..p+1 (sgolay.m, m = 0), computed
+   605	 * as Matrix::pseudo_inverse does: economy dgesvd, then (Vr * D) * Ur' through xgemm. */
+   606	static int sgolay_row(int p, int n, int row, double *out) {
+   607	  int m = n, nc = p + 1, mn = m < nc ? m : nc, info = 0, lwork = -1, rc = -1;
+   608	  double *C = malloc((size_t)m * nc * sizeof(double)), *s = malloc((size_t)mn * sizeof(double));
+   609	  double *U = malloc((size_t)m * mn * sizeof(double)), *VT = malloc((size_t)mn * nc * sizeof(double));
+   610	  double *VD = NULL, *Ut = NULL, *P = NULL, wq = 0.0;
+   611	  if (!C || !s || !U || !VT) goto done;
+   612	  for (int j = 0; j < nc; j++)
+   613	    for (int i = 0; i < m; i++) C[(size_t)j * m + i] = pow((double)(i + 1 - row), (double)j);
+   614	  dgesvd_("S", "S", &m, &nc, C, &m, s, U, &m, VT, &mn, &wq, &lwork, &info, 1, 1);
+   615	  lwork = (int)wq; if (lwork < 1) lwork = 1;
+   616	  {
+   617	    double *work = malloc((size_t)lwork * sizeof(double));
+   618	    if (!work) goto done;
+   619	    for (int j = 0; j < nc; j++)
+   620	      for (int i = 0; i < m; i++) C[(size_t)j * m + i] = pow((double)(i + 1 - row), (double)j);
+   621	    dgesvd_("S", "S", &m, &nc, C, &m, s, U, &m, VT, &mn, work, &lwork, &info, 1, 1);
+   622	    free(work);
+   623	  }
+   624	  if (info) goto done;
+   625	  double tol = (m > nc ? m : nc) * s[0] * DBL_EPSILON;
+   626	  if (tol == 0) tol = 1;
+   627	  int r = mn - 1;
+   628	  while (r >= 0 && s[r] < tol) r--;
+   629	  if (r < 0) { for (int i = 0; i < m; i++) out[i] = 0.0; rc = 0; goto done; }
+   630	  int rr = r + 1;
+   631	  VD = malloc((size_t)nc * rr * sizeof(double));         /* Vr * D: nc x rr, V = VT' */
+   632	  Ut = malloc((size_t)rr * m * sizeof(double));          /* Ur': rr x m */
+   633	  P = malloc((size_t)nc * m * sizeof(double));           /* pinv: nc x m */
+   634	  if (!VD || !Ut || !P) goto done;
+   635	  for (int k = 0; k < rr; k++) {
+   636	    double dk = 1.0 / s[k];
+   637	    for (int i = 0; i < nc; i++) VD[(size_t)k * nc + i] = dk * VT[(size_t)i * mn + k];
+   638	  }
+   639	  for (int i = 0; i < m; i++) for (int k = 0; k < rr; k++) Ut[(size_t)i * rr + k] = U[(size_t)k * m + i];
+   640	  if (nc == 1) {                                         /* xgemm: a_nr == 1 -> dgemv('T') */
+   641	    dgemv_("T", &rr, &m, &D1, Ut, &rr, VD, &I1, &D0, P, &I1, 1);
+   642	  } else {
+   643	    dgemm_("N", "N", &nc, &m, &rr, &D1, VD, &nc, Ut, &rr, &D0, P, &nc, 1, 1);
+   644	  }
+   645	  for (int i = 0; i < m; i++) out[i] = P[(size_t)i * nc];  /* row 1 */
+   646	  rc = 0;
+   647	done:
+   648	  free(C); free(s); free(U); free(VT); free(VD); free(Ut); free(P);
+   649	  return rc;
+   650	}
+   651	
+   652	int on_sgolayfilt(const double *x, int len, int p, int n, double *y) {
+   653	  if (n % 2 != 1 || p < 0 || p >= n || len < n) return -1;
+   654	  int k = n / 2, rc = -1;
+   655	  double *F = calloc((size_t)n * n, sizeof(double));     /* F(r, c) at F[r * n + c] (row-major) */
+   656	  double *z = malloc((size_t)len * sizeof(double)), *si = calloc((size_t)n, sizeof(double));
+   657	  double *sub = malloc((size_t)(k > 0 ? k : 1) * n * sizeof(double)), *bb = malloc((size_t)n * sizeof(double));
+   658	  if (!F || !z || !si || !sub || !bb) goto done;
+   659	  for (int row = 1; row <= k + 1; row++)
+   660	    if (sgolay_row(p, n, row, F + (size_t)(row - 1) * n)) goto done;
+   661	  for (int r = k + 1; r < n; r++)                        /* F(k+2:n,:) = F(k:-1:1, n:-1:1) */
+   662	    for (int c = 0; c < n; c++) F[(size_t)r * n + c] = F[(size_t)(n - 1 - r) * n + (n - 1 - c)];
+   663	  /* z = filter(F(k+1, n:-1:1), 1, x), direct form II transposed as libinterp/corefcn/filter.cc */
+   664	  for (int j = 0; j < n; j++) bb[j] = F[(size_t)k * n + (n - 1 - j)];
+   665	  {
+   666	    int sl = n - 1;
+   667	    for (int i = 0; i < len; i++) {
+   668	      double xi = x[i];
+   669	      z[i] = si[0] + bb[0] * xi;
+   670	      if (sl > 0) {
+   671	        for (int j = 0; j < sl - 1; j++) si[j] = si[j + 1] + bb[j + 1] * xi;
+   672	        si[sl - 1] = bb[sl] * xi;
+   673	      }
+   674	    }
+   675	  }
+   676	  if (k > 0) {
+   677	    /* F(1:k,:) * x(1:n) */
+   678	    for (int r = 0; r < k; r++) for (int c = 0; c < n; c++) sub[(size_t)c * k + r] = F[(size_t)r * n + c];
+   679	    on_mv(sub, k, n, x, y);
+   680	    /* F(k+2:n,:) * x(len-n+1:len) */
+   681	    for (int r = 0; r < k; r++)
+   682	      for (int c = 0; c < n; c++) sub[(size_t)c * k + r] = F[(size_t)(k + 1 + r) * n + c];
+   683	    on_mv(sub, k, n, x + (len - n), y + (len - k));
+   684	  }
+   685	  for (int i = n - 1; i < len; i++) y[k + (i - (n - 1))] = z[i];   /* z(n:len) */
+   686	  rc = 0;
+   687	done:
+   688	  free(F); free(z); free(si); free(sub); free(bb);
+   689	  return rc;
+   690	}
+   691	
+   692	/* ------------------------------------------------------------------ correlation */
+   693	
+   694	/* xcorr(x, 'biased') of signal-1.4.5 for a real vector, lags 0..n-1:
+   695	 *   post = fft(postpad(x, M)); cor = ifft(post .* conj(post)); R = real(cor) ./ n
+   696	 * fft: FFTW r2c (out of place) + conjugate fill; the product is real, so Octave narrows it and
+   697	 * ifft runs an in-place complex backward transform, then divides by M. */
+   698	/* speed: FFTW plans are built once per transform size M and reused (the stitch calls this ~3,000 times per star
+   699	 * for a handful of sizes; planning was ~90 % of its cost). Buffers stay malloc'd exactly as before and are kept
+   700	 * with the plan, so FFTW_ESTIMATE sees the same sizes and alignment class and picks the same algorithm; executing
+   701	 * a stored plan on its own arrays gives the same doubles as planning afresh. Not thread-safe (one star per process). */
+   702	typedef struct { int M; double *in; fftw_complex *sp, *z; fftw_plan pf, pb; } xc_cache_t;
+   703	static xc_cache_t xc_cache[8];
+   704	static int xc_ncache;
+   705	static xc_cache_t *xc_get(int M) {
+   706	  for (int i = 0; i < xc_ncache; i++) if (xc_cache[i].M == M) return &xc_cache[i];
+   707	  xc_cache_t c = {0};
+   708	  c.M = M;
+   709	  c.in = malloc((size_t)M * sizeof(double));
+   710	  c.sp = malloc((size_t)M * sizeof(fftw_complex));
+   711	  c.z = malloc((size_t)M * sizeof(fftw_complex));
+   712	  if (!c.in || !c.sp || !c.z) { free(c.in); free(c.sp); free(c.z); return NULL; }
+   713	  int fl = FFTW_ESTIMATE;
+   714	  if (((uintptr_t)c.in & 0xF) || ((uintptr_t)c.sp & 0xF)) fl |= FFTW_UNALIGNED;
+   715	  c.pf = fftw_plan_many_dft_r2c(1, &M, 1, c.in, NULL, 1, M, c.sp, NULL, 1, M, fl);
+   716	  fl = FFTW_ESTIMATE;
+   717	  if ((uintptr_t)c.z & 0xF) fl |= FFTW_UNALIGNED;
+   718	  c.pb = fftw_plan_many_dft(1, &M, 1, c.z, NULL, 1, M, c.z, NULL, 1, M, FFTW_BACKWARD, fl);
+   719	  if (!c.pf || !c.pb) {
+   720	    if (c.pf) fftw_destroy_plan(c.pf);
+   721	    if (c.pb) fftw_destroy_plan(c.pb);
+   722	    free(c.in); free(c.sp); free(c.z); return NULL;
+   723	  }
+   724	  if (xc_ncache == (int)(sizeof xc_cache / sizeof xc_cache[0])) {   /* full: drop the oldest */
+   725	    xc_cache_t *o = &xc_cache[0];
+   726	    fftw_destroy_plan(o->pf); fftw_destroy_plan(o->pb); free(o->in); free(o->sp); free(o->z);
+   727	    memmove(xc_cache, xc_cache + 1, (size_t)(xc_ncache - 1) * sizeof xc_cache[0]);
+   728	    xc_ncache--;
+   729	  }
+   730	  xc_cache[xc_ncache] = c;
+   731	  return &xc_cache[xc_ncache++];
+   732	}
+   733	
+   734	int on_xcorr_biased_pos(const double *x, int n, double *r) {
+   735	  if (n < 1) return -1;
+   736	  int M = 1;
+   737	  while (M < 2 * n - 1) M <<= 1;
+   738	  xc_cache_t *c = xc_get(M);
+   739	  if (!c) return -1;
+   740	  double *in = c->in;
+   741	  fftw_complex *sp = c->sp, *z = c->z;
+   742	  memset(in, 0, (size_t)M * sizeof(double));
+   743	  memcpy(in, x, (size_t)n * sizeof(double));
+   744	  fftw_execute(c->pf);
+   745	  for (int j = M / 2 + 1; j < M; j++) sp[j] = conj(sp[M - j]);
+   746	  for (int j = 0; j < M; j++) {
+   747	    double a = creal(sp[j]), b = cimag(sp[j]);
+   748	    z[j] = a * a - b * (-b);                             /* (a+bi)(a-bi), imaginary part exactly 0 */
+   749	  }
+   750	  fftw_execute(c->pb);
+   751	  for (int l = 0; l < n; l++) r[l] = (creal(z[l]) / M) / n;
+   752	  return 0;
+   753	}
+   754	
+   755	/* ------------------------------------------------------------------ Burg AR (autoregressburg_modified.m) */
+   756	
+   757	int on_burg(const double *x, int n, int p, double *a, double *E, double *k) {
+   758	  if (n < 1 || p < 0 || p >= n) return -1;
+   759	  double *ef = malloc((size_t)n * sizeof(double)), *eb = malloc((size_t)n * sizeof(double));
+   760	  double *t1 = malloc((size_t)n * sizeof(double)), *t2 = malloc((size_t)n * sizeof(double));
+   761	  double *ao = malloc((size_t)(p + 1) * sizeof(double));
+   762	  if (!ef || !eb || !t1 || !t2 || !ao) { free(ef); free(eb); free(t1); free(t2); free(ao); return -1; }
+   763	  memcpy(ef, x, (size_t)n * sizeof(double));
+   764	  memcpy(eb, x, (size_t)n * sizeof(double));
+   765	  E[0] = on_dot_same(x, n) / n;                          /* x'*x./N */
+   766	  a[0] = 1.0;
+   767	  int len = n;
+   768	  for (int m = 1; m <= p; m++) {
+   769	    int L = len - 1;
+   770	    const double *efp = ef + 1, *ebp = eb;               /* ef(2:end), eb(1:end-1) */
+   771	    for (int i = 0; i < L; i++) t1[i] = -2. * ebp[i];    /* -2.*ebp' */
+   772	    double num = L == 1 ? t1[0] * efp[0] : ddot_(&L, t1, &I1, efp, &I1);
+   773	    double den = on_dot_same(efp, L) + on_dot_same(ebp, L);
+   774	    double km = num / den;
+   775	    k[m - 1] = km;
+   776	    for (int i = 0; i < L; i++) t1[i] = efp[i] + km * ebp[i];   /* ef = efp + k*ebp  */
+   777	    for (int i = 0; i < L; i++) t2[i] = ebp[i] + km * efp[i];   /* eb = ebp + k'*efp */
+   778	    { double *u = ef; ef = t1; t1 = u; u = eb; eb = t2; t2 = u; }   /* speed: swap, not copy (same values) */
+   779	    len = L;
+   780	    memcpy(ao, a, (size_t)m * sizeof(double));           /* a = [a;0] + k*[0;flipud(a)] */
+   781	    a[0] = ao[0] + km * 0.0;
+   782	    for (int j = 1; j < m; j++) a[j] = ao[j] + km * ao[m - j];
+   783	    a[m] = 0.0 + km * ao[0];
+   784	    E[m] = (1 - km * km) * E[m - 1];
+   785	  }
+   786	  free(ef); free(eb); free(t1); free(t2); free(ao);
+   787	  return 0;
+   788	}
+
+
+===== FILE: src/mex/fill_short_gaps.c (199 lines) =====
+     1	/* fill_short_gaps.mex - drop-in for NASA's tps/search/mfiles/fill_short_gaps.m, running the C port
+     2	 * (src/gapfill.c). Place its directory ahead of NASA's on the path. A renamed copy of the original
+     3	 * m-file, fill_short_gaps_orig.m, must sit next to it: it is used whenever the port does not cover a
+     4	 * call (or fails), so results never silently change.
+     5	 * KR_GAPFILL_MODE: unset / "c" = C port (m-file fallback); "m" = always the m-file;
+     6	 *   "check" = run both from the same random-number state, report every difference on stderr and
+     7	 *   return the m-file's outputs (the run stays exactly NASA's). */
+     8	#include <math.h>
+     9	#include <stdio.h>
+    10	#include <stdlib.h>
+    11	#include "gf_common.h"
+    12	
+    13	static int mode_get(void) {
+    14	  const char *m = getenv("KR_GAPFILL_MODE");
+    15	  if (!m || !*m || !strcmp(m, "c")) return 0;
+    16	  if (!strcmp(m, "m")) return 1;
+    17	  if (!strcmp(m, "check")) return 2;
+    18	  return 0;
+    19	}
+    20	
+    21	static mxArray *col_from(const double *x, int n) {
+    22	  mxArray *a = mxCreateDoubleMatrix(n, 1, mxREAL);
+    23	  if (n) memcpy(mxGetPr(a), x, (size_t)n * sizeof(double));
+    24	  return a;
+    25	}
+    26	
+    27	static int get_vec(const mxArray *a, double *out, int n) {           /* double or logical, n values */
+    28	  if ((int)mxGetNumberOfElements(a) != n) return -1;
+    29	  if (mxIsDouble(a) && !mxIsComplex(a)) { memcpy(out, mxGetPr(a), (size_t)n * sizeof(double)); return 0; }
+    30	  if (mxIsLogical(a)) { const mxLogical *l = mxGetLogicals(a); for (int i = 0; i < n; i++) out[i] = l[i]; return 0; }
+    31	  return -1;
+    32	}
+    33	
+    34	/* returns 0 and fills plhs, or < 0 (caller falls back to the m-file) */
+    35	static int run_c(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs, gf_rng *rng) {
+    36	  if (nrhs < 5 || nrhs > 7 || nlhs > 5) return -1;
+    37	  const mxArray *ats = prhs[0], *agp = prhs[1], *aas = prhs[2];
+    38	  if (!mxIsDouble(ats) || mxIsComplex(ats) || mxGetN(ats) != 1 || mxGetNumberOfDimensions(ats) != 2) return -2;
+    39	  int n = (int)mxGetM(ats);
+    40	  if (n < 1) return -2;
+    41	  if (mxGetScalar(prhs[3]) != 0) return -3;                         /* debug plotting: m-file */
+    42	  gf_params p;
+    43	  if (gfm_params(prhs[4], &p)) return -4;
+    44	  int rc = 0, early = 0, nun = 0, astro_compute = 0, na = 0, trend_valid = 0;
+    45	  double *gd = NULL, *unc = NULL, *trend = NULL, *ts_out = NULL, *unc_out = NULL, *trend_out = NULL;
+    46	  unsigned char *gaps = NULL, *lg = NULL;
+    47	  int *astro = NULL;
+    48	  gf_ivec ao = {0};
+    49	  gd = malloc((size_t)n * sizeof(double)); gaps = malloc((size_t)n); lg = malloc((size_t)n);
+    50	  ts_out = malloc((size_t)n * sizeof(double)); unc_out = malloc((size_t)n * sizeof(double));
+    51	  trend_out = malloc((size_t)n * sizeof(double));
+    52	  if (!gd || !gaps || !lg || !ts_out || !unc_out || !trend_out) { rc = -5; goto done; }
+    53	  if (get_vec(agp, gd, n)) { rc = -6; goto done; }
+    54	  for (int i = 0; i < n; i++) { gaps[i] = gd[i] != 0; nun += gaps[i]; }
+    55	  early = nun == 0;
+    56	  if (!mxIsEmpty(aas)) {
+    57	    if (!mxIsDouble(aas) || mxIsComplex(aas)) { rc = -7; goto done; }
+    58	    na = (int)mxGetNumberOfElements(aas);
+    59	    const double *v = mxGetPr(aas);
+    60	    astro_compute = 1;
+    61	    for (int i = 0; i < na; i++) astro_compute = astro_compute && v[i] == 0;
+    62	    if (!astro_compute) {
+    63	      astro = malloc((size_t)na * sizeof(int));
+    64	      if (!astro) { rc = -5; goto done; }
+    65	      for (int i = 0; i < na; i++) {
+    66	        if (!(v[i] >= 1 && v[i] <= n && v[i] == floor(v[i]))) { rc = -8; goto done; }
+    67	        astro[i] = (int)v[i];
+    68	      }
+    69	    }
+    70	  }
+    71	  if (nrhs >= 6 && !mxIsEmpty(prhs[5])) {
+    72	    unc = malloc((size_t)n * sizeof(double));
+    73	    if (!unc || !mxIsDouble(prhs[5]) || get_vec(prhs[5], unc, n)) { rc = -9; goto done; }
+    74	  }
+    75	  if (nrhs >= 7 && !mxIsEmpty(prhs[6])) {
+    76	    trend = malloc((size_t)n * sizeof(double));
+    77	    if (!trend || !mxIsDouble(prhs[6]) || get_vec(prhs[6], trend, n)) { rc = -10; goto done; }
+    78	  }
+    79	  rc = gf_fill_short_gaps(mxGetPr(ats), gaps, n, astro, astro_compute ? 0 : na, astro_compute, unc, trend, nlhs, &p,
+    80	                          rng, ts_out, &ao, lg, unc ? unc_out : NULL, trend_out, &trend_valid);
+    81	  if (rc) { rc = rc * 100; goto done; }
+    82	  if (nlhs >= 5 && !trend_valid) { rc = -11; goto done; }
+    83	  plhs[0] = col_from(ts_out, n);
+    84	  if (nlhs >= 2) {
+    85	    if (early && !astro_compute) plhs[1] = mxDuplicateArray(aas);
+    86	    else {
+    87	      double *t = malloc((size_t)(ao.n > 0 ? ao.n : 1) * sizeof(double));
+    88	      for (int i = 0; i < ao.n; i++) t[i] = ao.v[i];
+    89	      plhs[1] = col_from(t, ao.n);
+    90	      free(t);
+    91	    }
+    92	  }
+    93	  if (nlhs >= 3) {
+    94	    if (early) plhs[2] = mxDuplicateArray(agp);
+    95	    else {
+    96	      plhs[2] = mxCreateLogicalMatrix(mxGetM(agp), mxGetN(agp));
+    97	      mxLogical *l = mxGetLogicals(plhs[2]);
+    98	      for (int i = 0; i < n; i++) l[i] = lg[i];
+    99	    }
+   100	  }
+   101	  if (nlhs >= 4) {
+   102	    if (unc) { plhs[3] = mxDuplicateArray(prhs[5]); memcpy(mxGetPr(plhs[3]), unc_out, (size_t)n * sizeof(double)); }
+   103	    else plhs[3] = mxCreateDoubleMatrix(0, 0, mxREAL);
+   104	  }
+   105	  if (nlhs >= 5) {
+   106	    if (trend && !astro_compute) plhs[4] = mxDuplicateArray(prhs[6]);
+   107	    else plhs[4] = col_from(trend_out, n);
+   108	  }
+   109	done:
+   110	  free(gd); free(gaps); free(lg); free(ts_out); free(unc_out); free(trend_out); free(unc); free(trend); free(astro);
+   111	  gf_iv_free(&ao);
+   112	  return rc;
+   113	}
+   114	
+   115	static void call_orig(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
+   116	  mexCallMATLAB(nlhs, plhs, nrhs, (mxArray **)prhs, "fill_short_gaps_orig");
+   117	}
+   118	
+   119	/* bitwise comparison of two numeric arrays: returns number of differing elements (-1: size differs) */
+   120	static long cmp_arrays(const mxArray *a, const mxArray *b, double *maxd) {
+   121	  *maxd = 0;
+   122	  size_t na = mxGetNumberOfElements(a), nb = mxGetNumberOfElements(b);
+   123	  /* the same class, shape and realness first: a row for a column, or double for logical, can change
+   124	     what later code does with the value even when the numbers agree */
+   125	  if (na != nb || mxGetClassID(a) != mxGetClassID(b) || mxGetNumberOfDimensions(a) != mxGetNumberOfDimensions(b)
+   126	      || mxIsComplex(a) || mxIsComplex(b) || mxIsSparse(a) || mxIsSparse(b)) return -1;
+   127	  for (mwSize d = 0; d < mxGetNumberOfDimensions(a); d++) if (mxGetDimensions(a)[d] != mxGetDimensions(b)[d]) return -1;
+   128	  long nd = 0;
+   129	  for (size_t i = 0; i < na; i++) {
+   130	    double x = mxIsLogical(a) ? mxGetLogicals(a)[i] : mxGetPr(a)[i];
+   131	    double y = mxIsLogical(b) ? mxGetLogicals(b)[i] : mxGetPr(b)[i];
+   132	    if (memcmp(&x, &y, sizeof x) != 0 && !(isnan(x) && isnan(y))) {
+   133	      nd++;
+   134	      double d = fabs(x - y);
+   135	      if (d > *maxd || isnan(d)) *maxd = d;
+   136	    }
+   137	  }
+   138	  return nd;
+   139	}
+   140	
+   141	/* raw comparison (RNG states are uint32): 0 if identical, else 1 */
+   142	static long cmp_bytes(const mxArray *a, const mxArray *b) {
+   143	  size_t na = mxGetNumberOfElements(a) * mxGetElementSize(a), nb = mxGetNumberOfElements(b) * mxGetElementSize(b);
+   144	  if (na != nb) return 1;
+   145	  return memcmp(mxGetData(a), mxGetData(b), na) != 0;
+   146	}
+   147	
+   148	static long ncalls = 0, nfallback = 0, nmismatch = 0;
+   149	
+   150	void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
+   151	  int mode = mode_get(), want = nlhs < 1 ? 1 : nlhs;
+   152	  ncalls++;
+   153	  if (mode == 1) { call_orig(want, plhs, nrhs, prhs); return; }
+   154	  gf_rng rng = gfm_rng();
+   155	  if (mode == 0) {
+   156	    mxArray *sR = gfm_get_state("rand"), *sN = gfm_get_state("randn");
+   157	    int rc = run_c(want, plhs, nrhs, prhs, &rng);
+   158	    if (rc) {
+   159	      nfallback++;
+   160	      fprintf(stderr, "fill_short_gaps.mex: C port declined (code %d), using the m-file\n", rc);
+   161	      gfm_set_state("rand", sR); gfm_set_state("randn", sN);
+   162	      call_orig(want, plhs, nrhs, prhs);
+   163	    }
+   164	    mxDestroyArray(sR); mxDestroyArray(sN);
+   165	    return;
+   166	  }
+   167	  /* check mode */
+   168	  mxArray *sR = gfm_get_state("rand"), *sN = gfm_get_state("randn");
+   169	  mxArray *outc[5] = {0};
+   170	  int rc = run_c(want, outc, nrhs, prhs, &rng);
+   171	  mxArray *cR = gfm_get_state("rand"), *cN = gfm_get_state("randn");
+   172	  gfm_set_state("rand", sR); gfm_set_state("randn", sN);
+   173	  call_orig(want, plhs, nrhs, prhs);
+   174	  int n = (int)mxGetNumberOfElements(prhs[0]), ng = 0;
+   175	  if (nrhs >= 2) { double *g = malloc((size_t)n * sizeof(double)); if (g && !get_vec(prhs[1], g, n)) for (int i = 0; i < n; i++) ng += g[i] != 0; free(g); }
+   176	  if (rc) {
+   177	    nfallback++;
+   178	    fprintf(stderr, "gapfill-check call %ld n %d gaps %d: C declined (code %d)\n", ncalls, n, ng, rc);
+   179	  } else {
+   180	    double md[5] = {0}, dR, dN;
+   181	    long nd[5] = {0};
+   182	    int bad = 0;
+   183	    for (int k = 0; k < want; k++) { nd[k] = cmp_arrays(outc[k], plhs[k], &md[k]); bad = bad || nd[k] != 0; }
+   184	    mxArray *mR = gfm_get_state("rand"), *mN = gfm_get_state("randn");
+   185	    long rR = cmp_bytes(cR, mR), rN = cmp_bytes(cN, mN);
+   186	    mxDestroyArray(mR); mxDestroyArray(mN);
+   187	    (void)dR; (void)dN;
+   188	    bad = bad || rR != 0 || rN != 0;
+   189	    if (bad) nmismatch++;
+   190	    fprintf(stderr, "gapfill-check call %ld n %d gaps %d nout %d: %s", ncalls, n, ng, want, bad ? "MISMATCH" : "identical");
+   191	    if (bad) {
+   192	      for (int k = 0; k < want; k++) fprintf(stderr, " out%d %ld/%.3g", k + 1, nd[k], md[k]);
+   193	      fprintf(stderr, " rand %ld randn %ld", rR, rN);
+   194	    }
+   195	    fprintf(stderr, "\n");
+   196	  }
+   197	  for (int k = 0; k < 5; k++) if (outc[k]) mxDestroyArray(outc[k]);
+   198	  mxDestroyArray(sR); mxDestroyArray(sN); mxDestroyArray(cR); mxDestroyArray(cN);
+   199	}
+
+
+===== FILE: src/mex/identify_astrophysical_events.c (90 lines) =====
+     1	/* identify_astrophysical_events.mex - drop-in for NASA's dv/validate/mfiles/cotrending/
+     2	 * identify_astrophysical_events.m (used by TPS's identify_outliers_by_quarter and fill_short_gaps),
+     3	 * running the C port in src/gapfill.c. No random numbers are involved. A renamed copy of the
+     4	 * original, identify_astrophysical_events_orig.m, must sit next to it: it handles what the port does
+     5	 * not cover (singleton removal) and is the reference of KR_GAPFILL_MODE=check (see fill_short_gaps.c). */
+     6	#include <math.h>
+     7	#include <stdio.h>
+     8	#include <stdlib.h>
+     9	#include "gf_common.h"
+    10	
+    11	static int mode_get(void) {
+    12	  const char *m = getenv("KR_GAPFILL_MODE");
+    13	  if (!m || !*m || !strcmp(m, "c")) return 0;
+    14	  if (!strcmp(m, "m")) return 1;
+    15	  if (!strcmp(m, "check")) return 2;
+    16	  return 0;
+    17	}
+    18	
+    19	static int run_c(int nlhs, mxArray **plhs, int nrhs, const mxArray **prhs) {
+    20	  if (nrhs < 3 || nrhs > 5 || nlhs > 2) return -1;
+    21	  const mxArray *af = prhs[0], *ag = prhs[1];
+    22	  if (!mxIsDouble(af) || mxIsComplex(af)) return -2;
+    23	  int n = (int)mxGetNumberOfElements(af);
+    24	  if (n < 1 || mxGetNumberOfDimensions(af) != 2 || (mxGetM(af) != 1 && mxGetN(af) != 1)) return -2;
+    25	  if (nrhs >= 4 && !mxIsEmpty(prhs[3]) && mxGetScalar(prhs[3]) != 0) return -3;   /* singleton removal */
+    26	  double maxDuty = 0.2;
+    27	  if (nrhs >= 5) maxDuty = mxGetScalar(prhs[4]);
+    28	  gf_params p;
+    29	  if (gfm_params(prhs[2], &p)) return -4;
+    30	  unsigned char *g = calloc((size_t)n, 1);
+    31	  double *tr = malloc((size_t)n * sizeof(double));
+    32	  if (!g || !tr) { free(g); free(tr); return -5; }
+    33	  if (!mxIsEmpty(ag)) {
+    34	    if ((int)mxGetNumberOfElements(ag) != n) { free(g); free(tr); return -6; }
+    35	    for (int i = 0; i < n; i++) g[i] = mxIsLogical(ag) ? mxGetLogicals(ag)[i] != 0 : mxGetPr(ag)[i] != 0;
+    36	  }
+    37	  gf_ivec a = {0};
+    38	  int tv = 0, rc = gf_identify_astrophysical_events(mxGetPr(af), g, n, &p, maxDuty, &a, tr, &tv);
+    39	  if (rc) { free(g); free(tr); gf_iv_free(&a); return rc * 100; }
+    40	  plhs[0] = mxCreateDoubleMatrix(a.n, a.n ? 1 : 0, mxREAL);
+    41	  for (int i = 0; i < a.n; i++) mxGetPr(plhs[0])[i] = a.v[i];
+    42	  if (nlhs >= 2) {
+    43	    if (tv) { plhs[1] = mxCreateDoubleMatrix(n, 1, mxREAL); memcpy(mxGetPr(plhs[1]), tr, (size_t)n * sizeof(double)); }
+    44	    else plhs[1] = mxCreateDoubleMatrix(0, 0, mxREAL);
+    45	  }
+    46	  free(g); free(tr); gf_iv_free(&a);
+    47	  return 0;
+    48	}
+    49	
+    50	static long cmp_arrays(const mxArray *a, const mxArray *b) {
+    51	  size_t na = mxGetNumberOfElements(a), nb = mxGetNumberOfElements(b);
+    52	  if (na != nb || mxGetClassID(a) != mxGetClassID(b) || mxGetNumberOfDimensions(a) != mxGetNumberOfDimensions(b)
+    53	      || mxIsComplex(a) || mxIsComplex(b) || mxIsSparse(a) || mxIsSparse(b)) return -1;
+    54	  for (mwSize d = 0; d < mxGetNumberOfDimensions(a); d++) if (mxGetDimensions(a)[d] != mxGetDimensions(b)[d]) return -1;
+    55	  if (!mxIsDouble(a)) return memcmp(mxGetData(a), mxGetData(b), na * mxGetElementSize(a)) != 0;
+    56	  long nd = 0;
+    57	  for (size_t i = 0; i < na; i++) {
+    58	    double x = mxGetPr(a)[i], y = mxGetPr(b)[i];
+    59	    if (memcmp(&x, &y, sizeof x) != 0 && !(isnan(x) && isnan(y))) nd++;
+    60	  }
+    61	  return nd;
+    62	}
+    63	
+    64	static long ncalls = 0;
+    65	
+    66	void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
+    67	  int mode = mode_get(), want = nlhs < 1 ? 1 : nlhs;
+    68	  ncalls++;
+    69	  if (mode == 1) { mexCallMATLAB(want, plhs, nrhs, (mxArray **)prhs, "identify_astrophysical_events_orig"); return; }
+    70	  if (mode == 0) {
+    71	    int rc = run_c(want, plhs, nrhs, prhs);
+    72	    if (rc) {
+    73	      fprintf(stderr, "identify_astrophysical_events.mex: C port declined (code %d), using the m-file\n", rc);
+    74	      mexCallMATLAB(want, plhs, nrhs, (mxArray **)prhs, "identify_astrophysical_events_orig");
+    75	    }
+    76	    return;
+    77	  }
+    78	  mxArray *outc[2] = {0};
+    79	  int rc = run_c(want, outc, nrhs, prhs);
+    80	  mexCallMATLAB(want, plhs, nrhs, (mxArray **)prhs, "identify_astrophysical_events_orig");
+    81	  int n = (int)mxGetNumberOfElements(prhs[0]);
+    82	  if (rc) fprintf(stderr, "astro-check call %ld n %d: C declined (code %d)\n", ncalls, n, rc);
+    83	  else {
+    84	    long d0 = cmp_arrays(outc[0], plhs[0]), d1 = want > 1 ? cmp_arrays(outc[1], plhs[1]) : 0;
+    85	    fprintf(stderr, "astro-check call %ld n %d nout %d: %s", ncalls, n, want, (d0 || d1) ? "MISMATCH" : "identical");
+    86	    if (d0 || d1) fprintf(stderr, " out1 %ld out2 %ld", d0, d1);
+    87	    fprintf(stderr, "\n");
+    88	  }
+    89	  for (int k = 0; k < 2; k++) if (outc[k]) mxDestroyArray(outc[k]);
+    90	}
+
+
+===== FILE: tps/search/mfiles/fill_short_gaps.m (644 lines) =====
+     1	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     2	% function  [timeSeriesWithGapsFilled, masterIndexOfAstroEvents, ...
+     3	%               longDataGapIndicators, uncertaintiesWithGapsFilled] = ...
+     4	%               fill_short_gaps(timeSeriesWithGaps, dataGapIndicators, ...
+     5	%               indexOfAstroEvents, debugFlag, gapFillParametersStruct, ...
+     6	%               uncertaintiesWithGaps )
+     7	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+     8	% Description:
+     9	%         This function fills the short data gaps in a non stationary time
+    10	%         series using an AR Model.  Trends are removed to render the time
+    11	%         series stationary and the autocorrelation function is built using
+    12	%         all available cadences in the stationary time series.
+    13	%
+    14	% Inputs:
+    15	%         1. timeSeriesWithGaps - time series into which data gaps have been introduced-
+    16	%         2. dataGapIndicators - a logical array with 1's indicating data gaps and 0's
+    17	%            indicating available samples
+    18	%         3. indexOfAstroEvents - cadence indices that were previously
+    19	%            identified as being part of astrophysical events.  If set to
+    20	%            zero then the identification will be done internally to this
+    21	%            function.
+    22	%         4. debugFlag - flag to turn on plotting the data gaps as they are filled
+    23	%         5. gapFillParametersStruct - a structure containing the following
+    24	%            fields
+    25	%            madXFactor = 10 % this factor will be used to multiply the
+    26	%                median absolute deviation to set the threshold for outliers
+    27	%            maxGiantTransitDurationInHours = 72 % if large number of consecutive
+    28	%                cadences are identified as part of giant transits (because
+    29	%                of inappropriate outlier threshold setting), only the first
+    30	%                ncadences in 'maxGiantTransitDurationInHours' will be
+    31	%                marked as being part of giant transits
+    32	%            maxDetrendPolyOrder = 25 % max order of polynomial used
+    33	%                for detrending
+    34	%            maxArOrderLimit =  25; % max AR model order limit set for choose_fpe_model_order function.
+    35	%            maxCorrelationWindowXFactor =  5; % correlation window
+    36	%                size is 'maxCorrelationWindowXFactor' times
+    37	%                'maxArOrderLimit'
+    38	%            cadenceDurationInMinutes = 30 % long/short cadence duration
+    39	%                in minutes
+    40	%            gapFillModeIsAddBackPredictionError = true % this flag
+    41	%            allows this short gap fill agorithm act in two modes
+    42	%               (1) estimation of missing values using AR model prediction
+    43	%               (2) estimation of missing values + prediction errors - this
+    44	%               allows each eavelet scale to maintain noise variance across
+    45	%               the gaps when missing values are filled in
+    46	%                 Second mode is useful for transit detection algorithm
+    47	%                 which forms detection statistics in the wavelet domain
+    48	%                 and the algorithm is sensitive to discontinuities in the
+    49	%                 wavelet scales (if missing values are estimated over a
+    50	%                 gap, and the filled in time series is wavelet transormed,
+    51	%                 the same gap appears to have zero variance in each scale)
+    52	%            giantTransitPolyFitChunkLengthInHours = 72 % controls the
+    53	%               chunk length of the data when doing robust AI criteria and
+    54	%               polynomial fitting in identify_giant_transits.m
+    55	%         6. uncertaintiesWithGaps - a time series of uncertainties
+    56	%                  associated with each sample, with zeros where no samples exis
+    57	%         7. fittedTrend - specify the trend if available to avoid the
+    58	%               costly call to piecewise_robustfit_timeseries.
+    59	%
+    60	% Output:
+    61	%         1. timeSeriesWithGapsFilled - time series where data gaps have been
+    62	%            filled with estimated samples
+    63	%         2. masterIndexOfAstroEvents - index of samples identified as
+    64	%            part of astrophysical events
+    65	%         3. longDataGapIndicators - a logical array with 1's indicating
+    66	%            long data gaps that were left unfilled and 0's indicating available samples
+    67	%         4. uncertaintiesWithGapsFilled - time series of uncertainties
+    68	%            where filled-in samples also have uncertainties associated
+    69	%            with them
+    70	%         5. fittedTrend - output the trend for use in subsequent calls
+    71	%
+    72	%
+    73	% References:
+    74	%         [1] KADN-26067 Short Data Gap Filling Algorithm
+    75	%         [2] Peter J. Brockwell and Richard A. Davis, "Introduction to Time
+    76	%             Series and Forecasting", Springer, 2002 pages 170 -171
+    77	%         [3] M. Hayes, "Statistical Signal Processing and Modeling", John
+    78	%             wiley & Sons inc.,1996
+    79	%         [4] C. W. Therrien, "Discrete Random Signals and Statistical
+    80	%             Signal Processing", Prentice-Hall Inc., Englewood Cliffs, New
+    81	%             Jersey, 1992.
+    82	%~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    83	% 
+    84	% Copyright 2017 United States Government as represented by the
+    85	% Administrator of the National Aeronautics and Space Administration.
+    86	% All Rights Reserved.
+    87	% 
+    88	% NASA acknowledges the SETI Institute's primary role in authoring and
+    89	% producing the Kepler Data Processing Pipeline under Cooperative
+    90	% Agreement Nos. NNA04CC63A, NNX07AD96A, NNX07AD98A, NNX11AI13A,
+    91	% NNX11AI14A, NNX13AD01A & NNX13AD16A.
+    92	% 
+    93	% This file is available under the terms of the NASA Open Source Agreement
+    94	% (NOSA). You should have received a copy of this agreement with the
+    95	% Kepler source code; see the file NASA-OPEN-SOURCE-AGREEMENT.doc.
+    96	% 
+    97	% No Warranty: THE SUBJECT SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY
+    98	% WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY,
+    99	% INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SUBJECT SOFTWARE
+   100	% WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF
+   101	% MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, OR FREEDOM FROM
+   102	% INFRINGEMENT, ANY WARRANTY THAT THE SUBJECT SOFTWARE WILL BE ERROR
+   103	% FREE, OR ANY WARRANTY THAT DOCUMENTATION, IF PROVIDED, WILL CONFORM
+   104	% TO THE SUBJECT SOFTWARE. THIS AGREEMENT DOES NOT, IN ANY MANNER,
+   105	% CONSTITUTE AN ENDORSEMENT BY GOVERNMENT AGENCY OR ANY PRIOR RECIPIENT
+   106	% OF ANY RESULTS, RESULTING DESIGNS, HARDWARE, SOFTWARE PRODUCTS OR ANY
+   107	% OTHER APPLICATIONS RESULTING FROM USE OF THE SUBJECT SOFTWARE.
+   108	% FURTHER, GOVERNMENT AGENCY DISCLAIMS ALL WARRANTIES AND LIABILITIES
+   109	% REGARDING THIRD-PARTY SOFTWARE, IF PRESENT IN THE ORIGINAL SOFTWARE,
+   110	% AND DISTRIBUTES IT "AS IS."
+   111	% 
+   112	% Waiver and Indemnity: RECIPIENT AGREES TO WAIVE ANY AND ALL CLAIMS
+   113	% AGAINST THE UNITED STATES GOVERNMENT, ITS CONTRACTORS AND
+   114	% SUBCONTRACTORS, AS WELL AS ANY PRIOR RECIPIENT. IF RECIPIENT'S USE OF
+   115	% THE SUBJECT SOFTWARE RESULTS IN ANY LIABILITIES, DEMANDS, DAMAGES,
+   116	% EXPENSES OR LOSSES ARISING FROM SUCH USE, INCLUDING ANY DAMAGES FROM
+   117	% PRODUCTS BASED ON, OR RESULTING FROM, RECIPIENT'S USE OF THE SUBJECT
+   118	% SOFTWARE, RECIPIENT SHALL INDEMNIFY AND HOLD HARMLESS THE UNITED
+   119	% STATES GOVERNMENT, ITS CONTRACTORS AND SUBCONTRACTORS, AS WELL AS ANY
+   120	% PRIOR RECIPIENT, TO THE EXTENT PERMITTED BY LAW. RECIPIENT'S SOLE
+   121	% REMEDY FOR ANY SUCH MATTER SHALL BE THE IMMEDIATE, UNILATERAL
+   122	% TERMINATION OF THIS AGREEMENT.
+   123	%
+   124	function  [timeSeriesWithGapsFilled, indexOfAstroEvents, longDataGapIndicators, ...
+   125	    uncertaintiesWithGapsFilled, fittedTrend] = fill_short_gaps(timeSeriesWithGaps, ...
+   126	    dataGapIndicators, indexOfAstroEvents, debugFlag, gapFillParametersStruct, ...
+   127	    uncertaintiesWithGaps, fittedTrend )
+   128	
+   129	if ~isfield(gapFillParametersStruct,'cadenceDurationInMinutes')
+   130	    gapFillParametersStruct.cadenceDurationInMinutes = 29.4244;
+   131	end 
+   132	
+   133	MAX_ADAPTIVE_WINDOW_X_FACTOR = 25; % set a hard limit to the window size for the adaptive AR model
+   134	
+   135	% constants
+   136	maxArOrderLimit                     = gapFillParametersStruct.maxArOrderLimit;
+   137	maxCorrelationWindowXFactor         = gapFillParametersStruct.maxCorrelationWindowXFactor;
+   138	maxDetrendPolyOrder                 = gapFillParametersStruct.maxDetrendPolyOrder;
+   139	gapFillModeIsAddBackPredictionError = gapFillParametersStruct.gapFillModeIsAddBackPredictionError;
+   140	madXFactor                          = gapFillParametersStruct.madXFactor;
+   141	cadenceDurationInMinutes            = gapFillParametersStruct.cadenceDurationInMinutes;
+   142	giantTransitPolyFitChunkLength      = gapFillParametersStruct.giantTransitPolyFitChunkLengthInHours;
+   143	autoCorrThreshold                   = gapFillParametersStruct.arAutoCorrelationThreshold;
+   144	maxCorrelationWindowLimit           = maxCorrelationWindowXFactor * maxArOrderLimit;
+   145	polyFitChunkLengthInCadences        = fix(giantTransitPolyFitChunkLength * 60/cadenceDurationInMinutes);
+   146	maxAdaptiveWindowSize               = maxCorrelationWindowLimit * MAX_ADAPTIVE_WINDOW_X_FACTOR;
+   147	
+   148	upwardAstroEvents = [];
+   149	
+   150	if ( exist('uncertaintiesWithGaps', 'var') && ~isempty(uncertaintiesWithGaps) )
+   151	    uncertaintiesWithGapsFilled =  uncertaintiesWithGaps;
+   152	else
+   153	    uncertaintiesWithGapsFilled = [] ;
+   154	end
+   155	
+   156	indexAvailable = find(~dataGapIndicators); % index of available points
+   157	indexUnavailable = find(dataGapIndicators); % index of not available points
+   158	
+   159	if (indexOfAstroEvents == 0)
+   160	    [indexOfAstroEvents, fittedTrend] = identify_astrophysical_events(timeSeriesWithGaps, ...
+   161	        dataGapIndicators, gapFillParametersStruct); 
+   162	end
+   163	
+   164	if isempty(indexUnavailable)
+   165	    % there are no gaps so just exit
+   166	    timeSeriesWithGapsFilled = timeSeriesWithGaps;
+   167	    longDataGapIndicators = dataGapIndicators;
+   168	    if isequal(indexOfAstroEvents,0)
+   169	        indexOfAstroEvents = [];
+   170	    end
+   171	    
+   172	    % if we need to output a fittedTrend but dont have one, then generate
+   173	    if( isequal(nargout,5) && ( ~exist('fittedTrend', 'var') || isempty(fittedTrend) ) )
+   174	        fittedTrend = piecewise_robustfit_timeseries(timeSeriesWithGaps, polyFitChunkLengthInCadences, ...
+   175	            madXFactor, maxDetrendPolyOrder, dataGapIndicators); 
+   176	    end
+   177	
+   178	    return;
+   179	end
+   180	
+   181	if debugFlag    
+   182	    indexOfAvailable = find(~dataGapIndicators);
+   183	    plot(indexOfAvailable, timeSeriesWithGaps(indexOfAvailable),'b.-');
+   184	    if ~isempty(indexOfAstroEvents)
+   185	        hold on;
+   186	        plot(indexOfAstroEvents,timeSeriesWithGaps(indexOfAstroEvents),'mo');
+   187	    end   
+   188	end
+   189	
+   190	% this code is sometimes called with fillIndices so we need to
+   191	% explicitly throw out astro events that are in data gaps
+   192	indexOfAstroEvents = setdiff(indexOfAstroEvents, find(dataGapIndicators)) ;
+   193	
+   194	% There is a tradeoff between loosening the detrending and autocorrelation
+   195	% window size for AR.  If we do a loose global detrend then we would need a
+   196	% larger window when we construct the autocorrelation function since the
+   197	% residual would have a lot of correlation structure left.  This can lead
+   198	% to noisy prediction values.  Here I elect to do a more sophisticated
+   199	% piecewise detrend which should give me a more well behaved residual and
+   200	% allow me to use a smaller autocorrelation window for AR.  Of course the
+   201	% draw back to this approach is that the fitted trend has to be spot on.
+   202	
+   203	if( ~exist('fittedTrend', 'var') || isempty(fittedTrend) )
+   204	    fittedTrend = piecewise_robustfit_timeseries(timeSeriesWithGaps, polyFitChunkLengthInCadences, ...
+   205	        madXFactor, maxDetrendPolyOrder, dataGapIndicators); 
+   206	end
+   207	 
+   208	timeSeriesForAutoCorr = timeSeriesWithGaps - fittedTrend;
+   209	
+   210	% determine the auto corr window size for AR by thresholding on the full
+   211	% autocorrelation both with and without giant transits
+   212	
+   213	adaptiveWindowLengthWithTransits = compute_autocorrelation_window_size( timeSeriesForAutoCorr, ...
+   214	    autoCorrThreshold, indexUnavailable);
+   215	
+   216	adaptiveWindowLengthNoTransits = compute_autocorrelation_window_size( timeSeriesForAutoCorr, ...
+   217	    autoCorrThreshold, union(indexUnavailable,indexOfAstroEvents));
+   218	
+   219	% ensure the window is not too large
+   220	
+   221	adaptiveWindowLengthWithTransits = min( maxAdaptiveWindowSize, adaptiveWindowLengthWithTransits );
+   222	adaptiveWindowLengthNoTransits = min( maxAdaptiveWindowSize, adaptiveWindowLengthNoTransits );
+   223	
+   224	[gapArray, ~] =  identify_contiguous_integer_values(indexUnavailable);
+   225	numGaps = length(gapArray);
+   226	
+   227	% if there is a data gap in the very beginning, it makes sense to fill the
+   228	% missing samples that are far from the beginning (closer to existing
+   229	% samples) first; so reverse the missing samples fill order for the first
+   230	% gap
+   231	endSamples = zeros(length(indexUnavailable),1);
+   232	if (gapArray{1}(1) == 1) % there is a gap in the beginning
+   233	    % reverse the indexUnavailable order in the first gap            
+   234	    sizeOfFirstGap = length(gapArray{1});
+   235	    indexUnavailable(1:sizeOfFirstGap) = flipud(indexUnavailable(1:sizeOfFirstGap));
+   236	    gapArray{1} = flipud(gapArray{1});
+   237	    endSamples(1:sizeOfFirstGap) = indexUnavailable(1:sizeOfFirstGap);
+   238	    % collect first gap and last gap missing samples (extrapolation)
+   239	end
+   240	if (gapArray{end}(end) == length(timeSeriesWithGaps)) % there is a gap in the end
+   241	    sizeOfLastGap = length(gapArray{end});
+   242	    startIndex = find(endSamples==0, 1, 'first');
+   243	    endSamples(startIndex:startIndex+sizeOfLastGap-1) = indexUnavailable(end - sizeOfLastGap +1 :end);
+   244	    % collect first gap and last gap missing samples (extrapolation)
+   245	end
+   246	% trim endSamples so we store only cadences associated with gaps that 
+   247	%include the first and/or last cadence in the order in which they will be
+   248	%filled - this only affects the way the fitted trend is done later
+   249	startIndex = find(endSamples==0, 1, 'first');
+   250	endSamples(startIndex:end) = [];
+   251	
+   252	for j = 1:numGaps
+   253	    
+   254	    gapIndices = gapArray{j};
+   255	    gapSize = length(gapArray{j});
+   256	    wasPartOfGiantTransit = false;
+   257	    needNewAutoCorrFlag = false;
+   258	    
+   259	    % do not fill the data gap if gap size is long (i.e., >= maxCorrelationWindowLimit)
+   260	    if (gapSize > maxCorrelationWindowLimit)
+   261	        continue;
+   262	    end;
+   263	    
+   264	    for i = gapIndices(:)'
+   265	        
+   266	        [isMiddleOfGiantTransit, isPartOfGiantTransit] = ...
+   267	            assess_giant_transit_association( indexAvailable, ...
+   268	            indexOfAstroEvents, i,timeSeriesWithGaps );
+   269	        
+   270	        % check to see if the value of isPartOfGiantTransit has changed
+   271	        % since the last i.  If it has changed then we need to redo the
+   272	        % autocorrelation
+   273	        
+   274	        if ~isequal(isPartOfGiantTransit, wasPartOfGiantTransit)
+   275	            needNewAutoCorrFlag = true;
+   276	        end
+   277	        
+   278	        % double check that there will be available lags for this cadence -
+   279	        % if not then we need to recompute the autocorrelation.  This can
+   280	        % happen when the available cadences are all on one side of the gap
+   281	        % and the gap is larger than the number of available cadences in
+   282	        % the window
+   283	        if( i~=gapIndices(1) )
+   284	            iLags = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) ;
+   285	            if( isempty(iLags) )
+   286	                needNewAutoCorrFlag = true;
+   287	            end
+   288	        end
+   289	        
+   290	        % if this is the first sample for this gap then set up the
+   291	        % correlation window and compute the autocorrelation
+   292	        if ( i==gapIndices(1) || ismember(i,endSamples) || needNewAutoCorrFlag )
+   293	            
+   294	            needNewAutoCorrFlag = false;
+   295	            wasPartOfGiantTransit = isPartOfGiantTransit;
+   296	            
+   297	            correlationWindowLength = max(2*gapSize,maxCorrelationWindowLimit);
+   298	            if isPartOfGiantTransit
+   299	                correlationWindowLength = max(correlationWindowLength,adaptiveWindowLengthWithTransits);
+   300	            else
+   301	                correlationWindowLength = max(correlationWindowLength,adaptiveWindowLengthNoTransits); 
+   302	            end
+   303	            
+   304	            iAttempt=0;
+   305	            indexOfAvailableInCorrWindow = [];
+   306	            while (length(indexOfAvailableInCorrWindow) <= 2 && iAttempt < 5)
+   307	                iAttempt = iAttempt+1;
+   308	                
+   309	                if (i <= gapIndices(end))
+   310	                    indexOfAvailableInCorrWindow = (i-iAttempt*correlationWindowLength):(gapIndices(end)+iAttempt*correlationWindowLength);
+   311	                    indexOfAvailableInCorrWindow = indexOfAvailableInCorrWindow(:);
+   312	                else
+   313	                    % the gap is on an end, so the correlation window
+   314	                    % extends in one direction
+   315	                    indexOfAvailableInCorrWindow = i:(i+iAttempt*correlationWindowLength);
+   316	                    indexOfAvailableInCorrWindow = indexOfAvailableInCorrWindow(:);
+   317	                end
+   318	                % collect indices of available points that are within the correlation window
+   319	                indexOfAvailableInCorrWindow = intersect(indexAvailable,indexOfAvailableInCorrWindow);
+   320	                if ~isPartOfGiantTransit
+   321	                    indexOfAvailableInCorrWindow = setdiff(indexOfAvailableInCorrWindow, indexOfAstroEvents);
+   322	                end
+   323	            end
+   324	              
+   325	            % do not fill the data gap if there is only one sample in the
+   326	            % correlation window or none at all
+   327	            if(isempty(indexOfAvailableInCorrWindow) || length(indexOfAvailableInCorrWindow) <= 2)
+   328	                break;
+   329	            end;
+   330	            
+   331	            nTimeSteps = (min(indexOfAvailableInCorrWindow):max(indexOfAvailableInCorrWindow))';
+   332	            timeSeriesWithGapInCorrWindow = timeSeriesWithGaps(nTimeSteps);
+   333	
+   334	            % check to see whether this 'i' is part of the first gap or last gap -
+   335	            % involves extrapolationfind(indexOfAvailableInCorrWindow > i, 1, 'first');
+   336	            if ismember(i,endSamples)
+   337	                [fittedTrendInCorrWindow]  = fit_trend(nTimeSteps, indexOfAvailableInCorrWindow, ...
+   338	                    timeSeriesWithGaps,  maxDetrendPolyOrder);
+   339	            else
+   340	                 fittedTrendInCorrWindow = fittedTrend(nTimeSteps);
+   341	            end
+   342	
+   343	            % remove trend and obtain residuals which are  ~ stationary
+   344	            timeSeriesWithGapInCorrWindow = timeSeriesWithGapInCorrWindow - fittedTrendInCorrWindow;
+   345	            
+   346	            % set gaps to zeros
+   347	            [indexToIgnore, ia ] = setdiff(nTimeSteps,indexOfAvailableInCorrWindow);
+   348	            timeSeriesWithGapInCorrWindow(ia) = 0;
+   349	            
+   350	            % for samples that are in the middle of giant transits, linearly
+   351	            % interpolate
+   352	            if(isMiddleOfGiantTransit )
+   353	                timeSeriesWithGapInCorrWindow = interp1(indexOfAvailableInCorrWindow,timeSeriesWithGaps(indexOfAvailableInCorrWindow), nTimeSteps, 'linear');
+   354	            end;
+   355	
+   356	            % get the autocovariance of timeSeriesWithGapInCorrWindow vector
+   357	            r = xcorr(timeSeriesWithGapInCorrWindow, 'biased');
+   358	            r = r(length(timeSeriesWithGapInCorrWindow):end);
+   359	            
+   360	            % choose model order here for this segment of the time series
+   361	            % adaptively
+   362	            maxAROrder =  min(fix(length(timeSeriesWithGapInCorrWindow)/2),maxArOrderLimit);
+   363	
+   364	            % finalPredictionError(p) is the variance estimate of the white noise
+   365	            % input to the AR model of order p
+   366	            [modelOrderAR, finalPredictionError] = choose_fpe_model_order( timeSeriesWithGapInCorrWindow,maxAROrder); % finalPredictionError is an array
+   367	            
+   368	            % collect indices of availble samples in the AR model order size window
+   369	            % determine the first available cadence in both directions and collect
+   370	            % all cadences within the AR window starting from there
+   371	            rightStart = indexOfAvailableInCorrWindow( find(indexOfAvailableInCorrWindow > i, 1, 'first') );
+   372	            leftStart = indexOfAvailableInCorrWindow( find(indexOfAvailableInCorrWindow < i, 1, 'last') );
+   373	            cadencesInARWindow = [leftStart-modelOrderAR+1:leftStart,rightStart:rightStart+modelOrderAR-1]';
+   374	            indexOfAvailableInARWindow = intersect(cadencesInARWindow,indexOfAvailableInCorrWindow)';
+   375	
+   376	            jAttempt = 1;
+   377	            % enlarge the modelOrderAR window if indexOfAvailableInARWindow
+   378	            % is empty for the current modelOrderAR size
+   379	            while (isempty(indexOfAvailableInARWindow))
+   380	                jAttempt = jAttempt+1;
+   381	                cadencesInARWindow = [(leftStart-modelOrderAR*jAttempt+1):leftStart,rightStart:(rightStart+modelOrderAR*jAttempt-1)]';
+   382	                indexOfAvailableInARWindow = intersect(cadencesInARWindow,indexOfAvailableInCorrWindow)';
+   383	            end;
+   384	            
+   385	            [~, indexInTimeSteps] = intersect(nTimeSteps, indexOfAvailableInARWindow); % 'indexInTimeSteps' locates 'indexOfAvailableInARWindow' in  'nTimeSteps'
+   386	        end
+   387	
+   388	        [~, iInTimeSteps] = intersect(nTimeSteps, i); % 'iInTimeSteps' locates 'i' in 'nTimeSteps'
+   389	
+   390	        % compute the lags of samples in the window from 'i'.  Note that the +1
+   391	        % is necessary because zero lag is at the first index of r
+   392	        [iLags, lagsToKeep] = compute_lags(i, indexOfAvailableInARWindow, nTimeSteps) ;
+   393	
+   394	        % form a subset of correlation vector; note that samples that are at
+   395	        % the same distance on either side of 'i' have the same lags and the
+   396	        % correlation function is symmetric.  Note that the +1 is necessary 
+   397	        % because zero lag is at the first index of r
+   398	        ri = r(abs(iLags)+1);
+   399	
+   400	        % T = toeplitz(r) returns the symmetric or Hermitian Toeplitz matrix
+   401	        % formed from vector r, where r defines the first row of the matrix.
+   402	        % remember that the correlation matrix for any stationary random
+   403	        % process is always a symmetric toeplitz matrix and is completely
+   404	        % defined by the correlation function (here by r) for the process
+   405	        %R = toeplitz(r);
+   406	        
+   407	        % The toeplitz() is slow and takes up too much memory when r is
+   408	        % large.  We dont need the whole matrix anyway, so just generate
+   409	        % the parts that we do need instead
+   410	        iLagMatrix=repmat(iLags,1,length(iLags));
+   411	        Ri = r( abs(iLagMatrix - iLagMatrix') + 1 );
+   412	
+   413	        a = Ri\ri; % solve for AR parameters from the equation Ri*a = ri
+   414	
+   415	        if(any(isnan(a(:))) || isempty(a)) % check for NaNs
+   416	
+   417	            [fittedTrendInCorrWindow, fittedPolyOrder,polynomialCoefficients, structureS, scalingCenteringMu]  = ...
+   418	                fit_trend(nTimeSteps, indexOfAvailableInCorrWindow,  timeSeriesWithGaps,  maxDetrendPolyOrder);
+   419	            if ~isempty( uncertaintiesWithGapsFilled )
+   420	                finalPredictionError = uncertaintiesWithGapsFilled(indexOfAvailableInARWindow(lagsToKeep)) .^ 2;
+   421	            else
+   422	                finalPredictionError = zeros( size( indexOfAvailableInARWindow(lagsToKeep) ) ) ;
+   423	            end
+   424	
+   425	            trendValueAtUnavailableSample = polyval(polynomialCoefficients, i, structureS, scalingCenteringMu);
+   426	            fitValue = timeSeriesForAutoCorr(i);
+   427	            needNewAutoCorrFlag = true;
+   428	            
+   429	            if isempty(finalPredictionError)
+   430	                finalPredictionError = 1;
+   431	            end
+   432	
+   433	        else % valid a, so proceed
+   434	
+   435	            % most of the time missing sample 'i' is flanked by available samples -
+   436	            % in which case we can get the trend value at 'i' by looking up the
+   437	            % correct index in 'fittedTrend'
+   438	            if(~isempty(iInTimeSteps))
+   439	                trendValueAtUnavailableSample = fittedTrendInCorrWindow(iInTimeSteps);
+   440	            else
+   441	                % but some times if 'i' is at the very beginning or end,
+   442	                % 'fittedTrend' has to be extrapolated just 1 step ahead/behind
+   443	                % since 'fittedTrend' will not include 'i'  - so use polyval
+   444	                % instead
+   445	
+   446	                [fittedTrendInCorrWindow, fittedPolyOrder,polynomialCoefficients, structureS, scalingCenteringMu]  = ...
+   447	                    fit_trend(nTimeSteps, indexOfAvailableInCorrWindow,  timeSeriesWithGaps,  maxDetrendPolyOrder);
+   448	                trendValueAtUnavailableSample = polyval(polynomialCoefficients, i, structureS, scalingCenteringMu);
+   449	
+   450	            end;
+   451	
+   452	            fitValue = a'*(timeSeriesWithGaps(indexOfAvailableInARWindow(lagsToKeep))- fittedTrendInCorrWindow(indexInTimeSteps(lagsToKeep)));% first step, estimate as weighted sum of residuals
+   453	        end
+   454	
+   455	        % let uncertainty in filled sample equal the rms uncertainty of samples
+   456	        % used to fill gap
+   457	        if ~isempty(uncertaintiesWithGapsFilled)
+   458	            uncertaintiesWithGapsFilled(i) = sqrt(mean(uncertaintiesWithGapsFilled(indexOfAvailableInARWindow(lagsToKeep)) .^ 2));
+   459	        end
+   460	
+   461	        if(gapFillModeIsAddBackPredictionError) % add prediction error back into the estimated sample - this maintains the noise variance across the gap
+   462	            whiteGaussianNoiseSample = max(min(randn(1,1),3), -3);
+   463	            timeSeriesWithGaps(i) = fitValue  + trendValueAtUnavailableSample + sqrt(min(finalPredictionError))*whiteGaussianNoiseSample; % add back trend
+   464	        else  % just estimate, do not add back prediction error
+   465	            timeSeriesWithGaps(i) = fitValue  + trendValueAtUnavailableSample; % add back trend
+   466	        end
+   467	        
+   468	        if isPartOfGiantTransit 
+   469	            indexForMad = ~ismember(nTimeSteps, indexOfAstroEvents) & (timeSeriesWithGapInCorrWindow~=0);
+   470	            corrWindowMad = mad(timeSeriesWithGapInCorrWindow(indexForMad),1);
+   471	            if (timeSeriesWithGaps(i) < (trendValueAtUnavailableSample-madXFactor*corrWindowMad))
+   472	                indexOfAstroEvents = union(indexOfAstroEvents,i);
+   473	                indexOfAstroEvents = indexOfAstroEvents(:);
+   474	            else
+   475	                % remove giant transits that remain bordering this gap
+   476	                % since we just moved outside the giant transit.  Just add
+   477	                % them to the upward indices so they get added back in the
+   478	                % end
+   479	                astroEventsRight = indexOfAstroEvents( indexOfAstroEvents > gapIndices(end) );
+   480	                if ( ~isempty(astroEventsRight) && isequal(astroEventsRight(1)-1,gapIndices(end)) && ~ismember(i,endSamples) )
+   481	                    [astroEventsRightChunks, ~] = identify_contiguous_integer_values( astroEventsRight );
+   482	                    upwardAstroEvents = union(upwardAstroEvents,astroEventsRightChunks{1});
+   483	                    indexOfAstroEvents = setdiff(indexOfAstroEvents,astroEventsRightChunks{1});
+   484	                    upwardAstroEvents = upwardAstroEvents(:);
+   485	                    indexOfAstroEvents = indexOfAstroEvents(:);
+   486	                end
+   487	            end
+   488	        end
+   489	        
+   490	        % make index available next time the autocorrelation is constructed
+   491	        indexAvailable = union(indexAvailable, i);
+   492	        indexUnavailable  =  setdiff(indexUnavailable, i);
+   493	        indexAvailable = indexAvailable(:);
+   494	        indexUnavailable = indexUnavailable(:);
+   495	
+   496	    end % for i=gapIndices(:)
+   497	    
+   498	end % for j=1:numGaps
+   499	
+   500	timeSeriesWithGapsFilled = timeSeriesWithGaps;
+   501	longDataGapIndicators = false(size(dataGapIndicators));
+   502	
+   503	% see if 'indexUnavailable' is empty; if it is not empty, unfilled cadences
+   504	% form one or more long gaps; mark those gaps in 'longDataGapIndicators'
+   505	if(~isempty(indexUnavailable))
+   506	    longDataGapIndicators(indexUnavailable) = true;
+   507	end;
+   508	
+   509	% add back the upward astro events
+   510	indexOfAstroEvents = union(indexOfAstroEvents, upwardAstroEvents);
+   511	indexOfAstroEvents = indexOfAstroEvents(:);
+   512	
+   513	return;
+   514	
+   515	%--------------------------------------------------------------------------
+   516	% Determine the window size by applying a threshold to the normalized
+   517	% autocorrelation function
+   518	%--------------------------------------------------------------------------
+   519	
+   520	function windowLengthInCadences = compute_autocorrelation_window_size( timeSeries, ...
+   521	    threshold, indexUnavailable)
+   522	
+   523	timeSeries(indexUnavailable) = 0;
+   524	autoCorr = xcorr(timeSeries, 'biased');
+   525	autoCorr = autoCorr(length(timeSeries):end);
+   526	autoCorr=abs(autoCorr);
+   527	windowLengthInCadences = find(autoCorr/max(autoCorr) >= threshold, 1, 'last') + 1;
+   528	
+   529	if isempty(windowLengthInCadences)
+   530	    windowLengthInCadences = 0;
+   531	end
+   532	
+   533	return
+   534	
+   535	%--------------------------------------------------------------------------
+   536	% Determine the fill cadence's association to giant transits in the
+   537	% correlation window
+   538	%--------------------------------------------------------------------------
+   539	
+   540	function [isMiddleOfGiantTransit, isPartOfGiantTransit] = ...
+   541	    assess_giant_transit_association( indexOfAvailableInCorrWindow, ...
+   542	    indexOfGiantTransitsInCorrWindow, sampleIndex, timeSeriesWithGaps )
+   543	
+   544	isMiddleOfGiantTransit = false;
+   545	isPartOfGiantTransit = false;
+   546	
+   547	% if inputs are empty then return
+   548	if isempty(indexOfAvailableInCorrWindow)
+   549	    return;
+   550	end
+   551	
+   552	if isempty(indexOfGiantTransitsInCorrWindow)
+   553	    return;
+   554	end
+   555	
+   556	leftOfi = sampleIndex -1;
+   557	rightOfIndex = find(indexOfAvailableInCorrWindow > sampleIndex, 1, 'first');
+   558	if(~isempty(rightOfIndex))
+   559	    rightOfi = indexOfAvailableInCorrWindow(rightOfIndex);
+   560	else
+   561	    rightOfi = -1;
+   562	end;
+   563	
+   564	[giantTransitChunks, ~] = identify_contiguous_integer_values( indexOfGiantTransitsInCorrWindow );
+   565	chunkNumRight =  cellfun(@(x) ismember(rightOfi,x), giantTransitChunks) ;
+   566	chunkNumLeft =  cellfun(@(x) ismember(leftOfi,x), giantTransitChunks) ;
+   567	
+   568	if((ismember(leftOfi, indexOfGiantTransitsInCorrWindow) || ismember(rightOfi, indexOfGiantTransitsInCorrWindow)))
+   569	
+   570	    % decide whether the sample sampleIndex is in the middle of the
+   571	    % transit or descends into a transit on the left/right side
+   572	    if((ismember(leftOfi, indexOfGiantTransitsInCorrWindow) && ismember(rightOfi, indexOfGiantTransitsInCorrWindow)))
+   573	
+   574	        isMiddleOfGiantTransit = true;
+   575	        isPartOfGiantTransit = true;
+   576	
+   577	    elseif( (ismember(rightOfi, indexOfGiantTransitsInCorrWindow)) && (~ismember(leftOfi, indexOfGiantTransitsInCorrWindow)))
+   578	        
+   579	        % keep only giant transits directly bordering the gap for the assessment
+   580	        indexOfGiantTransitsInCorrWindow = giantTransitChunks{chunkNumRight};
+   581	        sortedTransitFlux = sort(timeSeriesWithGaps(indexOfGiantTransitsInCorrWindow),'descend');
+   582	        distanceToTransit = (find(sortedTransitFlux <= timeSeriesWithGaps(rightOfi), 1, 'first'));
+   583	        if isempty(distanceToTransit)
+   584	            isPartOfGiantTransit = false;
+   585	        elseif ((rightOfi - sampleIndex) >= distanceToTransit)
+   586	            isPartOfGiantTransit = false;
+   587	        else
+   588	            isPartOfGiantTransit = true;
+   589	        end
+   590	
+   591	    elseif( (ismember(leftOfi, indexOfGiantTransitsInCorrWindow)) && (~ismember(rightOfi, indexOfGiantTransitsInCorrWindow)) )
+   592	        
+   593	        % keep only giant transits directly bordering the gap for the assessment
+   594	        indexOfGiantTransitsInCorrWindow = giantTransitChunks{chunkNumLeft};
+   595	        sortedTransitFlux = sort(timeSeriesWithGaps(indexOfGiantTransitsInCorrWindow),'descend');
+   596	        distanceToTransit = (find(sortedTransitFlux <= timeSeriesWithGaps(leftOfi), 1, 'first')) - 1; % leftOfi is part of transit, distance to it shows up as 1; correct it to 0
+   597	        if isempty(distanceToTransit)
+   598	            isPartOfGiantTransit = false;
+   599	        elseif (distanceToTransit <= 2) 
+   600	            isPartOfGiantTransit = false;
+   601	        else
+   602	            isPartOfGiantTransit = true;
+   603	        end
+   604	    end
+   605	
+   606	%else
+   607	%    indexOfAvailableInCorrWindow = indexOfNormal; % exclude samples part of giant transits
+   608	end;
+   609	
+   610	return
+   611	
+   612	
+   613	
+   614	%--------------------------------------------------------------------------
+   615	% sub function to compute lags
+   616	%--------------------------------------------------------------------------
+   617	
+   618	function [lagIndices, lagsToKeep] = compute_lags(sampleIndex, indexOfAvailable, nTimeSteps)
+   619	lagIndices = indexOfAvailable - sampleIndex;
+   620	spanLeft = sum(nTimeSteps < sampleIndex);
+   621	spanRight = sum(nTimeSteps > sampleIndex);
+   622	
+   623	%need special handling when the cadence being filled has no
+   624	%available samples to the left or right since it will not be
+   625	%included in the autocorrelation
+   626	if isequal(spanLeft,0)
+   627	    lagsToKeep = lagIndices < spanRight;
+   628	elseif isequal(spanRight,0)
+   629	    lagsToKeep = lagIndices > -spanLeft;
+   630	else
+   631	    lagsToKeep = lagIndices <= spanRight & lagIndices >= -spanLeft;
+   632	end
+   633	
+   634	lagIndices = lagIndices( lagsToKeep );
+   635	lagIndices = lagIndices(:);
+   636	return
+   637	
+   638	
+   639	
+   640	
+   641	
+   642	
+   643	
+   644	
