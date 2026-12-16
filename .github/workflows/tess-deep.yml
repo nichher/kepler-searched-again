@@ -1,0 +1,75 @@
+name: Deep TESS check of Kepler signals (free runners, no spend)
+# push to branch tess-deep-run: reads tessdeep.conf (IN = list with kic, period_d, epoch_mjd, duration_h, depth_ppm,
+# n_tr, kind, name, pmin, pmax; STAGE = folder name; SHARDS; INJ; NULLS), runs tools/analysis/tess_deep.py on
+# SHARDS hosted runners (MAST S3 Kepler curves, TESScut FFI cutouts, SPOC / TESS-SPOC curves, TIC) and commits
+# results/tess_deep/<STAGE>/ (summary.csv, one json + png per signal, logs) to branch pilot-results.
+on:
+  push:
+    branches: [tess-deep-run]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.c.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Synthetic tests
+        run: python3 -m pip install --quiet numpy scipy astropy matplotlib && python3 tests/py/test_tess_deep.py
+      - id: c
+        run: |
+          source tessdeep.conf
+          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($SHARDS))))")" >> "$GITHUB_OUTPUT"
+  check:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python packages
+        run: python3 -m pip install --quiet "lightkurve>=2.4" astroquery scipy matplotlib
+      - name: Check signals
+        run: |
+          source tessdeep.conf
+          mkdir -p out
+          timeout 315m python3 tools/analysis/tess_deep.py --in "$IN" --out out --shard ${{ matrix.shard }}/$SHARDS \
+            --cache /tmp/tess_cache --inj "$INJ" --nulls "$NULLS" 2>&1 | tee out/log_${{ matrix.shard }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tessdeep-${{ matrix.shard }}
+          path: out/
+  collect:
+    needs: check
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tessdeep-*
+          merge-multiple: true
+          path: parts
+      - name: Commit results to pilot-results
+        run: |
+          set -u; source tessdeep.conf; source scripts/res_git.sh; res_setup
+          d=res/results/tess_deep/$STAGE; mkdir -p "$d"
+          python3 - "$d/summary.csv" parts/summary_*.csv <<'PY'
+          import csv, sys
+          rows, cols = [], None
+          for p in sys.argv[2:]:
+              r = csv.DictReader(open(p, newline='')); cols = cols or r.fieldnames; rows += list(r)
+          order = {'backs': 0, 'rules out': 1, 'mixed': 2, "can't test": 3, 'error': 4}
+          rows.sort(key=lambda r: (r['kind'] != 'control', order.get(r['label'], 5), r['kic']))
+          w = csv.DictWriter(open(sys.argv[1], 'w', newline=''), fieldnames=cols); w.writeheader(); w.writerows(rows)
+          from collections import Counter; print(Counter(r['label'] for r in rows))
+          PY
+          cp parts/*.json parts/*.png parts/log_*.txt "$d/" 2>/dev/null || true
+          cp "$IN" "$d/input.csv"
+          res_push "tess deep $STAGE $(date -u +%FT%TZ)"
