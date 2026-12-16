@@ -654,3 +654,19 @@ with their date and reason; results are reported against the plan below, not a p
 - Vetter check: vet_periodic v2.3 keeps the HAT-P-7, KOI-13 and Kepler-76 occultations (secondary/transit
   0.9-2.0 % against the 3 % cut); it would fail hot Jupiters with a/R* below ~4-5 and high albedo or strong
   thermal emission. No vetter change made.
+
+## 2026-12-16 — glow search: review fixes (MAI-2 review of 31594a9)
+- glow_search.py: BEER errors from the full 4x4 covariance plus the blind phase zero's uncertainty (beaming error
+  ~1.4x larger at the median z >= 100 row); Lambert-corrected ellipsoidal error; grid ends count as maxima;
+  4 top + 4 separated raw maxima; family/sidelobe merge only when the weaker member does not survive subtraction
+  of the stronger one's harmonics; amplitudes and covariance from a joint trend+harmonic fit; conditioning check on
+  every least-squares solve; coherence and half-mission tests on both harmonics; rotation stand-in binned at 0.1 d
+  (6-h bins aliased 0.25-0.5 d periods); companion labels are minimum masses; docstring no longer claims z >= 30
+  is ~1e-3 false alarms per star.
+- New: glow_fap.py (z -> per-star FAP from null light curves, `--fap-table`), glow_vet.py (CROWDSAP, SAP vs PDC,
+  centroid, pre-subtraction spot gates; no planet claim without vet_pass). Synthetic tests for each fix in CI.
+- Known systems unchanged in substance: Kepler-76, HAT-P-7, KOI-13 and KIC 3851707 recovered at the same periods,
+  all pass; glow_vet passes Kepler-76, KOI-13, 3851707, HAT-P-7 centroid-inconclusive.
+- The 151,734-star run (research/glow-run, code 31594a9) needs a rerun with this code, not only a rescoring
+  (finding 1 can be rescored from saved rows: 336 -> ~394 passes at z >= 100; fixes 5, 6, 7, 10 and the rotation
+  alias need the light curves: 14 of 48 re-run stars got a new z >= 30 row, 9 a new top row).
