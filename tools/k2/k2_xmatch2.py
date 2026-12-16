@@ -67,10 +67,8 @@ def main():
 
     t = time.time()
     q = ("SELECT t.epic, g.source_id, g.phot_g_mean_mag, g.ruwe, "
-         "DISTANCE(POINT('ICRS', g.ra, g.dec), POINT('ICRS', t.ra, t.dec))*3600 AS d, v.best_class_name, e.frequency "
-         "FROM gaiadr3.gaia_source AS g JOIN tap_upload.t AS t ON 1=CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', t.ra, t.dec, 12/3600.)) "
-         "LEFT OUTER JOIN gaiadr3.vari_classifier_result AS v ON v.source_id = g.source_id "
-         "LEFT OUTER JOIN gaiadr3.vari_eclipsing_binary AS e ON e.source_id = g.source_id")
+         "DISTANCE(POINT('ICRS', g.ra, g.dec), POINT('ICRS', t.ra, t.dec))*3600 AS d, g.phot_variable_flag "
+         "FROM gaiadr3.gaia_source AS g JOIN tap_upload.t AS t ON 1=CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', t.ra, t.dec, 12/3600.))")
     try:
         txt = tap_upload("https://gea.esac.esa.int/tap-server/tap/sync", q, vot); open(f"{a.out}/raw/gaia.csv", "w").write(txt)
         res["gaia"] = by_epic(txt); print("Gaia ok", len(res["gaia"]), "stars matched", round(time.time() - t), "s", flush=True)
@@ -126,9 +124,7 @@ def main():
                 g0 = float(m[0]["phot_g_mean_mag"]); o["gaia_G"], o["gaia_ruwe"] = f"{g0:.2f}", m[0].get("ruwe", "")
                 o["gaia_nb12"] = str(len(m) - 1)
                 o["gaia_nb_dG"] = ",".join(f"{float(x['phot_g_mean_mag']) - g0:.1f}@{float(x['d']):.1f}" for x in m[1:6])
-                o["gaia_var"] = m[0].get("best_class_name") or "-"
-                fr = m[0].get("frequency")
-                o["gaia_eb_P"] = f"{1 / float(fr):.5f}" if fr else "-"
+                o["gaia_var"] = m[0].get("phot_variable_flag") or "-"
             else:
                 o["gaia_G"] = "-"
         else:
