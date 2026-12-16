@@ -14,7 +14,7 @@ concurrency:
 jobs:
   k2:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 350
     env:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -37,7 +37,7 @@ jobs:
       - name: Vast CLI and SSH key
         if: always()
         run: |
-          source tools/k2/run.conf; [ "$ACTION" = bench ] || exit 0
+          source tools/k2/run.conf; [ "$ACTION" = bench ] || [ "$ACTION" = full ] || exit 0
           pip install -q vastai==1.14.0
           vastai set api-key "$VAST_API_KEY" > /dev/null
           echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
@@ -55,6 +55,35 @@ jobs:
           declare -A rank; i=0
           for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/k2bench_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
           mkdir -p llm/out/bench; for j in $(seq 0 $((i - 1))); do cat /tmp/k2bench_$j.log; cp /tmp/k2bench_$j.log llm/out/bench/; done
+      - name: Full run (ACTION=full; one Vast machine per shard, chunk results committed every 15 min)
+        if: always()
+        timeout-minutes: 330
+        run: |
+          set -u; source tools/k2/run.conf; [ "$ACTION" = full ] || { echo "ACTION=$ACTION"; exit 0; }
+          D=runs/$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_RUN_ID-full; echo "$D" > /tmp/full_dir
+          mkdir -p /tmp/sh llm/out/full
+          # all jobs (or the first FULL_LIMIT after a fixed shuffle), dealt round-robin to the machines
+          zcat tools/k2/k2_jobs.txt.gz | shuf --random-source=<(yes) | head -n "$( [ "${FULL_LIMIT:-0}" -gt 0 ] && echo $FULL_LIMIT || echo 100000000)" > /tmp/sh/all
+          split -n r/"$FULL_MACHINES" -d -a 2 /tmp/sh/all /tmp/sh/s
+          # FULL_INV_N: that many other random jobs with the flux inverted (false-alarm calibration), own machine
+          if [ "${FULL_INV_N:-0}" -gt 0 ]; then zcat tools/k2/k2_jobs.txt.gz | shuf --random-source=<(yes 7) | head -n "$FULL_INV_N" > /tmp/sh/inv; fi
+          echo "jobs $(wc -l < /tmp/sh/all) on $FULL_MACHINES x $FULL_GPU, inverted ${FULL_INV_N:-0}, stop after ${FULL_HOURS} h"
+          export STOP_EPOCH=$(( $(date +%s) + FULL_HOURS * 3600 )) MIN_CPU MAX_RATE K2_GUARD_S=$(( FULL_HOURS * 3600 + 1800 ))
+          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+          commit_partial() {
+            git fetch -q origin k2-results 2>/dev/null && { [ -d /tmp/res ] || git worktree add -q -f /tmp/res origin/k2-results; } || return 0
+            ( cd /tmp/res && git checkout -q --detach origin/k2-results && mkdir -p "$D" && cp -r $GITHUB_WORKSPACE/llm/out/full/. "$D/" && rm -f "$D"/*/*.tmp \
+              && git add "$D" && { git diff --cached --quiet || git commit -qm "K2 full run partial $(date -u +%FT%TZ)"; } && git push -q origin HEAD:k2-results ) || echo "partial commit failed"
+          }
+          ( while sleep 900; do commit_partial; done ) & cpid=$!
+          pids=""; i=0
+          for f in /tmp/sh/s* /tmp/sh/inv; do [ -f "$f" ] || continue; n=$(basename $f)
+            if [ "$n" = inv ]; then K2_INVERT=1 bash scripts/k2/k2_full_machine.sh "$FULL_GPU" $i "$f" llm/out/full/$n > llm/out/full/$n.driver.log 2>&1 &
+            else bash scripts/k2/k2_full_machine.sh "$FULL_GPU" $i "$f" llm/out/full/$n > llm/out/full/$n.driver.log 2>&1 & fi
+            pids="$pids $!"; i=$((i + 1)); sleep 20; done
+          wait $pids; kill $cpid 2>/dev/null; commit_partial
+          for f in llm/out/full/*.driver.log; do echo "######## $f"; cat "$f"; done
+          cat llm/out/full/*/*.done 2>/dev/null | awk '{j+=$3; o+=$5} END {print "TOTAL chunks " NR ", jobs " j ", searched ok " o}'
       - name: Wait for LLM jobs
         if: always()
         timeout-minutes: 60

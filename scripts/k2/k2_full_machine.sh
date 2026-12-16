@@ -39,7 +39,7 @@ for try in 1 2 3; do
   if ! grep -q '^setup ok' /tmp/$LABEL.setup; then log "setup failed: $(tail -3 /tmp/$LABEL.setup | tr '\n' ' ')"; cleanup; RANK=$((RANK + 1)); continue; fi
   log "$(grep '^setup ok' /tmp/$LABEL.setup)"
   nj=${NJOBS:-$($SSHQ 'n=$(nproc); q=$(awk '"'"'{ if ($1 != "max") printf "%d", $1 / $2 }'"'"' /sys/fs/cgroup/cpu.max 2>/dev/null); [ -n "$q" ] && [ "$q" -gt 0 ] && [ "$q" -lt "$n" ] && n=$q; echo $n')}
-  $SSHQ "cd /root/k && (nohup bash scripts/k2/k2_machine.sh /root/jobs.txt $nj ${STOP_EPOCH:-0} > /root/machine.log 2>&1 &)" || { log "start failed"; cleanup; RANK=$((RANK + 1)); continue; }
+  $SSHQ "cd /root/k && (K2_INVERT=${K2_INVERT:-0} nohup bash scripts/k2/k2_machine.sh /root/jobs.txt $nj ${STOP_EPOCH:-0} > /root/machine.log 2>&1 &)" || { log "start failed"; cleanup; RANK=$((RANK + 1)); continue; }
   log "started, $(wc -l < "$SHARD") jobs, $nj search processes"
   break
 done
