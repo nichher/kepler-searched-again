@@ -57,6 +57,9 @@ timeout 1200 apt-get -q -o DPkg::Lock::Timeout=600 update > /root/apt.log 2>&1 |
 timeout 1200 apt-get -q -y -o DPkg::Lock::Timeout=600 install --no-install-recommends git ca-certificates curl gawk \
   python3 python3-numpy python3-scipy python3-astropy python3-matplotlib >> /root/apt.log 2>&1 || end apt-install-failed
 python3 -c "import numpy, scipy, astropy, matplotlib" >> /root/apt.log 2>&1 || end python-imports-failed
+# one thread per worker process: OpenBLAS/OpenMP otherwise start a thread per HOST cpu in every worker (a 64-core
+# rental on a 128-thread host ran glow 12x slower than Vultr, 1,200 vs 14,359 stars/h; vultr_glow_vm.sh sets the same)
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONWARNINGS=ignore
 cd /root/kepler; touch /root/started
 if [ "$KIND" = glow ]; then
   # the glow code and lists are on branch GLOW_CODE_BRANCH (default vultr-run), cloned read-only from the public repo
