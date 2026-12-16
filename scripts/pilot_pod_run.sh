@@ -71,7 +71,11 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
-[ "$PIPE" = kbonus ] && STAR=scripts/kbonus_star.sh   # KBonus background sources (docs/background_stars.md); list = pids
+if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+  STAR=scripts/kbonus_star.sh
+  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+  export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+fi
 [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
 one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
   timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?

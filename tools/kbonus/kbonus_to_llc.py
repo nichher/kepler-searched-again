@@ -25,11 +25,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src'); ap.add_argument('outdir'); ap.add_argument('pid', type=int)
     ap.add_argument('--flux', choices=('psf', 'sap', 'auto'), default='auto')
+    ap.add_argument('--min-psffrac', type=float, default=0.0,
+                    help='quarters whose header PSFFRAC (share of the PSF on the stamp) is below this are written as '
+                         'gaps: off-stamp seasons have 3-9x the scatter and 10%% drifts that TPS detects at every '
+                         'period (KBonus pilot kbv1: every source detected, 6 passes each). KBonus_star default 0.5')
+    ap.add_argument('--min-quarters', type=int, default=1,
+                    help='exit 3 (skip the source) if fewer quarters than this pass the PSFFRAC gate')
     a = ap.parse_args()
     if not (0 < a.pid < 10**9):
         sys.exit('pid must be 1..999999999')
     os.makedirs(a.outdir, exist_ok=True)
     names = []
+    good = 0
     with fits.open(a.src) as h:
         hid = h[0].header.get('HLSPID', '')
         if 'KBONUS' not in str(hid).upper():
@@ -48,6 +55,10 @@ def main():
             fpsf = np.isfinite(psf).mean()
             use = a.flux if a.flux != 'auto' else ('psf' if fpsf >= 0.5 else 'sap')
             flux, ferr = (psf, psfe) if use == 'psf' else (sap, sape)
+            pff = float(ext.header.get('PSFFRAC', np.nan))
+            gate = not (pff >= a.min_psffrac) and a.min_psffrac > 0
+            if gate:
+                flux = np.full(n, np.nan); ferr = np.full(n, np.nan); use = 'gated'
             # non-positive PSF fluxes (a fit that went to zero) are not usable as a normalised light curve
             bad = ~(np.isfinite(flux) & (flux > 0))
             flux = np.where(bad, np.nan, flux); ferr = np.where(bad, np.nan, ferr)
@@ -70,9 +81,15 @@ def main():
             name = f'kplr{a.pid:09d}-q{q:02d}_llc.fits'
             fits.HDUList([ph, th]).writeto(os.path.join(a.outdir, name), overwrite=True)
             names.append(name)
-            print(f'q {q} n {n} psf_finite {fpsf:.2f} flux {use}')
+            if use != 'gated' and q >= 1 and np.isfinite(flux).mean() >= 0.5:
+                good += 1
+            print(f'q {q} n {n} psffrac {pff:.2f} psf_finite {fpsf:.2f} flux {use}')
     if not names:
         sys.exit(f'{a.src}: no quarter extensions')
+    print(f'good quarters {good}')
+    if good < a.min_quarters:
+        print(f'skip: {good} good quarters < {a.min_quarters}', file=sys.stderr)
+        sys.exit(3)
     # vet_events.fetch trusts a cache directory that has a MANIFEST of complete files
     with open(os.path.join(a.outdir, 'MANIFEST'), 'w') as f:
         f.write('\n'.join(names) + '\n')
