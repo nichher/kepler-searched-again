@@ -73,9 +73,9 @@ export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
 if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
   STAR=scripts/kbonus_star.sh
-  # vet_periodic.py (KB_VET) needs scipy + matplotlib; kbs2 lost its on-machine vetting without them
-  apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
-  python3 -c 'import scipy, matplotlib, astropy' || { echo "vet deps missing"; exit 1; }
+  # vet_periodic.py (KB_VET) needs scipy + matplotlib + pandas; kbs2 lost its on-machine vetting without them
+  apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib python3-pandas >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
+  python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
   make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
   export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all

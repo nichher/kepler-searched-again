@@ -62,6 +62,8 @@ if [ "$NROWS" -gt 0 ]; then
   done
   for j in "${!pids[@]}"; do wait "${pids[$j]}" || { echo "vet_pilot: worker $j failed (see vet$j.log)" >&2; RC=1; }; done
   cat "$O"/vet[0-9]*.log > "$O/vet.log"
+  NERR=$(grep -c ' error: ' "$O/vet.log" || true)   # vet_periodic.py catches per-candidate exceptions and still exits 0
+  [ "$NERR" = 0 ] || { echo "vet_pilot: $NERR candidates ended in an error (e.g. a missing module); see vet.log" >&2; RC=1; }
   python3 - "$O" "$J" <<'PY' || { echo "vet_pilot: metrics merge failed" >&2; RC=1; }
 import csv, os, sys, glob, shutil
 o, n = sys.argv[1], int(sys.argv[2]); rows, fn = [], None
