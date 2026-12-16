@@ -180,6 +180,27 @@ at P = 11.2575 d (a systematic). Only **900488157** (P 3.722 d, 590 ppm, clipped
 flipped false alarm. The other four "strong" signals are matched or exceeded by flipped false alarms and are
 downgraded to weak in `candidates/kbonus/kbs2_passes.csv`. Flipped metrics: `candidates/kbonus/kbs2i_vet_metrics.csv`.
 
+**Second correction (2026-12-16): most "strong" passes are known KOIs on the source itself.** KBonus names a
+source's file by its own KIC ID when it has one (8,995 of the 10,000 stage-1 sources). `pilot_summary.py` matched
+known signals only against the stamp's target and the neighbouring KOI host, never the source's own KIC. And 1,042 of
+the 10,000 "background" sources (994 of the 5,773 searched) are DR25 targets: the main run searches them directly.
+With the source's own KIC checked (fixed; new class `target` for DR25 targets, `--targets`):
+
+| Vetted passes | Real | Flipped |
+|---|---:|---:|
+| Known signal on the source's own KIC | 8 | 1 (KOI-1104.01, a false positive) |
+| Source is a DR25 target (main-run territory) | 2 | 3 |
+| **Background sources (not DR25 targets, no known signal)** | **18 of 4,779 searched** | **19 of 4,779 searched** |
+
+The 8 real known-signal passes: **900488157 = KIC 9279669 = KOI-585.01 (CONFIRMED, P 3.72216 d)**, 900114502 =
+KOI-2883.01 (confirmed), 900486395 = KOI-2488.01 (confirmed), 900108138 = KOI-2243.01 and .02 (confirmed; the 5.185-d
+signal is on the source itself, not contamination from KOI-1900.01 as said above), 900352936 = KOI-2186.01
+(candidate), 900091177 = KOI-7693.01 (candidate), 900115322 = KOI-6009.01 (false positive). So the only signal "above
+the flipped tail" was a confirmed planet, and the difference image on target 9279645's stamp (no dip, −7 ± 27 ppm)
+fits: KOI-585 is its own Kepler target, and most of its light is off that stamp. On true background sources the real
+and flipped runs give the same number of passes: **stage 1 shows no evidence of new background planets.** The good
+news is completeness: the KBonus light curves plus the TPS search recover these KOIs at full strength (MES up to 53).
+
 Lessons: on-machine vetting died on missing Python modules (scipy, then pandas) while exiting 0. Both are now
 installed and checked up front, and `vet_pilot.sh` fails on any per-candidate error. Matching known signals by
 period alone over 83k signals gives a chance hit for almost every candidate. Require the epoch, and either sky
@@ -231,11 +252,15 @@ Updated after the control (2026-12-16):
   calibrated run (~$55) only if flipped survivors stay ~0 per 10k and the real ones are not all artifacts.
 - Offer Betka our leak/systematic lists and TPS results as a cross-check rather than racing his v3.
 
-**Go/no-go after stage 1, corrected (2026-12-16): NOT YET.** An earlier version of this section said GO, based on
-a flipped control that turned out to be invalid (see 5c). With the corrected control, the vetter passes ~2.4 % of
-detections whether or not the light curve is flipped. Stage 1 gives one signal above the false-alarm tail out of
-10,000 sources. At that rate the full 168k run (~$70-90) would give roughly 10-20 such signals, each still needing
-pixel-level attribution. Before spending it: (1) use the 23 flipped passes as negative examples to tighten the
-KBonus vetter (per-transit consistency, a threshold set from the flipped tail), re-vet both stage-1 sets, and check
-that the flipped passes go to ~0 while 900488157 survives; (2) difference-image attribution of 900488157 (cheap, one
-TPF); (3) then decide the full run on the measured yield per dollar.
+**Go/no-go after stage 1, corrected twice (2026-12-16): NOT YET.** An earlier version of this section said GO,
+based on a flipped control that turned out to be invalid (see 5c). With the corrected control, the vetter passes
+~2.4 % of detections whether or not the light curve is flipped. The one signal above the false-alarm tail,
+900488157, is the confirmed planet KOI-585.01 (second correction in 5c), and on true background sources real and
+flipped passes are equal (18 vs 19). Before spending on the full run: (1) take DR25 targets out of the search list
+(~10 % of sources; keep the few hundred KOI hosts as a built-in completeness check), and match known signals on the
+source's own KIC; (2) tighten the KBonus vetter with the flipped passes as negatives and the confirmed-planet set
+(`data/lists/kbonus_confirmed_val.txt`) as positives, then validate the cuts on the held-out pilot flipped set. A draft
+cut set tuned on the 23 stage-1 flipped passes keeps 0 of them, 6 of the 8 own-KIC known signals (all 5
+confirmed planets; it drops the KOI-6009.01 false positive and the KOI-7693.01 candidate), and 2 background sources:
+900239328 (P 9.124 d, 4,800 ppm, likely an EB) and 900444223 (contamination); (3) decide the full run on the
+measured background yield per dollar, which stage 1 puts near zero.

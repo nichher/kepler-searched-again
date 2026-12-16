@@ -2,18 +2,20 @@
 """Summarise a KBonus pilot run (docs/background_stars.md).
 
 Usage: pilot_summary.py LIST RESULTS_DIR [--invert DIR] [--known data/known/all_known_signals.csv]
-                        [--betka compact-signals.csv.gz] [--out candidates.csv] [--min-mes 7.1]
+                        [--betka compact-signals.csv.gz] [--targets LIST[,LIST...]] [--out candidates.csv] [--min-mes 7.1]
 
 RESULTS_DIR (and --invert) hold stars/<pid>.txt from scripts/kbonus_star.sh.
 For every detection the search acted on (det 1) with MES >= --min-mes:
   leak     the period (or 1/2, 2x, 1/3, 3x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
+           source itself (when its KBonus file is named by a KIC ID: leak_match then reads 'self'), of the
            stamp's own target or of the KOI host the source neighbours, AND the epochs agree within
-           max(2 durations, 0.1 d) after folding: the target's signal leaking into the background source
+           max(2 durations, 0.1 d) after folding: a known signal, or the target's signal leaking into the source
+  target   the source's own KIC ID is in a --targets list (a DR25 target the main run searches directly)
   betka    the source has a Betka v1 signal at the same period (0.3 %, harmonics as above)
   new      neither
 Inverted runs give the false-alarm count at the same threshold (the control).
 """
-import argparse, collections, csv, glob, gzip, math, os
+import argparse, collections, csv, glob, gzip, math, os, re
 
 BKJD_TO_MJD = 54832.5
 HARM = (1, 2, 0.5, 3, 1 / 3)
@@ -23,14 +25,22 @@ ap.add_argument('list'); ap.add_argument('res')
 ap.add_argument('--invert'); ap.add_argument('--known', default='data/known/all_known_signals.csv')
 ap.add_argument('--betka'); ap.add_argument('--out', default='kbonus_pilot_candidates.csv')
 ap.add_argument('--min-mes', type=float, default=7.1)
+ap.add_argument('--targets', default='', help='comma-separated files of KIC IDs the main run searches (first column)')
 a = ap.parse_args()
 
 src = {}
 for line in open(a.list):
     if line.startswith('#'): continue
     f = line.split()
+    m = re.search(r'_kic-(\d+)_', f[2])   # KBonus names a source's file by its own KIC ID when it has one
     src[int(f[0])] = dict(pid=int(f[0]), gaia=f[1], G=float(f[3]), role=f[4], tpf=int(f[5]), nn=int(f[6]),
-                          nn_dist=float(f[7]), psffrac=float(f[8]))
+                          nn_dist=float(f[7]), psffrac=float(f[8]), own=int(m.group(1)) if m else 0)
+
+targets = set()
+for fn in filter(None, a.targets.split(',')):
+    for line in open(fn):
+        f = line.split()
+        if f and f[0].isdigit(): targets.add(int(f[0]))
 
 known = collections.defaultdict(list)
 for r in csv.DictReader(open(a.known)):
@@ -64,7 +74,7 @@ def leak_match(d, kics):
             base = min(d['P'], P)
             ph = ((d['E'] - E) / base) % 1.0
             if min(ph, 1 - ph) * base < tol:
-                return f'{lab}:{srcn}:{disp}:kic{k}'
+                return f'{lab}:{srcn}:{disp}:kic{k}' + (':self' if k == kics[0] and k else '')
     return ''
 
 
@@ -89,7 +99,9 @@ rows = []
 for pid, ds in det.items():
     s = src[pid]
     for d in sorted(ds, key=lambda d: d['ps']):
-        lk = leak_match(d, [s['tpf']] + ([s['nn']] if s['nn'] else []))
+        # the source's own KIC first (review 2026-12-16: 900488157 = KIC 9279669 = KOI-585.01 was called new because
+        # only the stamp target and the neighbour KOI were checked)
+        lk = leak_match(d, [s['own']] + [s['tpf']] + ([s['nn']] if s['nn'] else []))
         bk = [x for x in betka.get(s['gaia'], ()) if pmatch(d['P'], x[0])]
         if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
             for r0 in rows:
@@ -98,8 +110,8 @@ for pid, ds in det.items():
                     tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
                     if min(ph, 1 - ph) * base < tol:   # same events as the earlier leak, not just a period alias
                         lk = 'repeat:' + r0['leak']; break
-        cls = 'leak' if lk else ('betka' if bk else 'new')
-        rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
+        cls = 'leak' if lk else ('betka' if bk else ('target' if s['own'] in targets else 'new'))
+        rows.append(dict(pid=pid, own=s['own'], gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
                          cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
 # systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
@@ -114,10 +126,11 @@ rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
     w = csv.writer(fh)
     w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
-                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources'])
+                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources', 'own_kic', 'dr25_target'])
     for r in rows:
         w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
-                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc']])
+                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc'],
+                    r['own'] or '', int(r['own'] in targets)])
 
 ok = collections.Counter(v for v in st.values())
 print(f'status: {dict(ok)}  (of {len(src)} listed)')
