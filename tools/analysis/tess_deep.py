@@ -27,7 +27,7 @@ period error and no photometry of its own). Differences:
      would have shown), excluded by TESS (BF < 1/100), supported by TESS (BF >= 100) or open.
 "backs" means TESS sees a consistent dip at the predicted times; it does not make the signal a planet.
 
-Usage:  tess_deep.py --in list.csv --out DIR [--shard i/n] [--cache DIR] [--inj 20] [--nulls 50]
+Usage:  tess_deep.py --in list.csv --out DIR [--shard i/n] [--cache DIR] [--inj 20] [--nulls 99]
 list.csv columns: kic, period_d, epoch_mjd, duration_h, depth_ppm, n_tr, kind (periodic|single|control), name,
 pmin, pmax (single only).  Writes DIR/<kic>_<tag>.json, DIR/<kic>_<tag>.png and DIR/summary_<shard>.csv.
 The numerical core (functions above "network parts") is pure numpy: tests/py/test_tess_deep.py."""
@@ -98,7 +98,7 @@ def kepler_grid(ser, P0, t00, dur, sig, n_t=41, n_p=41, span=None, centre=None, 
     with np.errstate(invalid='ignore', divide='ignore'):
         depth = np.where(N > 0, S / N, 0.0)
         err = np.where(N > 0, sig / np.sqrt(N), np.inf)
-    dchi2 = np.where(N > 0, depth ** 2 / err ** 2 * np.sign(depth), 0.0)
+    dchi2 = np.where(N > 0, np.maximum(depth, 0.0) ** 2 / err ** 2, 0.0)   # depth >= 0 prior
     return dict(tref0=tref0, dts=dts, dps=dps, dchi2=dchi2, depth=depth, err=err, n=n, P0=P0)
 
 
@@ -109,8 +109,58 @@ def per_transit_depths(ser, P, tref, dur, sig, n):
     return tc[m], s[m] / k[m], sig / np.sqrt(k[m])
 
 
+def transit_times(ser, P, tref, dur, sig, n, snr_min=4.0):
+    """Mid-time of each Kepler transit with per-transit SNR >= snr_min: box scan over +-0.75 dur, error from the
+    Delta chi^2 = 1 interval (at least the scan step). Returns cycle numbers, times, errors, SNRs."""
+    cad = float(np.median(np.diff(ser.t))) if ser.t.size > 1 else 0.0204
+    step = min(cad / 3, dur / 30)
+    dts = np.arange(-0.75 * dur, 0.75 * dur + step / 2, step)
+    out = []
+    for k in n:
+        tc = tref + k * P + dts
+        S, N, _ = ser.box(tc - dur / 2, tc + dur / 2)
+        if N.max() < 0.5 * dur / cad:
+            continue
+        with np.errstate(invalid='ignore', divide='ignore'):
+            dchi = np.where(N >= 0.5 * dur / cad, S * np.abs(S) / (N * sig ** 2), -np.inf)
+        j = int(np.argmax(dchi))
+        if dchi[j] < snr_min ** 2:
+            continue
+        ok = dchi >= dchi[j] - 1
+        lo, hi = j, j
+        while lo > 0 and ok[lo - 1]:
+            lo -= 1
+        while hi < len(dts) - 1 and ok[hi + 1]:
+            hi += 1
+        out.append((k, tc[j], max((dts[hi] - dts[lo]) / 2, step), math.sqrt(dchi[j])))
+    if not out:
+        return np.array([]), np.array([]), np.array([]), np.array([])
+    a = np.array(out)
+    return a[:, 0], a[:, 1], a[:, 2], a[:, 3]
+
+
+def linear_ephemeris(nc, tt, et, tref_cycle_time, P):
+    """Weighted straight-line fit t = tref + n P (n counted from the reference epoch); sigmas inflated by
+    sqrt(chi2_red) when there are >= 3 times. Returns P, tref, sig_P, sig_t, cov, chi2r."""
+    n = np.round((tt - tref_cycle_time) / P)
+    w = 1 / et ** 2
+    A = np.column_stack([np.ones_like(n), n])
+    C = np.linalg.inv(A.T @ (A * w[:, None]))
+    b = C @ (A.T @ (w * tt))
+    res = tt - A @ b
+    chi2r = float(np.sum(w * res ** 2) / (len(tt) - 2)) if len(tt) > 2 else 1.0
+    C = C * max(1.0, chi2r)
+    return float(b[1]), float(b[0]), math.sqrt(C[1, 1]), math.sqrt(C[0, 0]), float(C[0, 1]), chi2r
+
+
 def kepler_posterior(ser, P0, t00, dur, sig=None):
-    """Two-pass grid posterior on (P, tref). Temperature s = max(1, chi2_red of per-transit depths)."""
+    """Ephemeris (P, tref) and its uncertainty from the Kepler data.
+    (a) Two-pass grid posterior of a box with free depth; temperature = per-transit depth chi2_red clipped to
+        [1, 4] (red noise; inconsistent depths say little about timing, so the clip).
+    (b) When >= 2 transits have per-transit SNR >= 4: a straight-line fit to the individual mid-times, inflated by
+        the timing chi2_red (absorbs TTVs and red noise in timing).
+    The larger of (a) and (b) is kept for each sigma, then x1.5 for the box model (sharper edges than a real
+    transit), with the grid step as a floor."""
     if sig is None:
         sig = robust_std(ser.r)
     g1 = kepler_grid(ser, P0, t00, dur, sig)
@@ -119,7 +169,7 @@ def kepler_posterior(ser, P0, t00, dur, sig=None):
     tcs, d_i, e_i = per_transit_depths(ser, P1, tr1, dur, sig, g1['n'])
     dbar = np.sum(d_i / e_i ** 2) / np.sum(1 / e_i ** 2) if len(d_i) else np.nan
     chi2r = float(np.sum((d_i - dbar) ** 2 / e_i ** 2) / max(len(d_i) - 1, 1)) if len(d_i) > 1 else 1.0
-    temp = max(1.0, chi2r)
+    temp = min(max(1.0, chi2r), 4.0)
     w = np.exp((g1['dchi2'] - g1['dchi2'].max()) / (2 * temp))
     w /= w.sum()
     DT, DP = np.meshgrid(g1['dts'], g1['dps'], indexing='ij')
@@ -133,44 +183,104 @@ def kepler_posterior(ser, P0, t00, dur, sig=None):
     mt, mp = np.sum(w2 * DT), np.sum(w2 * DP)
     ct = np.sum(w2 * (DT - mt) ** 2); cp = np.sum(w2 * (DP - mp) ** 2); ctp = np.sum(w2 * (DT - mt) * (DP - mp))
     j = np.unravel_index(np.argmax(g2['dchi2']), g2['dchi2'].shape)
-    # floors: the grid step, then x1.5 for the box model (sharper edges than a real transit) and small TTVs
+    # warning signs that a Gaussian summary misrepresents the posterior: mass at the grid edge, or the
+    # posterior mean sitting far down the likelihood from the best fit (two modes / banana)
+    edge = np.zeros(w2.shape, bool); edge[[0, -1], :] = True; edge[:, [0, -1]] = True
+    im = int(np.argmin(np.abs(g2['dts'] - mt))); jm = int(np.argmin(np.abs(g2['dps'] - mp)))
+    edge_mass = float(w2[edge].sum())
+    mean_loss = float((g2['dchi2'][j] - g2['dchi2'][im, jm]) / (2 * temp))
+    P, tref = P0 + mp, g2['tref0'] + mt
     s2t = np.diff(g2['dts'][:2])[0]; s2p = np.diff(g2['dps'][:2])[0]
-    sig_t = 1.5 * max(math.sqrt(ct), s2t); sig_P = 1.5 * max(math.sqrt(cp), s2p)
-    ctp = ctp * 2.25 if ct > 0 and cp > 0 else 0.0
-    return dict(P=P0 + mp, tref=g2['tref0'] + mt, sig_P=sig_P, sig_t=sig_t, cov_tp=ctp,
-                depth=float(g2['depth'][j]), depth_err=float(g2['err'][j]) * math.sqrt(temp),
+    sig_t, sig_P = max(math.sqrt(ct), s2t), max(math.sqrt(cp), s2p)
+    rho = ctp / math.sqrt(ct * cp) if ct > 0 and cp > 0 else 0.0
+    # (b) individual transit times
+    nc, tt, et, sn = transit_times(ser, P, tref, dur, sig, g2['n'])
+    timing = dict(n_timed=int(len(tt)))
+    if len(tt) >= 2:
+        Pl, tl, sPl, stl, cl, c2t = linear_ephemeris(nc, tt, et, tref, P)
+        timing.update(P_lin=Pl, tref_lin=tl, sig_P_lin=sPl, sig_t_lin=stl, chi2r_timing=c2t,
+                      oc_max_h=float(np.max(np.abs(tt - (tl + np.round((tt - tref) / P) * Pl))) * 24))
+        if sPl > sig_P or stl > sig_t:
+            sig_P, sig_t = max(sig_P, sPl), max(sig_t, stl)
+            rho = cl / (sPl * stl) if sPl > 0 and stl > 0 else 0.0
+    sig_t *= 1.5; sig_P *= 1.5
+    return dict(P=P, tref=tref, sig_P=sig_P, sig_t=sig_t, cov_tp=float(np.clip(rho, -0.99, 0.99) * sig_P * sig_t),
+                depth=float(g2['depth'][j]), depth_err=float(g2['err'][j]) * math.sqrt(max(1.0, chi2r)),
                 snr=float(math.sqrt(max(g2['dchi2'][j], 0))), chi2r=chi2r, n_tr=int(len(d_i)), sig_pt=sig,
-                grid=dict(P=(P0 + DP).ravel(), t=(g2['tref0'] + DT).ravel(), w=w2.ravel()))
+                timing=timing, grid_edge_mass=edge_mass, loglike_loss_at_mean=mean_loss,
+                prior_suspect=bool(edge_mass > 0.01 or mean_loss > LN100), grid=dict(P=(P0 + DP).ravel(), t=(g2['tref0'] + DT).ravel(), w=w2.ravel()))
 
 
 def gaussian_prior_grid(P, tref, sig_P, sig_t, cov_tp=0.0, n_cyc_max=1.0, dur=0.1, max_pts=40000, k=3.5):
-    """Grid over (P, tref) covering +-k sigma, fine enough that a step moves the furthest predicted transit by
-    <= dur/4; weights = correlated Gaussian. Capped at max_pts (coarser steps then; 'coarse' flag)."""
+    """Grid over (P, tref) covering +-k sigma in whitened coordinates (zt, zp):
+        P = P + sig_P zp,   tref = tref + sig_t sqrt(1-rho^2) zt + rho sig_t zp,
+    so the grid follows the correlation ridge. Steps are fine enough that one step moves the furthest predicted
+    transit by <= dur/4. Weights = standard normal in (zt, zp). Capped at max_pts (coarser; 'coarse' flag)."""
     sig_t = max(sig_t, 1e-6); sig_P = max(sig_P, 1e-9)
-    nt = max(5, int(math.ceil(2 * k * sig_t / (dur / 4))) | 1)
-    npp = max(5, int(math.ceil(2 * k * sig_P * max(n_cyc_max, 1) / (dur / 4))) | 1)
+    rho = float(np.clip(cov_tp / (sig_t * sig_P), -0.999, 0.999))
+    cond_t = sig_t * math.sqrt(1 - rho ** 2)
+    n_cyc_max = max(abs(n_cyc_max), 1.0)
+    h = dur / 4
+
+    def size(width):
+        return max(7, (int(math.ceil(2 * k * width / h)) + 1) | 1)
+    nt = size(cond_t); npp = size(abs(rho) * sig_t + sig_P * n_cyc_max)
     coarse = False
     while nt * npp > max_pts:
         coarse = True
         if npp >= nt:
-            npp = max(5, int(npp * 0.7) | 1)
+            npp = max(7, int(npp * 0.7) | 1)
         else:
-            nt = max(5, int(nt * 0.7) | 1)
-        if nt == 5 and npp == 5:
+            nt = max(7, int(nt * 0.7) | 1)
+        if nt == 7 and npp == 7:
             break
-    dt = np.linspace(-k * sig_t, k * sig_t, nt); dp = np.linspace(-k * sig_P, k * sig_P, npp)
-    DT, DP = np.meshgrid(dt, dp, indexing='ij')
-    rho = np.clip(cov_tp / (sig_t * sig_P), -0.99, 0.99)
-    z = (DT / sig_t) ** 2 - 2 * rho * DT * DP / (sig_t * sig_P) + (DP / sig_P) ** 2
-    w = np.exp(-z / (2 * (1 - rho ** 2))); w /= w.sum()
-    return dict(P=(P + DP).ravel(), t=(tref + DT).ravel(), w=w.ravel(), coarse=coarse, shape=(nt, npp))
+    ZT, ZP = np.meshgrid(np.linspace(-k, k, nt), np.linspace(-k, k, npp), indexing='ij')
+    DP = sig_P * ZP
+    DT = cond_t * ZT + rho * sig_t * ZP
+    w = np.exp(-0.5 * (ZT ** 2 + ZP ** 2)); w /= w.sum()
+    sig_T_max = math.sqrt(max(sig_t ** 2 + (n_cyc_max * sig_P) ** 2 + 2 * n_cyc_max * abs(cov_tp), 0.0))
+    return dict(P=(P + DP).ravel(), t=(tref + DT).ravel(), w=w.ravel(), coarse=coarse, shape=(nt, npp),
+                sig_T_max=sig_T_max, k=k)
 
 
 # ------------------------------------------------------------------ TESS stacking
-def sector_noise(ser, dur, mask, rng, n=400):
-    """Per-sector box noise: robust scatter of local box depths at random unmasked times (red noise included).
-    Also per-sector cadence. Returns dicts sector -> value."""
+def box_geometry(dur, period=None):
+    """Gap and outer edge of the out-of-transit baseline on each side. For short periods the baseline stops
+    half-way to the next transit, so a transit never sits in its neighbour's baseline and neighbouring
+    measurements share no points."""
+    gap = max(0.25 * dur, 0.04)
+    base = max(1.5 * dur, 0.75)
+    if period is not None and np.isfinite(period) and period > 0:
+        base = max(gap + 0.5 * dur, min(base, (period - dur) / 2))
+    return gap, base
+
+
+def measure(ser, tc, dur, period=None):
+    """Local box depth at centres tc with the geometry above. Also returns n_in, n_out, index of the first
+    in-transit point, whether the whole window is in one sector, and the white-noise variance factor
+    q = 1/n_in + 1/n_out (units of the per-point variance)."""
+    gap, base = box_geometry(dur, period)
+    d, k, nl, nr, ai = ser.local_depth(tc, dur, gap=gap, base=base)
+    a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+    n = len(ser.t)
+    same = (b > a) & (ser.sec[np.clip(a, 0, n - 1)] == ser.sec[np.clip(b - 1, 0, n - 1)])
+    with np.errstate(invalid='ignore', divide='ignore'):
+        q = 1 / np.maximum(k, 1) + 1 / np.maximum(nl + nr, 1)
+    return d, k, nl + nr, ai, same, q
+
+
+def q_ref(dur, cad, period=None):
+    """q of a complete box at this cadence."""
+    gap, base = box_geometry(dur, period)
+    return cad / dur + cad / (2 * (base - gap))
+
+
+def sector_noise(ser, dur, mask, rng, n=400, period=None):
+    """Per-sector reference box noise: robust scatter of complete-box depths at random unmasked times (red noise
+    included), each normalised to a complete box. A measurement with variance factor q then gets error
+    noise * sqrt(q / q_ref). Returns dicts sector -> noise, sector -> cadence."""
     out_noise, out_cad = {}, {}
+    gap, base = box_geometry(dur, period)
     for s in np.unique(ser.sec):
         m = ser.sec == s
         ts = ser.t[m]
@@ -180,31 +290,33 @@ def sector_noise(ser, dur, mask, rng, n=400):
         out_cad[s] = cad
         free = ts[~mask[m]] if mask is not None else ts
         if free.size < 50:
-            free = ts
-        tc = rng.choice(free, size=min(n, free.size), replace=False)
-        d, k, nl, nr, _ = ser.local_depth(tc, dur)
-        ok = (k >= 0.7 * dur / cad) & (nl >= 5) & (nr >= 5)
+            out_noise[s] = np.nan
+            continue
+        tc = rng.choice(free, size=min(n, free.size), replace=False) + rng.uniform(-cad / 2, cad / 2, min(n, free.size))
+        d, k, no, _, same, q = measure(ser, tc, dur, period)
+        ok = same & (k >= 0.7 * dur / cad) & (no >= 10) & np.isfinite(d)
         if mask is not None:
-            # drop boxes that touch masked points
-            a = np.searchsorted(ser.t, tc - dur); b = np.searchsorted(ser.t, tc + dur)
+            # drop boxes whose whole window (transit + baseline) touches protected points
+            a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
             cm = np.concatenate([[0], np.cumsum(mask)])
             ok &= (cm[b] - cm[a]) == 0
-        out_noise[s] = robust_std(d[ok]) if ok.sum() >= 20 else np.nan
+        qr = q_ref(dur, cad, period)
+        out_noise[s] = robust_std(d[ok] * np.sqrt(qr / q[ok])) if ok.sum() >= 20 else np.nan
     return out_noise, out_cad
 
 
-def stack(ser, Pg, tg, dur, noise, cad, need=0.5, keep=False):
+def stack(ser, Pg, tg, dur, noise, cad, need=0.5, keep=False, period=None):
     """Stacked depth at every grid point. Pg, tg arrays (G,). noise/cad: per-sector dicts.
     Returns d (G,), e (G,), ntr (G,) [, per-transit table for keep]."""
     Pg = np.atleast_1d(Pg).astype(float); tg = np.atleast_1d(tg).astype(float)
+    if period is None:
+        period = float(np.median(Pg))
     tmin, tmax = ser.t.min(), ser.t.max()
     nlo = int(np.floor(np.min((tmin - tg - dur) / Pg))); nhi = int(np.ceil(np.max((tmax - tg + dur) / Pg)))
     G = len(Pg)
     D = np.zeros(G); W = np.zeros(G); K = np.zeros(G, int)
     rows = []
-    # chunk the cycle range to bound memory
     nall = np.arange(nlo, nhi + 1)
-    # only cycles that can land inside data: test with nominal grid point range
     sec_ids = np.array(sorted(noise))
     nz = np.array([noise[s] for s in sec_ids]); cz = np.array([cad[s] for s in sec_ids])
     lut_n = np.full(ser.sec.max() + 1 if ser.sec.size else 1, np.nan); lut_c = lut_n.copy()
@@ -218,13 +330,13 @@ def stack(ser, Pg, tg, dur, noise, cad, need=0.5, keep=False):
     for j in range(0, len(nall), step):
         n = nall[j:j + step]
         tc = tg[:, None] + n[None, :] * Pg[:, None]
-        d, k, nl, nr, ai = ser.local_depth(tc, dur)
+        d, k, no, ai, same, q = measure(ser, tc, dur, period)
         sidx = ser.sec[np.clip(ai, 0, len(ser.t) - 1)]
         cads = lut_c[sidx]; sb = lut_n[sidx]
         with np.errstate(invalid='ignore', divide='ignore'):
             nexp = dur / cads
-            ok = (k >= need * nexp) & (nl >= 5) & (nr >= 5) & np.isfinite(d) & np.isfinite(sb)
-            e = sb * np.sqrt(nexp / np.maximum(k, 1))
+            ok = same & (k >= need * nexp) & (no >= 10) & np.isfinite(d) & np.isfinite(sb)
+            e = sb * np.sqrt(q / q_ref(dur, cads, period))
             w = np.where(ok, 1 / e ** 2, 0.0)
         D += np.sum(np.where(ok, d, 0.0) * w, axis=1); W += w.sum(1); K += ok.sum(1)
         if keep:
@@ -246,20 +358,15 @@ def log_bf(d, e, w, depth):
     return float(m + math.log(np.sum(w * np.exp(l - m))))
 
 
-def depth_limit(d, e, w, lo=1e-6, hi=0.5):
-    """Smallest depth with log BF <= -ln 100 (TESS rules out every depth above it, given the ephemeris prior).
-    NaN if even `hi` is not ruled out."""
-    if log_bf(d, e, w, hi) > -LN100:
+def depth_limit(d, e, w, lo=1e-6, hi=0.5, n=241):
+    """Smallest depth D such that every depth in [D, hi] has log BF <= -ln 100 (scanned on a log grid, since a
+    prior-weighted BF need not fall monotonically with depth). NaN if even `hi` is not ruled out."""
+    ds = np.geomspace(lo, hi, n)
+    out = np.array([log_bf(d, e, w, x) <= -LN100 for x in ds])
+    if not out[-1]:
         return float('nan')
-    if log_bf(d, e, w, lo) <= -LN100:
-        return lo
-    for _ in range(60):
-        mid = math.sqrt(lo * hi)
-        if log_bf(d, e, w, mid) <= -LN100:
-            hi = mid
-        else:
-            lo = mid
-    return hi
+    bad = np.where(~out)[0]
+    return float(ds[0] if bad.size == 0 else ds[bad[-1] + 1])
 
 
 def verdict(r):
@@ -286,10 +393,14 @@ def inject(ser, P, tref, dur, depth):
     return Series(ser.t, r, ser.sec)
 
 
-def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=50):
-    """Everything after the TESS series is built. prior: gaussian_prior_grid dict (+ P, tref, sig_P, sig_t)."""
+def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=99, prepare=None):
+    """Everything after the TESS series is built. prior: gaussian_prior_grid dict (+ P0, t0, sig_P, lost).
+    prepare(offset=0, event=None) -> (series, noise, cad) rebuilds the TESS series from the raw products with the
+    protected windows shifted by `offset` (nulls) or with a transit injected into the raw flux before detrending
+    (injections), so both go through the same processing as the real data. Without it (tests) the built series
+    is reused."""
     Pg, tg, w = prior['P'], prior['t'], prior['w']
-    d, e, k = stack(ser, Pg, tg, dur, noise, cad)
+    d, e, k = stack(ser, Pg, tg, dur, noise, cad, period=prior['P0'])
     has = k > 0
     n_cov_w = float(np.sum(w * k))
     out = dict(n_cov=int(round(n_cov_w)), n_cov_max=int(k.max()) if k.size else 0,
@@ -311,29 +422,56 @@ def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=5
         out['depth_prior_mean'] = out['depth_prior_err'] = float('nan')
     out['depth_ratio'] = out['best']['depth'] / depth if depth > 0 else float('nan')
     out['depth_limit'] = depth_limit(d, e, w) if has.any() else float('nan')
-    # nulls: shift the ephemeris by phase offsets (or by period offsets when the phase spread at TESS is large)
-    P, tref = prior['P0'], prior['t0']
-    lost = prior.get('lost', False)
-    nl = []
-    for _ in range(n_null):
-        if lost:
-            u = rng.uniform(5, 50) * prior['sig_P'] * rng.choice([-1, 1])
-            dn, en, kn = stack(ser, Pg + u, tg, dur, noise, cad)
-        else:
-            u = rng.uniform(0.15, 0.85) * P
-            dn, en, kn = stack(ser, Pg, tg + u, dur, noise, cad)
-        nl.append(log_bf(dn, en, w, depth) if (kn > 0).any() else 0.0)
-    nl = np.array(nl)
+    # nulls: the same search at phase offsets far enough that null windows never overlap the real ones.
+    # Each null is rebuilt from the raw flux with its own protected windows, so the nulls also calibrate the
+    # errors: the scatter of null stacked depths at the nominal ephemeris, in units of their quoted errors,
+    # gives an inflation factor (>= 1) applied to every error below. Monte Carlo p-value (1 + exceed)/(1 + n);
+    # no calibrated FAP when the phase is lost at TESS.
+    P, t0 = prior['P0'], prior['t0']
+    sep = prior.get('k', 3.5) * prior.get('sig_T_max', 0.0) + 2 * dur
+    lost = prior.get('lost', False) or sep >= P / 2
+    nulls, z = [], []
+    if not lost:
+        for _ in range(n_null):
+            u = rng.uniform(sep, P - sep)
+            sn, nn, cn = (ser, noise, cad) if prepare is None else prepare(offset=u)
+            if sn is None:
+                continue
+            dn, en, kn = stack(sn, Pg, tg + u, dur, nn, cn, period=P)
+            if not (kn > 0).any():
+                continue
+            nulls.append((dn, en))
+            d0, e0, k0 = stack(sn, [P], [t0 + u], dur, nn, cn, period=P)
+            if k0[0] > 0:
+                z.append(d0[0] / e0[0])
+    z = np.array(z)
+    infl = max(1.0, robust_std(z)) if z.size >= 20 else 1.0
+    out['error_inflation'] = float(infl); out['n_null_used'] = len(nulls)
+    if infl > 1.0:
+        e = e * infl
+        out['lbf'] = log_bf(d, e, w, depth) if has.any() else 0.0
+        e_typ *= infl; out['e_typ'] = e_typ
+        out['snr_exp'] = float(depth / e_typ) if np.isfinite(e_typ) else 0.0
+        out['depth_prior_err'] *= infl
+        out['depth_limit'] = depth_limit(d, e, w) if has.any() else float('nan')
+        out['best']['err'] *= infl
+    nl = np.array([log_bf(dn, en * infl, w, depth) for dn, en in nulls])
     out['null_lbf'] = nl.tolist()
     out['null_exceed'] = int(np.sum(nl >= out['lbf']))
-    out['fap'] = float(out['null_exceed'] / len(nl)) if len(nl) else float('nan')
-    # injections at ephemerides drawn from the prior
+    out['fap'] = float((1 + out['null_exceed']) / (1 + len(nl))) if len(nl) else float('nan')
+    out['phase_lost'] = bool(lost)
+    # injections at ephemerides drawn from the prior, into the raw flux before detrending
     rec = 0; inj = []
     for _ in range(n_inj):
         gi = rng.choice(len(w), p=w)
-        s2 = inject(ser, Pg[gi], tg[gi], dur, depth)
-        di, ei, ki = stack(s2, Pg, tg, dur, noise, cad)
-        lb = log_bf(di, ei, w, depth) if (ki > 0).any() else 0.0
+        if prepare is None:
+            s2, ni, ci = inject(ser, Pg[gi], tg[gi], dur, depth), noise, cad
+        else:
+            s2, ni, ci = prepare(event=(Pg[gi], tg[gi]))
+        if s2 is None:
+            inj.append(0.0); continue
+        di, ei, ki = stack(s2, Pg, tg, dur, ni, ci, period=P)
+        lb = log_bf(di, ei * infl, w, depth) if (ki > 0).any() else 0.0
         inj.append(lb); rec += lb >= LN100
     out['inj_lbf'] = inj
     out['inj_rec'] = rec / n_inj if n_inj else float('nan')
@@ -347,16 +485,17 @@ def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig):
     step = dur / 4 / nmax_t
     Ps = np.arange(pmin, pmax, step)
     res = np.zeros(len(Ps), int)   # 0 open, 1 Kepler-excluded, 2 TESS-excluded, 3 TESS-supported
-    # Kepler: another transit inside Kepler data at depth SNR >= 7 would have been seen
-    kd, kk = np.zeros(len(Ps)), np.zeros(len(Ps), int)
+    # Kepler: a period is excluded when Kepler measured another predicted time and found it at least 5 sigma
+    # shallower than the event (a measurement, not just coverage, so a real second dip keeps the period open)
     kex = np.zeros(len(Ps), bool)
+    cad_k = 29.4244 / 1440
     for c in range(1, int((kser.t.max() - kser.t.min()) / pmin) + 2):
         for sgn in (1, -1):
             tc = t1 + sgn * c * Ps
-            s, k, _ = kser.box(tc - dur / 2, tc + dur / 2)
-            cad_k = 29.4244 / 1440
-            seen = (k >= 0.5 * dur / cad_k) & (depth / (ksig / np.sqrt(np.maximum(k, 1))) >= 7)
-            kex |= seen
+            d, k, no, _, _, q = measure(kser, tc, dur)
+            with np.errstate(invalid='ignore'):
+                e = ksig * np.sqrt(q)
+                kex |= (k >= 0.5 * dur / cad_k) & (no >= 10) & np.isfinite(d) & ((depth - d) / e >= 5)
     lbf = np.zeros(len(Ps)); n_cov = np.zeros(len(Ps), int)
     if ser.t.size:
         chunk = 20000
@@ -385,12 +524,32 @@ def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig):
 
 # ------------------------------------------------------------------ detrending
 def running_median(t, f, use, w, step=None):
-    """Median of f[use] in a window w around each t, evaluated on a coarse grid and interpolated."""
+    """Local trend: on a coarse grid, a quadratic fitted to f[use] within +-w/2 (one 4-sigma clip), evaluated at
+    the grid point and interpolated. A quadratic, not a median, so curved variability is followed across
+    protected windows instead of leaving a bump there (a median of the window edges is biased by the
+    curvature exactly where the transits are)."""
     step = step or max(w / 10, 0.02)
     g = np.arange(t.min(), t.max() + step, step)
     tu, fu = t[use], f[use]
     a = np.searchsorted(tu, g - w / 2); b = np.searchsorted(tu, g + w / 2)
-    m = np.array([np.median(fu[x:y]) if y - x >= 5 else np.nan for x, y in zip(a, b)])
+    m = np.full(len(g), np.nan)
+    for i, (x, y) in enumerate(zip(a, b)):
+        if y - x < 10:
+            continue
+        dt = (tu[x:y] - g[i]) / w; ff = fu[x:y]
+        left, right = np.sum(dt < 0), np.sum(dt > 0)
+        deg = 2 if min(left, right) >= 5 else (1 if min(left, right) >= 2 else 0)
+        keep = np.ones(len(dt), bool)
+        for _ in range(2):
+            if keep.sum() < deg + 5:
+                break
+            c = np.polyfit(dt[keep], ff[keep], deg)
+            res = ff - np.polyval(c, dt)
+            sd = robust_std(res[keep])
+            if not np.isfinite(sd) or sd == 0:
+                break
+            keep = np.abs(res) < 4 * sd
+        m[i] = c[-1] if keep.sum() >= deg + 5 else np.median(ff)
     ok = np.isfinite(m)
     if ok.sum() < 2:
         return np.full_like(f, np.nanmedian(fu) if fu.size else 1.0)
@@ -423,7 +582,13 @@ def detrend(t, f, mask, dur, regs=None):
                     ff = ff / model * np.median(ff[use])
             except np.linalg.LinAlgError:
                 pass
-        out[a:b] = ff / running_median(tt, ff, use, w)
+        # the trend window must reach well past a protected window on both sides
+        ww = w
+        if mm.any() and (~mm).any():
+            edges = np.flatnonzero(np.diff(np.r_[0, mm.astype(int), 0]))
+            runs = tt[np.minimum(edges[1::2], len(tt) - 1)] - tt[edges[::2]]
+            ww = max(w, float(runs.max()) + 2 * max(dur, 0.25))
+        out[a:b] = ff / running_median(tt, ff, use, ww)
     return out
 
 
@@ -576,23 +741,25 @@ def kepler_series(kic, cache, P0, t00, dur):
     return Series(t[ok], 1 - fn[ok])
 
 
-def windows_mask(t, P, tref, sig_P, sig_t, dur, k=3.5):
-    """Points within (k-sigma timing spread + dur) of any predicted transit."""
+def windows_mask(t, P, tref, sig_P, sig_t, dur, k=3.5, cov_tp=0.0):
+    """Points within (k-sigma timing spread + dur) of any predicted transit. Where the windows would cover
+    nearly the whole cycle (phase lost) nothing is protected and processing is phase-blind."""
     if not P:
         return np.zeros(len(t), bool)
     n = np.round((t - tref) / P)
     tc = tref + n * P
-    spread = k * np.sqrt(sig_t ** 2 + (n * sig_P) ** 2) + dur
-    return np.abs(t - tc) < spread
+    var = sig_t ** 2 + (n * sig_P) ** 2 + 2 * n * cov_tp
+    spread = k * np.sqrt(np.maximum(var, 0.0)) + dur
+    protect = spread + dur < P / 2
+    return protect & (np.abs(t - tc) < spread)
 
 
-def build_tess(c, tic, ra, dec, tmag, neigh, mask_fn, dur, depth, cache, rng, log):
-    """Per sector, pick the lowest undiluted box-noise product. Returns Series of undiluted residuals and a
-    per-sector table."""
+def tess_products(tic, ra, dec, tmag, neigh, cache, log):
+    """All usable products per sector, loaded once: {sector: [(name, t, flux, regressors, dilution), ...]}."""
     secs = tess_sectors(ra, dec)
     log(f'  TESS sectors {secs}')
     spoc = spoc_options(tic, cache)
-    T, R, S, table = [], [], [], []
+    products = {}
     for s in secs:
         opts = []
         try:
@@ -600,8 +767,34 @@ def build_tess(c, tic, ra, dec, tmag, neigh, mask_fn, dur, depth, cache, rng, lo
         except Exception as e:  # noqa: BLE001
             log(f'  S{s} cutout failed: {e}')
         opts += spoc.get(s, [])
+        srt = []
+        for name, t, f, regs, dil in opts:
+            o = np.argsort(t)
+            srt.append((name, t[o], f[o], None if regs is None else [r[o] for r in regs], dil))
+        products[s] = srt
+    return products
+
+
+def box_fraction(t, P, tref, dur, exposure):
+    """Fraction of each exposure (centred on t) inside a box transit; P None = single event at tref."""
+    dt = np.abs(t - tref) if not P else np.abs(((t - tref + P / 2) % P) - P / 2)
+    return np.clip((dur / 2 - dt) / exposure + 0.5, 0.0, min(1.0, dur / exposure))
+
+
+def build_tess(products, mask_fn, dur, depth, rng, log, period=None, event=None, choice=None):
+    """Per sector, detrend each product (protecting mask_fn windows) and keep the one with the lowest undiluted
+    box noise; with `choice` (sector -> product name) only that product is used, so nulls and injections reuse
+    the real run's choice. event=(P, tref) injects a box of `depth` (diluted as the product is) into the raw
+    flux first. Returns Series of undiluted residuals, per-sector table, choice."""
+    T, R, S, table, chosen = [], [], [], [], {}
+    for s, opts in products.items():
         best = None
         for name, t, f, regs, dil in opts:
+            if choice is not None and choice.get(s) != name:
+                continue
+            if event is not None:
+                ex = float(np.median(np.diff(t)))
+                f = f * (1.0 - depth * dil * box_fraction(t, event[0], event[1], dur, ex))
             m = mask_fn(t)
             fn = detrend(t, f, m, dur, regs)
             ok = np.isfinite(fn)
@@ -610,20 +803,22 @@ def build_tess(c, tic, ra, dec, tmag, neigh, mask_fn, dur, depth, cache, rng, lo
                 continue
             r = (1 - fn[ok]) / dil
             ser = Series(t[ok], r, np.full(ok.sum(), s))
-            nz, cz = sector_noise(ser, dur, m[ok][np.argsort(t[ok])], rng, n=300)
+            nz, cz = sector_noise(ser, dur, m[ok], rng, n=300, period=period)
             sb = nz.get(s, np.nan)
             row = dict(sector=s, product=name, n=int(ok.sum()), cadence_min=round(cz.get(s, np.nan) * 1440, 2),
                        dilution=round(dil, 3), box_noise_ppm=round(sb * 1e6, 1) if np.isfinite(sb) else None)
-            log(f'  S{s} {name}: box noise {row["box_noise_ppm"]} ppm, dilution {dil:.3f}')
+            if log:
+                log(f'  S{s} {name}: box noise {row["box_noise_ppm"]} ppm, dilution {dil:.3f}')
             if np.isfinite(sb) and (best is None or sb < best[0]):
                 best = (sb, ser, row)
         if best:
             T.append(best[1].t); R.append(best[1].r); S.append(best[1].sec); table.append(best[2])
+            chosen[s] = best[2]['product']
         else:
             table.append(dict(sector=s, product='none'))
     if not T:
-        return None, table
-    return Series(np.concatenate(T), np.concatenate(R), np.concatenate(S)), table
+        return None, table, chosen
+    return Series(np.concatenate(T), np.concatenate(R), np.concatenate(S)), table, chosen
 
 
 def run_one(c, cache, n_inj, n_null, outdir, log):
@@ -646,7 +841,7 @@ def run_one(c, cache, n_inj, n_null, outdir, log):
         log(f"  Kepler refit: P {post['P']:.6f} +- {post['sig_P']:.2e}, tref {post['tref']:.4f} +- {post['sig_t']*24:.2f} h, "
             f"depth {post['depth']*1e6:.0f} ppm, SNR {post['snr']:.1f}, chi2r {post['chi2r']:.2f}")
         P, tref, sP, st = post['P'], post['tref'], post['sig_P'], post['sig_t']
-        mask_fn = lambda t: windows_mask(t, P, tref, sP, st, dur)  # noqa: E731
+        mask_fn = lambda t, offset=0.0: windows_mask(t, P, tref + offset, sP, st, dur, cov_tp=post['cov_tp'])  # noqa: E731
     else:
         # single: refine the time and depth of the one event
         dts = np.linspace(-dur, dur, 201)
@@ -655,26 +850,40 @@ def run_one(c, cache, n_inj, n_null, outdir, log):
         t1 = t00 + dts[j]; depth = float(s_[j] / n_[j]) if n_[j] else dep_in
         res['kepler'] = dict(t1=t1, depth=depth, snr=float(depth / (ksig / math.sqrt(max(n_[j], 1)))))
         res['depth_used_ppm'] = depth * 1e6
-        mask_fn = lambda t: np.zeros(len(t), bool)  # noqa: E731
-    tser, table = build_tess(c, tic, ra, dec, tmag, neigh, mask_fn, dur, depth, cache, rng, log)
+        mask_fn = lambda t, offset=0.0: np.zeros(len(t), bool)  # noqa: E731
+    period = P if kind != 'single' else None
+    products = tess_products(tic, ra, dec, tmag, neigh, cache, log)
+    tser, table, choice = build_tess(products, mask_fn, dur, depth, rng, log, period=period)
+
+    def prepare(offset=0.0, event=None):
+        ts, _, _ = build_tess(products, lambda t: mask_fn(t, offset), dur, depth, rng, None, period=period,
+                              event=event, choice=choice)
+        if ts is None:
+            return None, {}, {}
+        nz, cz = sector_noise(ts, dur, mask_fn(ts.t, offset), rng, period=period)
+        return ts, nz, cz
     res['sectors'] = table
     res['n_sectors_total'] = len(table)
     res['n_sectors_used'] = sum(1 for r in table if r.get('product') not in (None, 'none'))
     if tser is None:
         res.update(label="can't test", note='no usable TESS data')
         return res, None
-    noise, cad = sector_noise(tser, dur, mask_fn(tser.t), rng)
+    noise, cad = sector_noise(tser, dur, mask_fn(tser.t), rng, period=period)
     if kind != 'single':
         tmid_tess = float(np.median(tser.t))
-        n_cyc = abs(tmid_tess - tref) / P
+        n_cyc = (tmid_tess - tref) / P
         sig_T = math.sqrt(st ** 2 + (n_cyc * sP) ** 2 + 2 * n_cyc * post['cov_tp'])
         res['timing_sigma_tess_h'] = sig_T * 24
         n_cyc_max = max(abs(tser.t.max() - tref), abs(tser.t.min() - tref)) / P
         prior = gaussian_prior_grid(P, tref, sP, st, post['cov_tp'], n_cyc_max, dur)
         prior.update(P0=P, t0=tref, sig_P=sP, lost=bool(sig_T > P / 4))
         res['ephemeris_lost'] = prior['lost']; res['grid_coarse'] = prior['coarse']; res['grid_shape'] = prior['shape']
-        a = analyse_periodic(tser, prior, dur, depth, noise, cad, rng, n_inj, n_null)
+        a = analyse_periodic(tser, prior, dur, depth, noise, cad, rng, n_inj, n_null, prepare=prepare)
         res.update({k: v for k, v in a.items()})
+        if res['label'] in ('backs', 'rules out') and (post['prior_suspect'] or prior['coarse']):
+            res['note'] = (f"would be '{res['label']}' ({res['note']}), but the Kepler ephemeris is not well "
+                           "summarised or the TESS grid is under-resolved")
+            res['label'] = "can't test"
         plot_periodic(outdir, kic, tag, tser, kser, P, tref, dur, depth, prior, noise, cad, res)
     else:
         pmin = float(c.get('pmin') or 100); pmax = float(c.get('pmax') or 3000)
@@ -728,7 +937,7 @@ def plot_single(outdir, kic, tag, tser, t1, dur, depth, Ps, cls, lbf):
 
 
 SUMMARY = ['kic', 'name', 'kind', 'label', 'note', 'period_in', 'P_kep', 'sig_P', 'timing_sigma_tess_h', 'ephemeris_lost',
-           'depth_used_ppm', 'kep_snr', 'tmag', 'n_sectors_total', 'n_sectors_used', 'n_cov', 'snr_exp', 'log10_bf', 'fap',
+           'depth_used_ppm', 'kep_snr', 'kep_depth_chi2r', 'kep_n_timed', 'kep_timing_chi2r', 'tmag', 'n_sectors_total', 'n_sectors_used', 'n_cov', 'snr_exp', 'log10_bf', 'fap',
            'inj_rec', 'tess_depth_ppm', 'tess_depth_err_ppm', 'depth_limit_ppm', 'frac_tess_excluded', 'frac_tess_covered']
 
 
@@ -740,6 +949,9 @@ def summary_row(r):
                 sig_P=f"{k['sig_P']:.2e}" if 'sig_P' in k else '', timing_sigma_tess_h=g('timing_sigma_tess_h'),
                 ephemeris_lost=r.get('ephemeris_lost', ''), depth_used_ppm=g('depth_used_ppm', 1, 1),
                 kep_snr=round(k.get('snr', float('nan')), 1) if 'snr' in k else '', tmag=g('tmag'),
+                kep_depth_chi2r=round(k['chi2r'], 2) if 'chi2r' in k else '',
+                kep_n_timed=(k.get('timing') or {}).get('n_timed', ''),
+                kep_timing_chi2r=round((k.get('timing') or {}).get('chi2r_timing', float('nan')), 2) if (k.get('timing') or {}).get('chi2r_timing') is not None else '',
                 n_sectors_total=r.get('n_sectors_total', ''), n_sectors_used=r.get('n_sectors_used', ''),
                 n_cov=r.get('n_cov', ''), snr_exp=g('snr_exp'), log10_bf=g('lbf', 1 / math.log(10)), fap=g('fap', 1, 3),
                 inj_rec=g('inj_rec'), tess_depth_ppm=g('depth_prior_mean', 1e6, 1), tess_depth_err_ppm=g('depth_prior_err', 1e6, 1),
@@ -763,7 +975,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--in', dest='inp', required=True); ap.add_argument('--out', required=True)
     ap.add_argument('--shard', default='0/1'); ap.add_argument('--cache', default='tess_cache')
-    ap.add_argument('--inj', type=int, default=20); ap.add_argument('--nulls', type=int, default=50)
+    ap.add_argument('--inj', type=int, default=20); ap.add_argument("--nulls", type=int, default=99)
     a = ap.parse_args()
     i, n = map(int, a.shard.split('/'))
     rows = [r for k, r in enumerate(csv.DictReader(open(a.inp, newline=''))) if k % n == i]
