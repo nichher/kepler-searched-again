@@ -5,18 +5,14 @@ against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target 
 search was not built to find.**
 
 [Results page](https://nichher.github.io/kepler-tps-rewrite/) ·
-[Trailers and video](https://nichher.github.io/kepler-tps-rewrite/#videos) ·
+[Videos](https://nichher.github.io/kepler-tps-rewrite/#videos) ·
 [Signals and evidence](candidates/README.md) ·
 [Rules fixed before results](FREEZE.md) ·
 [Reproduce the top signal](https://nichher.github.io/kepler-tps-rewrite/#reproduce)
 
-<p align="center">
-  <a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Play the 37-second trailer about the whole project" width="49%"></a>
-  <a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Play the 32-second trailer about the top signal" width="49%"></a>
-</p>
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Project trailer" width="100%"></a>
 
-<p align="center"><b>▶ Two short trailers, sound on.</b> The top signal is a <b>signal of interest, not a confirmed planet</b>.
-<a href="https://nichher.github.io/kepler-tps-rewrite/#videos">Vertical versions and the 30-second explainer</a> are on the results page.</p>
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Top-signal trailer" width="100%"></a>
 
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
