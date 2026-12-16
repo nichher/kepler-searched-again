@@ -95,7 +95,7 @@ configuration, threshold 7.1. Runs: `.github/workflows/kbonus-pilot.yml`, normal
 Throughput: the CPU fold is the bottleneck: one source took > 35 min on 2 cores (this workspace), ~15-20 min
 on a 4-core runner, against ~3 s on a GPU. Free runners are fine for 500 sources, not for 100,000.
 
-Results: PILOT_RESULTS
+Results: the free-runner CPU pilot failed at the stitch (runner build lacked the prefold shims; fixed) and was replaced by the GPU benchmarks in section 6.
 
 ## 5b. Making it fast (2026-12-15)
 
@@ -118,20 +118,49 @@ off its stamp in 3 of the 4 seasons (PSFFRAC 0.08-0.18 here); those quarters hav
 Keeping only on-stamp quarters halves the stitched flux's robust scatter (0.0051 -> 0.0024) and should bring the
 search back to ~1 pass. Cost: fewer quarters per source (typically one season in four for faint neighbours).
 
-## 6. Cost of a full run
+## 6. Cost of a full run (measured, 2026-12-16)
 
-Main-run price: ~$0.72 per 1,000 stars (RunPod secure RTX 3090, FREEZE 2026-12-15); KBonus sources have
-fewer quarters, so this is an upper bound for the search. Per pass:
+GPU benchmarks on Vast (`.github/workflows/kbonus-vast.yml`, research budget, ~$0.15-0.30 each), all 512 pilot
+sources, unchanged NASA stitch + GPU fold:
 
-| Sample | Sources | Search pass | Normal + inverted + scrambled + 25 % injections (3.25 passes) | Wall time on 8 GPUs |
-|---|---:|---:|---:|---:|
-| G < 17.5, PSF >= 8 quarters | 97,573 | $70 | **~$230** | ~1 day |
-| G < 18, PSF >= 4 quarters | 168,071 | $120 | ~$390 | ~2 days |
-| all background | 406,548 | $290 | ~$950 | ~4 days |
+| Run | Setting | Median search per source | GPU fold per source | Detections per searched source |
+|---|---|---:|---:|---:|
+| kbv1 | all PSF quarters | 192 s | 21 s (6 passes) | 5.8 |
+| kbv2 | + PSFFRAC >= 0.5 gate | 202 s | 21 s | 5.3 |
+| kbv3 | + 45-d cap (< 12 good quarters) | 117 s | 17 s | 4.7 |
+| kbv4 | + KBonus flattened PSF flux | 138 s | 17 s | 3.8 |
+| kbv5 | + 45-d cap for all; 3090 vs A4000 | 47 s | 6.9 s (3090), 14.0 s (A4000) | 2.5 |
+| **kbv6** | **30-d cap** | **36 s** | **4.6 s** | **2.2** |
 
-Plus vetting on the Oracle/Vultr VMs (CPU, a few $) and MAST egress (free). The G < 17.5 tier fits the
-$500 research budget; the full catalogue does not.
+kbv6 on one RTX 3090 ($0.153/h, 26 CPUs): 512 list sources in ~19 min after setup (147 skipped for < 2 good
+quarters): **~1,600 list sources per hour, ~$0.10 per 1,000**. The A4000 ($0.118/h) folds 2x slower: dearer
+per source. CPUs are no longer the limit (stitch median 11.6 s on 25 parallel workers). With 3 passes (default
+since kbv6) the GPU time drops ~29 % more.
+
+| Sample | Sources | One pass | Calibrated set (normal + flipped + scrambled + 25 % injections, 3.25 passes) |
+|---|---:|---:|---:|
+| G < 18, PSF >= 4 quarters | 168,071 | ~$17 | **~$55** |
+| all background | 406,548 | ~$40 | ~$130 |
+
+(The earlier estimate, $390 / $950, used the main run's $0.72 per 1,000.) Spent on this work so far: ~$2.20
+(six Vast benchmarks ~$1.20, GPT-6.3 $0.51, plus small runs); free LLM reviews $0.
+
+Robustness for the full run (lessons from the main run's lost GPUs): many machines, one shard each; results
+pulled every 10 min (`scripts/kbonus_vast_machine.sh`), so a dead machine loses at most 10 min; stars without a
+result go to `retry.txt`; machines destroy themselves after HOURS and on every exit path.
+
+What the pilot found (kbv6, 365 searched sources): 794 detections at MES >= 7.1, P < 30 d: 139 leakage from a
+known KOI/TCE/EB of the bright neighbour (several background sources are probably the true hosts of KOIs that DR25
+marked false positive), 209 systematics (same period and epoch on >= 2 other sources), 4 matching Betka's v1
+signals, 442 unexplained. The unexplained rate (~1.2 per source) is far above a planet rate: before any candidate
+list, the flipped-light-curve control must set the threshold, as in the main run.
 
 ## 7. Recommendation
 
-RECOMMENDATION
+Provisional (pilot only):
+- Do not build a new extraction: KBonus is the PSF photometry this needed.
+- The search is now cheap enough (~$55 calibrated for the 168k usable background sources) that the decision
+  rests on false alarms, not money. Next: flipped and scrambled runs of the 512 pilot sources (~$0.30) to measure
+  the false-alarm rate at P < 30 d, and injections for completeness. Go to the full run only if real detections
+  clearly exceed the flipped/scrambled ones after leakage and systematics are removed.
+- Offer Betka our leak/systematic lists and TPS results as a cross-check rather than racing his v3.
