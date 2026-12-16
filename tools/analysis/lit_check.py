@@ -150,7 +150,8 @@ class Net:
                     last = f'HTTP {e.code}'
                 if e.code in (400, 401, 403, 404):
                     break
-                time.sleep(3 * (i + 1) * (4 if e.code == 429 else 1))
+                # SIMBAD's mirror answers 503 "TAP service too busy" now and then; it clears in tens of seconds.
+                time.sleep(3 * (i + 1) * (4 if e.code == 429 else 5 if e.code == 503 and 'simbad' in host else 1))
             except Exception as e:  # noqa: BLE001
                 last = str(e)[:80]
                 time.sleep(3 * (i + 1))
@@ -158,11 +159,11 @@ class Net:
         raise RuntimeError(f'{url.split("?")[0]}: {last}')
 
 
-def tap_rows(net, url, query, extra=None):
+def tap_rows(net, url, query, extra=None, tries=3):
     data = {'query': query, 'format': 'csv'}
     if extra:
         data = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query}
-    txt = net.get(url, data=data)
+    txt = net.get(url, data=data, tries=tries)
     if txt.lstrip().startswith('<'):
         raise RuntimeError(f'{url}: not CSV: {txt[:300]!r}')
     rows = list(csv.DictReader(txt.splitlines()))
@@ -292,15 +293,15 @@ def src_simbad(net, kics, log):
     for k in kics:
         if over('simbad'):
             break
-        q_types = ("select b.main_id, o.otype from ident as i join basic as b on b.oid = i.oidref "
-                   f"left join otypes as o on o.oidref = i.oidref where i.id = 'KIC {k}'")
+        # basic.otype is the main type only; the otypes table join times out on the mirror.
+        q_types = f"select b.main_id, b.otype from ident as i join basic as b on b.oid = i.oidref where i.id = 'KIC {k}'"
         q_refs = ("select r.bibcode, r.title from ident as i join has_ref as h on h.oidref = i.oidref "
                   f"join ref as r on r.oidbib = h.oidbibref where i.id = 'KIC {k}'")
         done = False
         for url in SIMBAD:
             try:
-                rows_t = tap_rows(net, url, q_types, extra=True)
-                rows_r = tap_rows(net, url, q_refs, extra=True)
+                rows_t = tap_rows(net, url, q_types, extra=True, tries=5)
+                rows_r = tap_rows(net, url, q_refs, extra=True, tries=5)
                 for r in rows_t:
                     ot = (r.get('otype') or '').strip()
                     if ot in EB_TYPES:
