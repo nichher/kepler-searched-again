@@ -60,18 +60,46 @@ stop_new=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-30} * 60 ))   # ~15 min of setup
 SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c} ${PIPELINE:-v2} $stop_new $cpus > /root/run.log 2>&1 &); sleep 3; test -f /root/started" \
   || { log "runner did not start"; exit 3; }
 t0=$(date +%s)
+# Save as you go (main06 on Runpod, 2026-12-15: 20,000 stars lost because nothing was copied off the
+# machines before they were deleted). Every COLLECT_MIN minutes, and once more at the end: pack the
+# finished stars into batches on the machine (pod_batch.sh; a batch never changes once written), copy the
+# new ones into a scratch folder, check each against its sha256, move it into res/results and push to
+# pilot-results. The machine is destroyed (trap) only after the final collection; stars without a saved
+# result are then listed in missing.txt (the retry list). If the push fails, the workflow keeps res/ as an
+# artifact. The job itself stops at 360 min (JOB_DEADLINE, set by the workflow): the wait ends 20 min before.
+d=res/results/$STAGE/$LABEL-$iid; tmpd=/tmp/$LABEL-dl; mkdir -p "$d/batches" "$tmpd"
+source scripts/res_git.sh
+collect() {   # $1: periodic | final; returns 1 if any batch could not be copied and checked
+  local b size sha n bad=0
+  SSH 'bash /root/kepler/scripts/pod_batch.sh' > "$tmpd/batches.txt" 2>/dev/null || { log "batching failed ($1)"; return 1; }
+  while read -r b size sha n; do
+    [ -n "$b" ] || continue
+    [ -f "$d/batches/$b.tgz" ] && [ "$(sha256sum < "$d/batches/$b.tgz" | cut -c1-64)" = "$sha" ] && continue   # saved earlier
+    if scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/out/batches/$b.tgz" "$tmpd/$b.tgz" \
+       && [ "$(sha256sum < "$tmpd/$b.tgz" | cut -c1-64)" = "$sha" ]; then
+      mv -f "$tmpd/$b.tgz" "$d/batches/$b.tgz"; log "saved $b: $n stars"
+    else log "BATCH $b not copied or CHECKSUM MISMATCH ($1)"; bad=1; fi
+  done < "$tmpd/batches.txt"
+  cp "$tmpd/batches.txt" "$d/batches.txt"
+  [ -s "$d/expected.txt" ] || scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/stars_canon.txt" "$d/expected.txt" 2>/dev/null || rm -f "$d/expected.txt"
+  SSH 'tail -c 40000 /root/run.log' > "$tmpd/run.log" 2>/dev/null && mv -f "$tmpd/run.log" "$d/run.log"
+  if [ -s "$d/expected.txt" ]; then
+    for t in "$d"/batches/*.tgz; do [ -e "$t" ] && tar tzf "$t"; done | sed -n 's,^stars/\([0-9]*\)\.txt$,\1,p' | sort -u > "$tmpd/got"
+    sort -u "$d/expected.txt" | comm -23 - "$tmpd/got" > "$d/missing.txt"
+    log "$1: $(wc -l < "$tmpd/got") stars saved, $(wc -l < "$d/missing.txt") not yet"
+  fi
+  ( flock 9; res_push "vast $STAGE $LABEL $1 $(date -u +%FT%TZ)" >/dev/null ) 9> /tmp/res.lock || log "push failed ($1); the workflow artifact keeps the files"
+  return $bad
+}
+deadline=$(( t0 + (need_min - 10) * 60 ))
+[ -z "${JOB_DEADLINE:-}" ] || [ $(( JOB_DEADLINE - 20 * 60 )) -ge "$deadline" ] || deadline=$(( JOB_DEADLINE - 20 * 60 ))
+last=$t0
 while ! SSH 'test -f /root/done' 2>/dev/null; do
-  [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
+  [ "$(date +%s)" -lt "$deadline" ] || { log "timeout waiting for the run; collecting what is done"; break; }
+  if [ $(( $(date +%s) - last )) -ge $(( ${COLLECT_MIN:-15} * 60 )) ]; then collect periodic; last=$(date +%s); fi
   sleep 60
 done
 SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
-d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/batches"
-SSH 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
-scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
-scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/run.log" "$d/run.log" || true
-scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/stars_canon.txt" "$d/expected.txt" || true
-while read -r b size sha n; do                                   # verify every copied batch
-  [ -n "$b" ] || continue
-  [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
-done < "$d/batches.txt"
-log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min"
+SSH 'pkill -f pilot_pod_run.sh; pkill -f xargs' 2>/dev/null || true   # nothing new starts while the last batch is packed
+for k in 1 2 3; do collect final && break; log "final collection incomplete (try $k of 3)"; sleep 30; done
+log "done: $(ls "$d/batches" | grep -c tgz) batches, $(wc -l < "$d/missing.txt" 2>/dev/null || echo ?) stars missing, run took $(( ($(date +%s) - t0) / 60 )) min"
