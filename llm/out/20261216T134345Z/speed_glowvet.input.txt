@@ -1,0 +1,1698 @@
+# Speed review: glow/self-lensing search (glow_search.py, glow_batch.py) and the transit vetter (vet_periodic.py)
+
+Context: we search Kepler long-cadence light curves (17 quarters, ~65k cadences per star) on rented many-core Linux
+machines. Both programs run one star (or one candidate row) per process, single-threaded numpy/scipy/astropy
+(OMP_NUM_THREADS=1), many processes in parallel.
+
+Measured facts:
+- glow_batch.py + glow_search.py: ~300 stars per hour per worker process on 48-core Vultr VMs (about 12 s wall per
+  star per worker), including downloading the star's FITS files from the public MAST S3 mirror (fetch-threads=6).
+  We do not know the split between download, FITS parsing and the search. ~93k stars remain in this survey.
+- vet_periodic.py: 2-6 CPU-seconds per candidate row on GitHub-hosted runners (4 vCPU), 12-20 s on a laptop/arm board.
+  Light curves come from the same MAST mirror and are cached per star during one batch.
+
+What I want:
+1. For each program, the most likely bottleneck from reading the code, and how I could confirm it cheaply
+   (a one-line timing or profiler command I can run on one star).
+2. Concrete speedups ranked by expected gain/effort, as unified diffs against the files given. Hard constraint:
+   the outputs (candidate CSV rows, metrics.csv values, pass/fail) must stay identical for the same input, except
+   last-digit floating-point noise you call out explicitly. No change to thresholds, grids, or which candidates
+   are reported. Prefer removing repeated work (recomputed FFTs, repeated sorting, Python loops over cadences that
+   can be vectorised exactly, re-reading FITS headers) and better I/O overlap.
+3. Anything in the code that looks like a correctness bug (say so separately; do not fix it silently in a diff).
+Keep the answer focused: at most ~8 suggestions per program.
+
+
+===== FILE: llm/facts/glowvet/glow_search.py (917 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Glow search: non-transiting companions seen by their own light (BEER: Beaming, Ellipsoidal, Reflection)
+     3	in Kepler long-cadence PDCSAP light curves. Plan and thresholds: docs/glow_search_plan.md.
+     4	
+     5	Per star:
+     6	  1. Load every quarter (quality == 0, finite PDCSAP), normalise each quarter by its median (relative flux).
+     7	  2. Mask known transits and their phase-0.5 occultations (--known CSV: kic, period_d, epoch_mjd, duration_h)
+     8	     over +-(0.75 duration + 1 cadence).
+     9	  3. Detrend each segment (quarter, split at gaps > 1 d) with a Legendre polynomial of degree
+    10	     floor(length / --trend-scale), default 15 d: a 90-d quarter gets degree 6. Sinusoid amplitude kept on
+    11	     Kepler-like sampling: > 99 % for P <= 5 d, 97 % at 10 d, 93 % at 15 d (unit test checks 10 d). 5-sigma clip, refit once. Per-quarter robust noise gives the weights.
+    12	  4. Periodogram: two-harmonic (P and P/2) least squares on a frequency grid 1/pmax..1/pmin (oversampling 5 over
+    13	     the baseline: ~14,000 grid frequencies, ~2,800 independent for 0.5-10 d and 1,470 d), astropy LombScargle
+    14	     nterms=2 'fastchi2'. dchi2 = chi2(constant) - chi2(model); z = dchi2 scaled so that its running median over
+    15	     +-0.05 c/d equals the chi2_4 median (3.357): red noise is absorbed locally, white noise gives z ~ chi2 with 4
+    16	     degrees of freedom. The 4 x top + 4 highest maxima (the grid's two ends included, each at least 2/T from a
+    17	     higher one) are re-scored with the red-noise factor of the residual periodogram (fit at the peak subtracted,
+    18	     2-h bins, +-0.05 c/d), so a strong signal's own sidelobes do not inflate its noise; half and a third of each
+    19	     peak's frequency and the frequencies of known ephemerides are scored too. Peaks related to a stronger one (a
+    20	     frequency ratio n/d, n <= 6, d <= 3, or within 0.05 c/d) are merged into the member with the largest dchi2
+    21	     unless they keep z >= zmin, or half their dchi2, after that member's harmonics 1-3 are subtracted
+    22	     (`survives`): harmonics, transit-mask aliases and window sidelobes go, independent signals at simple ratios
+    23	     (and unrelated noise peaks nearby) stay.
+    24	  5. The --top highest separated z peaks are refit with harmonics 1, 2, 3 jointly with the detrending polynomials
+    25	     (`joint_fit`: amplitudes and covariance include what the trend absorbs) and the subharmonic (P/2 frequency,
+    26	     3/2 frequency); errors scaled by the local red-noise factor sqrt(median dchi2 / 3.357). Least squares check
+    27	     their conditioning (`solve_ls`: SVD when poorly conditioned, NaN when degenerate).
+    28	  6. BEER decomposition, blind (phase zero from the ellipsoidal minimum, the half-period ambiguity resolved by a
+    29	     positive reflection), and in the transit convention when a known ephemeris sits at the period:
+    30	        flux = -A_refl cos(phi) + A_beam sin(phi) - A_ellip cos(2 phi),  phi = 2 pi (t - T0) / P.
+    31	     Errors by propagation of the full covariance of both harmonics, including the blind phase zero's own
+    32	     uncertainty (it moves reflection into beaming) and the Lambert-corrected ellipsoidal amplitude (`beer_errors`).
+    33	  7. Discriminators (each failure named in `fails`):
+    34	        weak           z < --zmin (30), or, with --fap-table from null light curves (glow_fap.py), a per-star
+    35	                       false-alarm probability above --fap-max. z >= 30 is NOT a calibrated false-alarm level: white
+    36	                       chi2_4 noise alone gives P(z >= 30) = 4.9e-6 per independent frequency, ~1.4 % per star over
+    37	                       ~2,800 of them, and red noise more; only nulls calibrate it.
+    38	        incoherent     per-quarter complex amplitude of the dominant harmonic inconsistent with one constant:
+    39	                       reduced chi2 > 3 and not (amplitude CV <= 0.3 and phase circular std <= 30 deg); the same for
+    40	                       the other harmonic when it is significant (>= 5 sigma over the mission)
+    41	        half-mission   first vs second half of the mission: dominant (or significant other) harmonic's complex
+    42	                       amplitude differs by > 5 sigma and by > 30 % of the amplitude
+    43	        harmonic3      third harmonic > 0.35 of the larger of the first two (spots: sawtooth-like shapes)
+    44	        subharmonic    power at half the frequency > 0.35 (the true period is 2P: rotation or an EB)
+    45	        one-harmonic   the first (P) or second (P/2) harmonic below 3 sigma: a single sinusoid, which any coherent
+    46	                       pulsation or rotation also gives (a sinusoid at Ps shows up as an "ellipsoidal-only" signal
+    47	                       at 2 Ps); BEER needs both, with the phases checked by beaming-sign
+    48	        beaming-sign   blind beaming < -3 sigma (wrong side of the orbit for the ellipsoidal/reflection phases)
+    49	        mass           ellipsoidal or beaming mass >= 80 MJ (a star, not a planet or brown dwarf), or both
+    50	                       significant (> 3 sigma) and off by more than a factor 10 from each other (ellipsoidal
+    51	                       corrected for the Lambertian reflection's second harmonic)
+    52	        reflection     reflection amplitude above geometric albedo 1 for a 2 RJ planet at that period
+    53	        rotation       P, P/2 or 2P within 5 % of a rotation period: the catalogue's (--prot-csv, e.g. McQuillan,
+    54	                       Mazeh & Aigrain 2014 or Santos et al. 2019/2021), or this code's stand-in, the strongest
+    55	                       0.25-25 d Lomb-Scargle period of the detrended flux after the fitted P harmonics are subtracted, when
+    56	                       its amplitude is at least half the fitted one (a spot signal that evolves leaves power beside
+    57	                       P; a coherent one does not)
+    58	     pass = no failure. A pass is a candidate for vetting (glow_vet.py: CROWDSAP, SAP vs PDC, centroids, a
+    59	     pre-subtraction spot check) and then RVs, never a planet: a stable coherent spot and a diluted background
+    60	     binary pass every test here. Column `companion`: min-mass<13MJ / min-mass13-80MJ / min-mass>=80MJ from the
+    61	     ellipsoidal M sin^2 i when it is > 3 sigma: a minimum mass (inclination; a blend's dilution lowers it further).
+    62	
+    63	Usage: glow_search.py --list KICS.txt --cache DIR --out candidates.csv [--known data/known/dr25_koi_ephem.csv]
+    64	                      [--prot-csv kic,prot.csv] [--workers 4] [--pmin 0.5 --pmax 10] [--top 3]
+    65	                      [--fap-table fap_table.csv --fap-max 1e-3]
+    66	"""
+    67	import argparse, csv, math, os, sys
+    68	import numpy as np
+    69	
+    70	CAD = 29.4243814 / 1440                 # long cadence (d)
+    71	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    72	CHI2_4_MED = 3.356694                   # median of chi2 with 4 degrees of freedom
+    73	MJ_MSUN = 9.5458e-4
+    74	RJ_KM, RSUN_KM, AU_KM = 71492.0, 695700.0, 1.495979e8
+    75	DEFAULTS = dict(zmin=30.0, coh_chi2r=3.0, coh_cv=0.3, coh_phase_deg=30.0, half_sig=5.0, half_frac=0.3,
+    76	                h3=0.35, sub=0.35, beam_sig=3.0, mass_max_mj=80.0, mass_ratio=10.0, rot_tol=0.05,
+    77	                coh_o_sig=5.0, fap_max=1e-3)
+    78	FIELDS = ['kic', 'rank', 'period_d', 'z', 'dchi2', 'red', 'n_pts', 'baseline_d',
+    79	          'a1', 'b1', 'a2', 'b2', 'amp1_ppm', 'amp2_ppm', 'amp3_ppm', 'amp_sub_ppm', 'e_amp1', 'e_amp2',
+    80	          'h3_ratio', 'sub_ratio',
+    81	          'A_refl_ppm', 'A_beam_ppm', 'A_ellip_ppm', 'A_ellip_lambert_ppm', 'e_refl', 'e_beam', 'e_ellip',
+    82	          'e_ellip_lambert', 'phi0_bkjd',
+    83	          'eph_A_refl', 'eph_A_beam', 'eph_A_ellip', 'eph_cos2', 'eph_name',
+    84	          'm_beam_mj', 'm_ellip_mj', 'companion', 'refl_max_ppm', 'mstar', 'rstar', 'teff', 'logg', 'kepmag',
+    85	          'n_q', 'coh_chi2r', 'coh_cv', 'coh_phase_deg', 'half_sig', 'half_frac',
+    86	          'coh_sig_o', 'coh_chi2r_o', 'coh_cv_o', 'coh_phase_deg_o', 'half_sig_o', 'half_frac_o', 'fap', 'fap_any',
+    87	          'prot_ls', 'rot_amp_ppm', 'prot_cat', 'rot_match', 'fails', 'pass']
+    88	
+    89	
+    90	# ----------------------------------------------------------------------------------------------- loading
+    91	def load_lc(files):
+    92	    """Quality-0 finite PDCSAP of every quarter, normalised per quarter: dict t (BKJD), y (relative flux),
+    93	    q (quarter) and the KIC stellar header values."""
+    94	    from astropy.io import fits
+    95	    T, Y, Q = [], [], []
+    96	    hdr = {}
+    97	    for fn in sorted(files):
+    98	        with fits.open(fn) as h:
+    99	            d = h[1].data
+   100	            qn = int(h[0].header.get('QUARTER', -1))
+   101	            for k in ('TEFF', 'LOGG', 'RADIUS', 'KEPMAG'):
+   102	                v = h[0].header.get(k)
+   103	                if isinstance(v, (int, float)) and k not in hdr:
+   104	                    hdr[k] = float(v)
+   105	            t = np.asarray(d['TIME'], float); f = np.asarray(d['PDCSAP_FLUX'], float)
+   106	            qual = np.asarray(d['SAP_QUALITY'], int)
+   107	        ok = np.isfinite(t) & np.isfinite(f) & (qual == 0)
+   108	        if ok.sum() < 100:
+   109	            continue
+   110	        m = np.median(f[ok])
+   111	        T.append(t[ok]); Y.append(f[ok] / m - 1.0); Q.append(np.full(ok.sum(), qn))
+   112	    if not T:
+   113	        return None
+   114	    t, y, q = np.concatenate(T), np.concatenate(Y), np.concatenate(Q)
+   115	    o = np.argsort(t, kind='stable')
+   116	    return dict(t=t[o], y=y[o], q=q[o], hdr=hdr)
+   117	
+   118	
+   119	def star_mass_radius(hdr):
+   120	    """KIC logg and radius -> mass (Msun): M = g R^2 / g_sun. NaN when missing."""
+   121	    lg, r = hdr.get('LOGG', np.nan), hdr.get('RADIUS', np.nan)
+   122	    if not (np.isfinite(lg) and np.isfinite(r) and r > 0):
+   123	        return np.nan, np.nan
+   124	    return 10 ** (lg - 4.438) * r * r, r
+   125	
+   126	
+   127	def known_mask(t, ephems, extra_cad=1.0):
+   128	    """True where a cadence is inside a known transit or its phase-0.5 occultation."""
+   129	    m = np.zeros(t.size, bool)
+   130	    for P, ep_bkjd, dur_h in ephems:
+   131	        if not (P > 0 and np.isfinite(ep_bkjd)):
+   132	            continue
+   133	        hw = 0.75 * (dur_h if np.isfinite(dur_h) and dur_h > 0 else 6.0) / 24 + extra_cad * CAD
+   134	        for off in (0.0, 0.5):
+   135	            ph = ((t - ep_bkjd) / P - off + 0.5) % 1.0 - 0.5
+   136	            m |= np.abs(ph) * P < hw
+   137	    return m
+   138	
+   139	
+   140	def segments(t, q, gap=1.0):
+   141	    """Segment id: a new segment at every quarter change and every gap > `gap` days."""
+   142	    brk = np.r_[True, (np.diff(t) > gap) | (np.diff(q) != 0)]
+   143	    return np.cumsum(brk) - 1
+   144	
+   145	
+   146	def detrend(t, y, seg, scale=15.0, max_deg=12, clip=5.0):
+   147	    """Subtract a Legendre polynomial of degree floor(L/scale) per segment (fit, clip, refit).
+   148	    Returns residual and a keep mask (clipped points False)."""
+   149	    res = np.empty_like(y); keep = np.ones(y.size, bool)
+   150	    for s in np.unique(seg):
+   151	        i = np.flatnonzero(seg == s)
+   152	        L = t[i[-1]] - t[i[0]]
+   153	        deg = int(min(max_deg, max(0, math.floor(L / scale))))
+   154	        if i.size <= deg + 3:
+   155	            res[i] = y[i] - np.median(y[i]); continue
+   156	        x = 2 * (t[i] - t[i[0]]) / max(L, 1e-9) - 1
+   157	        V = np.polynomial.legendre.legvander(x, deg)
+   158	        k = np.ones(i.size, bool)
+   159	        for _ in range(2):
+   160	            c, *_ = np.linalg.lstsq(V[k], y[i][k], rcond=None)
+   161	            r = y[i] - V @ c
+   162	            s_ = 1.4826 * np.median(np.abs(r[k] - np.median(r[k])))
+   163	            k = np.abs(r) < clip * s_ if s_ > 0 else np.ones(i.size, bool)
+   164	        res[i] = r; keep[i] = k
+   165	    return res, keep
+   166	
+   167	
+   168	def quarter_noise(y, q):
+   169	    """Robust per-quarter standard deviation, per point."""
+   170	    dy = np.empty_like(y)
+   171	    for qq in np.unique(q):
+   172	        i = q == qq
+   173	        dy[i] = 1.4826 * np.median(np.abs(y[i] - np.median(y[i])))
+   174	    return np.where(dy > 0, dy, np.nanmedian(dy[dy > 0]) if np.any(dy > 0) else 1.0)
+   175	
+   176	
+   177	# ----------------------------------------------------------------------------------------------- periodogram
+   178	def periodogram(t, y, dy, pmin=0.5, pmax=10.0, oversample=5, win=0.05):
+   179	    from astropy.timeseries import LombScargle
+   180	    T = t.max() - t.min()
+   181	    df = 1.0 / (oversample * T)
+   182	    f = np.arange(1.0 / pmax, 1.0 / pmin + df, df)
+   183	    ls = LombScargle(t, y, dy, nterms=2, normalization='psd')
+   184	    dchi2 = 2.0 * ls.power(f, method='fastchi2')
+   185	    w = max(3, int(round(win / df)))
+   186	    med = running_median(dchi2, w)
+   187	    red = np.maximum(med / CHI2_4_MED, 1.0)
+   188	    return f, dchi2, dchi2 / red, red
+   189	
+   190	
+   191	def running_median(x, half):
+   192	    """Median over +-half samples (decimated for speed, then interpolated)."""
+   193	    n = x.size
+   194	    step = max(1, half // 8)
+   195	    idx = np.arange(0, n, step)
+   196	    m = np.array([np.median(x[max(0, i - half): i + half + 1]) for i in idx])
+   197	    return np.interp(np.arange(n), idx, m)
+   198	
+   199	
+   200	HARM_RATIOS = sorted({n / d for n in range(1, 7) for d in range(1, 4)})
+   201	
+   202	
+   203	def local_maxima(f, z, k=10, sep=0):
+   204	    """Indices of the k highest local maxima of z, the two ends of the grid included (a peak at pmin or pmax, or
+   205	    a z that keeps rising into an end, is a maximum there too), each at least `sep` grid steps from every
+   206	    higher one kept (so the k slots are not spent on one peak's own wiggles and first sidelobes)."""
+   207	    n = z.size
+   208	    if n < 2:
+   209	        return list(range(n))
+   210	    i = np.flatnonzero((z[1:-1] >= z[:-2]) & (z[1:-1] >= z[2:])) + 1
+   211	    ends = [j for j, nb in ((0, 1), (n - 1, n - 2)) if z[j] >= z[nb]]
+   212	    i = np.r_[np.array(ends, int), i]
+   213	    out = []
+   214	    for j in i[np.argsort(z[i], kind='stable')[::-1]]:
+   215	        if all(abs(int(j) - o) > sep for o in out):
+   216	            out.append(int(j))
+   217	            if len(out) == k:
+   218	                break
+   219	    return out
+   220	
+   221	
+   222	def same_family(fa, fb, tol=0.002, abs_tol=0.0):
+   223	    """fa is a simple ratio n/d (n <= 6, d <= 3) of fb: possibly a harmonic of the same signal, or an alias of it
+   224	    through the window of a periodic transit/occultation mask (which repeats at P/2). Only a pre-selection: whether
+   225	    the weaker member really is the same signal is decided by `survives` (its power after the stronger member's
+   226	    fit is subtracted)."""
+   227	    return any(abs(fa - r * fb) < max(tol * fa, abs_tol) for r in HARM_RATIOS)
+   228	
+   229	
+   230	def harmonic_model(t, c, P, nh):
+   231	    """sum_{h=1..nh} a_h cos(h w t) + b_h sin(h w t) from coefficients [c0, a1, b1, ...] (c0 not added)."""
+   232	    w = 2 * np.pi / P
+   233	    return sum(c[1 + 2 * j] * np.cos((j + 1) * w * t) + c[2 + 2 * j] * np.sin((j + 1) * w * t) for j in range(nh))
+   234	
+   235	
+   236	def survives(t, y, dy, f_rep, f_m, red_m, zmin, dc_m=np.inf, keep_frac=0.5):
+   237	    """True when a family member at f_m keeps z >= zmin, or at least keep_frac of its own dchi2 dc_m, after the
+   238	    representative's harmonics 1-3 (fitted at f_rep) are subtracted: an independent signal at a simple frequency
+   239	    ratio (2:1, 3:2, 4:3 ...) or an unrelated noise peak nearby survives, a harmonic, subharmonic, sidelobe or mask
+   240	    alias of the representative does not (subtracting the signal at the sampled times also removes every alias of
+   241	    it through the sampling window)."""
+   242	    c, _, _ = harmonic_fit(t, y, dy, 1.0 / f_rep, (1, 2, 3))
+   243	    if not np.all(np.isfinite(c)):
+   244	        return False
+   245	    res = y - harmonic_model(t, c, 1.0 / f_rep, 3)
+   246	    dc = harmonic_fit(t, res, dy, 1.0 / f_m, (1, 2))[2]
+   247	    return bool(np.isfinite(dc) and (dc / red_m >= zmin or dc >= keep_frac * dc_m))
+   248	
+   249	
+   250	def segment_degrees(t, seg, scale=15.0, max_deg=12):
+   251	    """Legendre degree per segment as in `detrend` (floor(length / scale), capped; 0 for very short ones)."""
+   252	    out = {}
+   253	    for s in np.unique(seg):
+   254	        i = np.flatnonzero(seg == s)
+   255	        L = t[i[-1]] - t[i[0]]
+   256	        deg = int(min(max_deg, max(0, math.floor(L / scale))))
+   257	        out[s] = deg if i.size > deg + 3 else 0
+   258	    return out
+   259	
+   260	
+   261	def joint_fit(t, y, dy, seg, P, harms=(1, 2, 3), scale=15.0, max_deg=12):
+   262	    """Harmonics fitted jointly with the per-segment Legendre trends (the detrending), on the un-detrended relative
+   263	    flux y, so that the harmonic coefficients and their covariance include what the trend polynomials absorb.
+   264	    Frisch-Waugh-Lovell: within each segment the weighted harmonic columns and data are projected off the
+   265	    segment's weighted Legendre basis (QR), then the harmonics are solved alone; coefficients and covariance are
+   266	    those of the full joint least squares. Returns [0, a_h1, b_h1, ...], covariance (row/column 0 zero), dchi2 of
+   267	    the harmonics over trends alone."""
+   268	    w = 2 * np.pi / P
+   269	    cols = []
+   270	    for h in harms:
+   271	        cols += [np.cos(h * w * t), np.sin(h * w * t)]
+   272	    X = np.vstack(cols).T / dy[:, None]
+   273	    b = y / dy
+   274	    for s, deg in segment_degrees(t, seg, scale, max_deg).items():
+   275	        i = np.flatnonzero(seg == s)
+   276	        L = t[i[-1]] - t[i[0]]
+   277	        x = 2 * (t[i] - t[i[0]]) / max(L, 1e-9) - 1
+   278	        V = np.polynomial.legendre.legvander(x, deg) / dy[i, None]
+   279	        Q, _ = np.linalg.qr(V)
+   280	        X[i] -= Q @ (Q.T @ X[i])
+   281	        b[i] -= Q @ (Q.T @ b[i])
+   282	    c, cov = solve_ls(X, b)
+   283	    dc = float(np.sum(b ** 2) - np.sum((b - X @ c) ** 2))
+   284	    n = X.shape[1] + 1
+   285	    C = np.zeros((n, n)); C[1:, 1:] = cov
+   286	    return np.r_[0.0, c], C, dc
+   287	
+   288	
+   289	def bin_lc(t, y, dy, width=2.0 / 24):
+   290	    """Inverse-variance weighted bins of `width` days (empty bins dropped)."""
+   291	    k = np.floor((t - t.min()) / width).astype(int)
+   292	    w = 1.0 / dy ** 2
+   293	    sw = np.bincount(k, w); ok = sw > 0
+   294	    tb = np.bincount(k, w * t)[ok] / sw[ok]; yb = np.bincount(k, w * y)[ok] / sw[ok]
+   295	    return tb, yb, 1.0 / np.sqrt(sw[ok])
+   296	
+   297	
+   298	def residual_red(t, y, dy, f0, win=0.05, nprobe=48):
+   299	    """Red-noise factor at f0 and the peak's z: dchi2 at f0 divided by red = max(1, median dchi2 / 3.357) of the
+   300	    residual (the two-harmonic fit at f0 subtracted, then binned to 2 h) at nprobe frequencies within +-win c/d,
+   301	    outside +-3/T of f0. Using the residual keeps a strong signal's own window sidelobes out of its noise."""
+   302	    c, _, dc = harmonic_fit(t, y, dy, 1.0 / f0, (1, 2))
+   303	    w = 2 * np.pi * f0
+   304	    res = y - (c[1] * np.cos(w * t) + c[2] * np.sin(w * t) + c[3] * np.cos(2 * w * t) + c[4] * np.sin(2 * w * t))
+   305	    tb, yb, db = bin_lc(t, res, dy)
+   306	    T = t.max() - t.min()
+   307	    lo, hi = max(f0 - win, 1.0 / T), f0 + win
+   308	    fl = np.linspace(lo, hi, nprobe)
+   309	    fl = fl[np.abs(fl - f0) > 3.0 / T]
+   310	    p = np.array([harmonic_fit(tb, yb, db, 1.0 / fr, (1, 2))[2] for fr in fl])
+   311	    red = max(1.0, float(np.nanmedian(p)) / CHI2_4_MED) if np.any(np.isfinite(p)) else np.nan
+   312	    return red, dc / red, dc
+   313	
+   314	
+   315	def refine_frequency(t, y, dy, f0, df, flo=-np.inf, fhi=np.inf, n=11):
+   316	    """Dense local grid (+-df, n points, kept inside [flo, fhi]) of the 2-harmonic dchi2 around f0."""
+   317	    fs = np.clip(np.linspace(f0 - df, f0 + df, n), max(flo, 1e-6), fhi)
+   318	    d = np.array([np.nan_to_num(harmonic_fit(t, y, dy, 1.0 / fr, (1, 2))[2], nan=-np.inf) for fr in fs])
+   319	    j = int(np.argmax(d))
+   320	    best = fs[j]
+   321	    # parabola through the best grid point and its neighbours: a strong signal's frequency is known far better
+   322	    # than the grid step (and must be, for its harmonics to be subtracted cleanly, see `survives`)
+   323	    if 0 < j < n - 1 and np.all(np.isfinite(d[j - 1:j + 2])):
+   324	        h = fs[1] - fs[0]
+   325	        den = d[j - 1] - 2 * d[j] + d[j + 1]
+   326	        if den < 0:
+   327	            best = float(np.clip(fs[j] + 0.5 * h * (d[j - 1] - d[j + 1]) / den, fs[j] - h, fs[j] + h))
+   328	    return best
+   329	
+   330	
+   331	# ----------------------------------------------------------------------------------------------- fits
+   332	COND_FAST, COND_MAX = 1e7, 1e12          # normal-equation condition numbers: switch to SVD / give up
+   333	
+   334	
+   335	def solve_ls(A, b):
+   336	    """Weighted least squares on the (already weighted) design A: coefficients and covariance.
+   337	    Fast path: normal equations, when the column-scaled A^T A is well conditioned (cond < COND_FAST, i.e. cond(A)
+   338	    < ~3e3, losing < 7 digits). Otherwise SVD of A itself (no squaring of the condition number); when even
+   339	    cond(A)^2 > COND_MAX (degenerate harmonics: too few points, a gap at the period, a column of zeros), every
+   340	    coefficient and covariance entry is NaN so that nothing downstream passes on a meaningless fit."""
+   341	    AtA = A.T @ A
+   342	    d = np.sqrt(np.diag(AtA))
+   343	    if not np.all(d > 0):
+   344	        n = A.shape[1]
+   345	        return np.full(n, np.nan), np.full((n, n), np.nan)
+   346	    S = AtA / np.outer(d, d)                 # unit diagonal: the condition number of the scaled problem
+   347	    ev = np.linalg.eigvalsh(S)
+   348	    cond = ev[-1] / ev[0] if ev[0] > 0 else np.inf
+   349	    if cond < COND_FAST:
+   350	        c = np.linalg.solve(AtA, A.T @ b)
+   351	        return c, np.linalg.inv(AtA)
+   352	    if not cond < COND_MAX:
+   353	        n = A.shape[1]
+   354	        return np.full(n, np.nan), np.full((n, n), np.nan)
+   355	    U, sv, Vt = np.linalg.svd(A / d, full_matrices=False)
+   356	    c = (Vt.T @ ((U.T @ b) / sv)) / d
+   357	    cov = (Vt.T / sv ** 2) @ Vt / np.outer(d, d)
+   358	    return c, cov
+   359	
+   360	
+   361	def harmonic_fit(t, y, dy, P, harms=(1, 2), t0=0.0):
+   362	    """Weighted LS: y = c0 + sum_h [a_h cos(h w (t-t0)) + b_h sin(h w (t-t0))], w = 2 pi / P.
+   363	    Returns coefficients [c0, a_h1, b_h1, ...], covariance, dchi2 vs constant."""
+   364	    w = 2 * np.pi / P
+   365	    cols = [np.ones_like(t)]
+   366	    for h in harms:
+   367	        cols += [np.cos(h * w * (t - t0)), np.sin(h * w * (t - t0))]
+   368	    A = np.vstack(cols).T / dy[:, None]
+   369	    b = y / dy
+   370	    c, cov = solve_ls(A, b)
+   371	    chi_model = np.sum((b - A @ c) ** 2)
+   372	    yb = np.sum(y / dy ** 2) / np.sum(1 / dy ** 2)
+   373	    chi_const = np.sum(((y - yb) / dy) ** 2)
+   374	    return c, cov, chi_const - chi_model
+   375	
+   376	
+   377	def beer_from_coeffs(a1, b1, a2, b2, phi0_rad=None):
+   378	    """BEER amplitudes from first/second harmonic coefficients (time origin t=0).
+   379	    Model: -Ar cos(x) + Ab sin(x) - Ae cos(2x), x = w t - phi0.
+   380	    phi0 None: blind; the ellipsoidal minimum fixes phi0 modulo pi and Ar >= 0 picks the branch.
+   381	    Returns Ar, Ab, Ae, phi0 (rad)."""
+   382	    if phi0_rad is None:
+   383	        # second harmonic: a2 cos 2wt + b2 sin 2wt = -Ae cos(2wt - 2 phi0)  ->  2 phi0 = atan2(-b2, -a2)
+   384	        phi0 = 0.5 * math.atan2(-b2, -a2)
+   385	        Ar, Ab, Ae, p = beer_from_coeffs(a1, b1, a2, b2, phi0)
+   386	        if Ar < 0:
+   387	            Ar, Ab, Ae, p = beer_from_coeffs(a1, b1, a2, b2, phi0 + math.pi)
+   388	        return Ar, Ab, Ae, p
+   389	    c, s = math.cos(phi0_rad), math.sin(phi0_rad)
+   390	    # first harmonic: a1 cos wt + b1 sin wt = -Ar cos(wt - p) + Ab sin(wt - p)
+   391	    #   = (-Ar c - Ab s) cos wt + (-Ar s + Ab c) sin wt
+   392	    Ar = -(a1 * c + b1 * s)
+   393	    Ab = -a1 * s + b1 * c
+   394	    c2, s2 = math.cos(2 * phi0_rad), math.sin(2 * phi0_rad)
+   395	    Ae = -(a2 * c2 + b2 * s2)
+   396	    return Ar, Ab, Ae, phi0_rad
+   397	
+   398	
+   399	LAMBERT_H2 = 0.18                         # a Lambertian reflection adds +0.18 A_refl to the cos(2 phi) term
+   400	
+   401	
+   402	def beer_errors(coef4, cov4, red, phi0_rad=None):
+   403	    """1-sigma of the blind (or fixed-phase) BEER amplitudes Ar, Ab, Ae and of the Lambert-corrected
+   404	    ellipsoidal Ae_l = Ae + 0.18 Ar, by linear propagation of the full 4x4 covariance of (a1, b1, a2, b2)
+   405	    (cross-harmonic terms included), scaled by the red-noise factor.
+   406	    Blind (phi0_rad None): phase zero is itself a function of (a2, b2), phi0 = atan2(-b2, -a2) / 2 (+ pi), so its
+   407	    uncertainty enters Ar and Ab: dAr/dphi0 = -Ab, dAb/dphi0 = Ar (a strong reflection makes the beaming error
+   408	    grow by Ar * sigma(phi0)); dAe/dphi0 = 0 at the ellipsoidal minimum. The max(Ar, 0) of the Lambert correction
+   409	    is taken as Ar (the blind branch makes Ar >= 0). Returns e_Ar, e_Ab, e_Ae, e_Ae_l."""
+   410	    a1, b1, a2, b2 = coef4
+   411	    Ar, Ab, Ae, phi0 = beer_from_coeffs(a1, b1, a2, b2, phi0_rad)
+   412	    c, s_ = math.cos(phi0), math.sin(phi0)
+   413	    c2, s2 = math.cos(2 * phi0), math.sin(2 * phi0)
+   414	    J = np.array([[-c, -s_, 0.0, 0.0],              # Ar
+   415	                  [-s_, c, 0.0, 0.0],               # Ab
+   416	                  [0.0, 0.0, -c2, -s2]])            # Ae
+   417	    if phi0_rad is None:
+   418	        r2 = a2 * a2 + b2 * b2
+   419	        if r2 > 0:
+   420	            dphi = np.array([0.0, 0.0, -0.5 * b2 / r2, 0.5 * a2 / r2])     # d phi0 / d(a1, b1, a2, b2)
+   421	            dAe_dphi = 2 * (a2 * s2 - b2 * c2)                               # 0 at the blind phase
+   422	            J += np.outer([-Ab, Ar, dAe_dphi], dphi)
+   423	    J = np.vstack([J, J[2] + LAMBERT_H2 * J[0]])                              # Ae_l
+   424	    C = J @ np.asarray(cov4) @ J.T * red
+   425	    return tuple(float(math.sqrt(max(v, 0.0))) for v in np.diag(C))
+   426	
+   427	
+   428	def amp_error(a, b, cov2, red):
+   429	    """1-sigma of hypot(a, b) from the 2x2 covariance (projected on the amplitude direction)."""
+   430	    A = math.hypot(a, b)
+   431	    if A == 0:
+   432	        return math.sqrt(0.5 * (cov2[0, 0] + cov2[1, 1]) * red)
+   433	    u = np.array([a, b]) / A
+   434	    return float(math.sqrt(max(u @ np.asarray(cov2) @ u, 0.0) * red))
+   435	
+   436	
+   437	def companion_masses(Ab, Ae, P, mstar, rstar, teff):
+   438	    """Minimum masses (MJ, sin i = 1) from beaming and ellipsoidal amplitudes, Faigler & Mazeh (2011) eqs. 2-3:
+   439	    A_ellip = a_e 13 ppm (R*/Rsun)^3 (M*/Msun)^-2 (Mp/MJ) (P/d)^-2,  a_e ~ 0.15 (15+u)(1+g)/(3-u) ~ 1.2
+   440	    A_beam  = a_b 2.7 ppm (M*/Msun)^-2/3 (Mp/MJ) (P/d)^-1/3,        a_b ~ 1 (0.7 for hot, 1.3 for cool stars
+   441	    in the Kepler band; linear in Teff between 4000 and 7000 K here, an approximation)."""
+   442	    if not (np.isfinite(mstar) and mstar > 0):
+   443	        return np.nan, np.nan
+   444	    tf = teff if np.isfinite(teff) else 5800.0
+   445	    a_b = float(np.clip(1.3 - 0.6 * (tf - 4000) / 3000, 0.6, 1.4))
+   446	    a_e = 1.2
+   447	    mb = Ab / (a_b * 2.7 * mstar ** (-2 / 3) * P ** (-1 / 3)) if np.isfinite(Ab) else np.nan
+   448	    me = Ae / (a_e * 13.0 * rstar ** 3 * mstar ** -2 * P ** -2) if np.isfinite(rstar) and rstar > 0 else np.nan
+   449	    return mb, me
+   450	
+   451	
+   452	def reflection_max(P, mstar, rp_rj=2.0, albedo=1.0):
+   453	    """Largest plausible reflection semi-amplitude (ppm): albedo (Rp/a)^2 for a 2 RJ planet (thermal emission of
+   454	    the hottest Kepler planets stays inside this at a/R* > 3)."""
+   455	    if not (np.isfinite(mstar) and mstar > 0):
+   456	        mstar = 1.0
+   457	    a_au = (mstar * (P / 365.25) ** 2) ** (1 / 3)
+   458	    return albedo * (rp_rj * RJ_KM / (a_au * AU_KM)) ** 2 * 1e6
+   459	
+   460	
+   461	def coherence(t, y, dy, q, P, h, red, min_pts=500):
+   462	    """Per-quarter complex amplitude of harmonic h at period P (other harmonic fitted alongside).
+   463	    Returns n_q, reduced chi2 about the weighted mean, amplitude CV, circular phase std (deg),
+   464	    and the first-half vs second-half difference (sigma, fraction of the amplitude)."""
+   465	    harms = (1, 2)
+   466	    j = 1 + 2 * harms.index(h)
+   467	    C, E, TM = [], [], []
+   468	    for qq in np.unique(q):
+   469	        i = q == qq
+   470	        if i.sum() < min_pts:
+   471	            continue
+   472	        c, cov, _ = harmonic_fit(t[i], y[i], dy[i], P, harms)
+   473	        C.append(complex(c[j], c[j + 1])); E.append(math.sqrt(0.5 * (cov[j, j] + cov[j + 1, j + 1]) * red))
+   474	        TM.append(np.median(t[i]))
+   475	    n = len(C)
+   476	    if n < 3:
+   477	        return n, np.nan, np.nan, np.nan, np.nan, np.nan
+   478	    C, E, TM = np.array(C), np.array(E), np.array(TM)
+   479	    w = 1 / E ** 2
+   480	    cm = np.sum(w * C) / np.sum(w)
+   481	    chi = np.sum(np.abs(C - cm) ** 2 * w) / (2 * (n - 1))   # complex: 2 real dof per quarter
+   482	    amps = np.abs(C)
+   483	    cv = float(np.std(amps) / np.mean(amps)) if np.mean(amps) > 0 else np.nan
+   484	    ph = np.angle(C * np.conj(cm))
+   485	    R = np.abs(np.mean(np.exp(1j * ph)))
+   486	    pstd = math.degrees(math.sqrt(-2 * math.log(max(R, 1e-12))))
+   487	    mid = np.median(t)
+   488	    halves = []
+   489	    for sel in (TM < mid, TM >= mid):
+   490	        if sel.sum() == 0:
+   491	            return n, chi, cv, pstd, np.nan, np.nan
+   492	        ww = w[sel]
+   493	        halves.append((np.sum(ww * C[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))))
+   494	    d = abs(halves[0][0] - halves[1][0])
+   495	    hs = d / math.hypot(halves[0][1], halves[1][1])
+   496	    hf = d / abs(cm) if abs(cm) > 0 else np.nan
+   497	    return n, float(chi), cv, pstd, float(hs), float(hf)
+   498	
+   499	
+   500	def rotation_estimate(t, y, q, pmin=0.25, pmax=25.0):
+   501	    """Stand-in for a rotation catalogue: peak of a 1-term Lomb-Scargle of the detrended flux (the 15-d-scale
+   502	    polynomials keep periods up to ~20 d), 0.25-25 d, on bins of pmin / 2.5 (0.1 d; 6-h bins, as before the review
+   503	    fixes, put 0.25-0.5 d above their Nyquist period, where a 3-d signal's alias at 4 - 1/3 c/d could win the
+   504	    argmax); amplitude of that sinusoid (ppm). Detrended flux, because slow PDC residuals alias through a periodic
+   505	    transit mask onto twice the orbital frequency."""
+   506	    from astropy.timeseries import LombScargle
+   507	    b = np.floor((t - t.min()) / (pmin / 2.5)).astype(int)
+   508	    cnt = np.bincount(b)
+   509	    ok = cnt > 2
+   510	    tb = (np.bincount(b, t) [ok] / cnt[ok]); yb = (np.bincount(b, y)[ok] / cnt[ok])
+   511	    if tb.size < 50:
+   512	        return np.nan, np.nan
+   513	    T = tb.max() - tb.min()
+   514	    f = np.arange(1 / pmax, 1 / pmin, 1 / (5 * T))
+   515	    ls = LombScargle(tb, yb)
+   516	    p = ls.power(f, method='fast')
+   517	    fb = f[np.argmax(p)]
+   518	    c = ls.model_parameters(fb)
+   519	    return 1 / fb, math.hypot(c[1], c[2]) * 1e6
+   520	
+   521	
+   522	# ----------------------------------------------------------------------------------------------- per star
+   523	def search_peaks(t, r, dy, f, z, ephems, top, zmin, near=0.05):
+   524	    """Candidate frequencies of one star, re-scored, one entry per signal family: list of (z, f, red, dchi2) sorted
+   525	    by z, at most `top`. Raw maxima: the 4 top + 4 highest maxima of the grid z, ends included, separated by 2/T
+   526	    (the main lobe and first sidelobes of a peak are one maximum); each also tried at 1/2 and 1/3 of its frequency
+   527	    (the peak may be a harmonic), plus every known ephemeris (a periodic transit mask aliases a strong known signal
+   528	    to n/d of its frequency). Family members (simple ratios, or within `near` c/d) are merged into the one with the
+   529	    largest dchi2 unless they keep z >= zmin once that one's harmonics are subtracted (independent signals at 2:1,
+   530	    3:2 ... survive; harmonics, mask aliases and window sidelobes do not)."""
+   531	    df = f[1] - f[0]
+   532	    T = t.max() - t.min()
+   533	    sep = max(1, int(round(2.0 / T / df)))
+   534	    trial = []
+   535	    for i in local_maxima(f, z, 4 * top + 4, sep):
+   536	        fr = refine_frequency(t, r, dy, f[i], df, f[0], f[-1])
+   537	        trial += [(fr, False), (fr / 2, True), (fr / 3, True)]
+   538	    trial += [(1.0 / P_, False) for P_, _, _ in ephems]
+   539	    cands = []
+   540	    for fr, derived in trial:
+   541	        if not (f[0] - 0.5 * df <= fr <= f[-1] + 0.5 * df) or any(abs(fr - c_[1]) < 2 * df for c_ in cands):
+   542	            continue
+   543	        if derived:     # already within ~0.1 grid step: a short local search to the dchi2 maximum
+   544	            fr = refine_frequency(t, r, dy, fr, 0.5 * df, f[0], f[-1], n=5)
+   545	        rd, zz, dc = residual_red(t, r, dy, fr)
+   546	        if np.isfinite(zz):
+   547	            cands.append((zz, fr, rd, dc))
+   548	    cands.sort(reverse=True)
+   549	    picked = []
+   550	    for cd in cands:
+   551	        # related: a simple frequency ratio (harmonic / mask alias), or within the red-noise window of a stronger
+   552	        # one (a strong signal's window sidelobes); either is kept only if it survives the subtraction
+   553	        fam = [j for j, p_ in enumerate(picked) if same_family(cd[1], p_[1], abs_tol=3.0 / T)
+   554	               or same_family(p_[1], cd[1], abs_tol=3.0 / T) or abs(cd[1] - p_[1]) < near]
+   555	        if not fam:
+   556	            picked.append(cd)
+   557	            continue
+   558	        group = [picked[j] for j in fam] + [cd]
+   559	        rep = max(group, key=lambda g: g[3])
+   560	        keep = [g for g in group if g is not rep and survives(t, r, dy, rep[1], g[1], g[2], zmin, g[3])]
+   561	        picked = [p_ for j, p_ in enumerate(picked) if j not in fam] + [rep] + keep
+   562	    return sorted(picked, reverse=True)[:top]
+   563	
+   564	
+   565	def analyse(kic, lc, ephems=(), prot_cat=np.nan, pmin=0.5, pmax=10.0, top=3, trend_scale=15.0, cuts=None,
+   566	            eph_names=(), fap_table=None):
+   567	    """All of the above for one star's loaded light curve. ephems: (P, epoch_bkjd, dur_h). Returns rows."""
+   568	    cu = dict(DEFAULTS, **(cuts or {}))
+   569	    t, y, q, hdr = lc['t'], lc['y'], lc['q'], lc.get('hdr', {})
+   570	    keep = ~known_mask(t, ephems) if len(ephems) else np.ones(t.size, bool)
+   571	    t, y, q = t[keep], y[keep], q[keep]
+   572	    if t.size < 1000:
+   573	        return []
+   574	    seg = segments(t, q)
+   575	    r, k = detrend(t, y, seg, trend_scale)
+   576	    t, r, q, y, seg = t[k], r[k], q[k], y[k], seg[k]
+   577	    dy = quarter_noise(r, q)
+   578	    f, dchi2, z, red = periodogram(t, r, dy, pmin, pmax)
+   579	    mstar, rstar = star_mass_radius(hdr)
+   580	    teff = hdr.get('TEFF', np.nan)
+   581	    rows = []
+   582	    picked = search_peaks(t, r, dy, f, z, ephems, top, cu['zmin'])
+   583	    for rank, (zz, fr, rd, _) in enumerate(picked):
+   584	        P = 1.0 / fr
+   585	        # final amplitudes and covariance: harmonics fitted jointly with the detrending polynomials
+   586	        c, cov, dc = joint_fit(t, y, dy, seg, P, (1, 2, 3), trend_scale)
+   587	        if not np.all(np.isfinite(c)):
+   588	            continue
+   589	        a1, b1, a2, b2, a3, b3 = c[1:7]
+   590	        amp1, amp2, amp3 = math.hypot(a1, b1), math.hypot(a2, b2), math.hypot(a3, b3)
+   591	        ea1, ea2 = amp_error(a1, b1, cov[1:3, 1:3], rd), amp_error(a2, b2, cov[3:5, 3:5], rd)
+   592	        cs, _, _ = harmonic_fit(t, r, dy, 2 * P, (1, 3))            # frequencies f/2 and 3f/2
+   593	        amp_sub = max(math.hypot(cs[1], cs[2]), math.hypot(cs[3], cs[4]))
+   594	        big = max(amp1, amp2)
+   595	        Ar, Ab, Ae, phi0 = beer_from_coeffs(a1, b1, a2, b2)
+   596	        er, eb, ee, eel = beer_errors((a1, b1, a2, b2), cov[1:5, 1:5], rd)
+   597	        # transit-convention amplitudes for a known ephemeris at this period
+   598	        eph = dict(eph_A_refl=np.nan, eph_A_beam=np.nan, eph_A_ellip=np.nan, eph_cos2=np.nan, eph_name='')
+   599	        for (Pk, epk, _), nm in zip(ephems, list(eph_names) + [''] * len(ephems)):
+   600	            if abs(P / Pk - 1) < 0.005:
+   601	                ck, _, _ = joint_fit(t - epk, y, dy, seg, Pk, (1, 2), trend_scale)
+   602	                ar, ab, ae, _ = beer_from_coeffs(ck[1], ck[2], ck[3], ck[4], 0.0)
+   603	                eph = dict(eph_A_refl=ar * 1e6, eph_A_beam=ab * 1e6, eph_A_ellip=ae * 1e6,
+   604	                           eph_cos2=ck[3] * 1e6, eph_name=nm)
+   605	                break
+   606	        # a Lambertian reflection phase function adds +0.18 A_refl to the cos(2 phi) term (Esteves et al. 2013
+   607	        # phase function: first harmonic -A_p/2, second +0.090 A_p); undo that before the ellipsoidal mass
+   608	        Ae_l = Ae + LAMBERT_H2 * max(Ar, 0.0)
+   609	        mb, me = companion_masses(Ab * 1e6, Ae_l * 1e6, P, mstar, rstar, teff)
+   610	        # companion class from the ellipsoidal mass. It is M sin^2 i (and M sin i for beaming) for the light of the
+   611	        # target alone: a lower limit (inclination), and a further underestimate when the signal comes from a
+   612	        # diluted background or bound binary (see glow_vet.py: CROWDSAP, SAP/PDC, centroid). So the labels name a
+   613	        # minimum mass, never a planet.
+   614	        cls = ('' if not (np.isfinite(me) and Ae_l > 3 * eel) else
+   615	               'min-mass<13MJ' if me < 13 else 'min-mass13-80MJ' if me < 80 else 'min-mass>=80MJ')
+   616	        rmax = reflection_max(P, mstar)
+   617	        h = 1 if amp1 >= amp2 else 2
+   618	        nq, chi, cv, pstd, hs, hf = coherence(t, r, dy, q, P, h, rd)
+   619	        # the other harmonic too: spots can keep a stable fundamental while the P/2 term drifts, or the reverse
+   620	        _, chi_o, cv_o, pstd_o, hs_o, hf_o = coherence(t, r, dy, q, P, 3 - h, rd)
+   621	        sig_o = (amp2 / ea2 if h == 1 else amp1 / ea1) if (ea1 > 0 and ea2 > 0) else np.nan
+   622	        # rotation stand-in: strongest 0.25-25 d period of the detrended flux after the coherent fit at P is
+   623	        # subtracted; an evolving spot signal leaves power next to P, a coherent one does not (a coherent spot is
+   624	        # caught only by the vetting step, glow_vet.py)
+   625	        cr, _, _ = harmonic_fit(t, r, dy, P, (1, 2, 3))
+   626	        prot, rot_amp = rotation_estimate(t, r - harmonic_model(t, cr, P, 3), q)
+   627	        pc = prot_cat if np.isfinite(prot_cat) else np.nan
+   628	        rot_match = ''
+   629	        for name, pr in (('ls', prot), ('cat', pc)):
+   630	            # the stand-in counts only when the left-over signal is comparable with the fitted one
+   631	            if not np.isfinite(pr) or (name == 'ls' and not rot_amp >= 0.5 * max(amp1, amp2) * 1e6):
+   632	                continue
+   633	            for mult, lab in ((1.0, 'P'), (0.5, 'P/2'), (2.0, '2P')):
+   634	                if abs(P * mult / pr - 1) < cu['rot_tol']:
+   635	                    rot_match += f'{name}:{lab} '
+   636	        row = dict(kic=kic, rank=rank, period_d=round(P, 6), z=round(float(zz), 2), dchi2=round(float(dc), 1),
+   637	                   red=round(rd, 3), n_pts=int(t.size), baseline_d=round(float(t.max() - t.min()), 1),
+   638	                   a1=a1 * 1e6, b1=b1 * 1e6, a2=a2 * 1e6, b2=b2 * 1e6,
+   639	                   amp1_ppm=amp1 * 1e6, amp2_ppm=amp2 * 1e6, amp3_ppm=amp3 * 1e6, amp_sub_ppm=amp_sub * 1e6,
+   640	                   e_amp1=ea1 * 1e6, e_amp2=ea2 * 1e6,
+   641	                   h3_ratio=amp3 / big if big > 0 else np.nan, sub_ratio=amp_sub / big if big > 0 else np.nan,
+   642	                   A_refl_ppm=Ar * 1e6, A_beam_ppm=Ab * 1e6, A_ellip_ppm=Ae * 1e6, A_ellip_lambert_ppm=Ae_l * 1e6,
+   643	                   e_refl=er * 1e6, e_beam=eb * 1e6, e_ellip=ee * 1e6, e_ellip_lambert=eel * 1e6,
+   644	                   phi0_bkjd=phi0 / (2 * np.pi) * P,
+   645	                   m_beam_mj=mb, m_ellip_mj=me, companion=cls, refl_max_ppm=rmax, mstar=mstar, rstar=rstar, teff=teff,
+   646	                   logg=hdr.get('LOGG', np.nan), kepmag=hdr.get('KEPMAG', np.nan),
+   647	                   n_q=nq, coh_chi2r=chi, coh_cv=cv, coh_phase_deg=pstd, half_sig=hs, half_frac=hf,
+   648	                   coh_sig_o=sig_o, coh_chi2r_o=chi_o, coh_cv_o=cv_o, coh_phase_deg_o=pstd_o, half_sig_o=hs_o,
+   649	                   half_frac_o=hf_o,
+   650	                   prot_ls=prot, rot_amp_ppm=rot_amp, prot_cat=pc, rot_match=rot_match.strip(), **eph)
+   651	        if fap_table is not None:
+   652	            row['fap'], row['fap_any'] = fap_lookup(fap_table, zz)
+   653	        verdict(row, cu)
+   654	        rows.append(row)
+   655	    return rows
+   656	
+   657	
+   658	def verdict(o, cu=None):
+   659	    cu = dict(DEFAULTS, **(cu or {}))
+   660	    g = lambda k: o.get(k, np.nan)
+   661	    f = []
+   662	    if 'fap' in o and np.isfinite(g('fap')):
+   663	        if not g('fap') <= cu['fap_max']:
+   664	            f.append('weak')
+   665	    elif not g('z') >= cu['zmin']:
+   666	        f.append('weak')
+   667	    coh_ok = g('coh_chi2r') <= cu['coh_chi2r'] or (g('coh_cv') <= cu['coh_cv'] and g('coh_phase_deg') <= cu['coh_phase_deg'])
+   668	    if g('coh_sig_o') >= cu['coh_o_sig']:
+   669	        coh_ok = coh_ok and (g('coh_chi2r_o') <= cu['coh_chi2r'] or not np.isfinite(g('coh_chi2r_o')) or
+   670	                             (g('coh_cv_o') <= cu['coh_cv'] and g('coh_phase_deg_o') <= cu['coh_phase_deg']))
+   671	    if not coh_ok:
+   672	        f.append('incoherent')
+   673	    if (g('half_sig') > cu['half_sig'] and g('half_frac') > cu['half_frac']) or (
+   674	            g('coh_sig_o') >= cu['coh_o_sig'] and g('half_sig_o') > cu['half_sig'] and g('half_frac_o') > cu['half_frac']):
+   675	        f.append('half-mission')
+   676	    if g('h3_ratio') > cu['h3']:
+   677	        f.append('harmonic3')
+   678	    if g('sub_ratio') > cu['sub']:
+   679	        f.append('subharmonic')
+   680	    e1 = g('e_amp1') if np.isfinite(g('e_amp1')) else g('e_refl')       # rows from before the review fixes
+   681	    e2 = g('e_amp2') if np.isfinite(g('e_amp2')) else g('e_ellip')
+   682	    if g('amp1_ppm') < 3 * e1 or g('amp2_ppm') < 3 * e2:
+   683	        f.append('one-harmonic')
+   684	    if g('A_beam_ppm') < -cu['beam_sig'] * g('e_beam'):
+   685	        f.append('beaming-sign')
+   686	    mb, me = g('m_beam_mj'), g('m_ellip_mj')
+   687	    eel = g('e_ellip_lambert') if np.isfinite(g('e_ellip_lambert')) else g('e_ellip')
+   688	    sb = g('A_beam_ppm') > 3 * g('e_beam'); se = g('A_ellip_lambert_ppm') > 3 * eel
+   689	    if (sb and mb >= cu['mass_max_mj']) or (se and me >= cu['mass_max_mj']):
+   690	        f.append('mass')
+   691	    elif sb and se and mb > 0 and me > 0 and not (1 / cu['mass_ratio'] < me / mb < cu['mass_ratio']):
+   692	        f.append('mass')
+   693	    if g('A_refl_ppm') > g('refl_max_ppm'):
+   694	        f.append('reflection')
+   695	    if o.get('rot_match'):
+   696	        f.append('rotation')
+   697	    o['fails'] = ' '.join(f); o['pass'] = int(not f)
+   698	    return o
+   699	
+   700	
+   701	# ----------------------------------------------------------------------------------------------- false alarms
+   702	def null_lc(lc, ephems=(), kind='roll', rng=None, trend_scale=15.0, subtract=None):
+   703	    """A null (signal-free in the sense of coherence) version of a star's light curve for calibrating z.
+   704	    The known transits are removed and each segment detrended as in `analyse`; the detrended residual is then
+   705	    scrambled per segment and the segment's trend added back, so `analyse` sees the same trends, gaps, cadence,
+   706	    noise level and (except for 'shuffle') the same short-time red noise:
+   707	      roll     circular shift of the residual by a random lag inside each segment (quarters shuffled in time):
+   708	               within-segment structure, spots and red noise kept, phase coherence across segments destroyed;
+   709	      phase    Fourier phases of each segment's residual randomised (sample index as time): its power spectrum
+   710	               kept, every phase relation destroyed;
+   711	      shuffle  random permutation inside each segment: white noise with the same distribution (a lower bound).
+   712	    subtract: optional list of (P, coefficients [c0, a1, b1, ...]) harmonic models removed before scrambling (e.g.
+   713	    the star's own rows with z above some level), so that a strong real signal does not leak into its null.
+   714	    A coherent signal left in the data becomes incoherent but keeps power (roll/phase), so nulls from stars with
+   715	    strong variability are conservative; calibrate on many stars, most of them quiet."""
+   716	    rng = np.random.default_rng() if rng is None else rng
+   717	    t, y, q = lc['t'], lc['y'], lc['q']
+   718	    keep = ~known_mask(t, ephems) if len(ephems) else np.ones(t.size, bool)
+   719	    t, y, q = t[keep], y[keep], q[keep]
+   720	    seg = segments(t, q)
+   721	    r, _ = detrend(t, y, seg, trend_scale)
+   722	    trend = y - r
+   723	    for P, c in (subtract or ()):
+   724	        r = r - harmonic_model(t, c, P, (len(c) - 1) // 2)
+   725	    out = np.empty_like(r)
+   726	    for s_ in np.unique(seg):
+   727	        i = np.flatnonzero(seg == s_)
+   728	        x = r[i]
+   729	        if kind == 'roll':
+   730	            x = np.roll(x, int(rng.integers(1, max(2, x.size))))
+   731	        elif kind == 'shuffle':
+   732	            x = rng.permutation(x)
+   733	        elif kind == 'phase':
+   734	            F = np.fft.rfft(x - x.mean())
+   735	            ph = np.exp(2j * np.pi * rng.random(F.size)); ph[0] = 1.0
+   736	            if x.size % 2 == 0:
+   737	                ph[-1] = 1.0
+   738	            x = np.fft.irfft(F * ph, x.size) + x.mean()
+   739	        else:
+   740	            raise ValueError(f'unknown null kind {kind}')
+   741	        out[i] = x
+   742	    return dict(t=t, y=trend + out, q=q, hdr=lc.get('hdr', {}))
+   743	
+   744	
+   745	def null_stats(rows):
+   746	    """What one null realisation contributes: the largest z of any row, and the largest z of a row that passes
+   747	    every test except `weak` (the whole pipeline's false-alarm statistic: no independence of the tests assumed)."""
+   748	    zs = [r['z'] for r in rows]
+   749	    zp = [r['z'] for r in rows if r['pass'] or r['fails'] == 'weak']
+   750	    return (max(zs) if zs else -np.inf), (max(zp) if zp else -np.inf)
+   751	
+   752	
+   753	def fap_from_nulls(zmax, zgrid, tail_frac=0.1, min_tail=20):
+   754	    """Per-star false-alarm probability P(null statistic >= z) on zgrid, from the null statistics `zmax` (one per
+   755	    null light curve; -inf where a null gave no row). Empirical survival function inside the sample; beyond the
+   756	    (1 - tail_frac) quantile an exponential tail fitted by maximum likelihood to the values above it (S ~ exp(-z/s),
+   757	    chi2_4-like noise gives s ~ 2, red noise larger), so FAPs far below 1/n_nulls are an extrapolation: use at
+   758	    least ~10 / target-FAP nulls for the threshold actually adopted."""
+   759	    v = np.sort(np.asarray(zmax, float))
+   760	    n = v.size
+   761	    fin = v[np.isfinite(v)]
+   762	    out = np.empty(len(zgrid))
+   763	    if fin.size < min_tail:
+   764	        # too few finite values for a tail: empirical inside the sample, unknown (NaN) beyond its largest value
+   765	        # (zero there would claim a FAP far below the 1 / n_nulls that the sample can show)
+   766	        top = fin.max() if fin.size else -np.inf
+   767	        for j, zz in enumerate(zgrid):
+   768	            out[j] = np.sum(v >= zz) / n if zz <= top else np.nan
+   769	        return out
+   770	    ntail = max(min_tail, int(math.ceil(tail_frac * fin.size)))
+   771	    ntail = min(ntail, fin.size)
+   772	    zq = fin[-ntail]
+   773	    scale = max(float(np.mean(fin[-ntail:] - zq)), 1e-9)
+   774	    for j, zz in enumerate(zgrid):
+   775	        if zz <= zq:
+   776	            out[j] = np.sum(v >= zz) / n
+   777	        else:
+   778	            out[j] = (ntail / n) * math.exp(-(zz - zq) / scale)
+   779	    return out
+   780	
+   781	
+   782	def read_fap_table(path):
+   783	    """z, fap (passing-row statistic), fap_any (any-row statistic) columns, as written by glow_fap.py table."""
+   784	    z, fp, fa = [], [], []
+   785	    with open(path) as fh:
+   786	        for r in csv.DictReader(fh):
+   787	            z.append(float(r['z'])); fp.append(float(r['fap'])); fa.append(float(r['fap_any']))
+   788	    o = np.argsort(z)
+   789	    return np.array(z)[o], np.array(fp)[o], np.array(fa)[o]
+   790	
+   791	
+   792	def fap_lookup(table, z):
+   793	    """Per-star FAPs at z by log-linear interpolation in the table (clamped at its ends)."""
+   794	    zt, fp, fa = table
+   795	    def li(v):
+   796	        ok = np.isfinite(v)
+   797	        if not ok.any() or z > zt[ok].max():
+   798	            return np.nan                      # beyond what the nulls can tell: `weak` falls back to zmin
+   799	        lv = np.log(np.clip(v[ok], 1e-300, None))
+   800	        return float(np.exp(np.interp(z, zt[ok], lv)))
+   801	    return li(fp), li(fa)
+   802	
+   803	
+   804	# ----------------------------------------------------------------------------------------------- CLI
+   805	def read_known(path):
+   806	    """kic -> [(P, epoch_bkjd, dur_h, name)] from a CSV with kic, period_d, epoch_mjd (or epoch_bkjd), duration_h."""
+   807	    out = {}
+   808	    if not path:
+   809	        return out
+   810	    with open(path) as fh:
+   811	        for r in csv.DictReader(fh):
+   812	            try:
+   813	                kic = int(r.get('kic') or r.get('kepid')); P = float(r['period_d'])
+   814	                if 'epoch_mjd' in r and r['epoch_mjd']:
+   815	                    ep = float(r['epoch_mjd']) - BKJD_TO_MJD
+   816	                else:
+   817	                    ep = float(r['epoch_bkjd'])
+   818	                dur = float(r.get('duration_h') or 'nan')
+   819	            except (KeyError, TypeError, ValueError):
+   820	                continue
+   821	            if P > 0 and math.isfinite(ep):
+   822	                out.setdefault(kic, []).append((P, ep, dur, r.get('name') or r.get('label') or ''))
+   823	    return out
+   824	
+   825	
+   826	def read_prot(path):
+   827	    out = {}
+   828	    if not path:
+   829	        return out
+   830	    with open(path) as fh:
+   831	        for r in csv.DictReader(fh):
+   832	            try:
+   833	                out[int(r.get('kic') or r.get('KIC') or r.get('kepid'))] = float(r.get('prot') or r.get('Prot'))
+   834	            except (TypeError, ValueError):
+   835	                pass
+   836	    return out
+   837	
+   838	
+   839	def run_one(args):
+   840	    kic, cache, known, prot, opts = args
+   841	    try:
+   842	        if os.path.isdir(os.path.join(cache, f'{kic:09d}')) and os.path.exists(os.path.join(cache, f'{kic:09d}', 'MANIFEST')):
+   843	            d = os.path.join(cache, f'{kic:09d}')
+   844	            files = [os.path.join(d, n) for n in open(os.path.join(d, 'MANIFEST')).read().split()]
+   845	        else:
+   846	            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+   847	            from vet_events import fetch
+   848	            files = fetch(kic, cache)
+   849	        lc = load_lc(files)
+   850	        if lc is None:
+   851	            return kic, [], 'no-data'
+   852	        eph = [(P, ep, dur) for P, ep, dur, _ in known]
+   853	        names = [nm for *_, nm in known]
+   854	        return kic, analyse(kic, lc, eph, prot, eph_names=names, **opts), 'ok'
+   855	    except Exception as e:  # noqa: BLE001 - one bad star must not stop a batch
+   856	        return kic, [], f'error: {type(e).__name__}: {e}'[:200]
+   857	
+   858	
+   859	def main(argv=None):
+   860	    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+   861	    ap.add_argument('--list', required=True, help='file of KIC IDs')
+   862	    ap.add_argument('--cache', required=True)
+   863	    ap.add_argument('--out', required=True)
+   864	    ap.add_argument('--known', help='CSV of known transits to mask (data/known/dr25_koi_ephem.csv)')
+   865	    ap.add_argument('--prot-csv', help='CSV kic,prot of catalogued rotation periods')
+   866	    ap.add_argument('--pmin', type=float, default=0.5); ap.add_argument('--pmax', type=float, default=10.0)
+   867	    ap.add_argument('--top', type=int, default=3); ap.add_argument('--trend-scale', type=float, default=15.0)
+   868	    ap.add_argument('--workers', type=int, default=1)
+   869	    ap.add_argument('--fap-table', help='z -> false-alarm table from glow_fap.py: adds fap columns, and `weak` '
+   870	                    'then means fap > --fap-max instead of z < 30')
+   871	    ap.add_argument('--fap-max', type=float, default=DEFAULTS['fap_max'])
+   872	    a = ap.parse_args(argv)
+   873	    if not (0 < a.pmin < a.pmax) or a.trend_scale <= 0 or a.top < 1:
+   874	        ap.error('need 0 < pmin < pmax, trend-scale > 0, top >= 1')
+   875	    ids = [int(x) for x in open(a.list).read().split() if x.strip().isdigit()]
+   876	    known, prot = read_known(a.known), read_prot(a.prot_csv)
+   877	    opts = dict(pmin=a.pmin, pmax=a.pmax, top=a.top, trend_scale=a.trend_scale, cuts=dict(fap_max=a.fap_max),
+   878	                fap_table=read_fap_table(a.fap_table) if a.fap_table else None)
+   879	    jobs = [(k, a.cache, known.get(k, []), prot.get(k, np.nan), opts) for k in ids]
+   880	    status = []
+   881	    with open(a.out, 'w', newline='') as fh:
+   882	        w = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction='ignore')
+   883	        w.writeheader()
+   884	        if a.workers > 1:
+   885	            from concurrent.futures import ProcessPoolExecutor
+   886	            with ProcessPoolExecutor(a.workers) as ex:
+   887	                it = ex.map(run_one, jobs, chunksize=1)
+   888	                for kic, rows, st in it:
+   889	                    for r in rows:
+   890	                        w.writerow(fmt(r))
+   891	                    fh.flush(); status.append((kic, st))
+   892	        else:
+   893	            for j in jobs:
+   894	                kic, rows, st = run_one(j)
+   895	                for r in rows:
+   896	                    w.writerow(fmt(r))
+   897	                status.append((kic, st))
+   898	    with open(a.out + '.status', 'w') as fh:
+   899	        for kic, st in status:
+   900	            fh.write(f'{kic} {st}\n')
+   901	    bad = sum(st != 'ok' for _, st in status)
+   902	    print(f'{len(status)} stars, {bad} not analysed', file=sys.stderr)
+   903	    return 0
+   904	
+   905	
+   906	def fmt(r):
+   907	    out = {}
+   908	    for k, v in r.items():
+   909	        if isinstance(v, float):
+   910	            out[k] = '' if not np.isfinite(v) else (f'{v:.6g}' if k != 'period_d' else f'{v:.6f}')
+   911	        else:
+   912	            out[k] = v
+   913	    return out
+   914	
+   915	
+   916	if __name__ == '__main__':
+   917	    sys.exit(main())
+
+
+===== FILE: llm/facts/glowvet/glow_batch.py (217 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Glow search over a large star list on one machine: download each star's long-cadence light curves from the
+     3	public MAST S3 mirror (no credentials), run glow_search.analyse, append the rows, delete the files.
+     4	
+     5	Built for the one-VM full run (scripts/vultr_glow_vm.sh, docs/glow_full_run.md):
+     6	  - stars are taken from lines START .. START+COUNT-1 (1-based) of --list, deduplicated, in file order;
+     7	  - --workers processes, each star fetched with --fetch-threads parallel GETs (latency, not bandwidth, is the
+     8	    limit from a VM), analysed, its files deleted at once, so the disk holds only the stars in flight;
+     9	  - results stream to OUT/candidates.csv (glow_search.FIELDS) and OUT/status.txt, one line per star:
+    10	        kic status n_files crowdsap cdpp6_ppm teff logg kepmag wall_s
+    11	    status = ok | no-data | no-files | error:...; a re-run with the same OUT skips stars already in status.txt;
+    12	  - --deadline (epoch seconds): no new star is started after it, the stars in flight finish (each < ~1 min).
+    13	Light-curve integrity as in vet_events.fetch: the S3 listing must be complete (IsTruncated false) and every
+    14	file must open as FITS with the light-curve columns.
+    15	Usage: glow_batch.py --list data/lists/glow_all.txt --start 1 --count 1000 --out OUT --tmp /dev/shm/glow
+    16	                     [--known data/known/dr25_koi_ephem.csv] [--workers N] [--fetch-threads 6] [--deadline EPOCH]
+    17	"""
+    18	import argparse, csv, json, os, re, shutil, sys, time
+    19	import urllib.error, urllib.request
+    20	from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, FIRST_COMPLETED, wait
+    21	
+    22	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    23	import glow_search as gs  # noqa: E402
+    24	
+    25	S3 = 'https://stpubdata.s3.amazonaws.com'
+    26	STATUS_COLS = ['kic', 'status', 'n_files', 'crowdsap', 'cdpp6_ppm', 'teff', 'logg', 'kepmag', 'wall_s']
+    27	
+    28	
+    29	def _get(url, tries=6):
+    30	    """GET with bounded exponential backoff on transient errors (as vet_events._get)."""
+    31	    for i in range(tries):
+    32	        try:
+    33	            return urllib.request.urlopen(url, timeout=60).read()
+    34	        except urllib.error.HTTPError as e:
+    35	            if e.code < 500 or i == tries - 1:
+    36	                raise
+    37	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+    38	            if i == tries - 1:
+    39	                raise
+    40	        time.sleep(min(60, 2 ** i) + 0.1 * i)
+    41	
+    42	
+    43	def fetch_star(kic, d, threads=6):
+    44	    """All long-cadence FITS of one star into directory d (created). Returns paths; [] when S3 lists none."""
+    45	    from astropy.io import fits
+    46	    kp = f'{kic:09d}'
+    47	    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+    48	    xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    49	    if '<IsTruncated>false</IsTruncated>' not in xml:
+    50	        raise IOError('S3 listing truncated or malformed')
+    51	    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+    52	    if not keys:
+    53	        return []
+    54	    os.makedirs(d, exist_ok=True)
+    55	
+    56	    def one(k):
+    57	        p = os.path.join(d, os.path.basename(k))
+    58	        with open(p, 'wb') as f:
+    59	            f.write(_get(f'{S3}/{k}'))
+    60	        with fits.open(p) as h:
+    61	            if not {'TIME', 'PDCSAP_FLUX', 'SAP_FLUX', 'SAP_QUALITY'} <= set(h[1].columns.names):
+    62	                raise IOError(f'{os.path.basename(k)}: missing light-curve columns')
+    63	        return p
+    64	    with ThreadPoolExecutor(max(1, threads)) as ex:
+    65	        return list(ex.map(one, keys))
+    66	
+    67	
+    68	def header_facts(files):
+    69	    """Median CROWDSAP and CDPP6_0 over quarters (extension 1 headers): inputs of the 'quiet star' flag."""
+    70	    import numpy as np
+    71	    from astropy.io import fits
+    72	    cr, cd = [], []
+    73	    for fn in files:
+    74	        try:
+    75	            h = fits.getheader(fn, 1)
+    76	        except Exception:  # noqa: BLE001
+    77	            continue
+    78	        for k, arr in (('CROWDSAP', cr), ('CDPP6_0', cd)):
+    79	            v = h.get(k)
+    80	            if isinstance(v, (int, float)) and np.isfinite(v):
+    81	                arr.append(float(v))
+    82	    med = lambda a: float(np.median(a)) if a else float('nan')  # noqa: E731
+    83	    return med(cr), med(cd)
+    84	
+    85	
+    86	def run_star(args):
+    87	    kic, tmp, known, opts, threads = args
+    88	    t0 = time.time()
+    89	    d = os.path.join(tmp, f'{kic:09d}')
+    90	    info = dict(kic=kic, n_files=0, crowdsap=float('nan'), cdpp6_ppm=float('nan'),
+    91	                teff=float('nan'), logg=float('nan'), kepmag=float('nan'))
+    92	    try:
+    93	        files = fetch_star(kic, d, threads)
+    94	        info['n_files'] = len(files)
+    95	        if not files:
+    96	            return info, [], 'no-files', time.time() - t0
+    97	        info['crowdsap'], info['cdpp6_ppm'] = header_facts(files)
+    98	        lc = gs.load_lc(files)
+    99	        if lc is None:
+   100	            return info, [], 'no-data', time.time() - t0
+   101	        for k, kk in (('TEFF', 'teff'), ('LOGG', 'logg'), ('KEPMAG', 'kepmag')):
+   102	            info[kk] = lc['hdr'].get(k, float('nan'))
+   103	        eph = [(P, ep, dur) for P, ep, dur, _ in known]
+   104	        names = [nm for *_, nm in known]
+   105	        rows = gs.analyse(kic, lc, eph, float('nan'), eph_names=names, **opts)
+   106	        return info, rows, 'ok', time.time() - t0
+   107	    except Exception as e:  # noqa: BLE001 - one bad star must not stop a batch
+   108	        return info, [], ('error:' + f'{type(e).__name__}:{e}'.replace(' ', '_'))[:160], time.time() - t0
+   109	    finally:
+   110	        shutil.rmtree(d, ignore_errors=True)
+   111	
+   112	
+   113	def read_ids(path, start, count):
+   114	    ids, seen = [], set()
+   115	    with open(path) as fh:
+   116	        for i, line in enumerate(fh, 1):
+   117	            if i < start:
+   118	                continue
+   119	            if count and i >= start + count:
+   120	                break
+   121	            s = line.split()
+   122	            if s and s[0].isdigit() and int(s[0]) not in seen:
+   123	                seen.add(int(s[0])); ids.append(int(s[0]))
+   124	    return ids
+   125	
+   126	
+   127	def fmt_status(info, st, wall):
+   128	    def f(v, p=6):
+   129	        return '' if isinstance(v, float) and v != v else (f'{v:.{p}g}' if isinstance(v, float) else str(v))
+   130	    return ' '.join([str(info['kic']), st, str(info['n_files']), f(info['crowdsap'], 5), f(info['cdpp6_ppm'], 5),
+   131	                     f(info['teff'], 5), f(info['logg'], 4), f(info['kepmag'], 5), f'{wall:.1f}'])
+   132	
+   133	
+   134	def main(argv=None):
+   135	    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+   136	    ap.add_argument('--list', required=True); ap.add_argument('--start', type=int, default=1)
+   137	    ap.add_argument('--count', type=int, default=0, help='lines from --start (0: to the end)')
+   138	    ap.add_argument('--out', required=True); ap.add_argument('--tmp', required=True)
+   139	    ap.add_argument('--known', help='CSV of known transits to mask (data/known/dr25_koi_ephem.csv)')
+   140	    ap.add_argument('--workers', type=int, default=os.cpu_count() or 1)
+   141	    ap.add_argument('--fetch-threads', type=int, default=6); ap.add_argument('--deadline', type=float, default=0)
+   142	    ap.add_argument('--pmin', type=float, default=0.5); ap.add_argument('--pmax', type=float, default=10.0)
+   143	    ap.add_argument('--top', type=int, default=3); ap.add_argument('--trend-scale', type=float, default=15.0)
+   144	    a = ap.parse_args(argv)
+   145	    if a.start < 1 or a.count < 0 or a.workers < 1:
+   146	        ap.error('need start >= 1, count >= 0, workers >= 1')
+   147	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.tmp, exist_ok=True)
+   148	    ids = read_ids(a.list, a.start, a.count)
+   149	    stp, cdp = os.path.join(a.out, 'status.txt'), os.path.join(a.out, 'candidates.csv')
+   150	    done = set()
+   151	    if os.path.exists(stp):
+   152	        # a star counts as done unless its last line is an error (errors are tried again on a re-run)
+   153	        last = {}
+   154	        for l in open(stp):
+   155	            p = l.split()
+   156	            if len(p) >= 2 and p[0].isdigit():
+   157	                last[int(p[0])] = p[1]
+   158	        done = {k for k, st in last.items() if not st.startswith('error')}
+   159	    todo = [k for k in ids if k not in done]
+   160	    known = gs.read_known(a.known)
+   161	    opts = dict(pmin=a.pmin, pmax=a.pmax, top=a.top, trend_scale=a.trend_scale)
+   162	    new_csv = not os.path.exists(cdp) or os.path.getsize(cdp) == 0
+   163	    t_start = time.time(); n_done = n_rows = 0; counts = {}
+   164	    print(f'{len(ids)} stars in lines {a.start}..{a.start + a.count - 1 if a.count else "end"}, {len(done)} already '
+   165	          f'done, {len(todo)} to run, {a.workers} workers', flush=True)
+   166	    with open(cdp, 'a', newline='') as fc, open(stp, 'a') as fs, ProcessPoolExecutor(a.workers) as ex:
+   167	        w = csv.DictWriter(fc, fieldnames=gs.FIELDS, extrasaction='ignore')
+   168	        if new_csv:
+   169	            w.writeheader()
+   170	        it = iter(todo); inflight = set(); stopped = False
+   171	
+   172	        def submit():
+   173	            nonlocal stopped
+   174	            while not stopped and len(inflight) < 2 * a.workers:
+   175	                if a.deadline and time.time() > a.deadline:
+   176	                    stopped = True; break
+   177	                k = next(it, None)
+   178	                if k is None:
+   179	                    break
+   180	                inflight.add(ex.submit(run_star, (k, a.tmp, known.get(k, []), opts, a.fetch_threads)))
+   181	        submit()
+   182	        last = time.time()
+   183	        while inflight:
+   184	            fin, _ = wait(inflight, timeout=60, return_when=FIRST_COMPLETED)
+   185	            for fut in fin:
+   186	                inflight.discard(fut)
+   187	                info, rows, st, wall = fut.result()
+   188	                for r in rows:
+   189	                    w.writerow(gs.fmt(r))
+   190	                fs.write(fmt_status(info, st, wall) + '\n')
+   191	                n_done += 1; n_rows += len(rows); key = st.split(':')[0]; counts[key] = counts.get(key, 0) + 1
+   192	            fc.flush(); fs.flush()
+   193	            if n_done >= 50 and counts.get('error', 0) == n_done:   # broken set-up, not bad stars: stop now
+   194	                print(f'all of the first {n_done} stars failed ({st}): stopping', flush=True)
+   195	                for fut in inflight:
+   196	                    fut.cancel()
+   197	                ex.shutdown(wait=True, cancel_futures=True)
+   198	                return 3
+   199	            if time.time() - last > 60:
+   200	                el = time.time() - t_start
+   201	                print(f'{time.strftime("%H:%M:%S")} {n_done}/{len(todo)} stars, {n_done / max(el, 1) * 3600:.0f}/h, '
+   202	                      f'{counts}', flush=True)
+   203	                last = time.time()
+   204	            submit()
+   205	    el = time.time() - t_start
+   206	    left = len(todo) - n_done
+   207	    summ = dict(lines_start=a.start, lines_count=a.count, stars_in_range=len(ids), already_done=len(done),
+   208	                run=n_done, rows=n_rows, status=counts, not_started=left, wall_s=round(el, 1),
+   209	                stars_per_hour=round(n_done / max(el, 1) * 3600), workers=a.workers, stopped_by_deadline=stopped)
+   210	    with open(os.path.join(a.out, 'batch_summary.json'), 'w') as fh:
+   211	        json.dump(summ, fh, indent=1)
+   212	    print(json.dumps(summ), flush=True)
+   213	    return 0
+   214	
+   215	
+   216	if __name__ == '__main__':
+   217	    sys.exit(main())
+
+
+===== FILE: llm/facts/glowvet/vet_periodic.py (532 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vet periodic detections (pilot_report.py candidates.csv) on the Kepler light curves: a small
+     3	Robovetter-like set of tests, one plot and one metrics row per candidate.
+     4	
+     5	Usage: vet_periodic.py CANDIDATES.csv --outdir DIR [--cache lc_cache] [--top N] [--min-events 3]
+     6	Input columns: kic, period_d, epoch_mjd, duration_h (others are carried through).
+     7	
+     8	Per candidate (PDCSAP, quality == 0, each quarter detrended by a running median that skips the
+     9	transits; window max(1 d, 4 x duration)):
+    10	  depth_ppm, snr        box depth in the transit window; error from the scatter of out-of-transit
+    11	                        means over windows of the transit's length (white + red noise)
+    12	  odd_even_sig          |depth(odd) - depth(even)| / error (same floor): an EB at twice the period
+    13	  sec_depth_ppm, sec_sig, sec_phase   deepest box dip at phases 0.1-0.9 (secondary eclipse)
+    14	  n_tr, chi2_p          transits with >= 50 % coverage; consistency of their depths (chi2 p-value; per-transit error floor 15 % of the depth)
+    15	  max_frac              largest single transit's share of the total depth SNR^2 (1 event driving it),
+    16	                        over the transits kept after the 4.5-sigma clip
+    17	  sap_ratio             SAP depth / PDC depth (PDC artefacts give ~0 or >> 1)
+    18	  wing_frac, wing_sig   dip at 0.75-2.5 durations from the centre / in-transit dip, with +-3 durations
+    19	                        masked from the trend: a transit returns to the baseline after egress,
+    20	                        modulation and wide eclipses do not
+    21	  shape                 depth in the outer half of the window / depth in the central half
+    22	                        (box ~1, U-shaped transit ~0.6-0.9, V-shaped grazing EB lower)
+    23	  cen_sig, cen_dx_mpix, cen_dy_mpix   flux-weighted centroid shift in transit vs out (MOM_CENTR1/2,
+    24	                        each quarter detrended like the flux); a significant shift means the dip
+    25	                        is probably on another star
+    26	  null_chi2red, chi2_p_cal, chi2_p_clip, n_clip   the same per-transit depth test at 4 empty phases
+    27	                        (each detrended with its own window masked, like the transit): the median
+    28	                        reduced chi2 there calibrates the per-transit errors, which the out-of-transit
+    29	                        scatter underestimates (~1.3x in chi2 on confirmed planets). chi2_p_cal uses
+    30	                        the calibrated errors; chi2_p_clip also drops transits more than 4.5 sigma off,
+    31	                        at most max(1, 2 %) of them
+    32	  n_other, n_masked_other   --known CSV (kic, period_d, epoch_mjd, duration_h): other known transits on
+    33	                        the same star (another planet, an EB) are cut out before anything is measured
+    34	                        (+-1 duration around each; entries at the candidate's period or 2x, 1/2x skipped)
+    35	  crowdsap              median CROWDSAP of the quarters (target's share of the aperture flux)
+    36	Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
+    37	>= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3
+    38	and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
+    39	centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3 (look at a difference image); wide-dip when
+    40	|wing_frac| > 0.3 and |wing_sig| > 3; annual-period for 330-400 d (Kepler's orbit, ~372 d, brings systematics).
+    41	Tuned on s20k (Dec 15 2026): 185 of 195 confirmed DR25 planets pass (v1: 98), 197 of 245 DR25 false
+    42	positives fail, with --known = all DR25 KOIs. v2.1 (15 % floor, max_frac after the clip) on held-out
+    43	main01+main02 (207 confirmed, 312 false positives, no star shared with s20k): 193 confirmed pass (93.2 %;
+    44	v2 189), 53 false positives pass (17.0 %; v2 50). A pass is a candidate for a human look, not a planet.
+    45	v2.2 adds half_z (|depth first half - second half| / error), season_p and season_minfrac (chi2 p of the
+    46	four season depths; smallest season depth / overall), ph05_snr and ph05_frac (box of the same duration at
+    47	phase 0.5; its depth / the transit depth), and fails antiphase / half-period (|ph05_frac| > 0.4 and
+    48	|ph05_snr| > 4), half-mission (half_z > 4), seasonal (season_p < 1e-3 and season_minfrac < 0.3).
+    49	On v2.1 passes: held-out main01+02 confirmed 192 of 193 kept, false positives 42 of 53 kept; s20k
+    50	confirmed 189 of 190 kept, false positives 40 of 50 kept; the 94 passes of the 9,106-row re-vet: 46 kept.
+    51	v2.3 (review fixes, same cutoffs): the half / season / phase-0.5 checks use the transits kept by the clip
+    52	(half_z_all, season_p_all: unclipped); each transit's season is the quarter of its own cadences (two-quarter
+    53	transits left out); the phase-0.5 box is clipped like the transit and fails only with >= max(3, min_events)
+    54	windows there and no single window holding half its signal (ph05_n, ph05_nclip, ph05_share; else warn
+    55	ph05-sparse); checks that could not be computed are named in warn (no-ph05, no-season, no-half); zero or
+    56	non-finite noise gives no-data. Cutoffs: --phase05-min-frac, --phase05-min-sigma, --half-min-z,
+    57	--season-max-p, --season-min-frac (defaults as v2.2); version and settings in metrics.csv column vet_cfg.
+    58	"""
+    59	import argparse, csv, math, os, sys
+    60	import numpy as np
+    61	from astropy.io import fits
+    62	from scipy import stats
+    63	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    64	from vet_events import fetch, BKJD_TO_MJD, CAD  # noqa: E402
+    65	import matplotlib
+    66	matplotlib.use('Agg')
+    67	import matplotlib.pyplot as plt  # noqa: E402
+    68	
+    69	
+    70	def load_lc(files):
+    71	    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy', 'crowd')}
+    72	    for f in files:
+    73	        with fits.open(f) as h:
+    74	            d = h[1].data; qn = h[0].header.get('QUARTER', -1)
+    75	            cols['crowd'].append(np.full(len(d), float(h[1].header.get('CROWDSAP', np.nan) or np.nan)))
+    76	            t = np.asarray(d['TIME'], float) + BKJD_TO_MJD
+    77	            for k, c in (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX')):
+    78	                x = np.asarray(d[c], float); m = np.nanmedian(x); cols[k].append(x / m if m else x)
+    79	            for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
+    80	                cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
+    81	            cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
+    82	    return transform_lc({k: np.concatenate(v) for k, v in cols.items()}, os.environ.get('VET_TRANSFORM', ''))
+    83	
+    84	
+    85	def transform_lc(lc, how):
+    86	    """False-alarm stages vet the light curve the search saw (VET_TRANSFORM, set by vet_live.sh per stage):
+    87	    'invert': flux reflected about each quarter's median (export_tps.py KR_INVERT=1; flux is already divided by
+    88	    the quarter median, so x -> 2 - x); 'scramble': quarters Q1-Q16 moved by year into the slot of the
+    89	    same-season quarter (tools/season_scramble.py, as export_tps.py KR_SCRAMBLE=1): each slot keeps its own
+    90	    times, takes the source quarter's other columns in order, truncated or padded (padding flagged bad)."""
+    91	    if not how:
+    92	        return lc
+    93	    if how == 'invert':
+    94	        out = dict(lc)
+    95	        for k in ('pdc', 'sap'):
+    96	            out[k] = 2.0 - lc[k]
+    97	        return out
+    98	    if how != 'scramble':
+    99	        raise ValueError(f'VET_TRANSFORM must be invert or scramble, got {how!r}')
+   100	    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+   101	    from season_scramble import dest_quarter
+   102	    qt = lc['qt']
+   103	    parts = {k: [] for k in lc}
+   104	    for q in np.unique(qt):
+   105	        slot = np.flatnonzero(qt == q)
+   106	        if not 1 <= q <= 16:
+   107	            for k in lc:
+   108	                parts[k].append(lc[k][slot])
+   109	            continue
+   110	        src = np.flatnonzero(qt == dest_quarter(q))
+   111	        if src.size == 0:
+   112	            continue
+   113	        n = slot.size
+   114	        for k in lc:
+   115	            if k in ('t', 'qt'):
+   116	                parts[k].append(lc[k][slot])
+   117	                continue
+   118	            v = lc[k][src][:n]
+   119	            if v.size < n:
+   120	                pad = np.full(n - v.size, 1 if k == 'q' else np.nan, dtype=v.dtype if k == 'q' else float)
+   121	                v = np.concatenate([v.astype(pad.dtype) if k != 'q' else v, pad])
+   122	            parts[k].append(v)
+   123	    out = {k: np.concatenate(v) for k, v in parts.items()}
+   124	    o = np.argsort(out['t'], kind='stable')
+   125	    return {k: v[o] for k, v in out.items()}
+   126	
+   127	
+   128	def detrend(t, x, qt, intr, win_d):
+   129	    """x / running median (or x - running median for centroids: caller decides), per quarter,
+   130	    with in-transit cadences excluded from the median."""
+   131	    import pandas as pd
+   132	    trend = np.full(x.size, np.nan)
+   133	    w = max(5, int(round(win_d / CAD)) | 1)
+   134	    for qn in np.unique(qt):
+   135	        s = qt == qn
+   136	        y = x[s].copy(); y[intr[s]] = np.nan
+   137	        trend[s] = pd.Series(y).rolling(w, center=True, min_periods=max(3, w // 4)).median().to_numpy()
+   138	    return trend
+   139	
+   140	
+   141	def box(res, m):
+   142	    v = res[m]; v = v[np.isfinite(v)]
+   143	    return (-np.mean(v), v.size) if v.size else (np.nan, 0)
+   144	
+   145	
+   146	def noise_per_window(res, oot, n):
+   147	    """error of the mean of n consecutive cadences: max(white/sqrt(n), scatter of n-cadence means)"""
+   148	    v = res[oot & np.isfinite(res)]
+   149	    if v.size < 10 * max(n, 1):
+   150	        return np.nan
+   151	    white = 1.4826 * np.median(np.abs(v - np.median(v))) / math.sqrt(max(n, 1))
+   152	    k = v.size // max(n, 1)
+   153	    means = v[:k * n].reshape(k, n).mean(1) if n > 1 else v
+   154	    red = 1.4826 * np.median(np.abs(means - np.median(means)))
+   155	    return max(white, red)
+   156	
+   157	
+   158	NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
+   159	
+   160	
+   161	def other_mask(t, P, others):
+   162	    """Cadences within +-1 duration of another known transit on the star (other planets, an EB).
+   163	    Entries at the candidate's own period, or 2x / 1/2x / 3x / 1/3x of it, are the same signal: skipped."""
+   164	    m = np.zeros(t.size, bool); used = 0
+   165	    for (Po, epo, duro) in others:
+   166	        r = Po / P
+   167	        if any(abs(r / k - 1) < 0.005 for k in (1, 2, 0.5, 3, 1 / 3)):
+   168	            continue
+   169	        used += 1
+   170	        m |= np.abs((t - epo + 0.5 * Po) % Po - 0.5 * Po) < 1.0 * duro
+   171	    return m, used
+   172	
+   173	
+   174	def event_depths(res, ph, epn, dur, nin, sig1, qt=None):
+   175	    """(transit number, depth, error, quarter) per transit with >= 50 % of its cadences; quarter = the quarter
+   176	    of the cadences that made the depth, -1 if they come from two quarters (or qt is not given)"""
+   177	    intr = np.abs(ph) < 0.5 * dur
+   178	    tr = []
+   179	    for n in np.unique(epn[intr]):
+   180	        m = intr & (epn == n)
+   181	        if m.sum() >= 0.5 * nin:
+   182	            d, k = box(res, m)
+   183	            if k < 0.5 * nin:              # window present but its cadences are NaN after detrending
+   184	                continue
+   185	            qs = np.unique(qt[m & np.isfinite(res)]) if qt is not None else ()
+   186	            tr.append((n, d, sig1 * math.sqrt(nin / k), int(qs[0]) if len(qs) == 1 else -1))
+   187	    return tr
+   188	
+   189	
+   190	def chi2_wm(d, w):
+   191	    dm = np.sum(w * d) / np.sum(w)
+   192	    return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
+   193	
+   194	
+   195	def vet(c, files, others=(), _lc=None, _sub=False):
+   196	    P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
+   197	    raw = _lc if _lc is not None else load_lc(files)
+   198	    lc = dict(raw)
+   199	    t, q, qt = lc['t'], lc['q'], lc['qt']
+   200	    good = (q == 0) & np.isfinite(t) & np.isfinite(lc['pdc'])
+   201	    om, n_other = other_mask(t, P, others)
+   202	    n_masked = int((good & om).sum())
+   203	    good &= ~om
+   204	    for k in lc:
+   205	        lc[k] = lc[k][good]
+   206	    t, qt = lc['t'], lc['qt']
+   207	    ph = (t - ep + 0.5 * P) % P - 0.5 * P              # days from the nearest transit centre
+   208	    epn = np.round((t - ep) / P).astype(int)           # transit number
+   209	    intr = np.abs(ph) < 0.5 * dur
+   210	    mask = np.abs(ph) < 1.0 * dur                       # excluded from the trend
+   211	    win = max(1.0, 4 * dur)
+   212	    res = lc['pdc'] / detrend(t, lc['pdc'], qt, mask, win) - 1
+   213	    sres = lc['sap'] / detrend(t, lc['sap'], qt, mask, win) - 1
+   214	    oot = ~mask & np.isfinite(res)
+   215	    nin = max(1, int(round(dur / CAD)))
+   216	    sig1 = noise_per_window(res, oot, nin)              # error of one transit's mean depth
+   217	    out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2),
+   218	               n_other=n_other, n_masked_other=n_masked)
+   219	    cr = lc.get('crowd')
+   220	    out['crowdsap'] = round(float(np.nanmedian(cr)), 3) if cr is not None and np.isfinite(cr).any() else np.nan
+   221	    # per-transit depths
+   222	    ok_noise = bool(np.isfinite(sig1) and sig1 > 1e-12)  # 0 / subnormal / NaN / inf noise: weights undefined
+   223	    tr = event_depths(res, ph, epn, dur, nin, sig1, qt) if ok_noise else []
+   224	    out['n_tr'] = len(tr)
+   225	    if not tr:
+   226	        out.update(fails='no-data', **{'pass': 0}); return out, None
+   227	    d = np.array([x[1] for x in tr]); e = np.array([x[2] for x in tr]); w = 1 / e ** 2
+   228	    if not (np.all(np.isfinite(d)) and np.all(np.isfinite(w)) and np.all(w > 0)):
+   229	        out.update(fails='no-data', **{'pass': 0}); return out, None
+   230	    e_raw = e
+   231	    depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
+   232	    out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
+   233	    # consistency tests use an error floor of 15 % of the depth per transit: at high SNR the
+   234	    # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
+   235	    floor = 0.15 * abs(depth)
+   236	    e = np.hypot(e, floor); w = 1 / e ** 2
+   237	    tr = [(n, dd, ee, qn) for (n, dd, _, qn), ee in zip(tr, e)]
+   238	    chi2 = float(np.sum(w * (d - depth) ** 2)); dof = len(tr) - 1
+   239	    out['chi2_p'] = float(stats.chi2.sf(chi2, dof)) if dof > 0 else 1.0
+   240	    # one bad transit (partial coverage, a flare, a detrending edge) is tolerated: p after dropping the worst
+   241	    if dof > 1:
+   242	        worst = int(np.argmax(w * (d - depth) ** 2)); k2 = np.ones(len(d), bool); k2[worst] = False
+   243	        dm = np.sum(w[k2] * d[k2]) / np.sum(w[k2])
+   244	        out['chi2_p_drop1'] = float(stats.chi2.sf(float(np.sum(w[k2] * (d[k2] - dm) ** 2)), dof - 1))
+   245	    else:
+   246	        out['chi2_p_drop1'] = out['chi2_p']
+   247	    # calibrate the per-transit errors on empty phases, each detrended with its own window masked
+   248	    # (the transit's trend is interpolated across a masked window, out-of-transit cadences are not,
+   249	    # so the out-of-transit scatter underestimates a masked window's error)
+   250	    reds = []
+   251	    for f in NULL_PHASES:
+   252	        if min(f, 1 - f) * P < 2 * dur:
+   253	            continue
+   254	        epk = ep + f * P
+   255	        phk = (t - epk + 0.5 * P) % P - 0.5 * P
+   256	        mk = mask | (np.abs(phk) < 1.0 * dur)
+   257	        resk = lc['pdc'] / detrend(t, lc['pdc'], qt, mk, win) - 1
+   258	        trk = event_depths(resk, phk, np.round((t - epk) / P).astype(int), dur, nin, sig1)
+   259	        if len(trk) >= 3:
+   260	            ek = np.hypot(np.array([x[2] for x in trk]), floor)
+   261	            c2, dk = chi2_wm(np.array([x[1] for x in trk]), 1 / ek ** 2)
+   262	            reds.append(c2 / dk)
+   263	    s2 = float(np.median(reds)) if reds else np.nan
+   264	    out['null_chi2red'] = round(s2, 3) if reds else np.nan
+   265	    scale = max(1.0, s2) if reds else 1.0
+   266	    out['chi2_p_cal'] = float(stats.chi2.sf(chi2 / scale, dof)) if dof > 0 else 1.0
+   267	    keep = np.ones(len(d), bool); nmax = max(1, int(math.ceil(0.02 * len(d))))
+   268	    while keep.sum() > 2 and (~keep).sum() < nmax:
+   269	        dm = np.sum(w[keep] * d[keep]) / np.sum(w[keep])
+   270	        z2 = np.where(keep, w * (d - dm) ** 2 / scale, -1)
+   271	        if z2.max() <= 4.5 ** 2:
+   272	            break
+   273	        keep[int(np.argmax(z2))] = False
+   274	    out['n_clip'] = int((~keep).sum())
+   275	    c2, dk = chi2_wm(d[keep], w[keep])
+   276	    out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
+   277	    s2 = (w * d * np.abs(d))[keep]; out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
+   278	    if _sub:
+   279	        # phase-0.5 box for the parent: the same clip as the transit, the snr on the unfloored errors (as
+   280	        # 'snr'), and the largest single event's share of the box's own sign (a brightening counts too)
+   281	        wk = 1 / e_raw[keep] ** 2; dk = float(np.sum(wk * d[keep]) / np.sum(wk)); ek = 1 / math.sqrt(np.sum(wk))
+   282	        sh = wk * d[keep] * np.abs(d[keep]) * (1 if dk >= 0 else -1)
+   283	        out.update(clip_depth=dk, clip_snr=dk / ek, clip_share=float(np.max(sh) / np.sum(sh)) if np.sum(sh) > 0 else 1.0)
+   284	        return out, None
+   285	    # odd / even
+   286	    odd = np.array([x[0] % 2 == 1 for x in tr])
+   287	    def wm(sel):
+   288	        if not sel.any(): return np.nan, np.nan
+   289	        ww = w[sel]; return np.sum(ww * d[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))
+   290	    (do, eo), (de, ee) = wm(odd), wm(~odd)
+   291	    # errors scaled by the empty-phase calibration, like the depth-consistency test
+   292	    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale), 2) if np.isfinite(do + de) else np.nan
+   293	    # secondary eclipse: deepest box dip at phases 0.1-0.9
+   294	    phase = ((t - ep) / P) % 1.0
+   295	    best = (0.0, np.nan, np.nan)
+   296	    for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
+   297	        m = np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P
+   298	        dd, k = box(res, m)
+   299	        if k >= nin:
+   300	            es = sig1 * math.sqrt(nin / k) if k else np.nan
+   301	            if np.isfinite(dd) and dd / es > best[0]:
+   302	                best = (dd / es, dd, p0)
+   303	    out['sec_sig'] = round(best[0], 2); out['sec_depth_ppm'] = round(best[1] * 1e6, 1) if np.isfinite(best[1]) else np.nan
+   304	    out['sec_phase'] = round(best[2], 3) if np.isfinite(best[2]) else np.nan
+   305	    # SAP / PDC
+   306	    sd, _ = box(sres, intr); out['sap_ratio'] = round(sd / depth, 2) if depth > 0 else np.nan
+   307	    # wings: a transit returns to the baseline right after egress; starspot or ellipsoidal modulation
+   308	    # and wide eclipses leave the flux low over several durations. Detrend with +-3 durations masked
+   309	    # and compare the dip at 0.75-2.5 durations from the centre with the in-transit dip.
+   310	    mask3 = np.abs(ph) < 3.0 * dur
+   311	    res3 = lc['pdc'] / detrend(t, lc['pdc'], qt, mask3, max(1.5, 8 * dur)) - 1
+   312	    din, _ = box(res3, intr)
+   313	    wm3 = (np.abs(ph) >= 0.75 * dur) & (np.abs(ph) < 2.5 * dur)
+   314	    dw, kw = box(res3, wm3)
+   315	    ew = sig1 * math.sqrt(nin / max(kw, 1)) * math.sqrt(scale)
+   316	    out['wing_frac'] = round(dw / din, 3) if din and np.isfinite(din) and din > 0 else np.nan
+   317	    out['wing_sig'] = round(dw / ew, 2) if np.isfinite(dw) and ew > 0 else np.nan
+   318	    # shape: outer half vs central half of the window
+   319	    dc, _ = box(res, np.abs(ph) < 0.25 * dur); do2, _ = box(res, intr & (np.abs(ph) >= 0.25 * dur))
+   320	    out['shape'] = round(do2 / dc, 2) if dc and np.isfinite(dc) and dc > 0 else np.nan
+   321	    # centroid shift (milli-pixels), in transit vs out, per-quarter detrended
+   322	    sigs = []
+   323	    for key, name in (('cx', 'cen_dx_mpix'), ('cy', 'cen_dy_mpix')):
+   324	        x = lc[key]
+   325	        if np.isfinite(x).sum() < 100:
+   326	            out[name] = np.nan; continue
+   327	        r = x - detrend(t, x, qt, mask, win)
+   328	        dshift, k = box(-r, intr)          # box() returns minus the mean
+   329	        en = noise_per_window(r, oot & np.isfinite(r), nin)
+   330	        # en is the error of one transit-length mean; k in-transit cadences over all transits make
+   331	        # k / nin such means. (Dividing again by sqrt(n_tr) counted the transits twice.)
+   332	        ecen = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
+   333	        out[name] = round(dshift * 1e3, 3)
+   334	        if np.isfinite(ecen) and ecen > 0:
+   335	            sigs.append(dshift / ecen)
+   336	    out['cen_sig'] = round(float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan), 2)
+   337	    # implied offset of the dimming source from the target, in pixels (shift / fractional depth);
+   338	    # 1 Kepler pixel = 3.98 arcsec. Only an offset that is both significant and large means another star.
+   339	    if depth > 0 and np.isfinite(out.get('cen_dx_mpix', np.nan)) and np.isfinite(out.get('cen_dy_mpix', np.nan)):
+   340	        out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
+   341	    else:
+   342	        out['cen_offset_pix'] = np.nan
+   343	    # v2.2 consistency (stellar or neighbour variability passes the box tests): depth in the two halves of
+   344	    # the mission, in the four seasons (each season puts the star on another CCD, with another aperture),
+   345	    # and a box of the same duration at phase 0.5 (a sinusoid shows as a brightening there, a signal at
+   346	    # half the period as an equal dip). Per-transit errors scaled by sqrt(null_chi2red) as in the verdict.
+   347	    # v2.3: on the transits kept by the clip above (one bad transit is tolerated here too; half_z_all and
+   348	    # season_p_all keep the unclipped values), seasons from the quarter of each transit's own cadences
+   349	    # (a transit made of two quarters' cadences is left out of the season test).
+   350	    if not _sub and len(tr) >= 2:
+   351	        n_ = np.array([x[0] for x in tr]); d_ = np.array([x[1] for x in tr]); e_ = np.array([x[2] for x in tr])
+   352	        q_ = np.array([x[3] for x in tr])
+   353	        s2 = out.get('null_chi2red', np.nan); e_ = e_ * math.sqrt(max(1.0, s2) if np.isfinite(s2) else 1.0)
+   354	        tc = ep + n_ * P
+   355	        usable = np.isfinite(d_) & np.isfinite(e_) & (e_ > 0)
+   356	
+   357	        def wm(sel):
+   358	            sel = sel & usable
+   359	            if not sel.any():
+   360	                return np.nan, np.nan
+   361	            w = 1 / e_[sel] ** 2
+   362	            return np.sum(w * d_[sel]) / np.sum(w), 1 / math.sqrt(np.sum(w))
+   363	
+   364	        def groups(sub):
+   365	            # halves: split at the median time of the transits used (equal counts: the split with the most
+   366	            # power against a depth that changes with time; a fixed calendar midpoint would leave one side
+   367	            # nearly empty for stars observed in part of the mission)
+   368	            sub = sub & usable
+   369	            if sub.sum() < 2:
+   370	                return np.nan, np.nan, np.nan
+   371	            h = np.median(tc[sub]); d1, e1 = wm(sub & (tc < h)); d2, e2 = wm(sub & (tc >= h)); dall, _ = wm(sub)
+   372	            hz = abs(d1 - d2) / math.hypot(e1, e2) if np.isfinite(d1 + d2) else np.nan
+   373	            chi, k, sd = 0.0, 0, []
+   374	            for sn in range(4):
+   375	                ds, es = wm(sub & (q_ >= 0) & (q_ % 4 == sn))
+   376	                if np.isfinite(ds):
+   377	                    chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
+   378	            sp = float(stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+   379	            smf = min(sd) / dall if k >= 2 and dall > 0 else np.nan
+   380	            return hz, sp, smf
+   381	        hz, sp, smf = groups(keep.copy())
+   382	        hza, spa, _ = groups(np.ones(len(d_), bool))
+   383	        r = lambda x, n: round(x, n) if np.isfinite(x) else np.nan
+   384	        out['half_z'] = r(hz, 2); out['half_z_all'] = r(hza, 2)
+   385	        out['season_p'] = float('%.3g' % sp) if np.isfinite(sp) else np.nan
+   386	        out['season_p_all'] = float('%.3g' % spa) if np.isfinite(spa) else np.nan
+   387	        out['season_minfrac'] = r(smf, 3)
+   388	        c2 = dict(c); c2['epoch_mjd'] = ep + P / 2
+   389	        o2, _ = vet(c2, files, others, _lc=raw, _sub=True)
+   390	        # phase 0.5: the same transit selection and clip as the transit itself; ph05_n windows found there
+   391	        out['ph05_n'] = int(o2.get('n_tr', 0)); out['ph05_nclip'] = int(o2.get('n_clip', 0))
+   392	        if 'clip_snr' in o2 and depth > 0:
+   393	            out['ph05_snr'] = round(o2['clip_snr'], 2); out['ph05_frac'] = round(o2['clip_depth'] / depth, 3)
+   394	            out['ph05_share'] = round(o2['clip_share'], 3)
+   395	        else:
+   396	            out['ph05_snr'] = out['ph05_frac'] = out['ph05_share'] = np.nan
+   397	    return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
+   398	
+   399	
+   400	VERSION = '2.3'
+   401	# v2.2 consistency cutoffs (set on held-out main01+02, checked on s20k; see verdict); CLI options override
+   402	V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
+   403	
+   404	
+   405	def verdict(o, min_events, min_snr=7.0, cuts=None):
+   406	    cu = dict(V22_CUTS, **(cuts or {}))
+   407	    if o.get('fails') == 'no-data':
+   408	        return
+   409	    f, warn = [], []
+   410	    g = lambda k: o.get(k, np.nan)
+   411	    s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
+   412	    if not g('snr') >= min_snr: f.append('snr')
+   413	    if o['n_tr'] < min_events: f.append('few-transits')
+   414	    if g('odd_even_sig') >= 3: f.append('odd-even')
+   415	    # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
+   416	    # transit depth, eclipsing-binary secondaries usually far more
+   417	    if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'): f.append('secondary')
+   418	    if not g('chi2_p_clip') > 1e-3: f.append('inconsistent-depths')
+   419	    if not g('max_frac') < 0.5: f.append('one-event')
+   420	    if not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+   421	    # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+   422	    # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+   423	    # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+   424	    if g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
+   425	    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
+   426	    if not 0 < g('depth_ppm') < 50000: f.append('depth')
+   427	    # dip not confined to the transit window (modulation, wide eclipse): see wing_frac in vet()
+   428	    # warning only: as a failure it cost 4 of 207 held-out confirmed planets (main01+02) for 1 false positive
+   429	    if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3: warn.append('wide-dip')
+   430	    # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
+   431	    if 330 < g('period_d') < 400: warn.append('annual-period')
+   432	    # v2.2: set on held-out main01+02 (1 of 193 v2.1-passing confirmed planets lost, 11 of 53 false
+   433	    # positives removed) and checked on s20k (1 of 190 lost, 10 of 50 removed)
+   434	    # v2.3: phase 0.5 fails only on >= min_events windows there, not driven by one of them (largest share
+   435	    # < 0.5, as max_frac for the transit); otherwise the same signal is only a warning (ph05-sparse).
+   436	    # A test that could not be computed is named in warn (no-ph05, no-season, no-half): not a pass of it.
+   437	    if abs(g('ph05_frac')) > cu['ph05_frac'] and abs(g('ph05_snr')) > cu['ph05_sigma']:
+   438	        if g('ph05_n') >= max(3, min_events) and g('ph05_share') < 0.5:
+   439	            f.append('antiphase' if g('ph05_frac') < 0 else 'half-period')
+   440	        else:
+   441	            warn.append('ph05-sparse')
+   442	    if g('half_z') > cu['half_z']: f.append('half-mission')
+   443	    if g('season_p') < cu['season_p'] and g('season_minfrac') < cu['season_frac']: f.append('seasonal')
+   444	    if 'ph05_n' in o or 'half_z' in o:
+   445	        for k, name in (('ph05_snr', 'no-ph05'), ('season_p', 'no-season'), ('half_z', 'no-half')):
+   446	            if not np.isfinite(g(k)): warn.append(name)
+   447	    o['fails'] = ' '.join(f); o['warn'] = ' '.join(warn); o['pass'] = int(not f)
+   448	
+   449	
+   450	def plot(path, o, p):
+   451	    fig, ax = plt.subplots(1, 3, figsize=(15, 3.6))
+   452	    ph = p['ph'] * 24; s = np.abs(ph) < 3 * p['dur'] * 24
+   453	    ax[0].plot(ph[s], p['res'][s] * 1e6, '.', ms=1.5, color='0.6')
+   454	    edges = np.linspace(-3 * p['dur'] * 24, 3 * p['dur'] * 24, 61)
+   455	    idx = np.digitize(ph[s], edges); rr = p['res'][s]
+   456	    bm = [np.nanmedian(rr[idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(edges))]
+   457	    ax[0].plot(0.5 * (edges[1:] + edges[:-1]), bm, 'o-', ms=3, color='C0')
+   458	    ax[0].axvspan(-12 * p['dur'], 12 * p['dur'], color='C1', alpha=0.15)
+   459	    ax[0].set_title(f"KIC {o['kic']} P={o['period_d']:.5f} d, depth {o.get('depth_ppm')} ppm, SNR {o.get('snr')}", fontsize=9)
+   460	    ax[0].set_xlabel('hours from transit'); ax[0].set_ylabel('ppm')
+   461	    n = [x[0] for x in p['tr']]; d = [x[1] * 1e6 for x in p['tr']]; e = [x[2] * 1e6 for x in p['tr']]
+   462	    ax[1].errorbar(n, d, e, fmt='o', ms=3); ax[1].axhline(p['depth'] * 1e6, color='C1')
+   463	    ax[1].set_title(f"per transit: chi2 p {o.get('chi2_p', float('nan')):.2g}, odd/even {o.get('odd_even_sig')} sig, max share {o.get('max_frac')}", fontsize=9)
+   464	    ax[1].set_xlabel('transit number')
+   465	    ph1 = p['phase']; bins = np.linspace(0, 1, 201); idx = np.digitize(ph1, bins)
+   466	    bm = [np.nanmedian(p['res'][idx == i]) * 1e6 if (idx == i).sum() > 3 else np.nan for i in range(1, len(bins))]
+   467	    ax[2].plot(0.5 * (bins[1:] + bins[:-1]), bm, '.-', ms=2)
+   468	    if np.isfinite(p['sec'][2]): ax[2].axvline(p['sec'][2], color='C3', alpha=0.4)
+   469	    ax[2].set_title(f"full phase: sec {o.get('sec_depth_ppm')} ppm ({o.get('sec_sig')} sig); centroid {o.get('cen_sig')} sig; {o.get('fails') or 'PASS'}", fontsize=9)
+   470	    ax[2].set_xlabel('phase'); fig.tight_layout(); fig.savefig(path, dpi=85); plt.close(fig)
+   471	
+   472	
+   473	def pos_float(x):
+   474	    """argparse type: a finite number > 0 (rejects nan, inf, negatives, 0 and text)"""
+   475	    try:
+   476	        v = float(x)
+   477	    except ValueError:
+   478	        raise argparse.ArgumentTypeError(f'not a number: {x!r}')
+   479	    if not (math.isfinite(v) and v > 0):
+   480	        raise argparse.ArgumentTypeError(f'must be finite and > 0: {x!r}')
+   481	    return v
+   482	
+   483	
+   484	def main():
+   485	    ap = argparse.ArgumentParser()
+   486	    ap.add_argument('csv'); ap.add_argument('--outdir', default='vetp'); ap.add_argument('--cache', default='lc_cache')
+   487	    ap.add_argument('--top', type=int, default=100000); ap.add_argument('--min-events', type=int, default=3)
+   488	    ap.add_argument('--min-snr', type=pos_float, default=7.0, help='snr floor (7; ~5.5 only for a calibrated sub-threshold stage)')
+   489	    ap.add_argument('--phase05-min-frac', type=pos_float, default=V22_CUTS['ph05_frac'], help='phase-0.5 |depth| / transit depth (0.4)')
+   490	    ap.add_argument('--phase05-min-sigma', type=pos_float, default=V22_CUTS['ph05_sigma'], help='phase-0.5 |snr| (4)')
+   491	    ap.add_argument('--half-min-z', type=pos_float, default=V22_CUTS['half_z'], help='half-mission z (4)')
+   492	    ap.add_argument('--season-max-p', type=pos_float, default=V22_CUTS['season_p'], help='season chi2 p below this ... (1e-3)')
+   493	    ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
+   494	    ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
+   495	    a = ap.parse_args()
+   496	    if a.min_events < 1:
+   497	        ap.error('--min-events must be >= 1')
+   498	    cuts = dict(ph05_frac=a.phase05_min_frac, ph05_sigma=a.phase05_min_sigma, half_z=a.half_min_z,
+   499	                season_p=a.season_max_p, season_frac=a.season_min_frac)
+   500	    cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
+   501	    print('vet_periodic', cfg, file=sys.stderr)
+   502	    known = {}
+   503	    if a.known:
+   504	        for r in csv.DictReader(open(a.known)):
+   505	            try:
+   506	                known.setdefault(str(int(r['kic'])), []).append((float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24))
+   507	            except (ValueError, KeyError):
+   508	                continue
+   509	    os.makedirs(a.outdir, exist_ok=True)
+   510	    rows = list(csv.DictReader(open(a.csv)))[:a.top]
+   511	    outs = []
+   512	    for c in rows:
+   513	        try:
+   514	            o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
+   515	            verdict(o, a.min_events, a.min_snr, cuts)
+   516	            if p is not None:
+   517	                plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
+   518	        except Exception as ex:
+   519	            o = dict(kic=c['kic'], period_d=c['period_d'], fails=f'error: {str(ex)[:80]}', **{'pass': 0})
+   520	        o['vet_cfg'] = cfg
+   521	        outs.append(o)
+   522	        print(o['kic'], o.get('period_d'), o.get('fails') or 'PASS', file=sys.stderr, flush=True)
+   523	    keys = []
+   524	    for o in outs:
+   525	        keys += [k for k in o if k not in keys]
+   526	    with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
+   527	        w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(outs)
+   528	    print(f"{sum(o.get('pass', 0) for o in outs)} of {len(outs)} pass", file=sys.stderr)
+   529	
+   530	
+   531	if __name__ == '__main__':
+   532	    main()
