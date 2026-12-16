@@ -78,9 +78,12 @@ def main():
     ap.add_argument('--survey', type=int, default=169938); ap.add_argument('--passes', type=int, default=6)
     ap.add_argument('--cands', default=''); ap.add_argument('--out', required=True)
     ap.add_argument('--vet', action='append', default=[])
+    ap.add_argument('--known', help='data/known/all_known_signals.csv: split passes by period bin into known signal / other')
+    ap.add_argument('--real-vet', help='vet CSV dirs of the real search (comma separated) to compare per period bin')
+    ap.add_argument('--real-stars', type=int, help='stars searched in the real stages given to --real-vet')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    allv, alln, R = [], 0, []
+    allv, alln, R, allp = [], 0, [], []
     for spec in a.run:
         label, dirs = spec.split('=', 1)
         n, mes = run_mes(dirs.split(','), a.out, a.passes)
@@ -91,7 +94,7 @@ def main():
             mes = keep_vetted(mes, ok)
             print(f'{label}: {len(mes)} robust detections passed the vetter, on {len({k for k, _, _ in mes})} of {n} stars')
         vals = [m for _, m, _ in mes]
-        allv += vals; alln += n
+        allv += vals; alln += n; allp += [(k, p) for k, _, p in mes]
         with open(f'{a.out}/{label}_detections.csv', 'w') as fh:
             fh.write('kic,mes,period_d\n' + ''.join(f'{k},{m:.3f},{p:.6f}\n' for k, m, p in sorted(mes, key=lambda r: -r[1])))
         R.append((label, n, vals))
@@ -123,6 +126,70 @@ def main():
             k, m = c.split(':'); m = float(m)
             ref = thr1 or emp
             print(f'  KIC {k}: MES {m:.2f} -> ' + ('above' if ref and m >= ref else 'below') + f' {ref:.2f}' if ref else '')
+
+    if a.known:
+        period_bins(allp, alln, a)
+
+
+BINS = [(0, 1), (1, 10), (10, 50), (50, 100), (100, 200), (200, 2000)]
+
+
+def poisson_sf(k, mu):
+    """P(N >= k) for N ~ Poisson(mu)"""
+    if k <= 0: return 1.0
+    t, s = math.exp(-mu), 0.0
+    for i in range(k):
+        s += t; t *= mu / (i + 1)
+    return max(0.0, 1.0 - s)
+
+
+def poisson_up95(k):
+    """one-sided 95% upper limit on a Poisson mean after k events (Wilson-Hilferty; 2.99 for k = 0)"""
+    n = k + 1
+    return n * (1 - 1 / (9 * n) + 1.645 / (3 * math.sqrt(n))) ** 3
+
+
+def period_bins(fa, n_fa, a):
+    """vetter passes per period bin, split into 'known' (period within 1% of a small ratio of a known signal on the
+    same star: in a scrambled or inverted light curve that is a real eclipse surviving the transform) and 'other'
+    (the count comparable with new real passes); with --real-vet, the real search's passes in the same split and
+    the Poisson chance of at least that many real 'other' passes if all of them were false alarms"""
+    import csv, glob
+    known = collections.defaultdict(list)
+    for r in csv.DictReader(open(a.known)):
+        try: known[int(r['kic'])].append(float(r['period_d']))
+        except ValueError: pass
+    def is_known(k, p):
+        return any(abs(p * b / (q * m) - 1) < 0.01 for q in known.get(int(k), []) for m in (1, 2, 3, 4, 5) for b in (1, 2, 3))
+    def split(rows):
+        out = collections.defaultdict(lambda: [0, 0])
+        for k, p in rows:
+            b = next((f'{lo}-{hi}' for lo, hi in BINS if lo <= p < hi), None)
+            if b: out[b][0 if is_known(k, p) else 1] += 1
+        return out
+    F = split(fa)
+    real, R = None, None
+    if a.real_vet and a.real_stars:
+        seen = set()
+        for d in a.real_vet.split(','):
+            for f in glob.glob(os.path.join(d, '**', '*.csv'), recursive=True):
+                for r in csv.DictReader(open(f)):
+                    if r.get('pass') == '1': seen.add((int(r['kic']), round(float(r['period_d']), 3)))
+        real = sorted(seen); R = split(real)
+    print(f'\nvetter passes by period bin (known signal / other); false-alarm runs: {n_fa:,} stars'
+          + (f'; real search: {a.real_stars:,} stars' if R else ''))
+    print('bin (d)'.ljust(10) + 'FA known'.rjust(9) + 'FA other'.rjust(9) + (
+        'expected'.rjust(10) + '95% up'.rjust(8) + 'real known'.rjust(11) + 'real other'.rjust(11) + 'P(>=obs|up)'.rjust(12) if R else ''))
+    rows = [(f'{lo}-{hi}', [(lo, hi)]) for lo, hi in BINS] + [('0-50', BINS[:3]), ('50-2000', BINS[3:]), ('all', BINS)]
+    for b, parts in rows:
+        fk = sum(F[f'{lo}-{hi}'][0] for lo, hi in parts); fo = sum(F[f'{lo}-{hi}'][1] for lo, hi in parts)
+        rk = sum(R[f'{lo}-{hi}'][0] for lo, hi in parts) if R else 0; ro = sum(R[f'{lo}-{hi}'][1] for lo, hi in parts) if R else 0
+        line = b.ljust(10) + f'{fk:9d}{fo:9d}'
+        if R:
+            scale = a.real_stars / max(n_fa, 1)
+            exp_, up = fo * scale, poisson_up95(fo) * scale
+            line += f'{exp_:10.1f}{up:8.1f}{rk:11d}{ro:11d}{poisson_sf(ro, up):10.2g}'
+        print(line)
 
 
 if __name__ == '__main__':
