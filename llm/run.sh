@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run one LLM job through OpenRouter (key in OPENROUTER_API_KEY; never printed).
 # Usage: llm/run.sh JOB   -> llm/out/JOB.md (+ JOB.usage.json); job settings in llm/jobs/JOB.conf:
-#   MODEL (ghm:<publisher/model> = GitHub Models on the workflow token, e.g. ghm:openai/gpt-5; an OpenRouter model id, "free" = best available free model, or "gemini:<model>" = Google Gemini
+#   MODEL (an OpenRouter model id, "free" = best available free model, or "gemini:<model>" = Google Gemini
 #   directly with the free-tier key in GEMINI_API_KEY, e.g. gemini:gemini-2.5-flash), PROMPT (file),
 #   FILES (paths; "NASA:<path>" = file under third_party/kepler-pipeline/source-code/matlab),
 #   MAX_TOKENS, REASONING (low|medium|high, optional), NUMBER_LINES (1 = prefix line numbers)
@@ -52,29 +52,6 @@ if [[ $MODEL == gemini:* ]]; then
   echo "$resp" | jq --arg m "$MODEL" '{model: $m, usage: .usageMetadata}' > "llm/out/$JOB.usage.json"
   cat "llm/out/$JOB.usage.json"
   [ -s "llm/out/$JOB.md" ]; exit
-fi
-if [[ $MODEL == ghm:* ]]; then   # GitHub Models (Nick's GitHub/Copilot entitlement), workflow token, no API key
-  GM=${MODEL#ghm:}
-  for mtk in max_completion_tokens max_tokens; do   # newer OpenAI models take max_completion_tokens
-    req=$(jq -n --arg m "$GM" --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" --arg k "$mtk" --arg r "${REASONING:-}" \
-      '{model: $m, messages: [{role: "user", content: $u}]} + {($k): $mt} + (if $r != "" then {reasoning_effort: $r} else {} end)')
-    printf '%s' "$req" > "llm/out/$JOB.request.json"
-    for attempt in 1 2 3; do
-      resp=$(curl -sS -m 900 https://models.github.ai/inference/chat/completions -H "Authorization: Bearer $GH_MODELS_TOKEN" \
-        -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' -H 'Content-Type: application/json' \
-        --data-binary "@llm/out/$JOB.request.json") || resp='{}'
-      echo "$resp" | jq -e '.choices[0].message.content | length > 0' >/dev/null 2>&1 && { ok=1; break 2; }
-      echo "$MODEL ($mtk) attempt $attempt failed: $(echo "$resp" | jq -c '(.error // .choices[0].finish_reason // .)' 2>/dev/null | head -c 300)"
-      echo "$resp" | grep -qiE 'unsupported|unrecognized|not supported|max_tokens|max_completion_tokens|reasoning_effort' && break
-      sleep $((30 * attempt))
-    done
-  done
-  rm -f "llm/out/$JOB.request.json"
-  echo "model used: $MODEL (ok=$ok)"
-  echo "$resp" | jq -r '.choices[0].message.content' > "llm/out/$JOB.md"
-  echo "$resp" | jq --arg m "$MODEL" '{model: $m, usage}' > "llm/out/$JOB.usage.json"
-  cat "llm/out/$JOB.usage.json"
-  [ -s "llm/out/$JOB.md" ] && [ "$(head -c 4 "llm/out/$JOB.md")" != null ]; exit
 fi
 for MODEL in $CANDIDATES; do
   req=$(jq -n --arg m "$MODEL" --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" --arg r "${REASONING:-}" \
