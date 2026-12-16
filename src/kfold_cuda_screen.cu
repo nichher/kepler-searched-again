@@ -689,6 +689,34 @@ struct DeviceBuffer {
     }
 };
 
+// Grow-only device buffer kept for the life of the process: kr_search calls the fold once per trial duration
+// and pass (84+ calls per star), and each call used to cudaMalloc and cudaFree six buffers (~0.2 s per star in
+// nsys, kbprof 2026-12-16). Contents are never assumed zero (cudaMalloc does not zero either), so reuse
+// cannot change a result. Freed by the driver at process exit.
+template<typename T>
+struct CachedBuffer {
+    T *p = nullptr;
+    size_t cap = 0;
+
+    cudaError_t allocate(size_t n)
+    {
+        if (n <= cap && p)
+            return cudaSuccess;
+        if (p) {
+            cudaFree(p);
+            p = nullptr;
+            cap = 0;
+        }
+        size_t want = std::max(n, cap + cap / 4);     // grow by >= 25 % to avoid reallocating every star
+        cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&p), (want ? want : 1) * sizeof(T));
+        if (e == cudaSuccess)
+            cap = want ? want : 1;
+        else
+            p = nullptr;
+        return e;
+    }
+};
+
 struct EventPair {
     cudaEvent_t a = nullptr;
     cudaEvent_t b = nullptr;
@@ -890,12 +918,12 @@ static int run(
 
     std::vector<Output> results((size_t)n_periods);
 
-    DeviceBuffer<float2> df;
-    DeviceBuffer<__half2> dh;
-    DeviceBuffer<Plan> dp;
-    DeviceBuffer<Output> dout;
-    DeviceBuffer<Candidates> dc;
-    DeviceBuffer<int2> dense;
+    static thread_local CachedBuffer<float2> df;
+    static thread_local CachedBuffer<__half2> dh;
+    static thread_local CachedBuffer<Plan> dp;
+    static thread_local CachedBuffer<Output> dout;
+    static thread_local CachedBuffer<Candidates> dc;
+    static thread_local CachedBuffer<int2> dense;
 
     int capacity = std::min((int)n_periods, BATCH);
 

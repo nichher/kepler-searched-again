@@ -79,7 +79,50 @@ def load_lc(files):
             for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
                 cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
             cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
-    return {k: np.concatenate(v) for k, v in cols.items()}
+    return transform_lc({k: np.concatenate(v) for k, v in cols.items()}, os.environ.get('VET_TRANSFORM', ''))
+
+
+def transform_lc(lc, how):
+    """False-alarm stages vet the light curve the search saw (VET_TRANSFORM, set by vet_live.sh per stage):
+    'invert': flux reflected about each quarter's median (export_tps.py KR_INVERT=1; flux is already divided by
+    the quarter median, so x -> 2 - x); 'scramble': quarters Q1-Q16 moved by year into the slot of the
+    same-season quarter (tools/season_scramble.py, as export_tps.py KR_SCRAMBLE=1): each slot keeps its own
+    times, takes the source quarter's other columns in order, truncated or padded (padding flagged bad)."""
+    if not how:
+        return lc
+    if how == 'invert':
+        out = dict(lc)
+        for k in ('pdc', 'sap'):
+            out[k] = 2.0 - lc[k]
+        return out
+    if how != 'scramble':
+        raise ValueError(f'VET_TRANSFORM must be invert or scramble, got {how!r}')
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+    from season_scramble import dest_quarter
+    qt = lc['qt']
+    parts = {k: [] for k in lc}
+    for q in np.unique(qt):
+        slot = np.flatnonzero(qt == q)
+        if not 1 <= q <= 16:
+            for k in lc:
+                parts[k].append(lc[k][slot])
+            continue
+        src = np.flatnonzero(qt == dest_quarter(q))
+        if src.size == 0:
+            continue
+        n = slot.size
+        for k in lc:
+            if k in ('t', 'qt'):
+                parts[k].append(lc[k][slot])
+                continue
+            v = lc[k][src][:n]
+            if v.size < n:
+                pad = np.full(n - v.size, 1 if k == 'q' else np.nan, dtype=v.dtype if k == 'q' else float)
+                v = np.concatenate([v.astype(pad.dtype) if k != 'q' else v, pad])
+            parts[k].append(v)
+    out = {k: np.concatenate(v) for k, v in parts.items()}
+    o = np.argsort(out['t'], kind='stable')
+    return {k: v[o] for k, v in out.items()}
 
 
 def detrend(t, x, qt, intr, win_d):
@@ -364,6 +407,10 @@ VERSION = '2.3'
 V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
 
 
+# --kbonus only: flipped-control false alarms on KBonus PSF light curves have weak seasons, secondaries and clipped snr
+KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+
+
 def verdict(o, min_events, min_snr=7.0, cuts=None):
     cu = dict(V22_CUTS, **(cuts or {}))
     if o.get('fails') == 'no-data':
@@ -383,6 +430,13 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
         # tests the neighbour, not this source; and the snr must hold without the clipped events
         if not g('snr_clip') >= min_snr: f.append('snr-clipped')
+        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes as
+        # negatives and 193 confirmed planets as positives; held-out pilot flipped passes 3 -> 0. All three only
+        # with --kbonus, so main-run verdicts stay byte-identical (tests/py/test_vet_kbonus_cuts.py).
+        elif g('snr_clip') < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
+        if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
+        if (g('sec_sig') / math.sqrt(scale) >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+                and 'secondary' not in f): f.append('kb-secondary')
     elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
@@ -466,6 +520,7 @@ def main():
                 season_p=a.season_max_p, season_frac=a.season_min_frac)
     if a.kbonus:
         cuts['kbonus'] = 1
+        cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
     print('vet_periodic', cfg, file=sys.stderr)
     known = {}
