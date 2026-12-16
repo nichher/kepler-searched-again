@@ -646,6 +646,12 @@ with their date and reason; results are reported against the plan below, not a p
   (KIC 7287677 and 11259686 included, search ephemerides): 20/20 pass in both, no verdict changes; 9970558 gets
   warn no-season; half_z / season_p / ph05 values move on the 6 rows with a clipped event, none near a cutoff.
 
+## 2026-12-15 22:30 UTC: RunPod launcher redesign; review fixes on branches; glow search pilot
+- RunPod startups failed because the launcher set up one pod at a time and sent the code through ~145 exec calls per pod (3+ min each, failing on some hosts). pilot-launch 46c61e1/3e283f3/605b8b9: each pod fetches the commit from codeload and cuts its own shard; all pods created at once; a pod counts once pilot_pod_run.sh writes /root/searching (after the CUDA, fold and bit-exact gates); failed / silent (20 min) / not searching (45 min) pods are replaced, unused reservation given back in the ledger; resume keeps started pods. New pods reach searching in ~3 min. RTX 4090 offers dropped: kfold_cuda_screen.cu failed to build for sm_89 on every 4090 pod (checking in CI on branch cuda-sm89).
+- main06: 8 of 12 shards searching at 21:30; shards 5, 9, 10, 11 had no stock under MAX_RATE 0.50 for an hour; resumed with 605b8b9.
+- Review fixes, not merged yet: inj-mes-fix 98ad131 (all 8 MAI-2 findings hold; old KR_INJ_MES injections were ~0.87x their label, so read hostJ completeness at label X as ~0.87X; injection + KR_INVERT now refused; no running arm combined them). kitty-t19-fix 304d586 (7 findings; Kepler-512 centroid still on target: away-from-neighbour shift -0.072 +- 0.058 mas vs +0.142 predicted for the neighbour, z -2.7 to -3.7).
+- Glow search (research budget, branch research/glow-search 31594a9): BEER phase-curve search; recovers Kepler-76, HAT-P-7, KOI-13; 340 quiet stars give 1 real signal at z>=100 (KIC 3851707, ~42 MJ companion, not a planet). Production cut z>=100. vet_periodic v2.3 does not fail the HAT-P-7 / KOI-13 / Kepler-76 secondaries (all under the 3% cut).
+
 ## 2026-12-15 — new research direction: glow (BEER phase-curve) search
 - tools/analysis/glow_search.py: non-transiting companions from reflection, beaming and ellipsoidal modulation
   (P 0.5-10 d) in PDCSAP, with coherence, harmonic, mass, reflection and rotation tests against starspots.
@@ -659,3 +665,41 @@ with their date and reason; results are reported against the plan below, not a p
 - ACTION=glow (research/glow-run): 151,734 stars searched on one 32-vCPU Vultr VM at ~32,000 stars/h, 0 errors,
   ~$4.9 of VM time; every VM destroyed. 336 rows pass every test at z >= 100; the top ones are binaries,
   pulsators and evolved stars (four cuts proposed, not applied). Details and resume settings: docs/glow_full_run.md.
+
+## 2026-12-16 — glow search: review fixes (MAI-2 review of 31594a9)
+- glow_search.py: BEER errors from the full 4x4 covariance plus the blind phase zero's uncertainty (beaming error
+  ~1.4x larger at the median z >= 100 row); Lambert-corrected ellipsoidal error; grid ends count as maxima;
+  4 top + 4 separated raw maxima; family/sidelobe merge only when the weaker member does not survive subtraction
+  of the stronger one's harmonics; amplitudes and covariance from a joint trend+harmonic fit; conditioning check on
+  every least-squares solve; coherence and half-mission tests on both harmonics; rotation stand-in binned at 0.1 d
+  (6-h bins aliased 0.25-0.5 d periods); companion labels are minimum masses; docstring no longer claims z >= 30
+  is ~1e-3 false alarms per star.
+- New: glow_fap.py (z -> per-star FAP from null light curves, `--fap-table`), glow_vet.py (CROWDSAP, SAP vs PDC,
+  centroid, pre-subtraction spot gates; no planet claim without vet_pass). Synthetic tests for each fix in CI.
+- Known systems unchanged in substance: Kepler-76, HAT-P-7, KOI-13 and KIC 3851707 recovered at the same periods,
+  all pass; glow_vet passes Kepler-76, KOI-13, 3851707, HAT-P-7 centroid-inconclusive.
+- The 151,734-star run (research/glow-run, code 31594a9) needs a rerun with this code, not only a rescoring
+  (finding 1 can be rescored from saved rows: 336 -> ~394 passes at z >= 100; fixes 5, 6, 7, 10 and the rotation
+  alias need the light curves: 14 of 48 re-run stars got a new z >= 30 row, 9 a new top row).
+
+## 2026-12-16 07:00 UTC: main06 lost and rerun; launcher/collector fix; review-fix merges
+- main06 (first try) results lost: no collect ran while its pods were alive (the scheduled collector runs about once
+  a day, not every 30 min), and the 02:55 UTC collect deleted 7 exited pods without copying them. ~$15 spent for
+  nothing; all 20,000 main06 stars rerun.
+- Fix (pilot-launch 1766edb, same collect.sh/runpod_lib.sh/res_git.sh on pilot-collect): the launch job collects
+  its own stage every 10 min until no pod is left, then dispatches the scheduled collector; pods stay up until
+  collected; an exited pod is deleted only after its saved batches are compared with its shard and the rest is
+  written to missing.txt; old-format or unreadable pods are never deleted; rp_pods fails closed.
+- RunPod account limit is 8 concurrent GPUs: stages now run as 8 shards (PODS=8, HOURS=4.5). A5000 ($0.27/h) is
+  first in the GPU order: ~480 stars/h ($0.56 per 1,000) vs a $0.50 3090 at ~730 stars/h ($0.68 per 1,000) and a
+  $0.22 community 3090 (~$0.30 per 1,000). A 2,500-star A5000 shard ends ~300 stars short at 4.5 h; the shortfall
+  goes to missing.txt and an r1 rerun.
+- Merged into nasa-gpu after CI: kitty-t19-fix 7c0d704 (second review: null bookkeeping, null geometry, singular
+  covariance, CLI checks; Kepler-512, 12166755 and 7287677 centroid numbers unchanged), inj-mes-fix 2a94f58
+  (KR_INJ_MES labels from the star's own whitening, per-quarter noise, quality bits as NASA drops them; kr_search
+  prints injmes lines only with KR_INJ_FILE, main search unchanged; hostJ injections were labelled ~15% high in
+  MES, relabel on CPU before any completeness number is quoted), research/glow-search 9cd7752.
+- Literature check of candidates (catalogues + papers; SIMBAD/VizieR down at the time): only KIC 8016222 (glow,
+  5.608 d) is published (Faigler et al. 2012, BEER RV-confirmed binary, ~90 MJup). Still new: 7287677 24.25 d,
+  11259686 18.52 d, 12166755 22.91 d, 10284655 single, 5868059 Q16 single (star has a DR24 TCE at 532.5 d), glow
+  3851707, 6057776, 5120062, 10164866.

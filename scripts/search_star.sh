@@ -19,7 +19,9 @@ timeout -k 30 "${OCT_TIMEOUT:-2400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.
   "addpath('$PWD/tests/octave/pilot'); stitch_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 || fail octave
 [ -f "$W/dump/meta.txt" ] || fail octave-output
 t2=$(now)
-timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" ${KR_THRESH:+"$KR_THRESH"} \
+# injection runs: kr_search also reports each injection's expected (whitened) and measured MES (injmes lines)
+INJF=""; [ -s "$W/table.txt.inject" ] && INJF="$W/table.txt.inject"
+KR_INJ_FILE="$INJF" timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" ${KR_THRESH:+"$KR_THRESH"} \
   > "$W/fold.txt" 2> "$W/fold.err" || fail search
 [ -s "$W/table.txt.inject" ] && cat "$W/table.txt.inject" >> "$W/fold.txt"   # injection tests: "inj kic P t0 depth dur"
 t3=$(now)
