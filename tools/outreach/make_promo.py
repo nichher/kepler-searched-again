@@ -6,11 +6,14 @@ Usage: make_promo.py DATA_DIR OUT.mp4 [--vertical]"""
 import sys, subprocess, wave, os, tempfile
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import trailer as TR
 
 D, OUTF = sys.argv[1], sys.argv[2]
 VERT = '--vertical' in sys.argv
 W, H = (1080, 1920) if VERT else (1920, 1080)
 FPS, DUR = 30, 28.0
+OPEN = 4.0; TOTAL = DUR + OPEN          # 4 s cold open before the main cut
 U = min(W, H) / 1080.0                       # size unit
 FB = '/usr/share/fonts/opentype/inter/InterDisplay-Black.otf'
 FM = '/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf'
@@ -55,13 +58,12 @@ def text_layer(canvas, s, cy, px, col, alpha=1.0, scale=1.0, path=FB, maxw=None,
     if alpha <= 0.01: return
     s = s.replace('|', '\n' if VERT else ' ')
     maxw = maxw or W * 0.9
-    px = fit_px(s, path, px, maxw / max(scale, 1e-3) if scale > 1 else maxw)
-    fnt = font(path, px * scale)
-    b = [int(round(v)) for v in bbox(s, fnt)]; tw, th = b[2] - b[0], b[3] - b[1]
-    im = Image.new('L', (tw + 40, th + 40), 0)
-    ImageDraw.Draw(im).multiline_text((20 - b[0], 20 - b[1]), s, font=fnt, fill=255, align='center', spacing=int(fnt.size * 0.08))
+    track = 0.0 if 'Mono' in path else (0.05 if path == FB else 0.16)   # trailer-style letter spacing
+    lim = maxw / max(scale, 1e-3) if scale > 1 else maxw
+    while TR.tracked_width(s, path, px, track) > lim and px > 10: px *= 0.94
+    im = TR.tracked_mask(s, path, px * scale, track)
     m = np.asarray(im, np.float32) / 255 * alpha
-    x0 = int(W / 2 - (tw + 40) / 2 + dx); y0 = int(cy - (th + 40) / 2)
+    x0 = int(W / 2 - im.size[0] / 2 + dx); y0 = int(cy - im.size[1] / 2 + 0.06 * px * scale)
     xs0, ys0 = max(x0, 0), max(y0, 0); xs1, ys1 = min(x0 + m.shape[1], W), min(y0 + m.shape[0], H)
     if xs1 <= xs0 or ys1 <= ys0: return
     mm = m[ys0 - y0:ys1 - y0, xs0 - x0:xs1 - x0, None]
@@ -267,31 +269,9 @@ VIG = (1 - 0.45 * (((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2
 
 # ---------------- audio ----------------
 SR = 44100
-def audio():
-    n = int(DUR * SR); tt = np.arange(n) / SR; a = np.zeros(n)
-    # drone: detuned low pads, swelling
-    env = np.clip(tt / 2, 0, 1) * (1 - ease((tt - (DUR - 1.2)) / 1.2))
-    for fr, g in [(55, .22), (55.4, .2), (82.4, .12), (110.3, .08), (164.8, .05)]:
-        a += g * np.sin(2 * np.pi * fr * tt + 0.3 * np.sin(2 * np.pi * 0.2 * tt)) * env
-    # pulse under the stacking section
-    m = (tt > S['b3']) & (tt < S['b5'])
-    a += m * 0.10 * np.sin(2 * np.pi * 220 * tt) * (0.5 + 0.5 * np.sign(np.sin(2 * np.pi * 4 * tt)))
-    def hit(t0, g=1.0):
-        i0 = int(t0 * SR); L = int(0.9 * SR)
-        if i0 >= n: return
-        L = min(L, n - i0); x = np.arange(L) / SR
-        boom = np.sin(2 * np.pi * (45 + 80 * np.exp(-x * 30)) * x) * np.exp(-x * 5)
-        click = rng.normal(0, 1, L) * np.exp(-x * 60) * 0.5
-        a[i0:i0 + L] += g * (0.9 * boom + click)
-    for h in HITS: hit(h)
-    hit(S['b8'] + 0.1, 1.3)
-    # risers before the reveal and before the twist
-    for t1, d in [(S['b3'], 1.2), (S['b7'] + 0.1, 1.0), (S['b8'] + 0.1, 0.9)]:
-        i1 = int(t1 * SR); i0 = max(0, i1 - int(d * SR)); L = i1 - i0; x = np.linspace(0, 1, L)
-        nz = rng.normal(0, 1, L); nz = np.convolve(nz, np.ones(6) / 6, 'same')
-        a[i0:i1] += 0.35 * nz * x ** 2 + 0.2 * np.sin(2 * np.pi * (200 + 900 * x ** 2) * np.arange(L) / SR) * x ** 2
-    # ticks as transits stack
-    prev = 1
+def ticks():
+    """Clicks for the transit counter and the cost roll (main-cut time)."""
+    n = int(DUR * SR); a = np.zeros(n); prev = 1
     for fi in range(int(NSTACK_T0 * FPS), int(NSTACK_T1 * FPS) + 1):
         nv = nstack(fi / FPS)
         if nv != prev:
@@ -301,25 +281,47 @@ def audio():
     for fi in range(int(K['c0'] * FPS) + 8, int(K['c1'] * FPS), 2):
         i0 = int(fi / FPS * SR); L = int(0.025 * SR); x = np.arange(L) / SR
         a[i0:i0 + L] += 0.18 * np.sin(2 * np.pi * 1600 * x) * np.exp(-x * 160)
-    a = np.tanh(a * 1.2); a /= np.abs(a).max() / 0.89
-    st = np.stack([a, a], 1)
-    st[:, 1] = np.roll(a, 220)      # slight stereo width
-    return (st * 32767).astype(np.int16)
+    return a
+
+o = OPEN
+BRAAMS = [(K['stars'] + o, 1.0), (K['nasa'] + o, 0.9), (K['hide'] + o, 1.0), (K['planet'] + o, 1.25), (K['end'] + o, 1.1)]
+BOOMS = [(K[k_] + o, 0.9) for k_ in ['data', 'ai', 'secs', 'c1', 'dip', 'earth', 'list']]
+SMALLS = [(K[k_] + o, 0.8) for k_ in ['hrs', 'c0', 'every']]
+RISERS = [(K['hide'] + o, 2.6, 1.0), (K['planet'] + o, 1.9, 1.1)]
+PULSES = [(0.6, OPEN - 0.4, 48, 60), (NSTACK_T0 + o, NSTACK_T1 + o, 70, 140)]
+SILENCES = [(OPEN - 0.35, OPEN + K['stars'] - 0.02), (K['planet'] + o - 0.45, K['planet'] + o - 0.02),
+            (K['end'] + o - 0.3, K['end'] + o - 0.02)]
+STILLS = [1.5, 3.2, 5.0, 9.9, 12.4, 13.9, 15.4, 18.5, 21.5, 23.5, 25.5, 27.8, 30.5]
+
+# ======================= trailer cut: cold open, grade, score =======================
+GR = TR.Grade(W, H, VERT, [h + OPEN for h in HITS], set(t_ for t_, _ in BRAAMS))
+OPEN_LINES = ['IN 2009, NASA LAUNCHED|THE KEPLER SPACE TELESCOPE', 'TO SEARCH FOR|OTHER EARTHS']
+def frame(fi):
+    now = fi / FPS
+    c = TR.cold_open(W, H, U, now, VERT, OPEN_LINES, FM, OPEN) if now < OPEN else render(now - OPEN)
+    return GR(c, now, fi)
+
+def trailer_audio():
+    ex = np.concatenate([np.zeros(int(OPEN * SR)), ticks() * 0.55])
+    return TR.score(TOTAL, OPEN, braams=BRAAMS, booms=BOOMS, smalls=SMALLS,
+                    sucks=[(t_, 0.6, 0.8) for t_, _ in BRAAMS], risers=RISERS, pings=[(0.3, 1.0), (OPEN / 2 + 0.1, 0.8)],
+                    pulses=PULSES, silences=SILENCES, extra=ex)
 
 if '--stills' in sys.argv:
-    for tt_ in [1.0, 5.9, 8.4, 9.9, 11.4, 14.5, 17.5, 19.5, 21.5, 23.8, 26.5]:
-        Image.fromarray(render(tt_)).save(f'{OUTF}_{tt_:05.1f}.png')
+    for tt_ in STILLS:
+        Image.fromarray(frame(int(round(tt_ * FPS)))).save(f'{OUTF}_{tt_:05.1f}.png')
     sys.exit(0)
 
 wav = tempfile.mktemp(suffix='.wav')
 with wave.open(wav, 'wb') as wf:
-    wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(SR); wf.writeframes(audio().tobytes())
-
+    wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(SR); wf.writeframes(trailer_audio().tobytes())
+if '--audio-only' in sys.argv:
+    os.replace(wav, OUTF); sys.exit(0)
 cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS),
        '-i', '-', '-i', wav, '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
-       '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', OUTF]
+       '-c:a', 'aac', '-b:a', '256k', '-shortest', '-movflags', '+faststart', OUTF]
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-for i in range(int(DUR * FPS)):
-    p.stdin.write(render(i / FPS).tobytes())
+for i in range(int(TOTAL * FPS)):
+    p.stdin.write(frame(i).tobytes())
 p.stdin.close(); p.wait(); os.remove(wav)
 print('wrote', OUTF)
