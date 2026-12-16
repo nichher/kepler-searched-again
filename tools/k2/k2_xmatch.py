@@ -63,7 +63,7 @@ def simbad(ra, dec, rad_s):
 def cds_xmatch(inp_csv, cat, dist):
     """One CDS XMatch call for all stars (cat = vizier:<table> or simbad). Returns rows keyed by epic."""
     import subprocess
-    r = subprocess.run(["curl", "-sS", "--max-time", "600", "--retry", "2", "-X", "POST",
+    r = subprocess.run(["curl", "-sS", "--max-time", "150", "-X", "POST",
                         "https://cdsxmatch.u-strasbg.fr/xmatch/api/v1/sync",
                         "-F", "request=xmatch", "-F", f"distMaxArcsec={dist}", "-F", "RESPONSEFORMAT=csv",
                         "-F", f"cat1=@{inp_csv}", "-F", "colRA1=ra", "-F", "colDec1=dec", "-F", f"cat2={cat}"],
@@ -86,7 +86,7 @@ def pick(row, *names):
 
 def load_tois():
     try:
-        txt = get("https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv", timeout=180)
+        txt = get("https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv", timeout=90, tries=2)
         rows = list(csv.DictReader(io.StringIO(txt)))
         out = []
         for r in rows:
@@ -120,7 +120,7 @@ def main():
     ap.add_argument("--all-limit", type=int, default=0, help="also list every VizieR catalog near the first N stars (slow)")
     a = ap.parse_args()
     os.makedirs(f"{a.out}/raw", exist_ok=True)
-    tois = load_tois()
+    t1 = time.time(); tois = load_tois(); print("TOI list", None if tois is None else len(tois), "in", round(time.time() - t1), "s", flush=True)
     rows = list(csv.DictReader(open(a.inp), delimiter="\t"))
     cols = ["epic", "P", "depth", "simbad", "simbad_type", "vsx", "vsx_type", "vsx_period", "gaia_G", "gaia_ruwe",
             "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P", "epic_Kp", "epic_teff", "epic_rad", "toi",
@@ -129,7 +129,7 @@ def main():
     import tempfile
     tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False)
     tmp.write("epic,ra,dec\n" + "".join(f"{r['epic']},{r['ra']},{r['dec']}\n" for r in rows)); tmp.close()
-    X = {}
+    X = {}; t0 = time.time()
     for key, cat, dist in (("simbad", "simbad", 5), ("vsx", "vizier:B/vsx/vsx", 10), ("gaia", "vizier:I/355/gaiadr3", 12),
                            ("gvar", "vizier:I/358/vclassre", 3), ("geb", "vizier:I/358/veb", 3), ("epic", "vizier:IV/34/epic", 3)):
         try:
@@ -137,7 +137,7 @@ def main():
         except Exception as ex:  # noqa: BLE001
             X[key], txt = None, f"ERROR {ex}"
         open(f"{a.out}/raw/_{key}.csv", "w").write(txt)
-        print(key, "matched", None if X[key] is None else len(X[key]), flush=True)
+        print(key, "matched", None if X[key] is None else len(X[key]), "after", round(time.time() - t0), "s", flush=True)
     for i, r in enumerate(rows):
         ra, dec, e = float(r["ra"]), float(r["dec"]), r["epic"]
         o = dict.fromkeys(cols, ""); o.update(epic=e, P=r.get("P", ""), depth=r.get("depth", ""))
