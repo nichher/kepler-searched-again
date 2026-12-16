@@ -131,6 +131,8 @@ def main():
         period_bins(allp, alln, a)
 
 
+# integer multiples and fractions only: 4:3 or 5:3 coincidences happen by chance (KIC 7287677 vs K04815.01)
+RATIOS = [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (1, 2), (1, 3), (1, 4), (1, 5)]
 BINS = [(0, 1), (1, 10), (10, 50), (50, 100), (100, 200), (200, 2000)]
 
 
@@ -150,8 +152,8 @@ def poisson_up95(k):
 
 
 def period_bins(fa, n_fa, a):
-    """vetter passes per period bin, split into 'known' (period within 1% of a small ratio of a known signal on the
-    same star: in a scrambled or inverted light curve that is a real eclipse surviving the transform) and 'other'
+    """vetter passes per period bin, split into 'known' (period within 1% of a known signal's period times or divided by 1-5, on the
+    same star, integer ratios only: in a scrambled or inverted light curve that is a real eclipse surviving the transform) and 'other'
     (the count comparable with new real passes); with --real-vet, the real search's passes in the same split and
     the Poisson chance of at least that many real 'other' passes if all of them were false alarms"""
     import csv, glob
@@ -160,7 +162,7 @@ def period_bins(fa, n_fa, a):
         try: known[int(r['kic'])].append(float(r['period_d']))
         except ValueError: pass
     def is_known(k, p):
-        return any(abs(p * b / (q * m) - 1) < 0.01 for q in known.get(int(k), []) for m in (1, 2, 3, 4, 5) for b in (1, 2, 3))
+        return any(abs(p * b / (q * m) - 1) < 0.01 for q in known.get(int(k), []) for m, b in RATIOS)
     def split(rows):
         out = collections.defaultdict(lambda: [0, 0])
         for k, p in rows:
