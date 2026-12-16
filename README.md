@@ -12,10 +12,11 @@ search was not built to find.**
 
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
-> **Status (16 Dec 2026):** two leading signals of interest that are in no NASA list: a 24.25-day,
-> about Earth-sized signal beside NASA candidate K04815.01 on KIC 7287677, and a single 15-hour
-> transit on KIC 10284655 (NASA's search needs three transits). **Neither is a confirmed planet or a
-> planet candidate yet:** the survey-wide false-alarm test is still running. Criticism welcome:
+> **Status (16 Dec 2026, evening UTC):** the main run is finished and the survey-wide false-alarm test is in:
+> under 50 days, the same search on noise-only light curves passed nothing, against 27 new signals in the real
+> data. The two leading signals of interest are a 24.25-day, about Earth-sized signal beside NASA candidate
+> K04815.01 on KIC 7287677, and a single 15-hour transit on KIC 10284655 (NASA's search needs three transits).
+> LITSTATUS **Neither is a confirmed planet or a planet candidate yet.** Criticism welcome:
 > [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
 
 | | |
@@ -92,15 +93,26 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   (`vet-live` workflow) on free GitHub runners and the project's own machines.
 - **Candidates:** a short list of signals that are in no NASA list and pass every check so far is kept in
   [candidates/README.md](candidates/README.md), with what would confirm or kill each one. **None is a
-  planet candidate yet.** The strongest are a 24.25-day, about Earth-sized signal on KIC 7287677 (a star
-  with one known candidate) and a single 15-hour transit on KIC 10284655 (a kind of signal NASA's search
-  was not built to find: it needs 3 transits).
-- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to
-  see; it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables and a literature search.
-- **Checks still to do before any claim (running now):** false-alarm rate on flipped and season-scrambled
-  light curves of 10,000 random stars, and from it a survey-wide threshold for ~170,000 stars.
-- **Other searches:** a phase-curve ("glow") search for reflected light and beaming, which NASA's
-  pipeline never ran, is being rerun on many-core rented CPU machines and free GitHub runners (`tools/analysis/glow_search.py`); a self-lensing
+  planet candidate yet.** Under 50 days, four stay: a 24.25-day, about Earth-sized signal on KIC 7287677 (a star
+  with one known candidate, K04815.01 at 18.37 d), an 18.5-day signal on Kepler-512 (KIC 11259686, probably a
+  faint neighbour star 1.7 arcsec away), a weak 22.9-day signal on KIC 12166755 (close to the star's rotation
+  period), and a 41.05-day signal on KIC 11822200. The best single transit is a 15-hour event on KIC 10284655
+  (a kind of signal NASA's search was not built to find: it needs 3 transits).
+- **Dropped or downgraded:** KIC 8056914 and 4356441 (periods over 50 days, where noise alone gives as many
+  passes as the real data); KIC 7031027 (the host is a red giant, so the signal would need a star-sized
+  companion); KIC 8016222 (already published as a binary star).
+- **False-alarm test (done):** the same search and vetter on 17,856 stars with flipped or season-scrambled light
+  curves, which cannot hold real transits. Under 50 days, noise passed nothing: at most about 12 false passes are
+  expected across the main run, against 27 new real ones. Over 50 days, noise predicts about 20 and the real
+  data gave 19, so long-period passes are treated as noise unless something else supports them.
+- **TESS (done):** `tools/analysis/tess_check.py`. The leading signals are too shallow for TESS to see. TESS
+  rules out one weaker signal (KIC 9291618) and marks another (KIC 7258889) as a likely eclipsing binary.
+- **Literature and archive check (new stage):** `tools/analysis/lit_check.py` checks every candidate against the
+  NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, ADS, Semantic Scholar, arXiv and
+  OpenAlex, matching by star and period, and labels each one KNOWN, EB_STAR, IN_PAPERS or NEW. It runs on free
+  GitHub runners (see "Literature check" under Run). LITRESULT
+- **Running now:** a K2 search, a 1-minute-cadence search, and the rerun of the phase-curve ("glow") search for
+  reflected light and beaming, which NASA's pipeline never ran (`tools/analysis/glow_search.py`). A self-lensing
   search on the pilot found no candidate.
 
 ## What's here
@@ -123,6 +135,7 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
 | `.github/workflows/runpod-pilot.yml`, `pilot.conf` | Push to `pilot-launch` starts one pod per shard of a star list; push to `pilot-collect` prints progress, copies results to branch `pilot-results`, and deletes finished pods. |
 | `.github/workflows/dr25-lists.yml` | Downloads DR25 star/TCE/KOI lists from the NASA Exoplanet Archive (TAP) to branch `data`. |
 | `llm/` | Jobs run through OpenRouter by `.github/workflows/llm.yml` (independent code review, README drafts); outputs on branch `llm-out`. This README was drafted by a free model from `llm/facts/` and checked by hand. |
+| `tools/analysis/lit_check.py`, `.github/workflows/lit-check.yml`, `lit.conf` | Literature and archive check of candidates (see "Literature check" under Run). |
 | `FREEZE.md` | What the pilot and later stages run and how they will be judged, written before any pilot result. |
 | `tools/analysis/` | `unpack_results.sh` (result batches to flat files), `pilot_recovery.py` (DR25 TCE recovery by FREEZE.md's rules), `recovery.py` (stage 2). |
 | `ref/` | NASA's unmodified `fold_time_series_algorithm.h`, compiled three ways for side-by-side comparison. |
@@ -147,6 +160,25 @@ nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfol
   -o build/kr_search -lgomp -lfftw3   # as scripts/pilot_pod_run.sh builds it
 KR_PASSES=4 build/kr_search DUMPDIR   # DUMPDIR from stitch_dump.m; up to 4 search passes
 ```
+
+### Literature check (before anything is called a new find)
+
+Every vetter pass goes through `tools/analysis/lit_check.py` before it is called new. It reads any CSV with
+columns `kic` and `period_d` (empty for a single transit), asks each source about the star, and adds
+`lit_status` (KNOWN: a KOI, TCE, TOI, planet or eclipsing binary at this period or x2, /2, x3, /3; EB_STAR: a
+catalogued eclipsing binary at another period; IN_PAPERS: papers mention the star but not this period, so
+someone reads them; NEW: nothing found), `lit_matches`, `lit_papers` and `lit_sources`. A trailing `?` means a
+source failed for that star. It is its own stage, so it does not touch the vetter's code.
+
+```bash
+python3 tools/analysis/lit_check.py --offline PASSES.csv --out lit.csv          # local catalogue only
+python3 tools/analysis/lit_check.py PASSES.csv --out lit.csv --md lit.md        # all sources (needs internet)
+```
+
+On GitHub: list the CSVs in `lit.conf` and push to branch `lit-check-run` (or call
+`.github/workflows/lit-check.yml` from another workflow after a vet run). Results go to branch `lit-check-out`.
+ADS full-text search runs only if the repository has an `ADS_TOKEN` secret (a free ADS account gives one);
+without it, ADS papers still come in through SIMBAD's links to ADS.
 
 Environment variables for the gapfill mex files (`fill_short_gaps.mex`,
 `identify_astrophysical_events.mex`, built by `make gapfill-mex` into

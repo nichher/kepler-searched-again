@@ -34,7 +34,7 @@ Usage:
 Rows are de-duplicated by (kic, period rounded to 0.001 d). Raw answers are cached in --cache (default
 lit_cache/) so a rerun does not ask the services again.
 """
-import argparse, csv, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, csv, json, math, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -42,7 +42,8 @@ import xmatch_known  # noqa: E402
 
 UA = 'kepler-tps-rewrite lit_check (github.com/nichher/kepler-tps-rewrite)'
 ARCHIVE = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
-SIMBAD = ['https://simbad.cds.unistra.fr/simbad/sim-tap/sync', 'https://simbad.harvard.edu/simbad/sim-tap/sync']
+# The CDS host answers GitHub's runners with a 'Page unavailable' page, so the Harvard mirror goes first.
+SIMBAD = ['https://simbad.harvard.edu/simbad/sim-tap/sync', 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync']
 ALL_SOURCES = ['local', 'archive', 'exofop', 'simbad', 'ads', 's2', 'arxiv', 'openalex']
 MULTS = ((1, '='), (2, 'x2'), (0.5, '/2'), (3, 'x3'), (1 / 3, '/3'))
 EB_TYPES = {'EB*', 'EB', 'EB?', 'EB*?', 'Al*', 'bL*', 'WU*', 'El*', 'SB*'}
@@ -217,7 +218,10 @@ def src_archive(net, kics, log):
         if k not in pos or over('archive'):
             continue
         ra, de = pos[k]
-        circ = f"contains(point('icrs',ra,dec),circle('icrs',{ra},{de},0.0042))=1"
+        # The toi table has no ADQL geometry index (ORA-00904 HTM20), so both tables use a 15" box.
+        d = 0.0042
+        dra = d / max(math.cos(math.radians(de)), 0.05)
+        circ = f"ra between {ra - dra} and {ra + dra} and dec between {de - d} and {de + d}"
         good = True
         for name, q, f in (
                 ('TOI', f"select toi,tid,tfopwg_disp,pl_orbper from toi where {circ}",
@@ -266,10 +270,10 @@ def src_exofop(net, kics, log):
 
 def src_simbad(net, kics, log):
     out, papers, ok = {k: [] for k in kics}, {k: [] for k in kics}, {}
-    for i in range(0, len(kics), 50):
+    for i in range(0, len(kics), 20):
         if over('simbad'):
             break
-        chunk = kics[i:i + 50]
+        chunk = kics[i:i + 20]
         ids = ','.join(f"'KIC {k}'" for k in chunk)
         q_types = ("select i.id, b.main_id, o.otype from ident as i join basic as b on b.oid = i.oidref "
                    f"left join otypes as o on o.oidref = i.oidref where i.id in ({ids})")
@@ -317,8 +321,10 @@ def src_ads(net, kics, log):
 
 
 def src_s2(net, kics, log):
+    if not os.environ.get('S2_API_KEY'):
+        return None, None  # without a key the snippet search answers 429 to everything (seen on GitHub runners)
     papers, ok = {k: [] for k in kics}, {}
-    hdr = {'x-api-key': os.environ['S2_API_KEY']} if os.environ.get('S2_API_KEY') else {}
+    hdr = {'x-api-key': os.environ['S2_API_KEY']}
     for k in kics:
         if over('s2'):
             break
@@ -366,9 +372,12 @@ def src_openalex(net, kics, log):
         if over('openalex'):
             break
         try:
-            j = json.loads(net.get('https://api.openalex.org/works?' + urllib.parse.urlencode(
-                {'filter': f'fulltext.search:"KIC {k}"', 'per-page': 25, 'select': 'id,doi,display_name'}),
-                key=f'openalex_{k}'))
+            q = {'filter': f'fulltext.search:"KIC {k}"', 'per-page': 25, 'select': 'id,doi,display_name'}
+            if os.environ.get('OPENALEX_API_KEY'):
+                q['api_key'] = os.environ['OPENALEX_API_KEY']
+            j = json.loads(net.get('https://api.openalex.org/works?' + urllib.parse.urlencode(q),
+                                   key=f'openalex_{k}'))
+            time.sleep(1.5)  # the free tier answers 429 after about 100 quick requests
             for d in j.get('results') or []:
                 papers[k].append(('openalex', d.get('doi') or d.get('id'), d.get('display_name') or ''))
             ok[k] = True
@@ -415,6 +424,8 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
         tried.append('local'); add('local', e=src_local(kics, tol))
     if 'ads' in sources and not os.environ.get('ADS_TOKEN'):
         log('ads: skipped (no ADS_TOKEN)'); sources = [x for x in sources if x != 'ads']
+    if 's2' in sources and not os.environ.get('S2_API_KEY'):
+        log('s2: skipped (no S2_API_KEY)'); sources = [x for x in sources if x != 's2']
     jobs = {
         'archive': lambda: src_archive(net, kics, log),
         'exofop': lambda: src_exofop(net, kics, log),
@@ -469,7 +480,7 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
 
 def links(k):
     return (f'[archive](https://exoplanetarchive.ipac.caltech.edu/overview/KIC%20{k}) · '
-            f'[ExoFOP](https://exofop.ipac.caltech.edu/kepler/edit_target.php?id={k}) · '
+            f'[ExoFOP](https://exofop.ipac.caltech.edu/tess/target.php?id=KIC%20{k}) · '
             f'[SIMBAD](https://simbad.cds.unistra.fr/simbad/sim-id?Ident=KIC+{k}) · '
             f'[ADS](https://ui.adsabs.harvard.edu/search/q=full%3A%22KIC%20{k}%22)')
 
