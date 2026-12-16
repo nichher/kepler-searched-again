@@ -63,14 +63,14 @@ if [ "$KIND" = glow ]; then
   git clone -q --depth 1 --branch ${GLOW_CODE_BRANCH:-vultr-run} $REPO_URL /root/gk || end clone-failed
   cd /root/gk; mkdir -p /root/out/$STAGE /root/tmp
   python3 -I tools/analysis/glow_batch.py --list "${GLOW_LIST}" --start ${GLOW_START} --count ${GLOW_COUNT} \
-    --out /root/out/$STAGE --tmp /root/tmp --known data/known/dr25_koi_ephem.csv --workers \$(nproc) \
+    --out /root/out/$STAGE --tmp /root/tmp --known data/known/dr25_koi_ephem.csv --workers $cpus \
     --fetch-threads ${GLOW_FETCH_THREADS:-6} --deadline $stop > /root/out/$STAGE/batch.log 2>&1
-  rc=\$?; echo "vast $iid $cpus CPUs \$$rate/h exit \$rc" > /root/out/$STAGE/vm_run.txt; end \$rc
+  rc=\$?; echo "vast $iid $cpus CPUs $rate per h exit \$rc" > /root/out/$STAGE/vm_run.txt; end \$rc
 else
   # the vetting code is branch VET_CODE_BRANCH (default vet-live-code), cloned read-only from the public repo
   git clone -q --filter=blob:none --branch ${VET_CODE_BRANCH:-vet-live-code} $REPO_URL /root/vk || end clone-failed
   cd /root/vk
-  n=\$(nproc); w=${VET_WORKERS:-8}; p=\$(( n / w )); [ \$p -ge 1 ] || p=1
+  n=$cpus; w=${VET_WORKERS:-8}; p=\$(( n / w )); [ \$p -ge 1 ] || p=1
   for k in \$(seq \$w); do
     VL_STAGES="${VET_STAGES}" VL_LOCAL_OUT=/root/out/vet VL_STATE=/root/vl\$k VL_IDLE_S=120 \
       bash scripts/vet_live.sh "vast$iid-\$k" \$p $stop > /root/vl\$k.log 2>&1 &
