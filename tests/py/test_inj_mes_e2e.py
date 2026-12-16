@@ -131,7 +131,7 @@ def one_star(d, kic, seed, red, mes_range, nasa=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('KR_')}
     env.update(KR_INJ_FILE=table + '.inject', KR_GPU_LOCK_DIR='none', KR_PASSES='1',
                KR_MIN_PERIOD=f'{0.98 * P:.6f}', KR_MAX_PERIOD=f'{1.02 * P:.6f}', OMP_NUM_THREADS='2')
-    r = subprocess.run([KRS, dump, '0'], env=env, capture_output=True, text=True, timeout=600)
+    r = subprocess.run([KRS, dump, '1e-6'], env=env, capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stderr
     tce = [l.split() for l in r.stdout.splitlines() if l.startswith('tce ')]
     im = [l.split() for l in r.stdout.splitlines() if l.startswith('injmes ')]
