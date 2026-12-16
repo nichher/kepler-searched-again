@@ -12,11 +12,12 @@ try:
     coords = json.load(open(sorted(glob.glob('results/rv/*/coords.json'))[0]))
 except Exception as e:
     print('coords', e)
+coords['ctrl_kepler10'] = (285.67942, 50.24130)  # Kepler-10, many HIRES spectra: control
 print(coords)
 TAP = 'https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync'
 
 
-def get(url, timeout=300):
+def get(url, timeout=600):
     return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'kepler-rv-check/1.0'}),
                                   timeout=timeout).read().decode('utf-8', 'replace')
 
@@ -36,7 +37,7 @@ pre = ['III/286', 'V/164', 'V/156', 'V/153', 'V/146', 'V/149', 'J/AJ/154/107', '
        'J/ApJS/256/14', 'V/154', 'V/158', 'V/161', 'V/165', 'J/A+A/628/A94']
 words = ['LAMOST', 'APOGEE', 'California-Kepler', 'Robo-AO']
 try:
-    cond = ' or '.join([f"table_name like '{p}%'" for p in pre] + [f"description like '%{w}%'" for w in words])
+    cond = ' or '.join([f"table_name like '{p}%'" for p in pre])
     t = adql(TAP, f'select table_name, description from TAP_SCHEMA.tables where {cond}')
     save('vizier_tables.csv', t)
     tabs = [r for r in csv.DictReader(io.StringIO(t))]
@@ -96,7 +97,7 @@ try:
     for k, (ra, de) in coords.items():
         try:
             p = os.path.join(out, f'neid_{k}.csv')
-            Neid.query_position(datalevel='l2', pos=f'circle {ra} {de} 0.003', format='csv', outpath=p)
+            Neid.query_position(datalevel='l2', position=f'circle {ra} {de} 0.003', format='csv', outpath=p)
             n = max(0, len(open(p).read().splitlines()) - 1) if os.path.exists(p) else 0
             summary.append({'kic': k, 'table': 'neid', 'rows': n, 'desc': '', 'rv_cols': ''}); print(k, 'neid', n)
         except Exception as e:
