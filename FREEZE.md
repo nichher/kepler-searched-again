@@ -801,3 +801,20 @@ with their date and reason; results are reported against the plan below, not a p
   - Over 50 d, downgraded to "consistent with noise": KIC 8056914 (214.8 / 303.2 / 495.5 d), KIC 4356441 (472.6 d).
   - Single transits (KIC 10284655, 5868059) are outside this test (it counts >=3 events).
 - The 28 short-period new passes from main06–09 went to Kitty as Task 25 (per-star triage).
+
+## 2026-12-16 16:45 UTC — Background-stars session's vetter notes checked (docs/note_for_duet_vetter_2026-12-16.md)
+- Its --invert bug is in tools/kbonus_to_llc.py only. Our KR_INVERT (export_tps.py, used by search_star.sh via
+  pod.env) works: in fainv10k, 141 detections on confirmed-planet hosts match the planet's period, but none lies within
+  1 h of the real transit epoch (all are 1.4 h or more off, on the side lobes of the flipped transit). They are known-signal
+  matches and the vetter skips them, as in the real search.
+- vet_periodic.py issues, all confirmed in the code, none changed yet:
+  1. Secondary scan (line 301) overlaps the primary when dur/P > 0.1: can only fail P < ~2 d signals; no effect on
+     the candidates (all > 18 d) or on the noise-vs-real comparison.
+  2. SNR cut (line 417) uses all events; snr_clip is enforced only with --kbonus and is not written to the CSV.
+     9 of 65 real main06–09 passes have n_clip > 0 (7619120 3.38 d at snr 7.11 is the only one near the cut);
+     none of the noise-run passes has a clipped event. No candidate is among the 9.
+  3. Centroid shift averaged over quarters in detector coordinates (lines 326-345): blended EBs can pass.
+     The candidates had separate difference-image checks; Kitty's Task 25 covers neighbours for the 28.
+- Its vet_live.sh:128 note does not hold: VL_CACHE uses ${VL_CACHE:-...}, which also replaces an empty value.
+- pilot_pod_run.sh cgroup v1 CPU fix and the faster stitch (PR #12): worth taking for future RunPod runs, after
+  Nick's MAI-2 review; main06–09 is complete, so no rerun depends on them.
