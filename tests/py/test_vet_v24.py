@@ -16,6 +16,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_vet_periodic import fake_lc, run  # noqa: E402
 import vet_periodic as vp  # noqa: E402
+REAL_LOAD_LC = vp.load_lc      # test_vet_periodic.run() monkeypatches vp.load_lc; the FITS test needs the real one
 
 # KIC 11259686, aperture image WCS (CDELT_i * PC_ij), deg / pixel; identical in seasons 0-3 (modules 15/3/11/23, output 3)
 KEPLER_CD = np.array([[5.174893e-04, -9.926917e-04], [-9.786211e-04, -5.093498e-04]])
@@ -25,7 +26,7 @@ EP, P, DUR_H = 55000.3, 5.0, 3.0
 def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None, cen_red=0.0):
     """fake_lc's 4 quarters with real WCS, correlated centroid noise, a 2-day gap in each quarter, and an in-transit
     centroid shift = depth_q x source offset (sky offset -> pixels through the quarter's matrix)."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(seed + 100000)            # independent of fake_lc's flux noise (same seed there)
     lc = fake_lc(seed, depth=0.0)
     t, qt = lc['t'], lc['qt']
     ph = (t - EP + 0.5 * P) % P - 0.5 * P
@@ -142,9 +143,87 @@ def test_v24_centroid_warnings():
         o = verdict(snr=20.0, snr_clip=20.0, cen_sig=cs, cen_offset_pix=off)
         assert 'centroid-check' in o['warn'] and o['pass'] == 1, o
     o = verdict(snr=20.0, snr_clip=20.0, cen_sig=4.9, cen_offset_pix=0.8); assert 'centroid-check' not in o['warn'], o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_sig_det=9.0)
+    # centroid-disagree compares two shift significances, and only on a determinate per-quarter result
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig=0.7, cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' in o['warn'] and o['pass'] == 1, o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=3.5, cen_sig_det=9.0); assert 'centroid-disagree' not in o['warn'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=3.5, cen_sig_det=9.0, cen_indeterminate=0)
+    assert 'centroid-disagree' not in o['warn'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=1)
+    assert 'centroid-disagree' not in o['warn'] and 'centroid-indeterminate' in o['warn'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
+    assert 'centroid-disagree' not in o['warn'], o
+
+
+def test_v24_load_lc_reads_real_aperture_wcs():
+    # end to end through load_lc: a temporary Kepler-format LLC file whose APERTURE header carries the real
+    # KIC 11259686 Q2 keywords; the expected pixel -> sky derivative comes independently from astropy.wcs
+    import tempfile
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    hdr = dict(CTYPE1='RA---TAN', CTYPE2='DEC--TAN', CRVAL1=298.2689294574333, CRVAL2=48.91673529380066,
+               CRPIX1=3.5, CRPIX2=4.5, CDELT1=-0.001104176140632, CDELT2=0.001104176140631647,
+               PC1_1=-0.4686597, PC1_2=0.8990302, PC2_1=-0.8862879, PC2_2=-0.4612198, CUNIT1='deg', CUNIT2='deg')
+    n = 200
+    cols = [fits.Column(name=c, format='D', array=v) for c, v in (
+        ('TIME', 200.0 + np.arange(n) * vp.CAD), ('PDCSAP_FLUX', np.ones(n)), ('SAP_FLUX', np.ones(n)),
+        ('MOM_CENTR1', np.full(n, 500.0)), ('MOM_CENTR2', np.full(n, 300.0)))] + \
+        [fits.Column(name='SAP_QUALITY', format='J', array=np.zeros(n, int))]
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, 'kplr011259686-2009259160929_llc.fits')
+        ap = fits.ImageHDU(np.ones((8, 7), np.int32), name='APERTURE')
+        for k, v in hdr.items():
+            ap.header[k] = v
+        fits.HDUList([fits.PrimaryHDU(header=fits.Header([('QUARTER', 2)])),
+                      fits.BinTableHDU.from_columns(cols, name='LIGHTCURVE'), ap]).writeto(f)
+        lc = REAL_LOAD_LC([f])
+        cd = np.array([[lc['cd11'][0], lc['cd12'][0]], [lc['cd21'][0], lc['cd22'][0]]])
+        w = WCS(fits.open(f)[2].header)
+        x0, y0 = 3.0, 4.0
+        c0 = w.pixel_to_world_values(x0, y0); cx = w.pixel_to_world_values(x0 + 0.01, y0); cy = w.pixel_to_world_values(x0, y0 + 0.01)
+        dec0 = math.radians(c0[1])
+        J = np.array([[(cx[0] - c0[0]) * math.cos(dec0), (cy[0] - c0[0]) * math.cos(dec0)],
+                      [cx[1] - c0[1], cy[1] - c0[1]]]) / 0.01     # d(RA cos dec, Dec) / d(col, row), deg per pixel
+        assert np.allclose(cd, J, rtol=2e-3, atol=1e-9), (cd, J)
+        assert lc['qt'][0] == 2 and np.all(lc['cd11'] == lc['cd11'][0])
+
+
+def test_v24_windows_do_not_cross_gaps():
+    # a 50 mpix centroid step across each quarter's 2-day gap (25x the per-cadence noise). One window bridging the gap
+    # would add ~0.05^2 / n_windows to the window variance (~5x the noise level here); split runs add nothing
+    lc = kepler_lc(41, depth=1500e-6, rho=0.0)
+    t, qt = lc['t'], lc['qt']
+    sel = qt == 0; t0 = t[sel][0] + 40
+    lc['cx'][sel & (t > t0)] += 0.05
+    nin = 6
+    C = vp.window_cov((lc['cx'] - np.where(t > t0, 0.05, 0.0), lc['cy']), sel, nin, t)     # no step at all
+    Cs = vp.window_cov((lc['cx'], lc['cy']), sel, nin, t)                                  # step across the gap
+    # the step changes the two runs' means, which np.cov over all windows does see (a between-run term), so compare
+    # with the variance after removing each run's own mean: it must equal the no-step value (no bridged window)
+    idx = np.flatnonzero(sel); br = np.flatnonzero(np.diff(t[idx]) > 1.5 * vp.CAD) + 1
+    assert len(br) >= 1
+    x = lc['cx'].copy()
+    for run_ in np.split(idx, br):
+        x[run_] -= x[run_].mean()
+    y = lc['cx'] - np.where(t > t0, 0.05, 0.0)
+    for run_ in np.split(idx, br):
+        y[run_] -= y[run_].mean()
+    Cr = vp.window_cov((x, lc['cy']), sel, nin, t); Cn = vp.window_cov((y, lc['cy']), sel, nin, t)
+    assert C is not None and Cs is not None and Cr is not None
+    assert abs(Cr[0, 0] / Cn[0, 0] - 1) < 1e-6, (Cr[0, 0], Cn[0, 0])     # identical windows: none crosses the gap
+    expect = (2e-3) ** 2 / nin
+    assert Cr[0, 0] < 2.0 * expect, (Cr[0, 0], expect)
+
+
+def test_v24_offset_coverage_over_seeds():
+    # ~95 % of 2-D 2-sigma regions (chi2_2 < 5.99) should contain the true offset; a mis-sized covariance fails this
+    true = np.array([4.0, -2.0]); hits = 0; n = 16
+    for sd in range(100, 100 + n):
+        o = run(kepler_lc(sd, depth=1500e-6, offset_arcsec=tuple(true)))
+        d = np.array([o['cen_offset_ra_arcsec'], o['cen_offset_dec_arcsec']]) - true
+        sr, sd_, c = o['cen_offset_ra_err_arcsec'], o['cen_offset_dec_err_arcsec'], o['cen_offset_corr']
+        C = np.array([[sr * sr, c * sr * sd_], [c * sr * sd_, sd_ * sd_]])
+        hits += float(d @ np.linalg.solve(C, d)) < 5.99
+    assert hits >= 12, hits                               # >= 75 % of 16 (binomial slack around 95 %)
 
 
 if __name__ == '__main__':
