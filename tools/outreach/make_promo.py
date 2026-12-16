@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Short, punchy promo video for news outlets, from real Kepler data (KIC 7287677).
+Bold kinetic text, fast cuts, synthesized sound. Claims match candidates/README.md:
+a signal of interest, not a confirmed planet.
+Usage: make_promo.py DATA_DIR OUT.mp4 [--vertical]"""
+import sys, subprocess, wave, os, tempfile
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+D, OUTF = sys.argv[1], sys.argv[2]
+VERT = '--vertical' in sys.argv
+W, H = (1080, 1920) if VERT else (1920, 1080)
+FPS, DUR = 30, 24.0
+U = min(W, H) / 1080.0                       # size unit
+FB = '/usr/share/fonts/opentype/inter/InterDisplay-Black.otf'
+FM = '/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf'
+if not os.path.exists(FM):
+    FM = '/usr/share/fonts/opentype/inter/InterDisplay-Medium.otf'
+GOLD = np.array([255, 190, 40.]); WHITE = np.array([255, 255, 255.]); CYAN = np.array([90, 200, 255.])
+rng = np.random.default_rng(7)
+
+# ---------------- data ----------------
+k = np.load(f'{D}/k7287677.npz')
+t, f = k['t'], (k['f'] - 1) * 1e6
+P, E, T = k['new_24d_meta']
+xn = k['new_24d_x_d'] * 24; nn = k['new_24d_n']
+yn = (k['new_24d_y'] / np.median(k['new_24d_y'][np.abs(xn) > 0.75 * T]) - 1) * 1e6
+ids = np.unique(nn); NTR = len(ids)
+rank = np.searchsorted(ids, nn)              # 0..NTR-1 per point
+
+# ---------------- helpers ----------------
+def ease(a): a = np.clip(a, 0, 1); return a * a * (3 - 2 * a)
+def eout(a): a = np.clip(a, 0, 1); return 1 - (1 - a) ** 3
+def ein(a): a = np.clip(a, 0, 1); return a ** 2.2
+
+_fc = {}
+def font(path, px):
+    key = (path, int(px))
+    if key not in _fc: _fc[key] = ImageFont.truetype(path, int(px))
+    return _fc[key]
+
+_dd = ImageDraw.Draw(Image.new('L', (8, 8)))
+def bbox(s, fnt):
+    return _dd.multiline_textbbox((0, 0), s, font=fnt, align='center', spacing=int(fnt.size * 0.08))
+
+def fit_px(s, path, px, maxw):
+    while px > 10:
+        b = bbox(s, font(path, px))
+        if b[2] - b[0] <= maxw: return px
+        px *= 0.94
+    return px
+
+def text_layer(canvas, s, cy, px, col, alpha=1.0, scale=1.0, path=FB, maxw=None, dx=0, track=0):
+    """Draw centred text into float canvas (additive-ish via alpha blend)."""
+    if alpha <= 0.01: return
+    s = s.replace('|', '\n' if VERT else ' ')
+    maxw = maxw or W * 0.9
+    px = fit_px(s, path, px, maxw / max(scale, 1e-3) if scale > 1 else maxw)
+    fnt = font(path, px * scale)
+    b = [int(round(v)) for v in bbox(s, fnt)]; tw, th = b[2] - b[0], b[3] - b[1]
+    im = Image.new('L', (tw + 40, th + 40), 0)
+    ImageDraw.Draw(im).multiline_text((20 - b[0], 20 - b[1]), s, font=fnt, fill=255, align='center', spacing=int(fnt.size * 0.08))
+    m = np.asarray(im, np.float32) / 255 * alpha
+    x0 = int(W / 2 - (tw + 40) / 2 + dx); y0 = int(cy - (th + 40) / 2)
+    xs0, ys0 = max(x0, 0), max(y0, 0); xs1, ys1 = min(x0 + m.shape[1], W), min(y0 + m.shape[0], H)
+    if xs1 <= xs0 or ys1 <= ys0: return
+    mm = m[ys0 - y0:ys1 - y0, xs0 - x0:xs1 - x0, None]
+    reg = canvas[ys0:ys1, xs0:xs1]
+    reg[:] = reg * (1 - mm) + np.asarray(col) * mm
+
+def slam(canvas, s, cy, px, col, t0, now, path=FB, hold=99, maxw=None):
+    """Text that slams in at t0 (overshoot scale) and fades at t0+hold."""
+    a = now - t0
+    if a < 0 or a > hold + 0.25: return
+    sc = 1 + 0.45 * (1 - eout(a / 0.16)) if a < 0.16 else 1.0
+    al = min(1, a / 0.08) * (1 - ease((a - hold) / 0.25))
+    text_layer(canvas, s, cy, px, col, al, sc, path, maxw)
+
+def shake(now, hits, amp=14):
+    dx = dy = 0.0
+    for h in hits:
+        a = now - h
+        if 0 <= a < 0.22:
+            k_ = (1 - a / 0.22) * amp * U
+            dx += k_ * np.sin(a * 140); dy += k_ * np.cos(a * 110)
+    return int(dx), int(dy)
+
+def glow(canvas, r=18, k=0.9):
+    im = Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8))
+    g = np.asarray(im.filter(ImageFilter.GaussianBlur(r * U)), np.float32)
+    return canvas + k * g
+
+def put_points(canvas, px, py, col, w=1.0, size=1):
+    ok = (px >= 0) & (px < W - size) & (py >= 0) & (py < H - size)
+    px, py = px[ok].astype(int), py[ok].astype(int)
+    for ox in range(size):
+        for oy in range(size):
+            np.add.at(canvas, (py + oy, px + ox), np.asarray(col) * w)
+
+# starfield (3D warp)
+NS = 2500
+sx, sy, sz = rng.uniform(-1, 1, NS), rng.uniform(-1, 1, NS), rng.uniform(0.05, 1, NS)
+sb = rng.uniform(0.3, 1, NS)
+def stars(canvas, now, speed):
+    z = (sz - now * speed) % 1 + 0.02
+    px = W / 2 + sx / z * W * 0.25; py = H / 2 + sy / z * W * 0.25
+    br = sb * np.clip((1 - z) * 1.6 + 0.25, 0, 1) * 255
+    ok = (px >= 0) & (px < W - 2) & (py >= 0) & (py < H - 2)
+    for c in range(3):
+        np.add.at(canvas[..., c], (py[ok].astype(int), px[ok].astype(int)), br[ok])
+    big = ok & (z < 0.25)
+    np.add.at(canvas, (py[big].astype(int) + 1, px[big].astype(int)), np.outer(br[big], [1, 1, 1]))
+
+SUNY = H * (0.34 if VERT else 0.36)
+_yy, _xx = np.mgrid[0:H, 0:W]
+_R = np.hypot(_xx - W / 2, _yy - SUNY).astype(np.float32)
+def sun(canvas, b, r=60):
+    r = r * U
+    core = np.exp(-(_R / r) ** 2) * 255 + np.exp(-_R / (r * 2.5)) * 110
+    canvas += (b * core)[..., None] * np.array([1, .88, .68], np.float32)
+
+# ---------------- timeline ----------------
+S = dict(b0=0.0, b1=2.3, b2=4.6, b3=7.0, b4=11.6, b5=14.0, b6=16.4, b7=18.8, b8=21.4)
+HITS = [0.35, 2.5, 4.75, 5.75, 7.15, 11.7, 12.5, 14.1, 16.5, 18.9, 19.9, 21.5]
+NSTACK_T0, NSTACK_T1 = S['b3'] + 0.7, S['b4'] - 0.4
+
+def nstack(now):
+    a = (now - NSTACK_T0) / (NSTACK_T1 - NSTACK_T0)
+    return int(np.clip(1 + (NTR - 1) * ein(a), 1, NTR))
+
+# plot box
+PX0, PX1 = W * 0.08, W * 0.92
+PY0, PY1 = (H * 0.38, H * 0.66) if VERT else (H * 0.36, H * 0.80)
+
+def lc_sweep(canvas, now, a):
+    """Four-year light curve drawn left to right."""
+    m_ = np.abs(f) < 1400; tt, ff = t[m_], f[m_]
+    upto = t.min() + (t.max() - t.min()) * eout(a)
+    w = tt <= upto
+    px = PX0 + (tt[w] - t.min()) / (t.max() - t.min()) * (PX1 - PX0)
+    py = (PY0 + PY1) / 2 - ff[w] / 1400 * (PY1 - PY0) / 2
+    put_points(canvas, px, py, np.array([200, 230, 255.]), 0.4, 2 if U > 0.9 else 1)
+
+def stack_plot(canvas, now, n, zoom=1.0, gold_k=1.0):
+    sel = rank < n
+    lim = 12 / zoom
+    x, y = xn[sel], yn[sel]
+    m = np.abs(x) < lim
+    px = PX0 + (x[m] + lim) / (2 * lim) * (PX1 - PX0)
+    ylo, yhi = -330, 200
+    m &= (y > ylo) & (y < yhi)
+    px = PX0 + (x[m] + lim) / (2 * lim) * (PX1 - PX0)
+    py = PY0 + (yhi - y[m]) / (yhi - ylo) * (PY1 - PY0)
+    put_points(canvas, px, py, WHITE, 1.0 if n < 4 else (0.55 if n < 12 else 0.32), (4 if n < 4 else 2) if U > 0.9 else 1)
+    # binned curve
+    e = np.linspace(-lim, lim, 27); c = 0.5 * (e[1:] + e[:-1])
+    idx = np.digitize(x, e); mv = np.array([y[idx == j].mean() if (idx == j).sum() > 2 else np.nan for j in range(1, len(e))])
+    if (~np.isnan(mv)).sum() > 4:                 # light 1-2-1 smoothing for display
+        mf = np.where(np.isnan(mv), np.nanmean(mv), mv)
+        sm = np.convolve(np.pad(mf, 1, 'edge'), [.25, .5, .25], 'valid'); mv = np.where(np.isnan(mv), np.nan, sm)
+    ok = ~np.isnan(mv)
+    if ok.sum() > 2:
+        cx = PX0 + (c[ok] + lim) / (2 * lim) * (PX1 - PX0)
+        cy = PY0 + (yhi - np.clip(mv[ok], ylo, yhi)) / (yhi - ylo) * (PY1 - PY0)
+        im = Image.new('L', (W, H), 0); dr = ImageDraw.Draw(im)
+        dr.line(list(zip(cx, cy)), fill=255, width=int(11 * U), joint='curve')
+        g = np.asarray(im, np.float32)[..., None] / 255 * gold_k
+        canvas[:] = canvas * (1 - g) + GOLD * g
+
+def counter(canvas, n, cy):
+    text_layer(canvas, f'{n} TRANSIT STACKED' if n == 1 else f'{n} TRANSITS STACKED', cy, 50 * U, CYAN, 1, 1, FM)
+
+def render(now):
+    c = np.zeros((H, W, 3), np.float32)
+    top = H * (0.22 if VERT else 0.17)
+    mid = H * 0.5
+    low = H * (0.8 if VERT else 0.88)
+    big = 200 * U
+    if now < S['b1']:
+        stars(c, now, 0.6 * (1 - 0.8 * ease(now / 1.6)))
+        blink = 1 - 0.35 * np.exp(-((now - 1.55) / 0.12) ** 2)
+        sun(c, ease(now / 0.8) * blink)
+        slam(c, '200,000|STARS', H * (0.74 if VERT else 0.78), big * 1.1, WHITE, HITS[0], now)
+    elif now < S['b2']:
+        a = (now - S['b1']) / 1.8
+        stars(c, now, 0.08)
+        lc_sweep(c, now, a)
+        slam(c, '4 YEARS OF|NASA DATA', top, big * 0.62, WHITE, HITS[1], now)
+        text_layer(c, 'one star, KIC 7287677, as Kepler saw it', low, 40 * U, CYAN, ease((now - S['b1'] - 0.6) / 0.4), 1, FM)
+    elif now < S['b3']:
+        stars(c, now, 0.2)
+        slam(c, "NASA'S|PLANET SEARCH", mid - (260 if VERT else 110) * U, big * 0.62, WHITE, HITS[2], now)
+        slam(c, 'REBUILT.|RUN AGAIN.', mid + (150 if VERT else 70) * U, big * 0.72, GOLD, HITS[3], now)
+        text_layer(c, 'about 350x cheaper, on rented GPUs', low, 40 * U, CYAN, ease((now - HITS[3] - 0.4) / 0.4), 1, FM)
+    elif now < S['b4']:
+        n = nstack(now) if now >= NSTACK_T0 else 1
+        stack_plot(c, now, n, gold_k=ease((now - NSTACK_T0) / 0.6))
+        slam(c, 'SOMETHING|WAS HIDING', top, big * 0.6, WHITE, HITS[4], now)
+        counter(c, n, low)
+    elif now < S['b5']:
+        z = 1 + 0.6 * ease((now - S['b4']) / 2.0)
+        stack_plot(c, now, NTR, zoom=z)
+        slam(c, 'A TINY DIP', top, big * 0.7, WHITE, HITS[5], now)
+        slam(c, 'EVERY|24.25 DAYS', low - 30 * U, big * 0.55, GOLD, HITS[6], now)
+    elif now < S['b6']:
+        stars(c, now, 0.05)
+        slam(c, 'ABOUT', mid - 160 * U, big * 0.5, WHITE, HITS[7], now)
+        slam(c, 'EARTH-SIZED', mid, big * 1.0, GOLD, HITS[7] + 0.12, now)
+        text_layer(c, 'if it turns out to be a planet', mid + (150 if VERT else 140) * U, 46 * U, WHITE, ease((now - HITS[7] - 0.5) / 0.4), 1, FM)
+    elif now < S['b7']:
+        stars(c, now, 0.05)
+        slam(c, "NOT ON|NASA'S LIST", mid, big * 0.78, WHITE, HITS[8], now)
+        text_layer(c, "NASA's catalog has a different|signal on the same star", mid + (230 if VERT else 140) * U, 40 * U, CYAN,
+                   ease((now - HITS[8] - 0.5) / 0.4), 1, FM)
+    elif now < S['b8']:
+        stars(c, now, 0.03)
+        slam(c, 'A PLANET?', mid - (170 if VERT else 90) * U, big * 0.85, WHITE, HITS[9], now)
+        slam(c, 'NOT PROVEN.|YET.', mid + (120 if VERT else 90) * U, big * 0.72, GOLD, HITS[10], now)
+    else:
+        stars(c, now, 0.02)
+        a = now - S['b8']
+        slam(c, 'KEPLER,', mid - (420 if VERT else 200) * U, big * 0.62, WHITE, HITS[11], now)
+        slam(c, 'SEARCHED|AGAIN', mid - (150 if VERT else 70) * U, big * 0.72, GOLD, HITS[11] + 0.1, now)
+        text_layer(c, 'A signal of interest,|not a confirmed planet.', mid + (120 if VERT else 80) * U, 42 * U, WHITE, ease((a - 0.5) / 0.4), 1, FM)
+        text_layer(c, 'More checks are still running.', mid + (230 if VERT else 140) * U, 42 * U, WHITE, ease((a - 0.7) / 0.4), 1, FM)
+        text_layer(c, 'nichher.github.io/kepler-tps-rewrite', mid + (340 if VERT else 250) * U, 44 * U, CYAN, ease((a - 1.0) / 0.4), 1, FM)
+    c = glow(c, 16, 0.85)
+    # flash on each hit
+    for h in HITS:
+        a = now - h
+        if 0 <= a < 0.12: c += (1 - a / 0.12) * 40
+    # fade in/out
+    c *= ease(now / 0.25) * (1 - ease((now - (DUR - 0.5)) / 0.5))
+    dx, dy = shake(now, HITS)
+    c = np.roll(c, (dy, dx), (0, 1))
+    # vignette
+    return np.clip(c * VIG, 0, 255).astype(np.uint8)
+
+yy, xx = np.mgrid[0:H, 0:W]
+VIG = (1 - 0.45 * (((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / 2)[..., None].astype(np.float32)
+
+# ---------------- audio ----------------
+SR = 44100
+def audio():
+    n = int(DUR * SR); tt = np.arange(n) / SR; a = np.zeros(n)
+    # drone: detuned low pads, swelling
+    env = np.clip(tt / 2, 0, 1) * (1 - ease((tt - (DUR - 1.2)) / 1.2))
+    for fr, g in [(55, .22), (55.4, .2), (82.4, .12), (110.3, .08), (164.8, .05)]:
+        a += g * np.sin(2 * np.pi * fr * tt + 0.3 * np.sin(2 * np.pi * 0.2 * tt)) * env
+    # pulse under the stacking section
+    m = (tt > S['b3']) & (tt < S['b5'])
+    a += m * 0.10 * np.sin(2 * np.pi * 220 * tt) * (0.5 + 0.5 * np.sign(np.sin(2 * np.pi * 4 * tt)))
+    def hit(t0, g=1.0):
+        i0 = int(t0 * SR); L = int(0.9 * SR)
+        if i0 >= n: return
+        L = min(L, n - i0); x = np.arange(L) / SR
+        boom = np.sin(2 * np.pi * (45 + 80 * np.exp(-x * 30)) * x) * np.exp(-x * 5)
+        click = rng.normal(0, 1, L) * np.exp(-x * 60) * 0.5
+        a[i0:i0 + L] += g * (0.9 * boom + click)
+    for h in HITS: hit(h)
+    hit(S['b8'] + 0.1, 1.3)
+    # risers before the reveal and before the twist
+    for t1, d in [(S['b3'], 1.2), (S['b7'] + 0.1, 1.0), (S['b8'] + 0.1, 0.9)]:
+        i1 = int(t1 * SR); i0 = max(0, i1 - int(d * SR)); L = i1 - i0; x = np.linspace(0, 1, L)
+        nz = rng.normal(0, 1, L); nz = np.convolve(nz, np.ones(6) / 6, 'same')
+        a[i0:i1] += 0.35 * nz * x ** 2 + 0.2 * np.sin(2 * np.pi * (200 + 900 * x ** 2) * np.arange(L) / SR) * x ** 2
+    # ticks as transits stack
+    prev = 1
+    for fi in range(int(NSTACK_T0 * FPS), int(NSTACK_T1 * FPS) + 1):
+        nv = nstack(fi / FPS)
+        if nv != prev:
+            i0 = int(fi / FPS * SR); L = int(0.03 * SR); x = np.arange(L) / SR
+            if i0 + L < n: a[i0:i0 + L] += 0.25 * np.sin(2 * np.pi * 2400 * x) * np.exp(-x * 150)
+            prev = nv
+    a = np.tanh(a * 1.2); a /= np.abs(a).max() / 0.89
+    st = np.stack([a, a], 1)
+    st[:, 1] = np.roll(a, 220)      # slight stereo width
+    return (st * 32767).astype(np.int16)
+
+if '--stills' in sys.argv:
+    for tt_ in [1.0, 3.6, 6.3, 8.0, 10.8, 13.2, 15.5, 17.8, 20.5, 23.0]:
+        Image.fromarray(render(tt_)).save(f'{OUTF}_{tt_:05.1f}.png')
+    sys.exit(0)
+
+wav = tempfile.mktemp(suffix='.wav')
+with wave.open(wav, 'wb') as wf:
+    wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(SR); wf.writeframes(audio().tobytes())
+
+cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS),
+       '-i', '-', '-i', wav, '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
+       '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', OUTF]
+p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+for i in range(int(DUR * FPS)):
+    p.stdin.write(render(i / FPS).tobytes())
+p.stdin.close(); p.wait(); os.remove(wav)
+print('wrote', OUTF)
