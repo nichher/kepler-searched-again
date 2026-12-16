@@ -142,6 +142,43 @@ leakage (ephemeris match to the neighbour's KOI/TCE/EB) and systematics (same pe
 Vetting driver: `tools/kbonus/vet_pilot.sh` (converter `--invert` for the flipped run). Wall time here: ~25 min for
 833 candidates on 2 cores, MAST downloads included.
 
+## 5c. Stage 1: 10,000 random usable sources, real vs flipped (kbs2 / kbs2i, 2026-12-16)
+
+List `data/lists/kbonus_stage10k.txt`: 10,000 random sources from the 167,559 usable ones (G < 18, >= 4 PSF
+quarters, pilot excluded, seed 20261216). Each run on one 8x RTX 3090 Vast machine (`KR_NGPUS`, all 8 GPUs used).
+
+| | Real (kbs2) | Flipped (kbs2i) |
+|---|---:|---:|
+| Machine | 96 vCPU, $1.069/h | 72 vCPU, $1.39/h |
+| Search wall time (10,000 sources) | 60 min | 102 min |
+| Machine cost (setup, search, vet attempt) | ~$1.50 | ~$3.10 |
+| Searched / < 2 good quarters / Octave failure | 5,773 / 4,034 / 193 | 5,771 / 4,034 / 192 |
+| Detections MES >= 7.1, P < 30 d: leak / systematic / new | 230 / 6,319 / 1,126 | 177 / 11,274 / 984 |
+| **Vetted PASS** (`vet_periodic --kbonus`, all rows vetted, 0 errors) | **28 on 26 sources** | **0** |
+
+The search is CPU-bound (Octave stitch), so the 96-CPU machine was ~1.7x faster per source. Prefer the most vCPUs
+per dollar for the full run. 40 % of usable sources fail the PSFFRAC >= 0.5 gate, so only ~60 % are searched.
+
+The 28 real passes, by eye and by ephemeris match (`candidates/kbonus/kbs2_passes.csv`):
+- **5 strong**: a consistent transit-shaped dip in every quarter, and no known KOI, TCE or EB within 90" or with
+  a field-wide ephemeris match. 900488157 (P 3.722 d, 590 ppm, MES 53), 900352936 (14.980 d, 930 ppm), 900114502
+  (11.954 d, 660 ppm), 900239328 (9.124 d, 4,800 ppm), 900486395 (12.413 d, 107 ppm). Most are probably eclipsing
+  binaries or diluted signals on faint stars. Each needs pixel-level (difference-image) attribution before any
+  claim. None is in Betka's signal list.
+- **2 contamination**: exact period-and-epoch matches to known signals several degrees away (Coughlin-style
+  focal-plane contamination). 900108138 at 5.185 d = KOI-1900.01; 900444223 = DR25 TCE on KIC 11722906. A third
+  pass (900108138 at 8.458 d) is on the same contaminated source.
+- **20 noise**: the vetter passes them, but per-transit depths scatter or the phase curve is systematics. The vetter
+  needs a KBonus-specific per-transit consistency cut before it can run unattended.
+
+So the flipped control holds (0 of 984): this is not inverted-systematics noise. Real dips yield ~5 strong
+unexplained signals per ~5,800 searched sources, i.e. ~80-100 on the full 168k sample before attribution.
+
+Lessons: on-machine vetting died on missing Python modules (scipy, then pandas) while exiting 0. Both are now
+installed and checked up front, and `vet_pilot.sh` fails on any per-candidate error. Matching known signals by
+period alone over 83k signals gives a chance hit for almost every candidate. Require the epoch, and either sky
+proximity or a tight (2e-4) period match.
+
 ## 6. Cost of a full run (measured, 2026-12-16)
 
 GPU benchmarks on Vast (`.github/workflows/kbonus-vast.yml`, research budget, ~$0.15-0.30 each), all 512 pilot
@@ -187,3 +224,11 @@ Updated after the control (2026-12-16):
   VM, with two vetter fixes first (single-glitch hole; KBonus version of the SAP/PSF test). Go to the full
   calibrated run (~$55) only if flipped survivors stay ~0 per 10k and the real ones are not all artifacts.
 - Offer Betka our leak/systematic lists and TPS results as a cross-check rather than racing his v3.
+
+**Go/no-go after stage 1 (2026-12-16): GO, pending Nick's approval of the spend.** The flipped control is clean
+(0 vs 28 passes) and 5 strong unexplained signals came out of 10k. Measured cost is higher than the $55 above,
+because the stitch is CPU-bound and the flipped light curves give more detections. Budget ~$70-90 for the
+calibrated 168k run (normal + flipped + 25 % injections), ~35 machine-hours, or ~18 h wall on two 8x3090
+machines with >= 96 vCPUs, in ~5 h chunks with retry lists. Before launching: (1) add a per-transit consistency
+cut for KBonus to the vetter, (2) add the tight field-wide ephemeris match to `pilot_summary.py`, (3) difference-
+image attribution for the 5 strong stage-1 signals, to see whether they hold up at pixel level.
