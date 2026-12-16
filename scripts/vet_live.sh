@@ -108,7 +108,7 @@ vet_batch() {
   # merge the shards (union of columns; a fixed header when nothing was vetted) and refuse a batch where most rows
   # failed with an error (a MAST outage, a broken environment): that would publish noise as a result
   $PY - "$w/vet" "$out" "$n" <<'EOF' || return 1
-import csv, glob, sys
+import collections, csv, glob, sys
 d, out, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
 rows, keys = [], []
 for f in sorted(glob.glob(f'{d}/o*/metrics.csv')):
@@ -116,7 +116,8 @@ for f in sorted(glob.glob(f'{d}/o*/metrics.csv')):
         rows.append(r); keys += [k for k in r if k not in keys]
 err = sum(r.get('fails', '').startswith('error') for r in rows)
 if len(rows) != n or (n and err > n / 2):
-    sys.exit(f'{len(rows)} of {n} rows vetted, {err} errors: not published')
+    top = collections.Counter(r['fails'] for r in rows if r.get('fails', '').startswith('error')).most_common(1)
+    sys.exit(f'{len(rows)} of {n} rows vetted, {err} errors ({top[0][0] if top else "-"}): not published')
 with open(out, 'w', newline='') as f:
     w = csv.DictWriter(f, fieldnames=keys or ['kic', 'period_d', 'pass', 'fails', 'warn', 'vet_cfg']); w.writeheader(); w.writerows(rows)
 print(n, sum(r.get('pass') == '1' for r in rows))
@@ -154,13 +155,16 @@ while [ "$(date +%s)" -lt "$STOP" ]; do
   [ $rc = 0 ] || { [ $rc = 1 ] && log "claim $key: push failed"; continue; }
   log "vetting $key ($(wc -l <<< "$waiting") waiting)"
   res=$VL_STATE/result.csv; rm -f "$res"
-  if np=$(vet_batch "$key" "$res" | tail -1) && [ -s "$res" ]; then
+  np=$(vet_batch "$key" "$res" 2> "$VL_STATE/err" | tail -1); ok=$?; cat "$VL_STATE/err" >&2
+  if [ $ok = 0 ] && [ -s "$res" ]; then
     set -- $np; secs=$(cat "$VL_STATE/work/secs")
     msg="vetted $key n=$1 pass=$2 s=$secs procs=$PROCS worker=$WORKER"
     if live_commit "$msg" do_result "$key" "$res"; then log "$msg"; else log "push of $key failed: claim goes stale"; fi
   else
-    failed[$key]=1; log "$key failed; claim released"
-    live_commit "release $key by $WORKER" do_release "$key"
+    # the reason goes into the commit message: job logs are not readable until a job ends
+    why=$(grep -v '^ *$' "$VL_STATE/err" 2>/dev/null | tail -1 | tr -cd '[:print:]' | cut -c1-150)
+    failed[$key]=1; log "$key failed ($why); claim released"
+    live_commit "release $key by $WORKER: $why" do_release "$key"
   fi
 done
 log "stop time reached"
