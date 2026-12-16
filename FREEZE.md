@@ -780,3 +780,24 @@ with their date and reason; results are reported against the plan below, not a p
   more at long periods). Cost: it departs from NASA's TPS grid, so the false-alarm runs, injection recovery and
   the DR25 comparison would all have to be redone. Worth considering only for a new survey (the K2 run), not
   for this rerun.
+
+## 2026-12-16 16:30 UTC — False-alarm test result (inverted and season-scrambled TPS runs)
+- Runs: fainv10k (vast-run, run 49806460032; 8,721 stars saved, one machine stalled with ~1,250 stars undone)
+  and fascr10k (run 49806979966, complete; 9,135 stars). Same search, same live vetter as main06–09. 17,856 stars.
+- tools/analysis/false_alarm.py (branch fa-analysis): known-signal matches on integer period ratios only
+  (1:1, 2:1..5:1, 1:2..1:5, 1% tolerance); robust detection = det, >=3 events, MES >= 7.1 with and without masking.
+- Vetter passes in the noise-only runs: 6 (inverted 2, scrambled 4), none under 50 d, all at MES >= 8.5.
+  Scaled to the real search (69,938 stars):
+  - Under 50 d: 0 false alarms seen, 95% upper limit 11.6. Real search: 27 new passes (+10 matching known signals).
+    P(>=27 | 11.6) = 8e-5. The short-period new passes are mostly real astrophysical signals (planet or not).
+  - Over 50 d: 19.6 false alarms expected (95% upper 41.2). Real search: 19 new passes. The long-period new passes
+    are as many as noise alone gives, so none of them is a candidate on the search alone.
+- Survey-wide threshold (all 169,938 stars): tail fit gives 1 expected false alarm at MES 42; empirically below 1
+  from MES 34. Both are set by long-period scrambled passes, some of which are real eclipses that survive a
+  yearly scramble, so they overstate the noise. The period split is the usable result.
+- Candidate consequences:
+  - Under 50 d, kept: KIC 7287677 24.25 d (MES 7.75), KIC 11259686 18.52 d, KIC 12166755 22.91 d, KIC 11822200
+    41.05 d. Noise-only runs produced nothing in this period range at any MES.
+  - Over 50 d, downgraded to "consistent with noise": KIC 8056914 (214.8 / 303.2 / 495.5 d), KIC 4356441 (472.6 d).
+  - Single transits (KIC 10284655, 5868059) are outside this test (it counts >=3 events).
+- The 28 short-period new passes from main06–09 went to Kitty as Task 25 (per-star triage).
