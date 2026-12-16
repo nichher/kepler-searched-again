@@ -31,14 +31,15 @@ echo "commit $(git rev-parse HEAD)"
 source vultr.conf
 OUT=/root/out/$GLOW_STAGE; TMP=/root/glowtmp
 rm -rf "$OUT" "$TMP"; mkdir -p "$OUT" "$TMP"
+NCPU=$(nproc --all)   # before OMP_NUM_THREADS is set: GNU nproc honours it (the first smoke run got 1 worker)
 export LC_ALL=C OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONWARNINGS=ignore
 # workers: 1.5 per vCPU (each star waits ~1 s on S3 between CPU bursts), at most one per 1.2 GB of free RAM
 memjobs=$(awk '/MemAvailable/ { print int(($2 / 1024 - 4000) / 1200) }' /proc/meminfo)
-n=${GLOW_WORKERS:-$(( $(nproc) * 3 / 2 ))}; [ "$n" -gt "$memjobs" ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
+n=${GLOW_WORKERS:-$(( NCPU * 3 / 2 ))}; [ "$n" -gt "$memjobs" ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
 # no new star after RUN_MIN minutes or 3 min before the job's deadline; the stars in flight then finish (< 1 min)
 now=$(date +%s); stop=$(( now + ${GLOW_RUN_MIN:-270} * 60 )); [ "$stop" -gt $(( DEADLINE - 180 )) ] && stop=$(( DEADLINE - 180 ))
 [ $(( stop - now )) -ge 300 ] || end no-time-left
-echo "lines $GLOW_START + $GLOW_COUNT of $GLOW_LIST, $n workers, no new star after $(date -u -d "@$stop" +%FT%TZ) ($(nproc) vCPU, $(free -g | awk '/Mem:/ { print $2 }') GB)"
+echo "lines $GLOW_START + $GLOW_COUNT of $GLOW_LIST, $n workers, no new star after $(date -u -d "@$stop" +%FT%TZ) ($NCPU vCPU, $(free -g | awk '/Mem:/ { print $2 }') GB)"
 phase "search $n"
 start=$(date +%s)
 timeout -k 60 $(( stop - now + 600 )) python3 -I tools/analysis/glow_batch.py --list "$GLOW_LIST" --start "$GLOW_START" \
@@ -46,7 +47,7 @@ timeout -k 60 $(( stop - now + 600 )) python3 -I tools/analysis/glow_batch.py --
   --fetch-threads "${GLOW_FETCH_THREADS:-6}" --deadline "$stop" > "$OUT/batch.log" 2>&1
 rc=$?
 el=$(( $(date +%s) - start ))
-{ echo "vultr_glow stage $GLOW_STAGE commit $SHA nproc $(nproc) workers $n wall_s $el rc $rc start $GLOW_START count $GLOW_COUNT"
+{ echo "vultr_glow stage $GLOW_STAGE commit $SHA nproc $NCPU workers $n wall_s $el rc $rc start $GLOW_START count $GLOW_COUNT"
   echo "python $(python3 -c 'import sys, numpy, astropy; print(sys.version.split()[0], "numpy", numpy.__version__, "astropy", astropy.__version__)')"
   echo "kernel $(uname -r)"; lscpu | grep -m1 'Model name'; } > "$OUT/vm_run.txt"
 cat "$OUT/vm_run.txt"; tail -n 3 "$OUT/batch.log"
