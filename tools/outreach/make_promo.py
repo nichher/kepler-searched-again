@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 D, OUTF = sys.argv[1], sys.argv[2]
 VERT = '--vertical' in sys.argv
 W, H = (1080, 1920) if VERT else (1920, 1080)
-FPS, DUR = 30, 24.0
+FPS, DUR = 30, 28.0
 U = min(W, H) / 1080.0                       # size unit
 FB = '/usr/share/fonts/opentype/inter/InterDisplay-Black.otf'
 FM = '/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf'
@@ -120,8 +120,10 @@ def sun(canvas, b, r=60):
     canvas += (b * core)[..., None] * np.array([1, .88, .68], np.float32)
 
 # ---------------- timeline ----------------
-S = dict(b0=0.0, b1=2.3, b2=4.6, b3=7.0, b4=11.6, b5=14.0, b6=16.4, b7=18.8, b8=21.4)
-HITS = [0.35, 2.5, 4.75, 5.75, 7.15, 11.7, 12.5, 14.1, 16.5, 18.9, 19.9, 21.5]
+S = dict(b0=0.0, b1=2.3, b2=4.4, bs=6.6, bc=9.2, b3=11.8, b4=16.2, b5=18.4, b6=20.4, b7=22.4, b8=24.6)
+K = dict(stars=0.35, data=2.5, nasa=4.55, ai=5.35, hrs=6.75, secs=7.8, c0=9.35, c1=10.75, hide=11.95,
+         dip=16.3, every=17.1, earth=18.5, list=20.5, planet=22.55, end=24.7)
+HITS = list(K.values())
 NSTACK_T0, NSTACK_T1 = S['b3'] + 0.7, S['b4'] - 0.4
 
 def nstack(now):
@@ -187,40 +189,64 @@ def render(now):
         lc_sweep(c, now, a)
         slam(c, '4 YEARS OF|NASA DATA', top, big * 0.62, WHITE, HITS[1], now)
         text_layer(c, 'one star, KIC 7287677, as Kepler saw it', low, 40 * U, CYAN, ease((now - S['b1'] - 0.6) / 0.4), 1, FM)
-    elif now < S['b3']:
+    elif now < S['bs']:
         stars(c, now, 0.2)
-        slam(c, "NASA'S|PLANET SEARCH", mid - (260 if VERT else 110) * U, big * 0.62, WHITE, HITS[2], now)
-        slam(c, 'REBUILT.|RUN AGAIN.', mid + (150 if VERT else 70) * U, big * 0.72, GOLD, HITS[3], now)
-        text_layer(c, 'about 350x cheaper, on rented GPUs', low, 40 * U, CYAN, ease((now - HITS[3] - 0.4) / 0.4), 1, FM)
+        slam(c, "NASA'S|PLANET SEARCH", mid - (260 if VERT else 110) * U, big * 0.62, WHITE, K['nasa'], now)
+        slam(c, 'REBUILT|WITH AI.', mid + (150 if VERT else 80) * U, big * 0.8, GOLD, K['ai'], now)
+        text_layer(c, 'and run on rented gaming GPUs', low, 44 * U, CYAN, ease((now - K['ai'] - 0.4) / 0.4), 1, FM)
+    elif now < S['bc']:
+        stars(c, now, 0.35)
+        text_layer(c, 'TIME TO SEARCH ONE STAR', top, 54 * U, CYAN, ease((now - S['bs']) / 0.3), 1, FM)
+        text_layer(c, "NASA's code", mid - 215 * U, 44 * U, WHITE, ease((now - K['hrs']) / 0.3) * 0.8, 1, FM)
+        slam(c, '10 HOURS', mid - 115 * U, big * 0.8, WHITE, K['hrs'], now)
+        st = ease((now - (K['secs'] - 0.25)) / 0.2)
+        if st > 0:
+            fw = bbox('10 HOURS', font(FB, fit_px('10 HOURS', FB, big * 0.8, W * 0.9)))[2] * 1.06
+            y0 = int(mid - 115 * U - 8 * U); x0 = int(W / 2 - fw / 2); x1 = int(x0 + fw * st)
+            c[y0:y0 + int(14 * U), x0:x1] = [255, 70, 70]
+        text_layer(c, 'rebuilt code', mid + 60 * U, 44 * U, WHITE, ease((now - K['secs']) / 0.3) * 0.8, 1, FM)
+        slam(c, '12 SECONDS', mid + 165 * U, big * 0.8, GOLD, K['secs'], now)
+        text_layer(c, 'of computer time', low, 40 * U, CYAN, ease((now - K['secs'] - 0.5) / 0.4), 1, FM)
+    elif now < S['b3']:
+        stars(c, now, 0.35)
+        text_layer(c, 'COST TO SEARCH|ALL 200,000 STARS', top + (40 if VERT else 0) * U, 54 * U, CYAN, ease((now - S['bc']) / 0.3), 1, FM)
+        if now >= K['c0']:
+            v = 60000 * (170 / 60000) ** ein((now - K['c0'] - 0.25) / (K['c1'] - K['c0'] - 0.25))
+            v = 170 if now >= K['c1'] else int(round(v, -1 if v < 1000 else -2))
+            col = GOLD if now >= K['c1'] else WHITE
+            text_layer(c, f'${v:,}', mid, big * 1.25, col, min(1, (now - K['c0']) / 0.1), 1.0 + (0.25 * (1 - eout((now - K['c1']) / 0.16)) if K['c1'] <= now < K['c1'] + 0.16 else 0))
+        text_layer(c, "estimated; NASA's code on rented|computers: about $60,000", low - (40 if VERT else 0) * U, 40 * U, WHITE,
+                   ease((now - K['c1'] - 0.3) / 0.4) * 0.85, 1, FM)
     elif now < S['b4']:
         n = nstack(now) if now >= NSTACK_T0 else 1
         stack_plot(c, now, n, gold_k=ease((now - NSTACK_T0) / 0.6))
-        slam(c, 'SOMETHING|WAS HIDING', top, big * 0.6, WHITE, HITS[4], now)
+        slam(c, 'SOMETHING|WAS HIDING', top, big * 0.6, WHITE, K['hide'], now)
         counter(c, n, low)
     elif now < S['b5']:
         z = 1 + 0.6 * ease((now - S['b4']) / 2.0)
         stack_plot(c, now, NTR, zoom=z)
-        slam(c, 'A TINY DIP', top, big * 0.7, WHITE, HITS[5], now)
-        slam(c, 'EVERY|24.25 DAYS', low - 30 * U, big * 0.55, GOLD, HITS[6], now)
+        slam(c, 'A TINY DIP', top, big * 0.7, WHITE, K['dip'], now)
+        slam(c, 'EVERY|24.25 DAYS', low - 30 * U, big * 0.55, GOLD, K['every'], now)
     elif now < S['b6']:
         stars(c, now, 0.05)
-        slam(c, 'ABOUT', mid - 160 * U, big * 0.5, WHITE, HITS[7], now)
-        slam(c, 'EARTH-SIZED', mid, big * 1.0, GOLD, HITS[7] + 0.12, now)
-        text_layer(c, 'if it turns out to be a planet', mid + (150 if VERT else 140) * U, 46 * U, WHITE, ease((now - HITS[7] - 0.5) / 0.4), 1, FM)
+        slam(c, 'ABOUT', mid - 160 * U, big * 0.5, WHITE, K['earth'], now)
+        slam(c, 'EARTH-SIZED', mid, big * 1.0, GOLD, K['earth'] + 0.12, now)
+        text_layer(c, 'if it turns out to be a planet', mid + (150 if VERT else 140) * U, 46 * U, WHITE, ease((now - K['earth'] - 0.5) / 0.4), 1, FM)
     elif now < S['b7']:
         stars(c, now, 0.05)
-        slam(c, "NOT ON|NASA'S LIST", mid, big * 0.78, WHITE, HITS[8], now)
+        slam(c, "NOT ON|NASA'S LIST", mid, big * 0.78, WHITE, K['list'], now)
         text_layer(c, "NASA's catalog has a different|signal on the same star", mid + (230 if VERT else 140) * U, 40 * U, CYAN,
-                   ease((now - HITS[8] - 0.5) / 0.4), 1, FM)
+                   ease((now - K['list'] - 0.5) / 0.4), 1, FM)
     elif now < S['b8']:
         stars(c, now, 0.03)
-        slam(c, 'A PLANET?', mid - (170 if VERT else 90) * U, big * 0.85, WHITE, HITS[9], now)
-        slam(c, 'NOT PROVEN.|YET.', mid + (120 if VERT else 90) * U, big * 0.72, GOLD, HITS[10], now)
+        blink = 1 - 0.4 * np.exp(-((now - 23.6) / 0.14) ** 2)
+        sun(c, ease((now - S['b7']) / 0.5) * blink)
+        slam(c, 'A PLANET?', H * (0.7 if VERT else 0.76), big * 1.15, WHITE, K['planet'], now)
     else:
         stars(c, now, 0.02)
         a = now - S['b8']
-        slam(c, 'KEPLER,', mid - (420 if VERT else 200) * U, big * 0.62, WHITE, HITS[11], now)
-        slam(c, 'SEARCHED|AGAIN', mid - (150 if VERT else 70) * U, big * 0.72, GOLD, HITS[11] + 0.1, now)
+        slam(c, 'KEPLER,', mid - (420 if VERT else 200) * U, big * 0.62, WHITE, K['end'], now)
+        slam(c, 'SEARCHED|AGAIN', mid - (150 if VERT else 70) * U, big * 0.72, GOLD, K['end'] + 0.1, now)
         text_layer(c, 'A signal of interest,|not a confirmed planet.', mid + (120 if VERT else 80) * U, 42 * U, WHITE, ease((a - 0.5) / 0.4), 1, FM)
         text_layer(c, 'More checks are still running.', mid + (230 if VERT else 140) * U, 42 * U, WHITE, ease((a - 0.7) / 0.4), 1, FM)
         text_layer(c, 'nichher.github.io/kepler-tps-rewrite', mid + (340 if VERT else 250) * U, 44 * U, CYAN, ease((a - 1.0) / 0.4), 1, FM)
@@ -272,13 +298,16 @@ def audio():
             i0 = int(fi / FPS * SR); L = int(0.03 * SR); x = np.arange(L) / SR
             if i0 + L < n: a[i0:i0 + L] += 0.25 * np.sin(2 * np.pi * 2400 * x) * np.exp(-x * 150)
             prev = nv
+    for fi in range(int(K['c0'] * FPS) + 8, int(K['c1'] * FPS), 2):
+        i0 = int(fi / FPS * SR); L = int(0.025 * SR); x = np.arange(L) / SR
+        a[i0:i0 + L] += 0.18 * np.sin(2 * np.pi * 1600 * x) * np.exp(-x * 160)
     a = np.tanh(a * 1.2); a /= np.abs(a).max() / 0.89
     st = np.stack([a, a], 1)
     st[:, 1] = np.roll(a, 220)      # slight stereo width
     return (st * 32767).astype(np.int16)
 
 if '--stills' in sys.argv:
-    for tt_ in [1.0, 3.6, 6.3, 8.0, 10.8, 13.2, 15.5, 17.8, 20.5, 23.0]:
+    for tt_ in [1.0, 5.9, 8.4, 9.9, 11.4, 14.5, 17.5, 19.5, 21.5, 23.8, 26.5]:
         Image.fromarray(render(tt_)).save(f'{OUTF}_{tt_:05.1f}.png')
     sys.exit(0)
 
