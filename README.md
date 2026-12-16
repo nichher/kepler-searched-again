@@ -20,11 +20,13 @@ search was not built to find.**
 
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
-> **Status (16 Dec 2026):** two leading signals of interest that are in no NASA list: a 24.25-day,
-> about Earth-sized signal beside NASA candidate K04815.01 on KIC 7287677, and a single 15-hour
-> transit on KIC 10284655 (NASA's search needs three transits). **Neither is a confirmed planet or a
-> planet candidate yet:** the survey-wide false-alarm test is still running. Criticism welcome:
-> [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
+> **Status (16 Dec 2026, 17:30 UTC):** the top signal of interest is a 24.25-day, about Earth-sized
+> signal beside NASA candidate K04815.01 on KIC 7287677, in no NASA list. A false-alarm test on 17,856
+> noise-only stars (flipped or season-scrambled light curves) passed no signal under 50 days, so this one
+> and three other short-period signals stay on the list, and two long-period ones were downgraded. A single
+> 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
+> confirmed planet or a planet candidate yet.** The K2 search and a 1-minute-cadence search are still
+> running. Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
 
 | | |
 |---|---|
@@ -98,18 +100,29 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   RunPod and Vast.ai, saving results to GitHub as they go. For main06–09, all 69,938 stars are
   saved (after reruns of machines that failed). Every result batch is vetted as it lands
   (`vet-live` workflow) on free GitHub runners and the project's own machines.
-- **Candidates:** a short list of signals that are in no NASA list and pass every check so far is kept in
-  [candidates/README.md](candidates/README.md), with what would confirm or kill each one. **None is a
-  planet candidate yet.** The strongest are a 24.25-day, about Earth-sized signal on KIC 7287677 (a star
-  with one known candidate) and a single 15-hour transit on KIC 10284655 (a kind of signal NASA's search
-  was not built to find: it needs 3 transits).
-- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to
-  see; it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables and a literature search.
-- **Checks still to do before any claim (running now):** false-alarm rate on flipped and season-scrambled
-  light curves of 10,000 random stars, and from it a survey-wide threshold for ~170,000 stars.
+- **Signals of interest** (details, and what would confirm or rule out each one, in
+  [candidates/README.md](candidates/README.md) and [FREEZE.md](FREEZE.md)). **None is a planet candidate yet.**
+  - KIC 7287677, 24.25 days: the strongest. About 1.1 Earth radii if it is a planet, beside NASA's
+    candidate K04815.01 (18.37 days) on the same star. Passes every check so far.
+  - KIC 10284655: one 15-hour transit, on the target star by a pixel-level check; about 3.6 Earth radii if a planet.
+  - Kepler-512 (KIC 11259686), 18.52 days: may be an eclipsing binary on a faint star 1.7 arcsec away;
+    a telescope observation can decide.
+  - KIC 12166755, 22.91 days: weak; the period matches the star's rotation, so more likely the star itself.
+  - KIC 11822200, 41.05 days: kept by the false-alarm test.
+  - No longer leads: KIC 8056914 and 4356441 (over 50 days, where noise alone gives as many passes as the
+    real search), KIC 7031027 (the host is a red giant), KIC 8016222 (glow signal; already published as
+    a binary star, Faigler et al. 2012).
+- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to see;
+  it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables, a
+  literature search, and the false-alarm test: the same search and vetter
+  on 17,856 stars whose light curves were flipped or season-scrambled. Under 50 days noise passed nothing
+  (at most 11.6 false passes expected in main06–09, against 27 new real ones); over 50 days about 20 are
+  expected, against 19 real ones, so long-period signals are not candidates on the search alone.
+- **Still running:** a search of K2 (Kepler's second mission), a search of the 1-minute-cadence light curves,
+  the glow rerun below, and a star-by-star look at the 28 new short-period signals.
 - **Other searches:** a phase-curve ("glow") search for reflected light and beaming, which NASA's
-  pipeline never ran, is being rerun on many-core rented CPU machines and free GitHub runners (`tools/analysis/glow_search.py`); a self-lensing
-  search on the pilot found no candidate.
+  pipeline never ran, is being rerun on many-core rented CPU machines and free GitHub runners
+  (`tools/analysis/glow_search.py`); a self-lensing search on the pilot found no candidate.
 
 ## What's here
 
