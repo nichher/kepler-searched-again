@@ -32,16 +32,27 @@ log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(e
 # The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
 # or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
 st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
-need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 ))
+vet_min=0; echo "${POD_ENV:-}" | grep -qE '(^| )KB_VET=1( |$)' && vet_min=30   # on-machine vetting after the search
+need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 + vet_min ))
 if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
   log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
   HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
 fi
-guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+# self-destroy guard: retries with an HTTP failure check (review 2026-12-16: one curl -s could fail silently)
+guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); for t in 1 2 3 4 5; do curl -sSf --max-time 30 -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/ && break; sleep 60; done) > /root/guard.log 2>&1 &"
 r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
 iid=$(echo "$r" | jq -r '.new_contract // empty')
 [ -n "$iid" ] || { log "create failed: $r"; exit 2; }
-trap 'log "destroying $iid"; V destroy instance "$iid" -y >/dev/null 2>&1 || V destroy instance "$iid" >/dev/null 2>&1' EXIT
+destroy() {   # retry and confirm with the provider (review 2026-12-16: failures used to be silent)
+  log "destroying $iid"
+  for t in 1 2 3; do
+    timeout 60 vastai destroy instance "$iid" -y >/dev/null 2>&1 || timeout 60 vastai destroy instance "$iid" >/dev/null 2>&1
+    sleep 10
+    timeout 60 vastai show instances --raw 2>/dev/null | jq -e --argjson i "$iid" 'any(.[]; .id == $i)' >/dev/null 2>&1 || { log "destroyed $iid"; return 0; }
+  done
+  log "WARNING: instance $iid still listed after 3 destroy attempts (the workflow's cleanup step tries again)"
+}
+trap destroy EXIT
 echo "$(date -u +%FT%TZ),$STAGE,$LABEL,$iid,$GPU,$rate,${HOURS:-2},$(echo "$rate * ${HOURS:-2}" | bc -l | xargs printf %.3f),${BUDGET_TAG:-main},${GITHUB_SHA:-unknown},vast" >> res/ledger.csv
 log "instance $iid; waiting for SSH"
 S=""
@@ -57,6 +68,8 @@ for i in $(seq 90); do
 done
 [ -n "$S" ] || { log "never reachable (status ${st:-?}; $(V ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
 SSH() { ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }
+SSHT() { local t=$1; shift; timeout "$t" ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }   # with a wall-clock limit
+SCPT() { local t=$1; shift; timeout "$t" scp -q -o StrictHostKeyChecking=no -P "$P" "$@"; }
 log "up at $S:$P after $((i * 10)) s"
 git archive --format=tar -o /tmp/$LABEL.tar HEAD && cp "$LIST" /tmp/$LABEL.stars && tar rf /tmp/$LABEL.tar --transform 's,.*,stars.txt,' /tmp/$LABEL.stars
 printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > /tmp/pod.env && tar rf /tmp/$LABEL.tar -C /tmp pod.env && gzip -nf /tmp/$LABEL.tar
@@ -69,24 +82,24 @@ t0=$(date +%s)
 d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
 lastpull=0; fails=0
 pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
-  if SSH 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
     log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
 }
-while ! SSH 'test -f /root/done' 2>/dev/null; do
+while ! SSHT 60 'test -f /root/done' 2>/dev/null; do
   [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
   if [ $(( $(date +%s) - lastpull )) -ge $(( ${PULL_MIN:-10} * 60 )) ]; then pull; lastpull=$(date +%s); fi
   [ "$fails" -ge 6 ] && { log "machine unreachable for 6 pulls: giving up on it (results so far kept)"; break; }
   sleep 60
 done
 pull
-SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
+SSHT 120 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
 mkdir -p "$d/batches"
-SSH 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
-scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
-scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/run.log" "$d/run.log" || true
-scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+SSHT 1200 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
+SCPT 1800 "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+SCPT 300 "$S:/root/run.log" "$d/run.log" || true
+SCPT 300 "$S:/root/stars_canon.txt" "$d/expected.txt" || true
 while read -r b size sha n; do                                   # verify every copied batch
   [ -n "$b" ] || continue
   [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
