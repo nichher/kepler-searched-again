@@ -482,6 +482,10 @@ def run(rows, sources, tol, cache, budget=900, log=lambda s: print(s, file=sys.s
             add(n, p=r[0], okmap=r[1])
         nok = sum(1 for k in kics if n in ok[k])
         log(f'{n}: answered for {nok} of {len(kics)} stars ({time.time() - t0:.0f} s)')
+    for k in kics:
+        ebp = [t for _, _, t in papers[k] if re.search(r'eclipsing|binar', t or '', re.I)]
+        if ebp:
+            notes[k].append(f'{len(ebp)} linked paper(s) about binaries or eclipsing binaries mention the star')
     out = []
     for r in rows:
         k, P = r['kic'], fnum(r.get('period_d'))

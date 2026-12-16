@@ -46,11 +46,12 @@ assert L.period_related(24.2479, 18.3722) is None
 d = tempfile.mkdtemp()
 inp, out, md = (os.path.join(d, x) for x in ('in.csv', 'out.csv', 'out.md'))
 with open(inp, 'w') as f:
-    f.write('kic,period_d\n10797460,9.48803557\n10797460,13.1\n10284655,\n')
+    f.write('kic,period_d\n10797460,9.48803557\n10797460,13.1\n10284655,\n7037405,207.115\n')
 subprocess.run([sys.executable, os.path.join(TOOL, 'lit_check.py'), '--offline', inp, '--out', out, '--md', md,
                 '--cache', os.path.join(d, 'c')], check=True, capture_output=True)
 r = list(csv.DictReader(open(out)))
-assert [x['lit_status'] for x in r] == ['KNOWN', 'NEW', 'NEW'], [x['lit_status'] for x in r]
+# 7037405: Kirk+2016 EB stored as '07037405' in the catalogue; must still match
+assert [x['lit_status'] for x in r] == ['KNOWN', 'NEW', 'NEW', 'KNOWN'], [x['lit_status'] for x in r]
 assert 'K00752.01' in r[0]['lit_matches'] and 'K00752.01' in r[1]['lit_other_signals']
 assert '| 10284655 | single |' in open(md).read()
 print('lit_check: all tests passed')
