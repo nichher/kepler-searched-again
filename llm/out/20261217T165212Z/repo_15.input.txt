@@ -1,0 +1,1953 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_15.txt (10 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/analysis/tess_deep.py  (branch origin/claude/project-thread-rmo4gz)
+     3	tools/analysis/tess_inputs.py  (branch origin/vet-v24)
+     4	tools/analysis/tess_pair_eval.py  (branch origin/claude/project-thread-rmo4gz)
+     5	tools/analysis/tess_pair_list.py  (branch origin/claude/project-thread-rmo4gz)
+     6	tools/analysis/tess_single.py  (branch origin/vet-v24)
+     7	tools/analysis/unpack_results.sh  (branch origin/vet-v24)
+     8	tools/analysis/vet_events.py  (branch origin/vet-v24)
+     9	tools/analysis/vet_inject.py  (branch origin/vet-oracle-run)
+    10	tools/analysis/vet_live_summary.py  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/tools/analysis/tess_deep.py (1036 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Deep TESS check of Kepler signals: predict every transit in every TESS sector that covers the star, carrying the
+     3	Kepler ephemeris uncertainty forward, stack the TESS data at those times and say whether TESS backs the signal,
+     4	rules it out, or cannot test it (with the depth TESS can rule out).
+     5	
+     6	Builds on tools/analysis/tess_check.py (the quick check, which uses one light-curve product per star, a rough
+     7	period error and no photometry of its own). Differences:
+     8	  1. Ephemeris: refit from the Kepler long-cadence PDC data (box of the given duration on a (period, mid-time)
+     9	     grid, two passes). The grid posterior (inflated by the scatter of per-transit depths, which also absorbs
+    10	     red noise and modest TTVs) is the prior on where the TESS transits fall.
+    11	  2. TESS data, per sector: our own aperture photometry of a TESScut FFI cutout (four aperture sizes, systematics
+    12	     regressed on background and centroid, dilution from TIC neighbours), plus SPOC 2-min / 20-s and TESS-SPOC
+    13	     curves when they exist. Every sector keeps the product with the lowest undiluted noise, measured away from
+    14	     the predicted transits (so the choice cannot favour or hide the signal).
+    15	  3. Stack: for every point of the ephemeris grid, the depth of each predicted transit against its local
+    16	     baseline, weighted by a per-sector error that includes red noise (scatter of boxes at random times).
+    17	  4. Statistics: Bayes factor BF of "a transit of the Kepler depth on the Kepler ephemeris" over "no transit",
+    18	     averaged over the ephemeris prior; the same number for null ephemerides (phase offsets, or period offsets
+    19	     when the phase is lost) for a false-alarm rate; injections of the Kepler signal into the real TESS data
+    20	     for the recovery rate; and the smallest depth TESS rules out (BF < 1/100).
+    21	  5. Verdict:
+    22	       backs          BF >= 100, no null as high (FAP <= 2%), TESS depth 0.4-2.5x the Kepler depth
+    23	       rules out      BF <= 1/100 and injections recovered >= 80% of the time (so TESS could have seen it)
+    24	       can't test     no predicted transit in TESS data, expected TESS SNR < 3, or injections recovered < 50%
+    25	       mixed          anything else (TESS sensitive but the answer is in between, or a dip of the wrong depth)
+    26	     Single-transit signals: every trial period in [pmin, pmax] is marked excluded by Kepler (another transit
+    27	     would have shown), excluded by TESS (BF < 1/100), supported by TESS (BF >= 100) or open.
+    28	"backs" means TESS sees a consistent dip at the predicted times; it does not make the signal a planet.
+    29	
+    30	Usage:  tess_deep.py --in list.csv --out DIR [--shard i/n] [--cache DIR] [--inj 20] [--nulls 99]
+    31	list.csv columns: kic, period_d, epoch_mjd, duration_h, depth_ppm, n_tr, kind (periodic|single|control), name,
+    32	pmin, pmax (single only).  Writes DIR/<kic>_<tag>.json, DIR/<kic>_<tag>.png and DIR/summary_<shard>.csv.
+    33	The numerical core (functions above "network parts") is pure numpy: tests/py/test_tess_deep.py."""
+    34	import argparse, csv, io, json, math, os, sys, time, urllib.parse, zipfile
+    35	import numpy as np
+    36	
+    37	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    38	BTJD_TO_MJD = 2457000.0 - 2400000.5
+    39	LN100 = math.log(100.0)
+    40	
+    41	
+    42	# ------------------------------------------------------------------ box sums on sorted data
+    43	class Series:
+    44	    """Sorted times t, residual r = 1 - flux (positive in transit), per-point sector index; cumulative sums for
+    45	    O(1) box means at any centre."""
+    46	
+    47	    def __init__(self, t, r, sec=None):
+    48	        o = np.argsort(t)
+    49	        self.t = np.asarray(t, float)[o]
+    50	        self.r = np.asarray(r, float)[o]
+    51	        self.sec = (np.zeros(len(t), int) if sec is None else np.asarray(sec, int)[o])
+    52	        self.cs = np.concatenate([[0.0], np.cumsum(self.r)])
+    53	
+    54	    def box(self, lo, hi):
+    55	        a = np.searchsorted(self.t, lo); b = np.searchsorted(self.t, hi)
+    56	        return self.cs[b] - self.cs[a], b - a, a
+    57	
+    58	    def local_depth(self, tc, dur, gap=None, base=None):
+    59	        """Depth of a box at each centre tc (any shape) against the mean of the flux on both sides
+    60	        (from dur/2+gap to dur/2+base). Returns depth, n_in, n_left, n_right, index of first in-transit point."""
+    61	        gap = max(0.25 * dur, 0.04) if gap is None else gap
+    62	        base = max(1.5 * dur, 0.75) if base is None else base
+    63	        s_in, n_in, a = self.box(tc - dur / 2, tc + dur / 2)
+    64	        s_l, n_l, _ = self.box(tc - dur / 2 - base, tc - dur / 2 - gap)
+    65	        s_r, n_r, _ = self.box(tc + dur / 2 + gap, tc + dur / 2 + base)
+    66	        with np.errstate(invalid='ignore', divide='ignore'):
+    67	            d = s_in / n_in - (s_l + s_r) / (n_l + n_r)
+    68	        return d, n_in, n_l, n_r, a
+    69	
+    70	
+    71	def robust_std(x):
+    72	    x = np.asarray(x, float); x = x[np.isfinite(x)]
+    73	    if x.size < 5:
+    74	        return np.nan
+    75	    return 1.4826 * np.median(np.abs(x - np.median(x)))
+    76	
+    77	
+    78	# ------------------------------------------------------------------ Kepler ephemeris posterior
+    79	def kepler_grid(ser, P0, t00, dur, sig, n_t=41, n_p=41, span=None, centre=None, half=None):
+    80	    """Delta chi^2 of a box (free depth) on a (period, mid-time) grid. Mid-time is at a reference epoch near the
+    81	    middle of the data (small P-t covariance). Returns dict with grids and per-point dchi2, depth, error."""
+    82	    if span is None:
+    83	        span = ser.t.max() - ser.t.min()
+    84	    tmid = 0.5 * (ser.t.max() + ser.t.min())
+    85	    tref0 = t00 + round((tmid - t00) / P0) * P0
+    86	    n_half = max(span / 2 / P0, 1.0)
+    87	    if centre is None:
+    88	        centre = (0.0, 0.0)
+    89	    if half is None:
+    90	        half = (dur, dur / n_half)
+    91	    dts = centre[0] + np.linspace(-half[0], half[0], n_t)
+    92	    dps = centre[1] + np.linspace(-half[1], half[1], n_p)
+    93	    n = np.arange(math.floor((ser.t.min() - tref0) / P0) - 1, math.ceil((ser.t.max() - tref0) / P0) + 2)
+    94	    DT, DP = np.meshgrid(dts, dps, indexing='ij')
+    95	    tc = (tref0 + DT)[..., None] + n[None, None, :] * (P0 + DP)[..., None]
+    96	    s, k, _ = ser.box(tc - dur / 2, tc + dur / 2)
+    97	    S, N = s.sum(-1), k.sum(-1)
+    98	    with np.errstate(invalid='ignore', divide='ignore'):
+    99	        depth = np.where(N > 0, S / N, 0.0)
+   100	        err = np.where(N > 0, sig / np.sqrt(N), np.inf)
+   101	    dchi2 = np.where(N > 0, np.maximum(depth, 0.0) ** 2 / err ** 2, 0.0)   # depth >= 0 prior
+   102	    return dict(tref0=tref0, dts=dts, dps=dps, dchi2=dchi2, depth=depth, err=err, n=n, P0=P0)
+   103	
+   104	
+   105	def per_transit_depths(ser, P, tref, dur, sig, n):
+   106	    tc = tref + n * P
+   107	    s, k, _ = ser.box(tc - dur / 2, tc + dur / 2)
+   108	    m = k >= 3
+   109	    return tc[m], s[m] / k[m], sig / np.sqrt(k[m])
+   110	
+   111	
+   112	def transit_times(ser, P, tref, dur, sig, n, snr_min=4.0):
+   113	    """Mid-time of each Kepler transit with per-transit SNR >= snr_min: box scan over +-0.75 dur, error from the
+   114	    Delta chi^2 = 1 interval (at least the scan step). Returns cycle numbers, times, errors, SNRs."""
+   115	    cad = float(np.median(np.diff(ser.t))) if ser.t.size > 1 else 0.0204
+   116	    step = min(cad / 3, dur / 30)
+   117	    dts = np.arange(-0.75 * dur, 0.75 * dur + step / 2, step)
+   118	    out = []
+   119	    for k in n:
+   120	        tc = tref + k * P + dts
+   121	        S, N, _ = ser.box(tc - dur / 2, tc + dur / 2)
+   122	        if N.max() < 0.5 * dur / cad:
+   123	            continue
+   124	        with np.errstate(invalid='ignore', divide='ignore'):
+   125	            dchi = np.where(N >= 0.5 * dur / cad, S * np.abs(S) / (N * sig ** 2), -np.inf)
+   126	        j = int(np.argmax(dchi))
+   127	        if dchi[j] < snr_min ** 2:
+   128	            continue
+   129	        ok = dchi >= dchi[j] - 1
+   130	        lo, hi = j, j
+   131	        while lo > 0 and ok[lo - 1]:
+   132	            lo -= 1
+   133	        while hi < len(dts) - 1 and ok[hi + 1]:
+   134	            hi += 1
+   135	        out.append((k, tc[j], max((dts[hi] - dts[lo]) / 2, step), math.sqrt(dchi[j])))
+   136	    if not out:
+   137	        return np.array([]), np.array([]), np.array([]), np.array([])
+   138	    a = np.array(out)
+   139	    return a[:, 0], a[:, 1], a[:, 2], a[:, 3]
+   140	
+   141	
+   142	def linear_ephemeris(nc, tt, et, tref_cycle_time, P):
+   143	    """Weighted straight-line fit t = tref + n P (n counted from the reference epoch); sigmas inflated by
+   144	    sqrt(chi2_red) when there are >= 3 times. Returns P, tref, sig_P, sig_t, cov, chi2r."""
+   145	    n = np.round((tt - tref_cycle_time) / P)
+   146	    w = 1 / et ** 2
+   147	    A = np.column_stack([np.ones_like(n), n])
+   148	    C = np.linalg.inv(A.T @ (A * w[:, None]))
+   149	    b = C @ (A.T @ (w * tt))
+   150	    res = tt - A @ b
+   151	    chi2r = float(np.sum(w * res ** 2) / (len(tt) - 2)) if len(tt) > 2 else 1.0
+   152	    C = C * max(1.0, chi2r)
+   153	    return float(b[1]), float(b[0]), math.sqrt(C[1, 1]), math.sqrt(C[0, 0]), float(C[0, 1]), chi2r
+   154	
+   155	
+   156	def kepler_posterior(ser, P0, t00, dur, sig=None):
+   157	    """Ephemeris (P, tref) and its uncertainty from the Kepler data.
+   158	    (a) Two-pass grid posterior of a box with free depth; temperature = per-transit depth chi2_red clipped to
+   159	        [1, 4] (red noise; inconsistent depths say little about timing, so the clip).
+   160	    (b) When >= 2 transits have per-transit SNR >= 4: a straight-line fit to the individual mid-times, inflated by
+   161	        the timing chi2_red (absorbs TTVs and red noise in timing).
+   162	    The larger of (a) and (b) is kept for each sigma, then x1.5 for the box model (sharper edges than a real
+   163	    transit), with the grid step as a floor."""
+   164	    if sig is None:
+   165	        sig = robust_std(ser.r)
+   166	    g1 = kepler_grid(ser, P0, t00, dur, sig)
+   167	    i = np.unravel_index(np.argmax(g1['dchi2']), g1['dchi2'].shape)
+   168	    P1 = P0 + g1['dps'][i[1]]; tr1 = g1['tref0'] + g1['dts'][i[0]]
+   169	    tcs, d_i, e_i = per_transit_depths(ser, P1, tr1, dur, sig, g1['n'])
+   170	    dbar = np.sum(d_i / e_i ** 2) / np.sum(1 / e_i ** 2) if len(d_i) else np.nan
+   171	    chi2r = float(np.sum((d_i - dbar) ** 2 / e_i ** 2) / max(len(d_i) - 1, 1)) if len(d_i) > 1 else 1.0
+   172	    temp = min(max(1.0, chi2r), 4.0)
+   173	    w = np.exp((g1['dchi2'] - g1['dchi2'].max()) / (2 * temp))
+   174	    w /= w.sum()
+   175	    DT, DP = np.meshgrid(g1['dts'], g1['dps'], indexing='ij')
+   176	    mt, mp = np.sum(w * DT), np.sum(w * DP)
+   177	    st = math.sqrt(max(np.sum(w * (DT - mt) ** 2), 0)); sp = math.sqrt(max(np.sum(w * (DP - mp) ** 2), 0))
+   178	    step_t = np.diff(g1['dts'][:2])[0]; step_p = np.diff(g1['dps'][:2])[0]
+   179	    half = (max(5 * st, 3 * step_t), max(5 * sp, 3 * step_p))
+   180	    g2 = kepler_grid(ser, P0, t00, dur, sig, n_t=61, n_p=61, centre=(mt, mp), half=half)
+   181	    w2 = np.exp((g2['dchi2'] - g2['dchi2'].max()) / (2 * temp)); w2 /= w2.sum()
+   182	    DT, DP = np.meshgrid(g2['dts'], g2['dps'], indexing='ij')
+   183	    mt, mp = np.sum(w2 * DT), np.sum(w2 * DP)
+   184	    ct = np.sum(w2 * (DT - mt) ** 2); cp = np.sum(w2 * (DP - mp) ** 2); ctp = np.sum(w2 * (DT - mt) * (DP - mp))
+   185	    j = np.unravel_index(np.argmax(g2['dchi2']), g2['dchi2'].shape)
+   186	    # warning signs that a Gaussian summary misrepresents the posterior: mass at the grid edge, or the
+   187	    # posterior mean sitting far down the likelihood from the best fit (two modes / banana)
+   188	    edge = np.zeros(w2.shape, bool); edge[[0, -1], :] = True; edge[:, [0, -1]] = True
+   189	    im = int(np.argmin(np.abs(g2['dts'] - mt))); jm = int(np.argmin(np.abs(g2['dps'] - mp)))
+   190	    edge_mass = float(w2[edge].sum())
+   191	    mean_loss = float((g2['dchi2'][j] - g2['dchi2'][im, jm]) / (2 * temp))
+   192	    P, tref = P0 + mp, g2['tref0'] + mt
+   193	    s2t = np.diff(g2['dts'][:2])[0]; s2p = np.diff(g2['dps'][:2])[0]
+   194	    sig_t, sig_P = max(math.sqrt(ct), s2t), max(math.sqrt(cp), s2p)
+   195	    rho = ctp / math.sqrt(ct * cp) if ct > 0 and cp > 0 else 0.0
+   196	    # (b) individual transit times
+   197	    nc, tt, et, sn = transit_times(ser, P, tref, dur, sig, g2['n'])
+   198	    timing = dict(n_timed=int(len(tt)))
+   199	    if len(tt) >= 2:
+   200	        Pl, tl, sPl, stl, cl, c2t = linear_ephemeris(nc, tt, et, tref, P)
+   201	        timing.update(P_lin=Pl, tref_lin=tl, sig_P_lin=sPl, sig_t_lin=stl, chi2r_timing=c2t,
+   202	                      oc_max_h=float(np.max(np.abs(tt - (tl + np.round((tt - tref) / P) * Pl))) * 24))
+   203	        if sPl > sig_P or stl > sig_t:
+   204	            sig_P, sig_t = max(sig_P, sPl), max(sig_t, stl)
+   205	            rho = cl / (sPl * stl) if sPl > 0 and stl > 0 else 0.0
+   206	    sig_t *= 1.5; sig_P *= 1.5
+   207	    return dict(P=P, tref=tref, sig_P=sig_P, sig_t=sig_t, cov_tp=float(np.clip(rho, -0.99, 0.99) * sig_P * sig_t),
+   208	                depth=float(g2['depth'][j]), depth_err=float(g2['err'][j]) * math.sqrt(max(1.0, chi2r)),
+   209	                snr=float(math.sqrt(max(g2['dchi2'][j], 0))), chi2r=chi2r, n_tr=int(len(d_i)), sig_pt=sig,
+   210	                timing=timing, grid_edge_mass=edge_mass, loglike_loss_at_mean=mean_loss,
+   211	                prior_suspect=bool(edge_mass > 0.01 or mean_loss > LN100), grid=dict(P=(P0 + DP).ravel(), t=(g2['tref0'] + DT).ravel(), w=w2.ravel()))
+   212	
+   213	
+   214	def gaussian_prior_grid(P, tref, sig_P, sig_t, cov_tp=0.0, n_cyc_max=1.0, dur=0.1, max_pts=40000, k=3.5):
+   215	    """Grid over (P, tref) covering +-k sigma in whitened coordinates (zt, zp):
+   216	        P = P + sig_P zp,   tref = tref + sig_t sqrt(1-rho^2) zt + rho sig_t zp,
+   217	    so the grid follows the correlation ridge. Steps are fine enough that one step moves the furthest predicted
+   218	    transit by <= dur/4. Weights = standard normal in (zt, zp). Capped at max_pts (coarser; 'coarse' flag)."""
+   219	    sig_t = max(sig_t, 1e-6); sig_P = max(sig_P, 1e-9)
+   220	    rho = float(np.clip(cov_tp / (sig_t * sig_P), -0.999, 0.999))
+   221	    cond_t = sig_t * math.sqrt(1 - rho ** 2)
+   222	    n_cyc_max = max(abs(n_cyc_max), 1.0)
+   223	    h = dur / 4
+   224	
+   225	    def size(width):
+   226	        return max(7, (int(math.ceil(2 * k * width / h)) + 1) | 1)
+   227	    nt = size(cond_t); npp = size(abs(rho) * sig_t + sig_P * n_cyc_max)
+   228	    coarse = False
+   229	    while nt * npp > max_pts:
+   230	        coarse = True
+   231	        if npp >= nt:
+   232	            npp = max(7, int(npp * 0.7) | 1)
+   233	        else:
+   234	            nt = max(7, int(nt * 0.7) | 1)
+   235	        if nt == 7 and npp == 7:
+   236	            break
+   237	    ZT, ZP = np.meshgrid(np.linspace(-k, k, nt), np.linspace(-k, k, npp), indexing='ij')
+   238	    DP = sig_P * ZP
+   239	    DT = cond_t * ZT + rho * sig_t * ZP
+   240	    w = np.exp(-0.5 * (ZT ** 2 + ZP ** 2)); w /= w.sum()
+   241	    sig_T_max = math.sqrt(max(sig_t ** 2 + (n_cyc_max * sig_P) ** 2 + 2 * n_cyc_max * abs(cov_tp), 0.0))
+   242	    return dict(P=(P + DP).ravel(), t=(tref + DT).ravel(), w=w.ravel(), coarse=coarse, shape=(nt, npp),
+   243	                sig_T_max=sig_T_max, k=k, sig_t=sig_t, sig_P=sig_P, cov_tp=float(cov_tp))
+   244	
+   245	
+   246	# ------------------------------------------------------------------ TESS stacking
+   247	def box_geometry(dur, period=None):
+   248	    """Gap and outer edge of the out-of-transit baseline on each side. For short periods the baseline stops
+   249	    half-way to the next transit, so a transit never sits in its neighbour's baseline and neighbouring
+   250	    measurements share no points."""
+   251	    gap = max(0.25 * dur, 0.04)
+   252	    base = max(1.5 * dur, 0.75)
+   253	    if period is not None and np.isfinite(period) and period > 0:
+   254	        base = max(gap + 0.5 * dur, min(base, (period - dur) / 2))
+   255	    return gap, base
+   256	
+   257	
+   258	def measure(ser, tc, dur, period=None):
+   259	    """Local box depth at centres tc with the geometry above. Also returns n_in, n_out, index of the first
+   260	    in-transit point, whether the whole window is in one sector, and the white-noise variance factor
+   261	    q = 1/n_in + 1/n_out (units of the per-point variance)."""
+   262	    gap, base = box_geometry(dur, period)
+   263	    d, k, nl, nr, ai = ser.local_depth(tc, dur, gap=gap, base=base)
+   264	    a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+   265	    n = len(ser.t)
+   266	    same = (b > a) & (ser.sec[np.clip(a, 0, n - 1)] == ser.sec[np.clip(b - 1, 0, n - 1)])
+   267	    with np.errstate(invalid='ignore', divide='ignore'):
+   268	        q = 1 / np.maximum(k, 1) + 1 / np.maximum(nl + nr, 1)
+   269	    return d, k, nl + nr, ai, same, q
+   270	
+   271	
+   272	def q_ref(dur, cad, period=None):
+   273	    """q of a complete box at this cadence."""
+   274	    gap, base = box_geometry(dur, period)
+   275	    return cad / dur + cad / (2 * (base - gap))
+   276	
+   277	
+   278	def sector_noise(ser, dur, mask, rng, n=400, period=None):
+   279	    """Per-sector reference box noise: robust scatter of complete-box depths at random unmasked times (red noise
+   280	    included), each normalised to a complete box. A measurement with variance factor q then gets error
+   281	    noise * sqrt(q / q_ref). Returns dicts sector -> noise, sector -> cadence."""
+   282	    out_noise, out_cad = {}, {}
+   283	    gap, base = box_geometry(dur, period)
+   284	    for s in np.unique(ser.sec):
+   285	        m = ser.sec == s
+   286	        ts = ser.t[m]
+   287	        if ts.size < 50:
+   288	            continue
+   289	        cad = float(np.median(np.diff(ts)))
+   290	        out_cad[s] = cad
+   291	        free = ts[~mask[m]] if mask is not None else ts
+   292	        if free.size < 50:
+   293	            out_noise[s] = np.nan
+   294	            continue
+   295	        tc = rng.choice(free, size=min(n, free.size), replace=False) + rng.uniform(-cad / 2, cad / 2, min(n, free.size))
+   296	        d, k, no, _, same, q = measure(ser, tc, dur, period)
+   297	        ok = same & (k >= 0.7 * dur / cad) & (no >= 10) & np.isfinite(d)
+   298	        if mask is not None:
+   299	            # drop boxes whose whole window (transit + baseline) touches protected points; for short periods
+   300	            # every window does, so then only the in-transit part (+ gap) must stay clear (a real transit in
+   301	            # the baseline can only make the noise look larger)
+   302	            cm = np.concatenate([[0], np.cumsum(mask)])
+   303	            a = np.searchsorted(ser.t, tc - dur / 2 - base); b = np.searchsorted(ser.t, tc + dur / 2 + base)
+   304	            clear = (cm[b] - cm[a]) == 0
+   305	            if (ok & clear).sum() < 20:
+   306	                a = np.searchsorted(ser.t, tc - dur / 2 - gap); b = np.searchsorted(ser.t, tc + dur / 2 + gap)
+   307	                clear = (cm[b] - cm[a]) == 0
+   308	            ok &= clear
+   309	        qr = q_ref(dur, cad, period)
+   310	        out_noise[s] = robust_std(d[ok] * np.sqrt(qr / q[ok])) if ok.sum() >= 20 else np.nan
+   311	    return out_noise, out_cad
+   312	
+   313	
+   314	def stack(ser, Pg, tg, dur, noise, cad, need=0.5, keep=False, period=None):
+   315	    """Stacked depth at every grid point. Pg, tg arrays (G,). noise/cad: per-sector dicts.
+   316	    Returns d (G,), e (G,), ntr (G,) [, per-transit table for keep]."""
+   317	    Pg = np.atleast_1d(Pg).astype(float); tg = np.atleast_1d(tg).astype(float)
+   318	    if period is None:
+   319	        period = float(np.median(Pg))
+   320	    tmin, tmax = ser.t.min(), ser.t.max()
+   321	    nlo = int(np.floor(np.min((tmin - tg - dur) / Pg))); nhi = int(np.ceil(np.max((tmax - tg + dur) / Pg)))
+   322	    G = len(Pg)
+   323	    D = np.zeros(G); W = np.zeros(G); K = np.zeros(G, int)
+   324	    rows = []
+   325	    nall = np.arange(nlo, nhi + 1)
+   326	    sec_ids = np.array(sorted(noise))
+   327	    nz = np.array([noise[s] for s in sec_ids]); cz = np.array([cad[s] for s in sec_ids])
+   328	    lut_n = np.full(ser.sec.max() + 1 if ser.sec.size else 1, np.nan); lut_c = lut_n.copy()
+   329	    lut_n[sec_ids] = nz; lut_c[sec_ids] = cz
+   330	    tmid = 0.5 * (tg.min() + tg.max()); pmid = 0.5 * (Pg.min() + Pg.max())
+   331	    tcn = tmid + nall * pmid
+   332	    spread = np.abs(nall) * (Pg.max() - Pg.min()) / 2 + (tg.max() - tg.min()) / 2 + dur
+   333	    a = np.searchsorted(ser.t, tcn - spread); b = np.searchsorted(ser.t, tcn + spread)
+   334	    nall = nall[b > a]
+   335	    step = max(1, int(2e6 // max(G, 1)))
+   336	    for j in range(0, len(nall), step):
+   337	        n = nall[j:j + step]
+   338	        tc = tg[:, None] + n[None, :] * Pg[:, None]
+   339	        d, k, no, ai, same, q = measure(ser, tc, dur, period)
+   340	        sidx = ser.sec[np.clip(ai, 0, len(ser.t) - 1)]
+   341	        cads = lut_c[sidx]; sb = lut_n[sidx]
+   342	        with np.errstate(invalid='ignore', divide='ignore'):
+   343	            nexp = dur / cads
+   344	            ok = same & (k >= need * nexp) & (no >= 10) & np.isfinite(d) & np.isfinite(sb)
+   345	            e = sb * np.sqrt(q / q_ref(dur, cads, period))
+   346	            w = np.where(ok, 1 / e ** 2, 0.0)
+   347	        D += np.sum(np.where(ok, d, 0.0) * w, axis=1); W += w.sum(1); K += ok.sum(1)
+   348	        if keep:
+   349	            for gi in range(G):
+   350	                for c in np.where(ok[gi])[0]:
+   351	                    rows.append(dict(g=gi, n=int(n[c]), tc=float(tc[gi, c]), depth=float(d[gi, c]), err=float(e[gi, c]),
+   352	                                     sector=int(sidx[gi, c]), n_in=int(k[gi, c])))
+   353	    with np.errstate(invalid='ignore', divide='ignore'):
+   354	        dd = np.where(W > 0, D / W, np.nan); ee = np.where(W > 0, 1 / np.sqrt(W), np.inf)
+   355	    return (dd, ee, K, rows) if keep else (dd, ee, K)
+   356	
+   357	
+   358	def log_bf(d, e, w, depth):
+   359	    """log of the prior-weighted Bayes factor of depth `depth` over no transit (Gaussian likelihood of the stacked
+   360	    depth at each grid point; grid points with no data contribute lnLR = 0)."""
+   361	    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+   362	        l = np.where(np.isfinite(e) & np.isfinite(d), (2 * d * depth - depth ** 2) / (2 * e ** 2), 0.0)
+   363	    m = l.max()
+   364	    return float(m + math.log(np.sum(w * np.exp(l - m))))
+   365	
+   366	
+   367	def depth_limit(d, e, w, lo=1e-6, hi=0.5, n=241):
+   368	    """Smallest depth D such that every depth in [D, hi] has log BF <= -ln 100 (scanned on a log grid, since a
+   369	    prior-weighted BF need not fall monotonically with depth). NaN if even `hi` is not ruled out."""
+   370	    ds = np.geomspace(lo, hi, n)
+   371	    out = np.array([log_bf(d, e, w, x) <= -LN100 for x in ds])
+   372	    if not out[-1]:
+   373	        return float('nan')
+   374	    bad = np.where(~out)[0]
+   375	    return float(ds[0] if bad.size == 0 else ds[bad[-1] + 1])
+   376	
+   377	
+   378	def verdict(r):
+   379	    """r: dict with n_cov, snr_exp, inj_rec, lbf, fap, depth_ratio. Returns (label, note)."""
+   380	    if r['n_cov'] == 0:
+   381	        return "can't test", 'no predicted transit falls in TESS data'
+   382	    if not np.isfinite(r['snr_exp']) or r['snr_exp'] < 3:
+   383	        return "can't test", f"expected TESS SNR {r['snr_exp']:.1f}"
+   384	    if r['inj_rec'] < 0.5 and not (r['lbf'] >= LN100 and r['fap'] <= 0.02):
+   385	        return "can't test", f"injected copies recovered {r['inj_rec']:.0%} of the time"
+   386	    if r['lbf'] >= LN100 and r['fap'] <= 0.02:
+   387	        if 0.4 <= r['depth_ratio'] <= 2.5:
+   388	            return 'backs', f"log10 BF {r['lbf']/math.log(10):.1f}, FAP {r['fap']:.2f}, TESS/Kepler depth {r['depth_ratio']:.2f}"
+   389	        return 'mixed', f"dip at the predicted times but TESS/Kepler depth {r['depth_ratio']:.2f}"
+   390	    if r['lbf'] <= -LN100 and r['inj_rec'] >= 0.8:
+   391	        return 'rules out', f"log10 BF {r['lbf']/math.log(10):.1f}, injections recovered {r['inj_rec']:.0%}"
+   392	    return 'mixed', f"log10 BF {r['lbf']/math.log(10):.1f}, FAP {r['fap']:.2f}, injections {r['inj_rec']:.0%}"
+   393	
+   394	
+   395	def inject(ser, P, tref, dur, depth):
+   396	    """Copy of the series with a box transit added (residual + depth in transit)."""
+   397	    ph = ((ser.t - tref) / P + 0.5) % 1.0 - 0.5
+   398	    r = ser.r + np.where(np.abs(ph * P) < dur / 2, depth, 0.0)
+   399	    return Series(ser.t, r, ser.sec)
+   400	
+   401	
+   402	def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=99, prepare=None):
+   403	    """Everything after the TESS series is built. prior: gaussian_prior_grid dict (+ P0, t0, lost).
+   404	    TESS processing is phase-blind (nothing protected, long trend window), so the real stack, the nulls and the
+   405	    noise estimate all see identical processing. Injections go into the raw flux before detrending
+   406	    (prepare(event=(P, tref)) -> (series, noise, cad); without it, tests add a box to the built series) and
+   407	    measure how much of a transit the processing keeps; the Bayes factor then tests the depth TESS would really
+   408	    show (Kepler depth x attenuation). Nulls: the same search at phase offsets on the series with the real
+   409	    windows cut out; their scatter at the nominal ephemeris calibrates an error inflation factor (>= 1), and
+   410	    they give a Monte Carlo p-value (1 + exceed)/(1 + n). No p-value when the phase is lost at TESS."""
+   411	    Pg, tg, w = prior['P'], prior['t'], prior['w']
+   412	    P, t0 = prior['P0'], prior['t0']
+   413	    d, e, k = stack(ser, Pg, tg, dur, noise, cad, period=P)
+   414	    has = k > 0
+   415	    out = dict(n_cov=int(round(float(np.sum(w * k)))), n_cov_max=int(k.max()) if k.size else 0,
+   416	               frac_prior_covered=float(np.sum(w[has])))
+   417	    # injections (kept for the recovery test after calibration) and attenuation
+   418	    runs, atts = [], []
+   419	    for _ in range(n_inj):
+   420	        gi = int(rng.choice(len(w), p=w))
+   421	        if prepare is None:
+   422	            s2, ni, ci = inject(ser, Pg[gi], tg[gi], dur, depth), noise, cad
+   423	        else:
+   424	            s2, ni, ci = prepare(event=(Pg[gi], tg[gi]))
+   425	        if s2 is None:
+   426	            runs.append(None); continue
+   427	        di, ei, ki = stack(s2, Pg, tg, dur, ni, ci, period=P)
+   428	        runs.append((di, ei, ki))
+   429	        if ki[gi] > 0 and has[gi]:
+   430	            atts.append((di[gi] - d[gi]) / depth)
+   431	    att = float(np.clip(np.median(atts), 0.2, 1.0)) if len(atts) >= 3 else 1.0
+   432	    deff = depth * att
+   433	    out['attenuation'] = att; out['depth_tess_expected'] = deff
+   434	    # nulls
+   435	    kk = prior.get('k', 3.5)
+   436	    sep = 2 * kk * prior.get('sig_T_max', 0.0) + 1.5 * dur
+   437	    lost = bool(prior.get('lost', False) or sep >= P / 2)
+   438	    nulls, z = [], []
+   439	    if not lost and has.any():
+   440	        n = np.round((ser.t - t0) / P)
+   441	        var = prior.get('sig_t', 0.0) ** 2 + (n * prior.get('sig_P', 0.0)) ** 2 + 2 * n * prior.get('cov_tp', 0.0)
+   442	        cut = np.abs(ser.t - (t0 + n * P)) < kk * np.sqrt(np.maximum(var, 0.0)) + dur
+   443	        sn = Series(ser.t[~cut], ser.r[~cut], ser.sec[~cut])
+   444	        for _ in range(n_null):
+   445	            u = rng.uniform(sep, P - sep)
+   446	            dn, en, kn = stack(sn, Pg, tg + u, dur, noise, cad, period=P)
+   447	            if not (kn > 0).any():
+   448	                continue
+   449	            nulls.append((dn, en))
+   450	            d0, e0, k0 = stack(sn, [P], [t0 + u], dur, noise, cad, period=P)
+   451	            if k0[0] > 0:
+   452	                z.append(d0[0] / e0[0])
+   453	    z = np.array(z)
+   454	    infl = max(1.0, robust_std(z)) if z.size >= 20 else 1.0
+   455	    out['error_inflation'] = float(infl); out['n_null_used'] = len(nulls); out['phase_lost'] = lost
+   456	    e = e * infl
+   457	    ew = e[has]
+   458	    e_typ = float(np.exp(np.sum(w[has] * np.log(ew)) / max(np.sum(w[has]), 1e-300))) if has.any() else np.inf
+   459	    out['e_typ'] = e_typ
+   460	    out['snr_exp'] = float(deff / e_typ) if np.isfinite(e_typ) else 0.0
+   461	    out['lbf'] = log_bf(d, e, w, deff) if has.any() else 0.0
+   462	    i = int(np.argmax(np.where(has, d / e, -np.inf))) if has.any() else 0
+   463	    out['best'] = dict(P=float(Pg[i]), t=float(tg[i]), depth=float(d[i]) if has.any() else float('nan'),
+   464	                       err=float(e[i]), n=int(k[i]))
+   465	    # depth averaged over the prior (posterior-weighted with free depth would favour noise peaks)
+   466	    if has.any():
+   467	        ww = w[has] / e[has] ** 2
+   468	        out['depth_prior_mean'] = float(np.sum(ww * d[has]) / ww.sum())
+   469	        out['depth_prior_err'] = float(1 / math.sqrt(np.sum(w[has] / np.sum(w[has]) / e[has] ** 2)))
+   470	    else:
+   471	        out['depth_prior_mean'] = out['depth_prior_err'] = float('nan')
+   472	    out['depth_ratio'] = out['best']['depth'] / deff if deff > 0 else float('nan')
+   473	    # limit on the processed depth, converted to a true (Kepler-scale) depth
+   474	    out['depth_limit'] = depth_limit(d, e, w) / att if has.any() else float('nan')
+   475	    nl = np.array([log_bf(dn, en * infl, w, deff) for dn, en in nulls])
+   476	    out['null_lbf'] = nl.tolist()
+   477	    out['null_exceed'] = int(np.sum(nl >= out['lbf']))
+   478	    out['fap'] = float((1 + out['null_exceed']) / (1 + len(nl))) if len(nl) else float('nan')
+   479	    inj = [0.0 if r is None else (log_bf(r[0], r[1] * infl, w, deff) if (r[2] > 0).any() else 0.0) for r in runs]
+   480	    out['inj_lbf'] = inj
+   481	    out['inj_rec'] = float(np.mean(np.array(inj) >= LN100)) if inj else float('nan')
+   482	    out['label'], out['note'] = verdict(out)
+   483	    return out
+   484	
+   485	
+   486	def _ranges(Ps, m, max_n=200):
+   487	    """Contiguous runs of trial periods where m is True, as [lo, hi] pairs (at most max_n, the longest kept)."""
+   488	    m = np.asarray(m, bool)
+   489	    if not m.any():
+   490	        return []
+   491	    d = np.diff(np.concatenate([[0], m.astype(int), [0]]))
+   492	    a, b = np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
+   493	    if len(a) > max_n:
+   494	        keep = np.sort(np.argsort(b - a)[::-1][:max_n]); a, b = a[keep], b[keep]
+   495	    return [[round(float(Ps[i]), 3), round(float(Ps[j]), 3)] for i, j in zip(a, b)]
+   496	
+   497	
+   498	def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdepth=None):
+   499	    """Single-transit candidate: per trial period, Kepler exclusion and TESS Bayes factor."""
+   500	    nmax_t = max(1.0, (ser.t.max() - t1) / pmin) if ser.t.size else 1.0
+   501	    step = dur / 4 / nmax_t
+   502	    Ps = np.arange(pmin, pmax, step)
+   503	    res = np.zeros(len(Ps), int)   # 0 open, 1 Kepler-excluded, 2 TESS-excluded, 3 TESS-supported
+   504	    # Kepler: a period is excluded when Kepler measured another predicted time and found it at least 5 sigma
+   505	    # shallower than the event (a measurement, not just coverage, so a real second dip keeps the period open)
+   506	    kex = np.zeros(len(Ps), bool)
+   507	    cad_k = 29.4244 / 1440
+   508	    kd = depth if kdepth is None else kdepth
+   509	    for c in range(1, int((kser.t.max() - kser.t.min()) / pmin) + 2):
+   510	        for sgn in (1, -1):
+   511	            tc = t1 + sgn * c * Ps
+   512	            d, k, no, _, _, q = measure(kser, tc, dur)
+   513	            with np.errstate(invalid='ignore'):
+   514	                e = ksig * np.sqrt(q)
+   515	                kex |= (k >= 0.5 * dur / cad_k) & (no >= 10) & np.isfinite(d) & ((kd - d) / e >= 5)
+   516	    lbf = np.zeros(len(Ps)); n_cov = np.zeros(len(Ps), int)
+   517	    if ser.t.size:
+   518	        chunk = 20000
+   519	        for j in range(0, len(Ps), chunk):
+   520	            d, e, k = stack(ser, Ps[j:j + chunk], np.full(len(Ps[j:j + chunk]), t1), dur, noise, cad)
+   521	            with np.errstate(invalid='ignore', divide='ignore'):
+   522	                lbf[j:j + chunk] = np.where(k > 0, (2 * d * depth - depth ** 2) / (2 * e ** 2), 0.0)
+   523	            n_cov[j:j + chunk] = k
+   524	    res[kex] = 1
+   525	    res[(~kex) & (lbf <= -LN100)] = 2
+   526	    res[(~kex) & (lbf >= LN100)] = 3
+   527	    allowed = ~kex
+   528	    frac = lambda m: float(m.sum() / max(allowed.sum(), 1))  # noqa: E731
+   529	    out = dict(n_trial=int(len(Ps)), frac_kepler_excluded=float(kex.mean()), frac_tess_excluded=frac(res == 2),
+   530	               frac_tess_supported=frac(res == 3), frac_tess_covered=frac(allowed & (n_cov > 0)),
+   531	               supported_periods=[round(float(p), 3) for p in Ps[res == 3][:50]],
+   532	               supported_ranges=_ranges(Ps, res == 3), excluded_ranges=_ranges(Ps, res == 2, max_n=400))
+   533	    if out['frac_tess_supported'] > 0:
+   534	        out['label'], out['note'] = 'mixed', f"TESS dips at {int((res == 3).sum())} trial periods; look by eye"
+   535	    elif out['frac_tess_excluded'] > 0.05:
+   536	        out['label'], out['note'] = "can't test", f"TESS rules out {out['frac_tess_excluded']:.0%} of the allowed periods"
+   537	    else:
+   538	        out['label'], out['note'] = "can't test", (f"TESS covers {out['frac_tess_covered']:.0%} of allowed periods but "
+   539	                                                   f"excludes {out['frac_tess_excluded']:.1%}")
+   540	    return out, Ps, res, lbf
+   541	
+   542	
+   543	# ------------------------------------------------------------------ detrending
+   544	def running_median(t, f, use, w, step=None):
+   545	    """Local trend: on a coarse grid, a quadratic fitted to f[use] within +-w/2 (one 4-sigma clip), evaluated at
+   546	    the grid point and interpolated. A quadratic, not a median, so curved variability is followed across
+   547	    protected windows instead of leaving a bump there (a median of the window edges is biased by the
+   548	    curvature exactly where the transits are)."""
+   549	    step = step or max(w / 10, 0.02)
+   550	    g = np.arange(t.min(), t.max() + step, step)
+   551	    tu, fu = t[use], f[use]
+   552	    a = np.searchsorted(tu, g - w / 2); b = np.searchsorted(tu, g + w / 2)
+   553	    m = np.full(len(g), np.nan)
+   554	    for i, (x, y) in enumerate(zip(a, b)):
+   555	        if y - x < 10:
+   556	            continue
+   557	        dt = (tu[x:y] - g[i]) / w; ff = fu[x:y]
+   558	        left, right = np.sum(dt < 0), np.sum(dt > 0)
+   559	        deg = 2 if min(left, right) >= 5 else (1 if min(left, right) >= 2 else 0)
+   560	        keep = np.ones(len(dt), bool)
+   561	        for _ in range(2):
+   562	            if keep.sum() < deg + 5:
+   563	                break
+   564	            c = np.polyfit(dt[keep], ff[keep], deg)
+   565	            res = ff - np.polyval(c, dt)
+   566	            sd = robust_std(res[keep])
+   567	            if not np.isfinite(sd) or sd == 0:
+   568	                break
+   569	            keep = np.abs(res) < 4 * sd
+   570	        m[i] = c[-1] if keep.sum() >= deg + 5 else np.median(ff)
+   571	    ok = np.isfinite(m)
+   572	    if ok.sum() < 2:
+   573	        return np.full_like(f, np.nanmedian(fu) if fu.size else 1.0)
+   574	    return np.interp(t, g[ok], m[ok])
+   575	
+   576	
+   577	def segments(t, gap=0.5):
+   578	    cut = np.where(np.diff(t) > gap)[0] + 1
+   579	    return list(zip(np.r_[0, cut], np.r_[cut, len(t)]))
+   580	
+   581	
+   582	def detrend(t, f, mask, dur, regs=None, w=None):
+   583	    """Per segment: optional linear regression of f on regressors (unmasked points), then a running local
+   584	    quadratic (window w, default max(3 dur, 0.75 d)) ignoring masked points. Returns normalised flux."""
+   585	    out = np.full_like(f, np.nan)
+   586	    w = max(3 * dur, 0.75) if w is None else w
+   587	    for a, b in segments(t):
+   588	        tt, ff, mm = t[a:b], f[a:b].copy(), mask[a:b]
+   589	        if b - a < 30:
+   590	            continue
+   591	        use = ~mm if (~mm).sum() > 0.3 * (b - a) else np.ones(b - a, bool)
+   592	        if regs is not None:
+   593	            X = np.column_stack([np.ones(b - a)] + [r[a:b] for r in regs])
+   594	            X[:, 1:] -= X[use, 1:].mean(0)
+   595	            sd = X[use, 1:].std(0); sd[sd == 0] = 1; X[:, 1:] /= sd
+   596	            try:
+   597	                c, *_ = np.linalg.lstsq(X[use], ff[use], rcond=None)
+   598	                model = X @ c
+   599	                if np.all(model > 0):
+   600	                    ff = ff / model * np.median(ff[use])
+   601	            except np.linalg.LinAlgError:
+   602	                pass
+   603	        # the trend window must reach well past a protected window on both sides
+   604	        ww = w
+   605	        if mm.any() and (~mm).any():
+   606	            edges = np.flatnonzero(np.diff(np.r_[0, mm.astype(int), 0]))
+   607	            runs = tt[np.minimum(edges[1::2], len(tt) - 1)] - tt[edges[::2]]
+   608	            ww = max(w, float(runs.max()) + 2 * max(dur, 0.25))
+   609	        out[a:b] = ff / running_median(tt, ff, use, ww)
+   610	    return out
+   611	
+   612	
+   613	def clip_mask(f, max_depth):
+   614	    sig = robust_std(f)
+   615	    return np.isfinite(f) & (f < 1 + 5 * sig) & (f > 1 - max(8 * sig, 5 * max_depth))
+   616	
+   617	
+   618	def prf_fraction(x0, y0, pix, sigma=0.7):
+   619	    """Fraction of a Gaussian PRF centred (x0, y0) falling in the pixel list pix [(x, y), ...]."""
+   620	    from math import erf, sqrt
+   621	    def cdf(z):
+   622	        return 0.5 * (1 + erf(z / (sigma * sqrt(2))))
+   623	    return sum((cdf(x + 0.5 - x0) - cdf(x - 0.5 - x0)) * (cdf(y + 0.5 - y0) - cdf(y - 0.5 - y0)) for x, y in pix)
+   624	
+   625	
+   626	# ------------------------------------------------------------------ network parts (GitHub runner)
+   627	TESSCUT = 'https://mast.stsci.edu/tesscut/api/v0.1'
+   628	
+   629	
+   630	def _get(url, tries=6):
+   631	    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+   632	    from vet_events import _get as g
+   633	    return g(url, tries)
+   634	
+   635	
+   636	def tic_info(kic):
+   637	    """TIC id, ra, dec, Tmag of the KIC star, and the TIC neighbours within 3 arcmin (ra, dec, Tmag)."""
+   638	    from astroquery.mast import Catalogs
+   639	    t = Catalogs.query_criteria(catalog='Tic', KIC=int(kic))
+   640	    if not len(t):
+   641	        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+   642	        from tess_single import radec_from_kepler
+   643	        ra, dec = radec_from_kepler(kic, 'lc_cache')
+   644	        t = Catalogs.query_object(f'{ra} {dec}', radius=3 / 3600, catalog='TIC')
+   645	        t.sort('dstArcSec')
+   646	    r = t[0]
+   647	    ra, dec = float(r['ra']), float(r['dec'])
+   648	    nb = Catalogs.query_object(f'{ra} {dec}', radius=3 / 60, catalog='TIC')
+   649	    neigh = [(float(x['ra']), float(x['dec']), float(x['Tmag'])) for x in nb
+   650	             if str(x['ID']) != str(r['ID']) and np.isfinite(float(x['Tmag'] or np.nan))]
+   651	    return str(r['ID']), ra, dec, float(r['Tmag']), neigh
+   652	
+   653	
+   654	def tess_sectors(ra, dec):
+   655	    q = urllib.parse.urlencode(dict(ra=ra, dec=dec, radius='0m'))
+   656	    return sorted({int(r['sector']) for r in json.loads(_get(f'{TESSCUT}/sector?{q}'))['results']})
+   657	
+   658	
+   659	def cutout(ra, dec, sector, size, cache):
+   660	    p = os.path.join(cache, f'tc_{ra:.5f}_{dec:.5f}_{sector}_{size}.fits')
+   661	    if not os.path.exists(p):
+   662	        q = urllib.parse.urlencode(dict(ra=ra, dec=dec, x=size, y=size, sector=sector))
+   663	        z = zipfile.ZipFile(io.BytesIO(_get(f'{TESSCUT}/astrocut?{q}')))
+   664	        names = [n for n in z.namelist() if n.endswith('.fits')]
+   665	        if not names:
+   666	            raise IOError(f'no cutout for sector {sector}')
+   667	        open(p + '.part', 'wb').write(z.read(names[0])); os.replace(p + '.part', p)
+   668	    return p
+   669	
+   670	
+   671	def ffi_options(path, ra, dec, tmag, neigh):
+   672	    """Aperture photometry options from a TESScut cutout: list of (name, t_mjd, flux, regressors, dilution)."""
+   673	    from astropy.io import fits
+   674	    from astropy.wcs import WCS
+   675	    with fits.open(path) as h:
+   676	        d = h[1].data
+   677	        t, F, q = np.asarray(d['TIME'], float), np.asarray(d['FLUX'], float), np.asarray(d['QUALITY'], int)
+   678	        wcs = WCS(h[2].header)
+   679	    x0, y0 = (float(v) for v in wcs.world_to_pixel_values(ra, dec))
+   680	    ny, nx = F.shape[1:]
+   681	    yy, xx = np.indices((ny, nx))
+   682	    r = np.hypot(xx - x0, yy - y0)
+   683	    med = np.nanmedian(F, axis=0)
+   684	    bk = (r > 4) & (med < np.nanpercentile(med, 60))
+   685	    bkg = np.nanmedian(F[:, bk], axis=1)
+   686	    good = (q == 0) & np.isfinite(t) & np.isfinite(bkg)
+   687	    nbp = []
+   688	    if neigh:
+   689	        nx_, ny_ = wcs.world_to_pixel_values(np.array([n[0] for n in neigh]), np.array([n[1] for n in neigh]))
+   690	        nbp = [(float(a), float(b), n[2]) for a, b, n in zip(nx_, ny_, neigh)]
+   691	    opts = []
+   692	    for rad in (1.0, 1.5, 2.0, 2.5):
+   693	        ap = r <= rad
+   694	        if ap.sum() < 1:
+   695	            continue
+   696	        fl = np.nansum(F[:, ap], axis=1) - ap.sum() * bkg
+   697	        Fa = F[:, ap] - bkg[:, None]
+   698	        tot = np.nansum(Fa, axis=1)
+   699	        with np.errstate(invalid='ignore', divide='ignore'):
+   700	            cx = np.nansum(Fa * xx[ap], axis=1) / tot; cy = np.nansum(Fa * yy[ap], axis=1) / tot
+   701	        pix = list(zip(xx[ap], yy[ap]))
+   702	        ft = prf_fraction(x0, y0, pix)
+   703	        fo = sum(10 ** (-0.4 * (m - tmag)) * prf_fraction(a, b, pix) for a, b, m in nbp
+   704	                 if abs(a - x0) < rad + 3 and abs(b - y0) < rad + 3)
+   705	        dil = ft / (ft + fo) if ft + fo > 0 else 1.0
+   706	        ok = good & np.isfinite(fl) & (fl > 0) & np.isfinite(cx) & np.isfinite(cy)
+   707	        if ok.sum() < 200:
+   708	            continue
+   709	        opts.append((f'FFI r{rad}', t[ok] + BTJD_TO_MJD, fl[ok] / np.median(fl[ok]), [bkg[ok], cx[ok], cy[ok], cx[ok] ** 2, cy[ok] ** 2],
+   710	                     dil))
+   711	    return opts
+   712	
+   713	
+   714	def spoc_options(tic, cache):
+   715	    """SPOC (2-min/20-s) and TESS-SPOC PDCSAP curves by sector: {sector: [(name, t, f, None, 1.0), ...]}."""
+   716	    import lightkurve as lk
+   717	    out = {}
+   718	    try:
+   719	        sr = lk.search_lightcurve(f'TIC {tic}', mission='TESS')
+   720	    except Exception as e:  # noqa: BLE001
+   721	        print(f'  lightkurve search failed: {e}', flush=True); return out
+   722	    for i in range(len(sr)):
+   723	        au = str(sr.table['author'][i])
+   724	        if au not in ('SPOC', 'TESS-SPOC'):
+   725	            continue
+   726	        try:
+   727	            lc = sr[i].download(download_dir=cache, quality_bitmask='default', flux_column='pdcsap_flux')
+   728	            lc = lc.remove_nans().normalize()
+   729	            sec = int(lc.meta.get('SECTOR'))
+   730	            t = np.asarray(lc.time.value, float) + BTJD_TO_MJD; f = np.asarray(lc.flux.value, float)
+   731	            ex = float(sr.table['exptime'][i])
+   732	            if ex < 60:   # 20-s: bin to 2 min to keep arrays small
+   733	                k = len(t) // 6 * 6
+   734	                t, f = t[:k].reshape(-1, 6).mean(1), f[:k].reshape(-1, 6).mean(1)
+   735	            out.setdefault(sec, []).append((f'{au} {int(ex)}s', t, f, None, 1.0))
+   736	        except Exception as e:  # noqa: BLE001
+   737	            print(f'  skip {au} row {i}: {e}', flush=True)
+   738	    return out
+   739	
+   740	
+   741	def kepler_series(kic, cache, P0, t00, dur):
+   742	    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+   743	    from vet_events import fetch, load
+   744	    t, pdc, sap, q, qt = load(fetch(int(kic), cache))
+   745	    ok = (q == 0) & np.isfinite(t) & np.isfinite(pdc)
+   746	    t, f, qt = t[ok], pdc[ok], qt[ok]
+   747	    mask = np.zeros(len(t), bool)
+   748	    if P0 and P0 > 0:
+   749	        ph = ((t - t00) / P0 + 0.5) % 1 - 0.5
+   750	        mask = np.abs(ph * P0) < 1.0 * dur
+   751	    else:
+   752	        mask = np.abs(t - t00) < 1.0 * dur
+   753	    fn = np.full_like(f, np.nan)
+   754	    for qq in np.unique(qt):
+   755	        m = qt == qq
+   756	        fn[m] = detrend(t[m], f[m] / np.nanmedian(f[m]), mask[m], dur)
+   757	    ok = np.isfinite(fn)
+   758	    ok &= clip_mask(fn, 0.05) | mask
+   759	    return Series(t[ok], 1 - fn[ok])
+   760	
+   761	
+   762	def windows_mask(t, P, tref, sig_P, sig_t, dur, k=3.5, cov_tp=0.0):
+   763	    """Points within (k-sigma timing spread + dur) of any predicted transit. Where the windows would cover
+   764	    nearly the whole cycle (phase lost) nothing is protected and processing is phase-blind."""
+   765	    if not P:
+   766	        return np.zeros(len(t), bool)
+   767	    n = np.round((t - tref) / P)
+   768	    tc = tref + n * P
+   769	    var = sig_t ** 2 + (n * sig_P) ** 2 + 2 * n * cov_tp
+   770	    spread = k * np.sqrt(np.maximum(var, 0.0)) + dur
+   771	    protect = spread + dur < P / 2
+   772	    return protect & (np.abs(t - tc) < spread)
+   773	
+   774	
+   775	def tess_products(tic, ra, dec, tmag, neigh, cache, log):
+   776	    """All usable products per sector, loaded once: {sector: [(name, t, flux, regressors, dilution), ...]}."""
+   777	    secs = tess_sectors(ra, dec)
+   778	    log(f'  TESS sectors {secs}')
+   779	    spoc = spoc_options(tic, cache)
+   780	    products = {}
+   781	    for s in secs:
+   782	        opts = []
+   783	        try:
+   784	            opts += ffi_options(cutout(ra, dec, s, 13, cache), ra, dec, tmag, neigh)
+   785	        except Exception as e:  # noqa: BLE001
+   786	            log(f'  S{s} cutout failed: {e}')
+   787	        opts += spoc.get(s, [])
+   788	        srt = []
+   789	        for name, t, f, regs, dil in opts:
+   790	            o = np.argsort(t)
+   791	            srt.append((name, t[o], f[o], None if regs is None else [r[o] for r in regs], dil))
+   792	        products[s] = srt
+   793	    return products
+   794	
+   795	
+   796	def tess_window(dur):
+   797	    """Trend window for TESS: long (nothing is protected), so a transit loses only a little depth; injections
+   798	    measure how much. Local box baselines (+-0.75 d) take out what the trend leaves."""
+   799	    return max(8 * dur, 2.0)
+   800	
+   801	
+   802	def box_fraction(t, P, tref, dur, exposure):
+   803	    """Fraction of each exposure (centred on t) inside a box transit; P None = single event at tref."""
+   804	    dt = np.abs(t - tref) if not P else np.abs(((t - tref + P / 2) % P) - P / 2)
+   805	    return np.clip((dur / 2 - dt) / exposure + 0.5, 0.0, min(1.0, dur / exposure))
+   806	
+   807	
+   808	def build_tess(products, mask_fn, dur, depth, rng, log, period=None, event=None, choice=None):
+   809	    """Per sector, detrend each product (protecting mask_fn windows) and keep the one with the lowest undiluted
+   810	    box noise; with `choice` (sector -> product name) only that product is used, so nulls and injections reuse
+   811	    the real run's choice. event=(P, tref) injects a box of `depth` (diluted as the product is) into the raw
+   812	    flux first. Returns Series of undiluted residuals, per-sector table, choice."""
+   813	    T, R, S, table, chosen = [], [], [], [], {}
+   814	    for s, opts in products.items():
+   815	        best = None
+   816	        for name, t, f, regs, dil in opts:
+   817	            if choice is not None and choice.get(s) != name:
+   818	                continue
+   819	            if event is not None:
+   820	                ex = float(np.median(np.diff(t)))
+   821	                f = f * (1.0 - depth * dil * box_fraction(t, event[0], event[1], dur, ex))
+   822	            m = mask_fn(t)
+   823	            fn = detrend(t, f, m, dur, regs, w=tess_window(dur))
+   824	            ok = np.isfinite(fn)
+   825	            ok &= clip_mask(fn, depth * dil) | m
+   826	            if ok.sum() < 200:
+   827	                continue
+   828	            r = (1 - fn[ok]) / dil
+   829	            ser = Series(t[ok], r, np.full(ok.sum(), s))
+   830	            nz, cz = sector_noise(ser, dur, m[ok], rng, n=300, period=period)
+   831	            sb = nz.get(s, np.nan)
+   832	            row = dict(sector=s, product=name, n=int(ok.sum()), cadence_min=round(cz.get(s, np.nan) * 1440, 2),
+   833	                       dilution=round(dil, 3), box_noise_ppm=round(sb * 1e6, 1) if np.isfinite(sb) else None)
+   834	            if log:
+   835	                log(f'  S{s} {name}: box noise {row["box_noise_ppm"]} ppm, dilution {dil:.3f}')
+   836	            if np.isfinite(sb) and (best is None or sb < best[0]):
+   837	                best = (sb, ser, row)
+   838	        if best:
+   839	            T.append(best[1].t); R.append(best[1].r); S.append(best[1].sec); table.append(best[2])
+   840	            chosen[s] = best[2]['product']
+   841	        else:
+   842	            table.append(dict(sector=s, product='none'))
+   843	    if not T:
+   844	        return None, table, chosen
+   845	    return Series(np.concatenate(T), np.concatenate(R), np.concatenate(S)), table, chosen
+   846	
+   847	
+   848	def run_one(c, cache, n_inj, n_null, outdir, log):
+   849	    kic = int(c['kic']); kind = (c.get('kind') or 'periodic').strip()
+   850	    tag = (c.get('name') or '').strip() or (f"{float(c['period_d']):.3f}d" if kind != 'single' else 'single')
+   851	    tag = tag.replace(' ', '_').replace('/', '_')
+   852	    P0 = float(c['period_d'] or 0) if kind != 'single' else 0.0
+   853	    t00 = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24; dep_in = float(c.get('depth_ppm') or 0) * 1e-6
+   854	    rng = np.random.default_rng(kic % 2 ** 32)
+   855	    res = dict(kic=kic, name=tag, kind=kind, period_in=P0, epoch_in=t00, duration_h=dur * 24, depth_in_ppm=dep_in * 1e6)
+   856	    tic, ra, dec, tmag, neigh = tic_info(kic)
+   857	    res.update(tic=tic, ra=ra, dec=dec, tmag=tmag, n_neighbours=len(neigh))
+   858	    kser = kepler_series(kic, cache, P0, t00, dur)
+   859	    ksig = robust_std(kser.r)
+   860	    if kind != 'single':
+   861	        post = kepler_posterior(kser, P0, t00, dur, ksig)
+   862	        res['kepler'] = {k: v for k, v in post.items() if k != 'grid'}
+   863	        depth = post['depth'] if post['snr'] >= 5 else dep_in
+   864	        res['depth_used_ppm'] = depth * 1e6
+   865	        log(f"  Kepler refit: P {post['P']:.6f} +- {post['sig_P']:.2e}, tref {post['tref']:.4f} +- {post['sig_t']*24:.2f} h, "
+   866	            f"depth {post['depth']*1e6:.0f} ppm, SNR {post['snr']:.1f}, chi2r {post['chi2r']:.2f}")
+   867	        P, tref, sP, st = post['P'], post['tref'], post['sig_P'], post['sig_t']
+   868	    else:
+   869	        # single: refine the time and depth of the one event
+   870	        dts = np.linspace(-dur, dur, 201)
+   871	        s_, n_, _ = kser.box(t00 + dts - dur / 2, t00 + dts + dur / 2)
+   872	        j = int(np.argmax(np.where(n_ > 0, s_ / np.sqrt(np.maximum(n_, 1)), -np.inf)))
+   873	        t1 = t00 + dts[j]; depth = float(s_[j] / n_[j]) if n_[j] else dep_in
+   874	        res['kepler'] = dict(t1=t1, depth=depth, snr=float(depth / (ksig / math.sqrt(max(n_[j], 1)))))
+   875	        res['depth_used_ppm'] = depth * 1e6
+   876	    period = P if kind != 'single' else None
+   877	    products = tess_products(tic, ra, dec, tmag, neigh, cache, log)
+   878	    blind = lambda t: np.zeros(len(t), bool)  # noqa: E731  (TESS processing is phase-blind)
+   879	    tser, table, choice = build_tess(products, blind, dur, depth, rng, log, period=period)
+   880	
+   881	    def prepare(event=None):
+   882	        ts, _, _ = build_tess(products, blind, dur, depth, rng, None, period=period, event=event, choice=choice)
+   883	        if ts is None:
+   884	            return None, {}, {}
+   885	        nz, cz = sector_noise(ts, dur, None, rng, period=period)
+   886	        return ts, nz, cz
+   887	    res['sectors'] = table
+   888	    res['n_sectors_total'] = len(table)
+   889	    res['n_sectors_used'] = sum(1 for r in table if r.get('product') not in (None, 'none'))
+   890	    if tser is None:
+   891	        res.update(label="can't test", note='no usable TESS data')
+   892	        return res, None
+   893	    noise, cad = sector_noise(tser, dur, None, rng, period=period)
+   894	    if kind != 'single':
+   895	        tmid_tess = float(np.median(tser.t))
+   896	        n_cyc = (tmid_tess - tref) / P
+   897	        sig_T = math.sqrt(st ** 2 + (n_cyc * sP) ** 2 + 2 * n_cyc * post['cov_tp'])
+   898	        res['timing_sigma_tess_h'] = sig_T * 24
+   899	        n_cyc_max = max(abs(tser.t.max() - tref), abs(tser.t.min() - tref)) / P
+   900	        prior = gaussian_prior_grid(P, tref, sP, st, post['cov_tp'], n_cyc_max, dur)
+   901	        prior.update(P0=P, t0=tref, sig_P=sP, lost=bool(sig_T > P / 4))
+   902	        res['ephemeris_lost'] = prior['lost']; res['grid_coarse'] = prior['coarse']; res['grid_shape'] = prior['shape']
+   903	        a = analyse_periodic(tser, prior, dur, depth, noise, cad, rng, n_inj, n_null, prepare=prepare)
+   904	        res.update({k: v for k, v in a.items()})
+   905	        if res['label'] in ('backs', 'rules out') and (post['prior_suspect'] or prior['coarse']):
+   906	            res['note'] = (f"would be '{res['label']}' ({res['note']}), but the Kepler ephemeris is not well "
+   907	                           "summarised or the TESS grid is under-resolved")
+   908	            res['label'] = "can't test"
+   909	        plot_periodic(outdir, kic, tag, tser, kser, P, tref, dur, depth, prior, noise, cad, res)
+   910	    else:
+   911	        pmin = float(c.get('pmin') or 100); pmax = float(c.get('pmax') or 3000)
+   912	        # attenuation of a single event by the TESS processing, from injections at random covered times
+   913	        atts = []
+   914	        for ti in rng.choice(tser.t, size=min(8, tser.t.size), replace=False):
+   915	            s2, _, _ = prepare(event=(0.0, float(ti)))
+   916	            if s2 is None:
+   917	                continue
+   918	            d1 = measure(s2, np.array([ti]), dur)[0][0]; d0 = measure(tser, np.array([ti]), dur)[0][0]
+   919	            if np.isfinite(d1) and np.isfinite(d0):
+   920	                atts.append((d1 - d0) / depth)
+   921	        att = float(np.clip(np.median(atts), 0.2, 1.0)) if len(atts) >= 3 else 1.0
+   922	        res['attenuation'] = att
+   923	        a, Ps, cls, lbf = analyse_single(tser, kser, res['kepler']['t1'], dur, depth * att, pmin, pmax, noise, cad,
+   924	                                         ksig, kdepth=depth)
+   925	        res.update(a); res['pmin'] = pmin; res['pmax'] = pmax
+   926	        plot_single(outdir, kic, tag, tser, res['kepler']['t1'], dur, depth, Ps, cls, lbf)
+   927	    return res, tser
+   928	
+   929	
+   930	# ------------------------------------------------------------------ plots
+   931	def plot_periodic(outdir, kic, tag, tser, kser, P, tref, dur, depth, prior, noise, cad, res):
+   932	    import matplotlib; matplotlib.use('Agg')
+   933	    import matplotlib.pyplot as plt
+   934	    fig, ax = plt.subplots(3, 1, figsize=(10, 9))
+   935	    for a_, ser, lab in ((ax[0], kser, 'Kepler'), (ax[1], tser, 'TESS (undiluted)')):
+   936	        ph = (((ser.t - tref) / P + 0.5) % 1 - 0.5) * P * 24
+   937	        m = np.abs(ph) < 4 * dur * 24
+   938	        b = np.linspace(-4 * dur * 24, 4 * dur * 24, 49)
+   939	        idx = np.digitize(ph[m], b)
+   940	        mb = [np.mean(ser.r[m][idx == i]) if np.sum(idx == i) > 3 else np.nan for i in range(1, len(b))]
+   941	        eb = [np.std(ser.r[m][idx == i]) / math.sqrt(np.sum(idx == i)) if np.sum(idx == i) > 3 else np.nan for i in range(1, len(b))]
+   942	        a_.errorbar(0.5 * (b[1:] + b[:-1]), -np.array(mb) * 1e6, yerr=np.array(eb) * 1e6, fmt='o', ms=3)
+   943	        a_.plot([-dur * 12, -dur * 12, dur * 12, dur * 12], [0, -depth * 1e6, -depth * 1e6, 0], 'r-', lw=1)
+   944	        a_.axhline(0, color='0.6', lw=0.5)
+   945	        a_.set_ylabel(f'{lab} ppm'); a_.set_xlabel('hours from predicted mid-transit (nominal ephemeris)')
+   946	    d, e, k, rows = stack(tser, np.array([P]), np.array([tref]), dur, noise, cad, keep=True)
+   947	    if rows:
+   948	        tt = np.array([r['tc'] for r in rows]); dd = np.array([r['depth'] for r in rows]); ee = np.array([r['err'] for r in rows])
+   949	        ax[2].errorbar(tt, dd * 1e6, yerr=ee * 1e6, fmt='o', ms=3)
+   950	    ax[2].axhline(depth * 1e6, color='r', lw=1); ax[2].axhline(0, color='0.6', lw=0.5)
+   951	    ax[2].set_ylabel('per-transit depth ppm'); ax[2].set_xlabel('MJD')
+   952	    ax[0].set_title(f"KIC {kic} {tag}: {res.get('label')} ({res.get('note')})\nTESS timing 1-sigma "
+   953	                    f"{res.get('timing_sigma_tess_h', float('nan')):.2f} h; red = Kepler depth", fontsize=9)
+   954	    fig.tight_layout(); fig.savefig(os.path.join(outdir, f'{kic}_{tag}.png'), dpi=80); plt.close(fig)
+   955	
+   956	
+   957	def plot_single(outdir, kic, tag, tser, t1, dur, depth, Ps, cls, lbf):
+   958	    import matplotlib; matplotlib.use('Agg')
+   959	    import matplotlib.pyplot as plt
+   960	    fig, ax = plt.subplots(2, 1, figsize=(10, 6))
+   961	    ax[0].plot(Ps, lbf / math.log(10), ',', color='0.5')
+   962	    for v, col in ((1, 'k'), (2, 'r'), (3, 'g')):
+   963	        m = cls == v
+   964	        ax[0].plot(Ps[m], lbf[m] / math.log(10), ',', color=col)
+   965	    ax[0].axhline(2, color='g', lw=0.5); ax[0].axhline(-2, color='r', lw=0.5)
+   966	    ax[0].set_ylabel('log10 BF (TESS)'); ax[0].set_xlabel('trial period d (black: excluded by Kepler)')
+   967	    ax[1].plot(tser.t, -tser.r * 1e6, ',', color='0.5'); ax[1].set_ylim(-4 * depth * 1e6, 3 * depth * 1e6)
+   968	    ax[1].set_xlabel('MJD'); ax[1].set_ylabel('TESS ppm (undiluted)')
+   969	    ax[0].set_title(f'KIC {kic} single at MJD {t1:.3f}, {depth*1e6:.0f} ppm, {dur*24:.1f} h', fontsize=9)
+   970	    fig.tight_layout(); fig.savefig(os.path.join(outdir, f'{kic}_{tag}.png'), dpi=80); plt.close(fig)
+   971	
+   972	
+   973	SUMMARY = ['kic', 'name', 'kind', 'label', 'note', 'period_in', 'P_kep', 'sig_P', 'timing_sigma_tess_h', 'ephemeris_lost',
+   974	           'depth_used_ppm', 'kep_snr', 'kep_depth_chi2r', 'kep_n_timed', 'kep_timing_chi2r', 'tmag', 'n_sectors_total', 'n_sectors_used', 'n_cov', 'snr_exp', 'log10_bf', 'fap',
+   975	           'inj_rec', 'tess_depth_ppm', 'tess_depth_err_ppm', 'depth_limit_ppm', 'frac_tess_excluded', 'frac_tess_covered']
+   976	
+   977	
+   978	def summary_row(r):
+   979	    k = r.get('kepler') or {}
+   980	    g = lambda x, s=1.0, nd=2: (round(r[x] * s, nd) if isinstance(r.get(x), (int, float)) and np.isfinite(r[x]) else '')  # noqa: E731
+   981	    return dict(kic=r['kic'], name=r['name'], kind=r['kind'], label=r.get('label'), note=r.get('note'),
+   982	                period_in=r.get('period_in'), P_kep=round(k.get('P', float('nan')), 7) if 'P' in k else '',
+   983	                sig_P=f"{k['sig_P']:.2e}" if 'sig_P' in k else '', timing_sigma_tess_h=g('timing_sigma_tess_h'),
+   984	                ephemeris_lost=r.get('ephemeris_lost', ''), depth_used_ppm=g('depth_used_ppm', 1, 1),
+   985	                kep_snr=round(k.get('snr', float('nan')), 1) if 'snr' in k else '', tmag=g('tmag'),
+   986	                kep_depth_chi2r=round(k['chi2r'], 2) if 'chi2r' in k else '',
+   987	                kep_n_timed=(k.get('timing') or {}).get('n_timed', ''),
+   988	                kep_timing_chi2r=round((k.get('timing') or {}).get('chi2r_timing', float('nan')), 2) if (k.get('timing') or {}).get('chi2r_timing') is not None else '',
+   989	                n_sectors_total=r.get('n_sectors_total', ''), n_sectors_used=r.get('n_sectors_used', ''),
+   990	                n_cov=r.get('n_cov', ''), snr_exp=g('snr_exp'), log10_bf=g('lbf', 1 / math.log(10)), fap=g('fap', 1, 3),
+   991	                inj_rec=g('inj_rec'), tess_depth_ppm=g('depth_prior_mean', 1e6, 1), tess_depth_err_ppm=g('depth_prior_err', 1e6, 1),
+   992	                depth_limit_ppm=g('depth_limit', 1e6, 1), frac_tess_excluded=g('frac_tess_excluded', 1, 4),
+   993	                frac_tess_covered=g('frac_tess_covered', 1, 4))
+   994	
+   995	
+   996	def _json(o):
+   997	    if isinstance(o, (np.floating,)):
+   998	        return float(o)
+   999	    if isinstance(o, (np.integer,)):
+  1000	        return int(o)
+  1001	    if isinstance(o, np.bool_):
+  1002	        return bool(o)
+  1003	    if isinstance(o, np.ndarray):
+  1004	        return o.tolist()
+  1005	    return str(o)
+  1006	
+  1007	
+  1008	def main():
+  1009	    ap = argparse.ArgumentParser()
+  1010	    ap.add_argument('--in', dest='inp', required=True); ap.add_argument('--out', required=True)
+  1011	    ap.add_argument('--shard', default='0/1'); ap.add_argument('--cache', default='tess_cache')
+  1012	    ap.add_argument('--inj', type=int, default=20); ap.add_argument("--nulls", type=int, default=99)
+  1013	    a = ap.parse_args()
+  1014	    i, n = map(int, a.shard.split('/'))
+  1015	    rows = [r for k, r in enumerate(csv.DictReader(open(a.inp, newline=''))) if k % n == i]
+  1016	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.cache, exist_ok=True)
+  1017	    log = lambda s: print(s, flush=True)  # noqa: E731
+  1018	    sp = os.path.join(a.out, f'summary_{i}.csv')
+  1019	    with open(sp, 'w', newline='') as fh:
+  1020	        w = csv.DictWriter(fh, fieldnames=SUMMARY, extrasaction='ignore'); w.writeheader()
+  1021	        for c in rows:
+  1022	            t1 = time.time()
+  1023	            log(f"== KIC {c['kic']} {c.get('name') or ''} P={c.get('period_d')} ({c.get('kind')})")
+  1024	            try:
+  1025	                r, _ = run_one(c, a.cache, a.inj, a.nulls, a.out, log)
+  1026	            except Exception as e:  # noqa: BLE001
+  1027	                import traceback; traceback.print_exc()
+  1028	                r = dict(kic=int(c['kic']), name=(c.get('name') or c.get('period_d')), kind=c.get('kind'), label='error', note=str(e)[:200])
+  1029	            r['runtime_s'] = round(time.time() - t1, 1)
+  1030	            json.dump(r, open(os.path.join(a.out, f"{r['kic']}_{r['name']}.json"), 'w'), indent=1, default=_json)
+  1031	            w.writerow(summary_row(r)); fh.flush()
+  1032	            log(f"-> {r.get('label')}: {r.get('note')} ({r['runtime_s']} s)")
+  1033	
+  1034	
+  1035	if __name__ == '__main__':
+  1036	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/tess_inputs.py (29 lines) =====
+     1	"""Candidates for tess_check.py: the passing rows of the live vetting (branch vet-live, out/<stage>/.../*.csv,
+     2	pass == 1) whose period does not match any signal in data/known/all_known_signals.csv (KOI, DR24/DR25/Q1Q16 TCE,
+     3	Kirk 2016 EB) at the same KIC, ratio 1/5..5 within 0.3%.  One row per (kic, period to 0.01 d), highest SNR kept.
+     4	Usage: tess_inputs.py OUT_DIR... --known data/known/all_known_signals.csv --out tess_in.csv"""
+     5	import argparse, csv, glob, os
+     6	from collections import defaultdict
+     7	
+     8	ap = argparse.ArgumentParser(); ap.add_argument('dirs', nargs='+'); ap.add_argument('--known', required=True); ap.add_argument('--out', required=True)
+     9	a = ap.parse_args()
+    10	known = defaultdict(list)
+    11	for r in csv.DictReader(open(a.known, newline='')):
+    12	    try: known[r['kic']].append((r['source'], r['label'], float(r['period_d'])))
+    13	    except ValueError: pass
+    14	RATIOS = (1, 2, 3, 4, 5, 1/2, 1/3, 1/4, 1/5, 3/2, 2/3)
+    15	best = {}
+    16	for d in a.dirs:
+    17	    for p in glob.glob(os.path.join(d, '**', '*.csv'), recursive=True):
+    18	        for r in csv.DictReader(open(p, newline='')):
+    19	            if r.get('pass') != '1': continue
+    20	            P = float(r['period_d'])
+    21	            if any(abs(P / (q * n) - 1) < 0.003 for _, _, q in known[r['kic']] for n in RATIOS): continue
+    22	            key = (r['kic'], round(P, 2))
+    23	            if key not in best or float(r['snr']) > float(best[key]['snr']):
+    24	                r['batch'] = os.path.relpath(p, d); best[key] = r
+    25	cols = ['kic', 'period_d', 'epoch_mjd', 'duration_h', 'depth_ppm', 'n_tr', 'snr', 'warn', 'batch']
+    26	rows = sorted(best.values(), key=lambda r: -float(r['snr']))
+    27	with open(a.out, 'w', newline='') as fh:
+    28	    w = csv.DictWriter(fh, fieldnames=cols, extrasaction='ignore'); w.writeheader(); w.writerows(rows)
+    29	print(f'{len(rows)} candidates')
+
+
+===== FILE: llm/facts/repo/tools/analysis/tess_pair_eval.py (115 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Score the TESS pairing pilot: tools/analysis/tess_deep.py results on tools/analysis/tess_pair_list.py's list.
+     3	
+     4	Usage:  tess_pair_eval.py RESULTS_DIR [--list input.csv] [--out report.md]
+     5	RESULTS_DIR holds tess_deep's per-signal JSON files (and input.csv, the list with true_period_d and source).
+     6	  control  periodic known planets: TESS label (backs / rules out / can't test / mixed) against the expected SNR.
+     7	  pseudo   a known planet entered as a single transit: is the true period among the periods TESS supports
+     8	           (hit), is it among those TESS rules out (false exclusion: a failure of the method), and what share of
+     9	           the allowed periods is left open.
+    10	  single   real single-transit leads: label, share of allowed periods TESS rules out, supported period ranges."""
+    11	import argparse, csv, glob, json, os
+    12	
+    13	
+    14	def near(ranges, P, tol):
+    15	    return any(lo - tol <= P <= hi + tol for lo, hi in ranges)
+    16	
+    17	
+    18	def alias_hit(ranges, P, tol, nmax=4):
+    19	    hits = []
+    20	    for n in range(1, nmax + 1):
+    21	        for m in range(1, nmax + 1):
+    22	            if n == m:
+    23	                continue
+    24	            Pa = P * n / m
+    25	            if near(ranges, Pa, tol * n / m):
+    26	                hits.append(f'{n}/{m}')
+    27	    return hits
+    28	
+    29	
+    30	def main():
+    31	    ap = argparse.ArgumentParser()
+    32	    ap.add_argument('dir')
+    33	    ap.add_argument('--list')
+    34	    ap.add_argument('--out')
+    35	    a = ap.parse_args()
+    36	    lst = a.list or os.path.join(a.dir, 'input.csv')
+    37	    meta = {}
+    38	    for r in csv.DictReader(open(lst)):
+    39	        meta[(int(r['kic']), r['kind'], (r.get('name') or '').strip())] = r
+    40	    rows = []
+    41	    for p in sorted(glob.glob(os.path.join(a.dir, '*.json'))):
+    42	        try:
+    43	            j = json.load(open(p))
+    44	        except Exception:  # noqa: BLE001
+    45	            continue
+    46	        if 'kic' not in j:
+    47	            continue
+    48	        kind = j.get('kind')
+    49	        name = j.get('name', '')
+    50	        m = meta.get((int(j['kic']), kind, name)) or meta.get((int(j['kic']), kind, name.replace('_', ' '))) or {}
+    51	        if kind == 'control' and not m:
+    52	            m = next((v for (k, kd, _), v in meta.items() if k == int(j['kic']) and kd == 'control'), {})
+    53	        if kind == 'single' and name.endswith('_pseudo'):
+    54	            kind = 'pseudo'
+    55	        Ptrue = float(m.get('true_period_d') or 0) or None
+    56	        r = dict(kic=j['kic'], name=name, kind=kind, label=j.get('label'), note=j.get('note', ''),
+    57	                 tmag=j.get('tmag'), depth_ppm=j.get('depth_used_ppm'), source=m.get('source', ''),
+    58	                 true_P=Ptrue, n_sectors=j.get('n_sectors_used'))
+    59	        if kind in ('pseudo', 'single'):
+    60	            sup, exc = j.get('supported_ranges', []), j.get('excluded_ranges', [])
+    61	            r.update(frac_kep_excl=j.get('frac_kepler_excluded'), frac_tess_excl=j.get('frac_tess_excluded'),
+    62	                     frac_tess_cov=j.get('frac_tess_covered'), frac_tess_sup=j.get('frac_tess_supported'),
+    63	                     n_sup_ranges=len(sup), sup=sup[:8])
+    64	            if Ptrue:
+    65	                tmax = 60400.0  # ~2024 end of TESS data used here (MJD); n cycles from the event
+    66	                t1 = (j.get('kepler') or {}).get('t1') or 55700.0
+    67	                n = max(1.0, (tmax - t1) / Ptrue)
+    68	                tol = max(j.get('duration_h', 6) / 24 / (2 * n), 0.002)
+    69	                r['true_hit'] = near(sup, Ptrue, tol)
+    70	                r['true_excluded'] = near(exc, Ptrue, 0.0) and not r['true_hit']
+    71	                r['alias_hits'] = alias_hit(sup, Ptrue, tol)
+    72	        else:
+    73	            r.update(snr_exp=j.get('snr_exp'), log10_bf=j.get('log10_bf'), inj_rec=j.get('inj_rec'),
+    74	                     tess_depth=j.get('tess_depth_ppm'), tess_depth_err=j.get('tess_depth_err_ppm'),
+    75	                     n_cov=j.get('n_cov'))
+    76	        rows.append(r)
+    77	    L = []
+    78	    ctl = [r for r in rows if r['kind'] == 'control']
+    79	    L.append(f'## Controls: {len(ctl)} known long-period planets as periodic signals')
+    80	    from collections import Counter
+    81	    L.append('labels: ' + ', '.join(f'{k} {v}' for k, v in Counter(r['label'] for r in ctl).items()))
+    82	    sens = [r for r in ctl if (r.get('snr_exp') or 0) >= 7]
+    83	    L.append(f'expected TESS SNR >= 7: {len(sens)}; of those backs {sum(r["label"] == "backs" for r in sens)}, '
+    84	             f'rules out {sum(r["label"] == "rules out" for r in sens)}')
+    85	    L.append('| planet | KIC | Tmag | depth ppm | transits in TESS | exp. SNR | log10 BF | label |')
+    86	    L.append('|---|---|---|---|---|---|---|---|')
+    87	    for r in sorted(ctl, key=lambda r: -(r.get('snr_exp') or 0)):
+    88	        L.append(f"| {r['name']} | {r['kic']} | {r['tmag']} | {r['depth_ppm'] or 0:.0f} | {r.get('n_cov')} | "
+    89	                 f"{r.get('snr_exp')} | {r.get('log10_bf')} | {r['label']} |")
+    90	    ps = [r for r in rows if r['kind'] == 'pseudo']
+    91	    L.append(f'\n## Pseudo-singles: {len(ps)} known planets entered as one transit')
+    92	    L.append(f"true period supported by TESS: {sum(bool(r.get('true_hit')) for r in ps)}; "
+    93	             f"true period wrongly ruled out: {sum(bool(r.get('true_excluded')) for r in ps)}")
+    94	    L.append('| planet | true P (d) | Kepler excl. | TESS excl. | TESS covered | supported ranges | true P hit | aliases | wrongly excl. |')
+    95	    L.append('|---|---|---|---|---|---|---|---|---|')
+    96	    for r in sorted(ps, key=lambda r: -(r.get('frac_tess_excl') or 0)):
+    97	        L.append(f"| {r['name']} | {r['true_P']:.2f} | {r.get('frac_kep_excl') or 0:.0%} | {r.get('frac_tess_excl') or 0:.0%} | "
+    98	                 f"{r.get('frac_tess_cov') or 0:.0%} | {r.get('n_sup_ranges')} | {r.get('true_hit')} | "
+    99	                 f"{' '.join(r.get('alias_hits') or [])} | {r.get('true_excluded')} |")
+   100	    sg = [r for r in rows if r['kind'] == 'single']
+   101	    L.append(f'\n## Single-transit leads: {len(sg)}')
+   102	    L.append('| KIC | source | depth ppm | Tmag | TESS excl. | TESS covered | supported ranges (d) | label |')
+   103	    L.append('|---|---|---|---|---|---|---|---|')
+   104	    for r in sorted(sg, key=lambda r: -(r.get('frac_tess_excl') or 0)):
+   105	        L.append(f"| {r['kic']} | {r['source']} | {r['depth_ppm'] or 0:.0f} | {r['tmag']} | {r.get('frac_tess_excl') or 0:.1%} | "
+   106	                 f"{r.get('frac_tess_cov') or 0:.0%} | {r.get('sup')} | {r['label']} |")
+   107	    txt = '\n'.join(L) + '\n'
+   108	    if a.out:
+   109	        open(a.out, 'w').write(txt)
+   110	    print(txt)
+   111	    json.dump(rows, open(os.path.join(a.out and os.path.dirname(a.out) or '.', 'pair_eval.json'), 'w'), default=str, indent=1)
+   112	
+   113	
+   114	if __name__ == '__main__':
+   115	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/tess_pair_list.py (113 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Input list for the TESS pairing pilot (tools/analysis/tess_deep.py on long-period and single-transit Kepler signals).
+     3	
+     4	Usage:  tess_pair_list.py --out DIR [--probe] [--n-controls 40] [--min-depth 2500]
+     5	Writes DIR/pair_list.csv with the tess_deep columns (kic, period_d, epoch_mjd, duration_h, depth_ppm, n_tr, kind, name,
+     6	pmin, pmax) plus true_period_d and source. Three groups:
+     7	  1. control     confirmed long-period KOIs (NASA Exoplanet Archive cumulative table, P >= 100 d, depth >= MIN ppm,
+     8	                 Kp <= 15.5) as periodic signals: does TESS back a known transit when it should?
+     9	  2. pseudo      the same planets entered as single transits (one Kepler epoch, no period): does the single-transit
+    10	                 period scan find TESS dips at the true period, and exclude the rest?
+    11	  3. single      our own single-transit leads plus published Kepler single transits (VizieR; read with --probe first).
+    12	--probe writes DIR/probe.txt: VizieR catalogue search results and the columns of each candidate table."""
+    13	import argparse, csv, io, math, os, sys, urllib.parse, urllib.request
+    14	
+    15	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    16	TAP = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
+    17	COLS = ['kic', 'period_d', 'epoch_mjd', 'duration_h', 'depth_ppm', 'n_tr', 'kind', 'name', 'pmin', 'pmax',
+    18	        'true_period_d', 'source']
+    19	
+    20	# our own single-transit leads (candidates/README.md): kic, mid-time MJD, depth ppm, duration h, pmin d
+    21	OWN_SINGLES = [
+    22	    (10284655, 55990.74, 1150, 15.0, 434, 'ours: best single'),
+    23	    (7541738, 55481.57, 670, 15.0, 530, 'ours: marginal single'),
+    24	    (7694531, 56185.19, 340, 10.5, 292, 'ours: marginal single'),
+    25	    (5868059, 56366.9, 418, 12.5, 200, 'ours: Q16 single'),
+    26	]
+    27	
+    28	
+    29	def tap(query):
+    30	    u = TAP + '?' + urllib.parse.urlencode(dict(query=query, format='csv'))
+    31	    with urllib.request.urlopen(u, timeout=120) as r:
+    32	        return list(csv.DictReader(io.StringIO(r.read().decode())))
+    33	
+    34	
+    35	def controls(n, min_depth):
+    36	    q = ("select kepid,kepoi_name,kepler_name,koi_period,koi_time0bk,koi_duration,koi_depth,koi_kepmag "
+    37	         "from cumulative where koi_disposition='CONFIRMED' and koi_period>=100 and koi_depth>=%d "
+    38	         "and koi_kepmag<=15.5 order by koi_depth desc" % min_depth)
+    39	    rows = tap(q)
+    40	    seen, out = set(), []
+    41	    for r in rows:
+    42	        kic = int(r['kepid'])
+    43	        if kic in seen:
+    44	            continue
+    45	        seen.add(kic)
+    46	        P = float(r['koi_period']); t0 = float(r['koi_time0bk']) + BKJD_TO_MJD
+    47	        dur = float(r['koi_duration']); dep = float(r['koi_depth'])
+    48	        name = (r['kepler_name'] or r['kepoi_name']).replace(' ', '')
+    49	        n_tr = int(1470 / P) + 1
+    50	        out.append(dict(kic=kic, period_d=f'{P:.8f}', epoch_mjd=f'{t0:.6f}', duration_h=f'{dur:.3f}',
+    51	                        depth_ppm=f'{dep:.1f}', n_tr=n_tr, kind='control', name=name, pmin='', pmax='',
+    52	                        true_period_d=f'{P:.6f}', source='archive cumulative CONFIRMED'))
+    53	        # pseudo-single: the transit nearest the middle of the Kepler data (MJD ~55700)
+    54	        k = round((55700.0 - t0) / P)
+    55	        t1 = t0 + k * P
+    56	        pmin = max(30.0, 0.55 * P); pmax = min(5000.0, 2.5 * P)
+    57	        out.append(dict(kic=kic, period_d='', epoch_mjd=f'{t1:.6f}', duration_h=f'{dur:.3f}', depth_ppm=f'{dep:.1f}',
+    58	                        n_tr=1, kind='single', name=name + '_pseudo', pmin=f'{pmin:.1f}', pmax=f'{pmax:.1f}',
+    59	                        true_period_d=f'{P:.6f}', source='pseudo-single of a confirmed planet'))
+    60	        if len(seen) >= n:
+    61	            break
+    62	    return out
+    63	
+    64	
+    65	def own():
+    66	    return [dict(kic=k, period_d='', epoch_mjd=t, duration_h=d, depth_ppm=dep, n_tr=1, kind='single', name='single',
+    67	                 pmin=pm, pmax=5000, true_period_d='', source=s) for k, t, dep, d, pm, s in OWN_SINGLES]
+    68	
+    69	
+    70	def probe(path):
+    71	    from astroquery.vizier import Vizier
+    72	    lines = []
+    73	    for kw in ['Kepler single transit', 'Kepler long-period transiting planets', 'Kawahara Masuda',
+    74	               'Foreman-Mackey long-period', 'Uehara single transit', 'Planet Hunters long period Kepler',
+    75	               'Herman single transit Kepler', 'Kepler single-transit candidates']:
+    76	        try:
+    77	            cats = Vizier.find_catalogs(kw)
+    78	            for k, v in cats.items():
+    79	                lines.append(f'[{kw}] {k}: {v.description}')
+    80	        except Exception as e:  # noqa: BLE001
+    81	            lines.append(f'[{kw}] error {e}')
+    82	    ids = sorted({l.split(']')[1].split(':')[0].strip() for l in lines if '] J/' in l})
+    83	    v = Vizier(row_limit=4, columns=['**'])
+    84	    for cid in ids:
+    85	        try:
+    86	            for t in v.get_catalogs(cid):
+    87	                lines.append(f'== {cid} table {t.meta.get("name")} rows(shown) {len(t)} cols: {", ".join(t.colnames)}')
+    88	                for r in t[:3]:
+    89	                    lines.append('   ' + ' | '.join(str(r[c]) for c in t.colnames[:16]))
+    90	        except Exception as e:  # noqa: BLE001
+    91	            lines.append(f'== {cid} error {e}')
+    92	    open(path, 'w').write('\n'.join(lines) + '\n')
+    93	    print('\n'.join(lines))
+    94	
+    95	
+    96	def main():
+    97	    ap = argparse.ArgumentParser()
+    98	    ap.add_argument('--out', required=True)
+    99	    ap.add_argument('--probe', action='store_true')
+   100	    ap.add_argument('--n-controls', type=int, default=40)
+   101	    ap.add_argument('--min-depth', type=float, default=2500)
+   102	    a = ap.parse_args()
+   103	    os.makedirs(a.out, exist_ok=True)
+   104	    if a.probe:
+   105	        probe(os.path.join(a.out, 'probe.txt'))
+   106	    rows = own() + controls(a.n_controls, a.min_depth)
+   107	    with open(os.path.join(a.out, 'pair_list.csv'), 'w', newline='') as f:
+   108	        w = csv.DictWriter(f, fieldnames=COLS); w.writeheader(); w.writerows(rows)
+   109	    print(f'{len(rows)} rows -> {a.out}/pair_list.csv')
+   110	
+   111	
+   112	if __name__ == '__main__':
+   113	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/tess_single.py (167 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Look for another transit of a Kepler single-transit candidate in TESS full-frame images.
+     3	
+     4	Usage: python3 tools/analysis/tess_single.py KIC DEPTH_PPM DURATION_H [--radec RA,DEC] [--out DIR]
+     5	                                             [--size 11] [--cache DIR]
+     6	TESS has observed the Kepler field in many sectors since 2019. For each sector that covers the star
+     7	(TESScut), this makes simple aperture photometry from an FFI cutout (aperture: pixels within 1.5 px of the
+     8	star; background: median of pixels beyond 4 px; quality 0 only), and slides a box of the candidate's duration over the
+     9	light curve, measuring each box against a straight-line baseline fitted to the day on either side. It reports:
+    10	  - per sector: cadence, the noise of one duration-long box (ppm), the expected SNR of the candidate's
+    11	    depth, and the fraction of injected copies of the candidate (box of DEPTH_PPM, DURATION_H at random
+    12	    times) recovered at SNR >= 7: can TESS see this transit at all?
+    13	  - the deepest box dips found (time, depth, SNR) for a person to look at; a real second transit would be a
+    14	    dip near DEPTH_PPM at SNR >= 7 that is not at a sector or orbit edge.
+    15	TESS pixels are 21 arcsec, so the aperture includes neighbours: a dip here confirms a period, not the source.
+    16	Writes DIR/KIC_tess.json and DIR/KIC_tess.png. RA/Dec default to the Kepler light-curve header.
+    17	"""
+    18	import argparse, glob, io, json, os, sys, urllib.parse, zipfile
+    19	import numpy as np
+    20	from astropy.io import fits
+    21	import matplotlib
+    22	matplotlib.use('Agg')
+    23	import matplotlib.pyplot as plt
+    24	
+    25	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    26	from vet_events import fetch, _get  # noqa: E402
+    27	
+    28	TESSCUT = 'https://mast.stsci.edu/tesscut/api/v0.1'
+    29	BTJD_TO_MJD = 2457000.0 - 2400000.5
+    30	
+    31	
+    32	def radec_from_kepler(kic, cache):
+    33	    p = fetch(kic, cache)[0]
+    34	    h = fits.getheader(p, 0)
+    35	    return float(h['RA_OBJ']), float(h['DEC_OBJ'])
+    36	
+    37	
+    38	def sectors(ra, dec):
+    39	    q = urllib.parse.urlencode(dict(ra=ra, dec=dec, radius='0m'))
+    40	    return sorted({int(r['sector']) for r in json.loads(_get(f'{TESSCUT}/sector?{q}'))['results']})
+    41	
+    42	
+    43	def cutout(ra, dec, sector, size, cache):
+    44	    p = os.path.join(cache, f'tess_{ra:.5f}_{dec:.5f}_{sector}_{size}.fits')
+    45	    if not os.path.exists(p):
+    46	        q = urllib.parse.urlencode(dict(ra=ra, dec=dec, x=size, y=size, sector=sector))
+    47	        z = zipfile.ZipFile(io.BytesIO(_get(f'{TESSCUT}/astrocut?{q}')))
+    48	        names = [n for n in z.namelist() if n.endswith('.fits')]
+    49	        if not names:
+    50	            raise IOError(f'no cutout for sector {sector}')
+    51	        open(p + '.part', 'wb').write(z.read(names[0]))
+    52	        os.replace(p + '.part', p)
+    53	    return p
+    54	
+    55	
+    56	def photometry(path):
+    57	    with fits.open(path) as h:
+    58	        d = h[1].data
+    59	        t, f, q = d['TIME'], d['FLUX'].astype(float), d['QUALITY']
+    60	    n = f.shape[1]
+    61	    yy, xx = np.indices(f.shape[1:])
+    62	    c = (n - 1) / 2
+    63	    r = np.hypot(xx - c, yy - c)
+    64	    ap, bk = r <= 1.5, r > 4
+    65	    bkg = np.nanmedian(f[:, bk], axis=1)
+    66	    flux = np.nansum(f[:, ap], axis=1) - ap.sum() * bkg
+    67	    ok = (q == 0) & np.isfinite(t) & np.isfinite(flux) & (flux > 0)
+    68	    t, flux = t[ok], flux[ok]
+    69	    return t + BTJD_TO_MJD, flux / np.nanmedian(flux)
+    70	
+    71	
+    72	def local_depth(t, y, tc, dur, base=1.0):
+    73	    """depth of a box of length dur at tc against a straight line fitted to the flux from dur/2 + 0.1 d to
+    74	    dur/2 + base d on both sides (the box itself never enters the baseline). NaN without both sides."""
+    75	    dt = t - tc
+    76	    m_in = np.abs(dt) < dur / 2
+    77	    m_out = (np.abs(dt) > dur / 2 + 0.1) & (np.abs(dt) < dur / 2 + base)
+    78	    if m_in.sum() < 3 or (dt[m_out] < 0).sum() < 5 or (dt[m_out] > 0).sum() < 5:
+    79	        return np.nan, int(m_in.sum())
+    80	    c = np.polyfit(dt[m_out], y[m_out], 1)
+    81	    return float(np.mean(np.polyval(c, dt[m_in]) - y[m_in]) / c[1]), int(m_in.sum())
+    82	
+    83	
+    84	def box_scan(t, y, dur, step):
+    85	    """local box depth on a grid of times; noise = robust scatter of all box depths (includes red noise)."""
+    86	    cad = np.median(np.diff(t))
+    87	    grid = np.arange(t.min() + dur / 2, t.max() - dur / 2, step)
+    88	    dep = np.full(len(grid), np.nan)
+    89	    for i, tc in enumerate(grid):
+    90	        d, k = local_depth(t, y, tc, dur)
+    91	        if k >= 0.7 * dur / cad:
+    92	            dep[i] = d
+    93	    v = dep[np.isfinite(dep)]
+    94	    sig = 1.4826 * np.median(np.abs(v - np.median(v))) if v.size > 20 else np.nan
+    95	    return grid, dep, sig
+    96	
+    97	
+    98	def analyse_sector(t, y, depth, dur, rng, n_inj=200):
+    99	    cad = np.median(np.diff(t))
+   100	    grid, dep, sig = box_scan(t, y, dur, max(cad, dur / 6))
+   101	    # injection: put the candidate at random times and measure its box depth there the same way
+   102	    rec, ok = 0, 0
+   103	    for _ in range(n_inj):
+   104	        tc = rng.uniform(t.min() + dur, t.max() - dur)
+   105	        m = np.abs(t - tc) < dur / 2
+   106	        if m.sum() < 0.7 * dur / cad:
+   107	            continue
+   108	        d, _ = local_depth(t, y * np.where(m, 1 - depth, 1.0), tc, dur)
+   109	        if not np.isfinite(d):
+   110	            continue
+   111	        ok += 1
+   112	        rec += d / sig >= 7
+   113	    res = y / np.median(y) - 1
+   114	    return res, grid, dep, sig, (rec / ok if ok else np.nan)
+   115	
+   116	
+   117	def main():
+   118	    ap = argparse.ArgumentParser()
+   119	    ap.add_argument('kic', type=int); ap.add_argument('depth_ppm', type=float); ap.add_argument('dur_h', type=float)
+   120	    ap.add_argument('--radec'); ap.add_argument('--out', default='tess'); ap.add_argument('--size', type=int, default=11)
+   121	    ap.add_argument('--cache', default='lc_cache')
+   122	    a = ap.parse_args()
+   123	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.cache, exist_ok=True)
+   124	    ra, dec = map(float, a.radec.split(',')) if a.radec else radec_from_kepler(a.kic, a.cache)
+   125	    depth, dur = a.depth_ppm * 1e-6, a.dur_h / 24
+   126	    rng = np.random.default_rng(1)
+   127	    secs = sectors(ra, dec)
+   128	    print(f'KIC {a.kic} RA {ra:.5f} Dec {dec:.5f}: TESS sectors {secs}', flush=True)
+   129	    summary, dips, panels = [], [], []
+   130	    for s in secs:
+   131	        try:
+   132	            t, y = photometry(cutout(ra, dec, s, a.size, a.cache))
+   133	            if len(t) < 100:
+   134	                raise ValueError('too few good cadences')
+   135	            res, grid, dep, sig, frac = analyse_sector(t, y, depth, dur, rng)
+   136	        except Exception as e:
+   137	            summary.append(dict(sector=s, error=str(e)[:120])); print(s, 'error', e, flush=True); continue
+   138	        cad_min = round(float(np.median(np.diff(t))) * 1440, 1)
+   139	        row = dict(sector=s, n=len(t), cadence_min=cad_min, mjd_range=[round(float(t.min()), 2), round(float(t.max()), 2)],
+   140	                   box_noise_ppm=round(sig * 1e6, 1), expected_snr=round(depth / sig, 2), injected_recovered=round(float(frac), 3))
+   141	        summary.append(row); print(json.dumps(row), flush=True)
+   142	        good = np.isfinite(dep)
+   143	        for i in np.argsort(-np.where(good, dep, -np.inf))[:3]:
+   144	            if good[i]:
+   145	                dips.append(dict(sector=s, mjd=round(float(grid[i]), 3), depth_ppm=round(float(dep[i]) * 1e6, 1),
+   146	                                 snr=round(float(dep[i] / sig), 2)))
+   147	        panels.append((s, t, res, grid, dep, sig))
+   148	    dips.sort(key=lambda d: -d['snr'])
+   149	    out = dict(kic=a.kic, ra=ra, dec=dec, depth_ppm=a.depth_ppm, dur_h=a.dur_h, sectors=summary, top_dips=dips[:15])
+   150	    json.dump(out, open(os.path.join(a.out, f'{a.kic}_tess.json'), 'w'), indent=1)
+   151	    if panels:
+   152	        fig, ax = plt.subplots(len(panels), 1, figsize=(12, 1.8 * len(panels) + 0.5), squeeze=False)
+   153	        for k, (s, t, res, grid, dep, sig) in enumerate(panels):
+   154	            a_ = ax[k, 0]
+   155	            a_.plot(t, res * 1e6, ',', color='0.6')
+   156	            a_.plot(grid, -dep * 1e6, '-', color='C0', lw=0.8)
+   157	            a_.axhline(-a.depth_ppm, color='r', lw=0.6, ls='--')
+   158	            a_.set_ylim(-4 * a.depth_ppm, 3 * a.depth_ppm)
+   159	            a_.set_ylabel(f'S{s} ppm', fontsize=8)
+   160	        ax[0, 0].set_title(f'KIC {a.kic} in TESS FFIs: grey residuals, blue {a.dur_h} h box mean, red = candidate depth', fontsize=9)
+   161	        ax[-1, 0].set_xlabel('MJD')
+   162	        fig.tight_layout(); fig.savefig(os.path.join(a.out, f'{a.kic}_tess.png'), dpi=80); plt.close(fig)
+   163	    print(json.dumps(dict(top_dips=dips[:10])))
+   164	
+   165	
+   166	if __name__ == '__main__':
+   167	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/unpack_results.sh (23 lines) =====
+     1	#!/bin/bash
+     2	# Unpacks the result batches of one stage (a results/<stage> directory of branch pilot-results)
+     3	# into flat files in OUTDIR:
+     4	#   status.txt   one line per star: "KIC ok|fail|fallback ..." (the result file's first line)
+     5	#   fold.txt     fold / peak / tce / best / star lines of the stars whose status is ok
+     6	#   fallback.txt the same lines for stars whose search needs NASA's path (status fallback)
+     7	#   check.txt    gap-filling check lines, "KIC <line>"
+     8	#   missing.txt  stars of finished pods without any result file (the retry list)
+     9	# Usage: tools/analysis/unpack_results.sh RESULTS_STAGE_DIR OUTDIR
+    10	set -euo pipefail
+    11	src=$1; out=$2; tmp=$(mktemp -d)
+    12	mkdir -p "$out"; : > "$out/status.txt"; : > "$out/fold.txt"; : > "$out/fallback.txt"; : > "$out/check.txt"
+    13	for t in "$src"/*/batches/*.tgz; do [ -e "$t" ] && tar xzf "$t" -C "$tmp"; done
+    14	[ -d "$tmp/stars" ] && for f in "$tmp"/stars/*.txt; do
+    15	  awk -v so="$out/status.txt" -v fo="$out/fold.txt" -v fb="$out/fallback.txt" -v co="$out/check.txt" '
+    16	    NR == 1 { k = $2; st = $3; sub(/^status /, ""); print >> so; next }
+    17	    /^check / { sub(/^check /, ""); print k, $0 >> co; next }
+    18	    { if (st == "ok") print >> fo; else if (st == "fallback") print >> fb }' "$f"
+    19	done
+    20	cat "$src"/*/missing.txt 2>/dev/null | sort -u > "$out/missing.txt" || true
+    21	mkdir -p "$out/fail"; [ -d "$tmp/fail" ] && cp "$tmp"/fail/* "$out/fail/" 2>/dev/null || true
+    22	echo "$(wc -l < "$out/status.txt") stars: ok $(awk '$2 == "ok"' "$out/status.txt" | wc -l), fail $(awk '$2 == "fail"' "$out/status.txt" | wc -l), fallback $(awk '$2 == "fallback"' "$out/status.txt" | wc -l); missing $(wc -l < "$out/missing.txt")"
+    23	rm -rf "$tmp"
+
+
+===== FILE: llm/facts/repo/tools/analysis/vet_events.py (246 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Look at the light curve around single events: plot + shape metrics, to sort real transit-like dips
+     3	from the usual Kepler single-event impostors.
+     4	
+     5	Impostors and what separates them:
+     6	  - sudden pixel sensitivity dropout (SPSD): a step down that does not recover -> large 'step'
+     7	  - stellar variability / spot: no flat baseline, the dip is part of a wave -> large 'wiggle'
+     8	  - systematic at a gap edge or momentum dump -> 'gap_near', 'qual' flags
+     9	  - eclipsing-binary eclipse: V-shaped and/or deep (shape needs a look; depth > ~3% is suspicious)
+    10	A transit: flat baseline both sides at the same level, a dip of duration ~ the matched template, and
+    11	the same dip in SAP flux (so not made by PDC's corrections).
+    12	
+    13	Input: CSV with columns kic, time_mjd, dur_h (single_events.py output; double candidates are passed with
+    14	--double: t1_mjd/t2_mjd). Downloads long-cadence FITS from STScI's AWS mirror into --cache.
+    15	Output: --outdir/<kic>.png and --outdir/metrics.csv, with pass=1 for events that look transit-like by the
+    16	numbers (SNR >= 7 in PDC with red noise included, no step > 4 sigma, variability < 1.5x the depth, same depth in SAP within 2x, >= 3 unflagged in-event
+    17	cadences covering >= 60% of the event and < 50% flagged, no step > 4 sigma, out-of-event variability < 1.5x the depth, no data gap within the event).
+    18	Pass is a pre-filter for looking, not a verdict.
+    19	Usage: vet_events.py candidates.csv --top 40 --outdir vet --cache lc_cache
+    20	"""
+    21	import argparse, csv, fcntl, glob, json, math, os, re, sys, urllib.request
+    22	import numpy as np
+    23	from astropy.io import fits
+    24	import matplotlib
+    25	matplotlib.use('Agg')
+    26	import matplotlib.pyplot as plt
+    27	
+    28	S3 = 'https://stpubdata.s3.amazonaws.com'
+    29	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    30	
+    31	
+    32	def _get(url, tries=6):
+    33	    """GET with bounded exponential backoff on transient errors (connection refused/reset, timeouts, 5xx)."""
+    34	    import time, urllib.error
+    35	    for i in range(tries):
+    36	        try:
+    37	            return urllib.request.urlopen(url, timeout=60).read()
+    38	        except urllib.error.HTTPError as e:
+    39	            if e.code < 500 or i == tries - 1:
+    40	                raise
+    41	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+    42	            if i == tries - 1:
+    43	                raise
+    44	        time.sleep(min(60, 2 ** i) + 0.1 * i)
+    45	
+    46	
+    47	def fetch(kic, cache):
+    48	    """All long-cadence FITS of a star. The cache is trusted only when a manifest written after a complete,
+    49	    untruncated S3 listing and full download says so; downloads go to a per-process temp name and are
+    50	    checked (opens as FITS, has the light-curve columns) before the atomic rename. One process per star
+    51	    at a time (lock file)."""
+    52	    import fcntl
+    53	    kp = f'{kic:09d}'
+    54	    d = os.path.join(cache, kp)
+    55	    os.makedirs(d, exist_ok=True)
+    56	    man = os.path.join(d, 'MANIFEST')
+    57	    with open(os.path.join(d, '.lock'), 'w') as lk:
+    58	        fcntl.flock(lk, fcntl.LOCK_EX)
+    59	        if os.path.exists(man):
+    60	            names = open(man).read().split()
+    61	            paths = [os.path.join(d, n) for n in names]
+    62	            if names and all(os.path.exists(x) for x in paths):
+    63	                return paths
+    64	        pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+    65	        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    66	        if '<IsTruncated>false</IsTruncated>' not in xml:
+    67	            raise IOError(f'S3 listing for {kic} truncated or malformed')
+    68	        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+    69	        if not keys:
+    70	            raise IOError(f'no light curves listed for {kic}')
+    71	        out = []
+    72	        for k in keys:
+    73	            p = os.path.join(d, os.path.basename(k))
+    74	            if not os.path.exists(p):
+    75	                tmp = f'{p}.{os.getpid()}.part'
+    76	                with open(tmp, 'wb') as f:
+    77	                    f.write(_get(f'{S3}/{k}'))
+    78	                with fits.open(tmp) as h:          # integrity: must parse and carry the columns we use
+    79	                    cols = h[1].columns.names
+    80	                    if not {'TIME', 'PDCSAP_FLUX', 'SAP_FLUX', 'SAP_QUALITY'} <= set(cols):
+    81	                        raise IOError(f'{k}: missing light-curve columns')
+    82	                os.replace(tmp, p)
+    83	            out.append(p)
+    84	        with open(man + '.tmp', 'w') as f:
+    85	            f.write('\n'.join(os.path.basename(x) for x in out) + '\n')
+    86	        os.replace(man + '.tmp', man)
+    87	        return out
+    88	
+    89	
+    90	def load(files):
+    91	    T, P, S, Q, QT = [], [], [], [], []
+    92	    for f in files:
+    93	        with fits.open(f) as h:
+    94	            t = h[1].data
+    95	            q = h[0].header.get('QUARTER', -1)
+    96	            tt = np.asarray(t['TIME'], float) + BKJD_TO_MJD
+    97	            for arr, col in ((P, 'PDCSAP_FLUX'), (S, 'SAP_FLUX')):
+    98	                x = np.asarray(t[col], float); m = np.nanmedian(x); arr.append(x / m if m else x)
+    99	            T.append(tt); Q.append(np.asarray(t['SAP_QUALITY'], int)); QT.append(np.full(tt.size, q))
+   100	    return (np.concatenate(T), np.concatenate(P), np.concatenate(S), np.concatenate(Q), np.concatenate(QT))
+   101	
+   102	
+   103	CAD = 29.4243814 / 1440   # long cadence, days
+   104	
+   105	
+   106	def metrics(t, f, q, tc, dur_h):
+   107	    """Shape metrics of one event. Baselines are 1 d on each side, kept clear of the event by half a
+   108	    duration (or 0.1 d) so a slightly off-centre or long event does not leak into them. The depth error
+   109	    includes red noise: the scatter of duration-long bin means away from the event, not only the
+   110	    per-cadence scatter / sqrt(n)."""
+   111	    d = dur_h / 24
+   112	    ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
+   113	    t, f = t[ok], f[ok]
+   114	    inn = np.abs(t - tc) <= d / 2
+   115	    m = max(0.5 * d, 0.1)
+   116	    pre = (t >= tc - d / 2 - m - 1.0) & (t < tc - d / 2 - m)
+   117	    post = (t > tc + d / 2 + m) & (t <= tc + d / 2 + m + 1.0)
+   118	    n_exp = max(1, int(round(d / CAD)))
+   119	    valid_frac = round(min(1.0, inn.sum() / n_exp), 2)
+   120	    span = np.abs(t - tc) <= 2 * d + 0.5
+   121	    cover = span.sum() / max(1, int(round((4 * d + 1.0) / CAD)))
+   122	    near = np.sort(t[span])
+   123	    gap_near = int(near.size < 2 or np.max(np.diff(near)) > 0.1 or cover < 0.8)
+   124	    bad = dict(n_in=int(inn.sum()), n_good_in=int(inn.sum()), valid_frac_in=valid_frac, depth_ppm=np.nan,
+   125	               snr=np.nan, step_sig=np.nan, wiggle=np.nan, gap_near=1, one_sided=1)
+   126	    # a transit next to a data gap keeps a one-sided baseline (real ones do sit at gap edges)
+   127	    two_sided = pre.sum() >= 5 and post.sum() >= 5
+   128	    if inn.sum() < 2 or (pre.sum() < 5 and post.sum() < 5):
+   129	        return bad
+   130	    bl = np.r_[f[pre], f[post]]
+   131	    base = np.median(bl)
+   132	    white = 1.4826 * np.median(np.abs(bl - base))
+   133	    depth = base - np.median(f[inn])
+   134	    step = np.median(f[pre]) - np.median(f[post]) if two_sided else 0.0
+   135	    # red noise on the event's own timescale: MAD of means of n_in-cadence bins in +-3 d, event excluded
+   136	    ctx = (np.abs(t - tc) <= 3) & (np.abs(t - tc) > d / 2 + m)
+   137	    nb = max(2, int(inn.sum()))
+   138	    fc = f[ctx]
+   139	    k = fc.size // nb
+   140	    red = 1.4826 * np.median(np.abs(fc[:k * nb].reshape(k, nb).mean(1) - base)) if k >= 5 else np.nan
+   141	    err = max(white / math.sqrt(max(inn.sum(), 1)), red if math.isfinite(red) else 0.0)
+   142	    # variability around the event, on the event's timescale, relative to the depth
+   143	    nk = max(3, int(d / CAD))
+   144	    cf = f[(np.abs(t - tc) <= 3)]; ct = t[(np.abs(t - tc) <= 3)]
+   145	    if cf.size > nk + 5:
+   146	        sm = np.convolve(cf, np.ones(nk) / nk, mode='valid'); tm = ct[nk // 2: nk // 2 + sm.size]
+   147	        sm = sm[np.abs(tm - tc) > d / 2 + m] if np.any(np.abs(tm - tc) > d / 2 + m) else sm
+   148	    else:
+   149	        sm = cf
+   150	    wig = (np.percentile(sm, 95) - np.percentile(sm, 5)) / depth if depth > 0 else np.inf
+   151	    return dict(n_in=int(inn.sum()), n_good_in=int(inn.sum()), valid_frac_in=valid_frac,
+   152	                depth_ppm=round(depth * 1e6, 1),
+   153	                snr=round(depth / err, 1) if err > 0 else np.nan,
+   154	                # step in units of the same (red-noise-aware) error: a slow trend is not a sudden step
+   155	                step_sig=round(step / (err * math.sqrt(2)), 1) if err > 0 else np.nan,
+   156	                one_sided=int(not two_sided),
+   157	                wiggle=round(wig, 2), gap_near=gap_near)
+   158	
+   159	
+   160	def main():
+   161	    ap = argparse.ArgumentParser()
+   162	    ap.add_argument('csv'); ap.add_argument('--top', type=int, default=40)
+   163	    ap.add_argument('--outdir', default='vet'); ap.add_argument('--cache', default='lc_cache')
+   164	    ap.add_argument('--double', action='store_true')
+   165	    a = ap.parse_args()
+   166	    os.makedirs(a.outdir, exist_ok=True)
+   167	    rows = list(csv.DictReader(open(a.csv)))[:a.top]
+   168	    out, failed = [], []
+   169	    # Checkpoint: one JSON line per finished candidate, {"key", "n", "rows"}; a killed run resumes from it.
+   170	    # The key is the full candidate identity (mode, KIC, every event time and duration), a group is accepted
+   171	    # only with all its rows, and the out dir is locked so two vetters never share a checkpoint.
+   172	    part = os.path.join(a.outdir, 'metrics.partial.v2.jsonl')
+   173	    lockf = open(os.path.join(a.outdir, '.vet.lock'), 'w')
+   174	    try:
+   175	        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+   176	    except OSError:
+   177	        sys.exit(f'{a.outdir} is in use by another vet_events run')
+   178	    done = {}
+   179	    if os.path.exists(part):
+   180	        for ln in open(part):
+   181	            try:
+   182	                x = json.loads(ln)
+   183	            except ValueError:
+   184	                continue  # half-written last line: that candidate is simply redone
+   185	            if isinstance(x, dict) and len(x.get('rows', [])) == x.get('n') and sorted(r['event'] for r in x['rows']) == list(range(1, x['n'] + 1)):
+   186	                done[x['key']] = x['rows']
+   187	    seen = set()
+   188	    for r in rows:
+   189	        kic = int(r['kic'])
+   190	        events = ([(float(r['t1_mjd']), float(r['dur1_h'])), (float(r['t2_mjd']), float(r['dur2_h']))]
+   191	                  if a.double else [(float(r['time_mjd']), float(r['dur_h']))])
+   192	        key = ('double' if a.double else 'single') + f':{kic}:' + ';'.join(f'{tc:.5f}/{d:g}' for tc, d in events)
+   193	        if key in seen:
+   194	            continue  # duplicate input row
+   195	        seen.add(key)
+   196	        if key in done:
+   197	            out.extend(done[key]); continue
+   198	        n0 = len(out)
+   199	        try:
+   200	            t, pdc, sap, q, qt = load(fetch(kic, a.cache))
+   201	        except Exception as e:
+   202	            print(f'{kic}: download/read failed: {e}', file=sys.stderr); failed.append((kic, str(e))); continue
+   203	        fig, axs = plt.subplots(len(events), 2, figsize=(12, 3.2 * len(events)), squeeze=False)
+   204	        for j, (tc, dur) in enumerate(events):
+   205	            m = metrics(t, pdc, q, tc, dur); ms = metrics(t, sap, q, tc, dur)
+   206	            win = np.abs(t - tc) <= dur / 48
+   207	            out.append(dict(kic=kic, event=j + 1, time_mjd=tc, dur_h=dur, quarter=int(qt[np.nanargmin(np.abs(t - tc))]),
+   208	                            flagged_frac_in=round(float(np.mean(q[win] != 0)), 2) if win.any() else 1.0,
+   209	                            **m, sap_depth_ppm=ms['depth_ppm'], qual_flags_near=int(np.any(q[np.abs(t - tc) <= dur / 24] != 0))))
+   210	            for k, (w, ax) in enumerate(zip((3.0, 0.5 + 1.5 * dur / 24), axs[j])):
+   211	                s = np.abs(t - tc) <= w
+   212	                ax.plot(t[s] - tc, sap[s] - np.nanmedian(sap[s]) + np.nanmedian(pdc[s]) - 3 * np.nanstd(pdc[s]), '.', ms=2, color='0.6', label='SAP (offset)')
+   213	                bad = s & (q != 0)
+   214	                ax.plot(t[s] - tc, pdc[s], '.', ms=3, color='C0', label='PDCSAP')
+   215	                ax.plot(t[bad] - tc, pdc[bad], 'x', ms=4, color='C3', label='quality flag')
+   216	                ax.axvspan(-dur / 48, dur / 48, color='C1', alpha=0.15)
+   217	                ax.set_xlabel(f'days from MJD {tc:.3f}'); ax.set_ylabel('relative flux')
+   218	                if k == 0:
+   219	                    ax.set_title(f'KIC {kic} event {j+1}: dur {dur} h, depth {m["depth_ppm"]} ppm, SNR {m["snr"]}, step {m["step_sig"]}σ, wiggle {m["wiggle"]}', fontsize=9)
+   220	                    ax.legend(fontsize=7, loc='lower left')
+   221	        fig.tight_layout(); fig.savefig(os.path.join(a.outdir, f'{kic}.png'), dpi=90); plt.close(fig)
+   222	        with open(part, 'a') as pf:
+   223	            pf.write(json.dumps(dict(key=key, n=len(events), rows=out[n0:]), default=float) + '\n')
+   224	            pf.flush(); os.fsync(pf.fileno())
+   225	        print(f'{kic}: done', file=sys.stderr)
+   226	    for r in out:
+   227	        f = lambda k: float(r[k]) if r[k] is not None else float('nan')
+   228	        d, sd = f('depth_ppm'), f('sap_depth_ppm')
+   229	        r['pass'] = int(f('snr') >= 7 and d > 0 and sd > 0 and 0.5 < sd / d < 2 and r['n_good_in'] >= 3
+   230	                        and f('flagged_frac_in') < 0.5 and f('valid_frac_in') >= 0.6 and abs(f('step_sig')) < 4 and f('wiggle') < 1.5
+   231	                        and not r.get('one_sided') and not r.get('gap_near'))
+   232	        # an event with a baseline on one side only, or next to a gap, cannot be step-tested: it goes to review
+   233	        r['review'] = int(not r['pass'] and (bool(r.get('one_sided')) or bool(r.get('gap_near'))) and f('snr') >= 7)
+   234	    if out:
+   235	        with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
+   236	            w = csv.DictWriter(f, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+   237	    with open(os.path.join(a.outdir, 'failed.csv'), 'w') as fh:
+   238	        fh.write('kic,error\n' + ''.join(f'{k},"{e}"\n' for k, e in failed))
+   239	    if failed:
+   240	        print(f'{len(failed)} of {len(rows)} stars could not be vetted (see failed.csv)', file=sys.stderr)
+   241	        return 2
+   242	    return 0
+   243	
+   244	
+   245	if __name__ == '__main__':
+   246	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/vet_inject.py (101 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vetter completeness on injected signals: run vet_periodic (v2.2, unchanged) on the detections that the
+     3	search made of KR_INJECT_RANDOM injections, with the same injection put back into the light curve it reads.
+     4	
+     5	The search injected each signal into PDCSAP flux inside export_tps.py; the vetter reads the MAST light curve,
+     6	which has no injection. So here the identical trapezoid (export_tps.py: ingress/egress 10 % of the duration
+     7	each, multiplied into the flux, times cadence mid times in MJD) is multiplied into PDCSAP and into SAP
+     8	(SAP depth = depth x CROWDSAP of the quarter, as for a real on-target transit; PDC removes the
+     9	contaminating light). Centroids are left unchanged (no injected centroid motion). Everything else is
+    10	vet_periodic.vet / verdict as they are.
+    11	
+    12	  vet_inject.py build STARDIR [STARDIR ...] --stage NAME --out CSV [--ptol 0.001]
+    13	      One row per recovered injection: matched as in injection_recovery.py (injected truth, any detected
+    14	      TCE at P, P/2, 2P, P/3 or 3P within ptol and an epoch within max(dur/2, 0.1 d) of an injected
+    15	      transit; the true-period match is preferred). Columns: kic, period_d, epoch_mjd, duration_h of the
+    16	      detected TCE (what a real candidate hands the vetter), det_mes, det_pass, alias, and the truth
+    17	      inj_P, inj_t0, inj_depth_ppm, inj_dur_h, stage.
+    18	  vet_inject.py CSV [vet_periodic options]
+    19	      Vets each row on its light curve with the injection (inj_* columns) applied; writes OUTDIR/metrics.csv
+    20	      with the inj_* columns, det_mes, alias and stage carried through.
+    21	"""
+    22	import argparse, csv, glob, os, sys
+    23	import numpy as np
+    24	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    25	
+    26	
+    27	def build(argv):
+    28	    ap = argparse.ArgumentParser(prog='vet_inject.py build')
+    29	    ap.add_argument('dirs', nargs='+'); ap.add_argument('--stage', required=True)
+    30	    ap.add_argument('--out', required=True); ap.add_argument('--ptol', type=float, default=0.001)
+    31	    a = ap.parse_args(argv)
+    32	    rows, n_inj = [], 0
+    33	    for d in a.dirs:
+    34	        for f in sorted(glob.glob(os.path.join(d, '**', 'stars', '*.txt'), recursive=True)):
+    35	            L = open(f, errors='replace').read().splitlines()
+    36	            if not L or ' ok ' not in L[0]:
+    37	                continue
+    38	            tces = []
+    39	            for l in L:
+    40	                p = l.split()
+    41	                if l.startswith('tce ') and len(p) > 11 and p[11] == '1':
+    42	                    tces.append(dict(P=float(p[5]), ep=float(p[6]), mes=float(p[4]), dur=float(p[3]), pas=int(p[2])))
+    43	            for l in L:
+    44	                if not l.startswith('inj '):
+    45	                    continue
+    46	                p = l.split(); n_inj += 1
+    47	                kic, P, t0, dep, dur = int(p[1]), float(p[2]), float(p[3]), float(p[4]), float(p[5])
+    48	                hit = None
+    49	                for m in (1, 0.5, 2, 1 / 3, 3):           # true period first
+    50	                    for t in tces:
+    51	                        if abs(t['P'] - m * P) <= a.ptol * m * P:
+    52	                            ph = (t['ep'] - t0) / P
+    53	                            if abs(ph - round(ph)) * P <= max(dur / 48, 0.1):
+    54	                                hit = (t, m); break
+    55	                    if hit:
+    56	                        break
+    57	                if hit:
+    58	                    t, m = hit
+    59	                    rows.append(dict(kic=kic, period_d=t['P'], epoch_mjd=t['ep'], duration_h=t['dur'],
+    60	                                     det_mes=t['mes'], det_pass=t['pas'], alias=round(m, 4), inj_P=P, inj_t0=t0,
+    61	                                     inj_depth_ppm=dep, inj_dur_h=dur, stage=a.stage))
+    62	    with open(a.out, 'w', newline='') as fh:
+    63	        w = csv.DictWriter(fh, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+    64	    print(f'{a.stage}: {n_inj} injections on ok stars, {len(rows)} recovered '
+    65	          f'({sum(r["alias"] == 1 for r in rows)} at the true period) -> {a.out}')
+    66	
+    67	
+    68	def inject(raw, c):
+    69	    lc = dict(raw)
+    70	    P, t0 = float(c['inj_P']), float(c['inj_t0'])
+    71	    dep, dh = float(c['inj_depth_ppm']) * 1e-6, float(c['inj_dur_h'])
+    72	    ph = ((lc['t'] - t0) / P + 0.5) % 1.0 - 0.5
+    73	    x = np.abs(ph * P) / (dh / 24.0)
+    74	    shape = np.clip((0.5 - x) / 0.1, 0.0, 1.0)
+    75	    shape = np.where(np.isfinite(shape), shape, 0.0)
+    76	    crowd = np.where(np.isfinite(lc['crowd']), lc['crowd'], 1.0)
+    77	    lc['pdc'] = lc['pdc'] * (1.0 - dep * shape)
+    78	    lc['sap'] = lc['sap'] * (1.0 - dep * crowd * shape)
+    79	    return lc
+    80	
+    81	
+    82	def main():
+    83	    if len(sys.argv) > 1 and sys.argv[1] == 'build':
+    84	        return build(sys.argv[2:])
+    85	    import vet_periodic as vp
+    86	    orig_vet, orig_load = vp.vet, vp.load_lc
+    87	
+    88	    def vet_inj(c, files, others=(), _lc=None, _sub=False):
+    89	        if _lc is None:
+    90	            _lc = inject(orig_load(files), c)
+    91	        o, p = orig_vet(c, files, others, _lc=_lc, _sub=_sub)
+    92	        for k in ('inj_P', 'inj_t0', 'inj_depth_ppm', 'inj_dur_h', 'det_mes', 'det_pass', 'alias', 'stage'):
+    93	            if k in c:
+    94	                o[k] = c[k]
+    95	        return o, p
+    96	    vp.vet = vet_inj
+    97	    vp.main()
+    98	
+    99	
+   100	if __name__ == '__main__':
+   101	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/vet_live_summary.py (71 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Progress of the live vetting (scripts/vet_live.sh): branch vet-live against the batches on pilot-results.
+     3	
+     4	Usage (in a clone of the repo): python3 tools/analysis/vet_live_summary.py [--fetch] [--stages "main06 main07"] [--top 60]
+     5	  --fetch   git fetch origin vet-live pilot-results first
+     6	Prints per stage the batches vetted / claimed (being vetted) / waiting, the candidates vetted and passing, the
+     7	vetting rate of the last hour (from the commit messages), and the passing rows (kic, period, depth, snr, n_tr)
+     8	by snr. A pass is a candidate for a human look, not a planet."""
+     9	import argparse, collections, csv, io, os, re, subprocess, time
+    10	
+    11	ap = argparse.ArgumentParser()
+    12	ap.add_argument('--fetch', action='store_true'); ap.add_argument('--stages'); ap.add_argument('--top', type=int, default=60)
+    13	ap.add_argument('--live', default='origin/vet-live'); ap.add_argument('--results', default='origin/pilot-results')
+    14	a = ap.parse_args()
+    15	git = lambda *c: subprocess.run(['git', *c], check=True, capture_output=True, text=True).stdout
+    16	if a.fetch:
+    17	    git('fetch', '-q', 'origin', 'vet-live', 'pilot-results')
+    18	stages = a.stages
+    19	if not stages:
+    20	    conf = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'vetlive.conf')
+    21	    m = re.search(r'^VL_STAGES="([^"]*)"', open(conf).read(), re.M)
+    22	    stages = m.group(1)
+    23	stages = stages.split()
+    24	
+    25	batches = collections.defaultdict(set)                   # stage -> keys (stage/pod/bNNNN)
+    26	for p in git('ls-tree', '-r', '--name-only', a.results, '--', *[f'results/{s}/' for s in stages]).split():
+    27	    m = re.match(r'results/(([^/]+)/[^/]+)/batches/(b\d+)\.tgz$', p)
+    28	    if m: batches[m.group(2)].add(f'{m.group(1)}/{m.group(3)}')
+    29	tree = git('ls-tree', '-r', a.live).splitlines()
+    30	outs, claims = {}, {}
+    31	for l in tree:
+    32	    meta, p = l.split('\t'); sha = meta.split()[2]
+    33	    if p.startswith('out/') and p.endswith('.csv'): outs[p[4:-4]] = sha
+    34	    elif p.startswith('claims/'): claims[p[7:]] = sha
+    35	# read all blobs in one git process (thousands of small CSVs)
+    36	shas = list(outs.values()) + list(claims.values())
+    37	raw = subprocess.run(['git', 'cat-file', '--batch'], input=''.join(s + '\n' for s in shas).encode(), capture_output=True, check=True).stdout
+    38	blob, i = {}, 0
+    39	for s in shas:
+    40	    hdr_end = raw.index(b'\n', i); size = int(raw[i:hdr_end].split()[2])
+    41	    blob[s] = raw[hdr_end + 1:hdr_end + 1 + size].decode(errors='replace'); i = hdr_end + 2 + size
+    42	
+    43	now, stale = time.time(), 90 * 60
+    44	rows = []; per = collections.Counter()
+    45	print(f'{"stage":10} {"batches":>8} {"vetted":>7} {"claimed":>8} {"waiting":>8} {"cands":>7} {"pass":>5} {"errors":>6}')
+    46	for s in stages:
+    47	    done = [k for k in batches[s] if k in outs]
+    48	    cl = [k for k in batches[s] if k not in outs and k in claims and now - float(blob[claims[k]].split()[1]) < stale]
+    49	    n = p = e = 0
+    50	    for k in done:
+    51	        for r in csv.DictReader(io.StringIO(blob[outs[k]])):
+    52	            n += 1; e += r.get('fails', '').startswith('error')
+    53	            if r.get('pass') == '1': p += 1; r['batch'] = k; rows.append(r)
+    54	    print(f'{s:10} {len(batches[s]):8} {len(done):7} {len(cl):8} {len(batches[s]) - len(done) - len(cl):8} {n:7} {p:5} {e:6}')
+    55	
+    56	# rate: "vetted KEY n=.. pass=.. s=.. procs=.. worker=.." commits of the last hour (needs vet-live's history:
+    57	# a shallow fetch shows only the newest commit)
+    58	n1 = cpu = 0; workers = set()
+    59	for l in git('log', '--since=1.hour', '--format=%s', a.live).splitlines():
+    60	    m = re.match(r'vetted \S+ n=(\d+) pass=\d+ s=(\d+) procs=(\d+) worker=(\S+)', l)
+    61	    if m: n1 += int(m.group(1)); cpu += int(m.group(2)) * int(m.group(3)); workers.add(m.group(4))
+    62	print(f'\nlast hour: {n1} candidates vetted by {len(workers)} workers ({", ".join(sorted(workers))})'
+    63	      + (f'; {3600 * n1 / cpu:.0f} candidates per process-hour' if cpu else ''))
+    64	print(f'\npassing rows ({len(rows)}), by snr:')
+    65	print(f'{"kic":>9} {"period_d":>12} {"depth_ppm":>10} {"snr":>7} {"n_tr":>5}  warn / batch')
+    66	def f(x):
+    67	    try: return float(x)
+    68	    except (TypeError, ValueError): return float('nan')
+    69	snr = lambda r: f(r.get('snr')) if f(r.get('snr')) == f(r.get('snr')) else -1e9   # nan last
+    70	for r in sorted(rows, key=lambda r: -snr(r))[:a.top]:
+    71	    print(f"{r['kic']:>9} {f(r['period_d']):12.5f} {r.get('depth_ppm', ''):>10} {r.get('snr', ''):>7} {r.get('n_tr', ''):>5}  {r.get('warn', '')} {r['batch']}")
