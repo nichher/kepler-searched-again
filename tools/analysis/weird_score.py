@@ -26,7 +26,7 @@ from collections import defaultdict
 import numpy as np
 
 FEATS = ['amp_snr', 'skew', 'tail', 'vn', 'per_frac', 'fold_skew', 'res_amp', 'res_skew', 'n_dip', 'dip_max',
-         'dip_cv', 'dip_aper', 'dip_dur', 'n_brt', 'brt_max', 'brt_cv', 'brt_aper', 'brt_dur', 'slow_brt', 'nonstat']
+         'dip_cv', 'dip_aper', 'dip_dur', 'n_brt', 'brt_max', 'brt_cv', 'brt_aper', 'brt_dur', 'slow_brt', 'slow_dip', 'nonstat']
 LOGC = {'n_dip', 'n_brt', 'tail'}
 
 
@@ -53,6 +53,11 @@ def main():
         for r in csv.DictReader(open(a.known)):
             known[int(r['kic'])] = (r['class'], r['name'])
     X = np.array([[math.log1p(float(r[f])) if f in LOGC else float(r[f]) for f in FEATS] for r in rows])
+    bad = ~np.isfinite(X).all(1)
+    if bad.any():   # a non-finite feature would break the forest; such stars are dropped and counted
+        print(f'{int(bad.sum())} stars dropped for non-finite features', file=sys.stderr)
+        rows = [r for r, b in zip(rows, bad) if not b]
+        X = X[~bad]
     n = len(rows)
     from scipy.stats import norm, rankdata
     isref = np.array([int(r['kic']) not in known for r in rows])
@@ -63,30 +68,38 @@ def main():
         Z[:, j] = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), 1e-4, 1 - 1e-4))
     from sklearn.ensemble import IsolationForest
     ref = np.array([int(r['kic']) not in known for r in rows])   # the random sample defines "normal"
-    iso = IsolationForest(n_estimators=1000, random_state=a.seed).fit(Z[ref])
+    iso = IsolationForest(n_estimators=1000, random_state=a.seed, n_jobs=-1).fit(Z[ref])
     s_if = -iso.score_samples(Z)
     top3 = np.sort(np.abs(Z), axis=1)[:, -3:]
     s_ex = np.sqrt((top3 ** 2).sum(1))
 
-    def pr(v):   # percentile among the random-sample stars
+    def pr(v):   # percentile among the random-sample stars (mid-rank, 0..100)
         rv = np.sort(v[ref])
-        return 100 * (np.searchsorted(rv, v, side='left') + 0.5) / len(rv)
+        lo, hi = np.searchsorted(rv, v, side='left'), np.searchsorted(rv, v, side='right')
+        return 100 * ((lo + hi) / 2 + 0.5) / (len(rv) + 1)
     weird = (pr(s_if) + pr(s_ex)) / 2
 
     # shared-event glitch check: for each of a star's strongest events, count the other stars with an event
-    # within +-0.25 d and compare with the local rate (other stars' events within +-15 d). An event is shared
-    # when that count is improbable (Poisson p < 1e-3 per event). The local rate follows quarter gaps and
-    # the changing number of stars observed.
+    # within +-0.25 d, and compare with the local background: the number of other stars with an event per 0.5-d
+    # bin, averaged over the bins within +-15 d that have any events at all (so quarter gaps and the mission
+    # ends do not dilute it) and leaving out the bins next to the event itself (so a spacecraft burst does not
+    # raise its own background). Stars are counted once per bin on both sides. Shared when Poisson p < 1e-3.
     from scipy.stats import poisson
-    allev = []
-    for i, r in enumerate(rows):
-        for t, d, nm in events_of(r):
-            allev.append((t, i))
-    allev.sort()
+    BW = 0.5
+    allev = sorted((t, i) for i, r in enumerate(rows) for t, d, nm in events_of(r))
     ts = np.array([e[0] for e in allev])
     owner = np.array([e[1] for e in allev])
     shared = np.zeros(n)
     nshared = np.zeros(n, int)
+    if len(ts):
+        b0 = np.floor(ts.min() / BW).astype(int)
+        eb = np.floor(ts / BW).astype(int) - b0
+        pairs = np.unique(np.c_[eb, owner], axis=0)          # one entry per (bin, star)
+        per_bin = np.bincount(pairs[:, 0], minlength=eb.max() + 1)
+        mine = {}                                             # bins where each star itself has an event
+        for bb, i in pairs:
+            mine.setdefault(int(i), set()).add(int(bb))
+        half = int(round(15 / BW))
     for i, r in enumerate(rows):
         ev = sorted(events_of(r), key=lambda e: -e[1])
         if not ev:
@@ -95,9 +108,11 @@ def main():
         for k, (t, d, nm) in enumerate(ev):
             lo, hi = np.searchsorted(ts, t - 0.25), np.searchsorted(ts, t + 0.25)
             near = len(set(owner[lo:hi].tolist()) - {i})
-            lo2, hi2 = np.searchsorted(ts, t - 15), np.searchsorted(ts, t + 15)
-            wide = int(np.sum(owner[lo2:hi2] != i))
-            lam = max(wide * 0.5 / 30.0, 0.05)
+            bc = int(np.floor(t / BW)) - b0
+            idx = np.r_[max(bc - half, 0):max(bc - 1, 0), bc + 2:min(bc + half + 1, len(per_bin))]
+            cnt = per_bin[idx] - np.array([1 if j in mine.get(i, ()) else 0 for j in idx], int)
+            used = per_bin[idx] > 0
+            lam = max(float(cnt[used].mean()) if used.any() else 0.0, 0.05)
             sh = poisson.sf(near - 1, lam) < 1e-3 if near > 0 else False
             w = 1.0 / (k + 1)
             wsum += w
@@ -146,7 +161,7 @@ def main():
             w.writerow([rk, k, cat, f'{weird[i]:.2f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
                         f'{rb:.2f}', f'{float(r["season"]):.2f}', '|'.join(sorted(set(koi.get(k, [])))),
                         int(k in tce), ':'.join(known[k]) if k in known else '', r['dip_top'], r['brt_top'],
-                        f'{10 ** float(r["per_p"]):.3f}', f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}',
+                        (f'{10 ** float(r["per_p"]):.3f}' if float(r['per_frac']) > 0 else ''), f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}',
                         r.get('dip_sap', ''), r.get('brt_sap', ''), r.get('q_ramp', ''),
                         r.get(f'{strongest}_edge', ''), r.get('slow_sap', '')])
     print(f'{n} stars ranked ({int(ref.sum())} in the reference sample)', file=sys.stderr)

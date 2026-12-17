@@ -5,14 +5,17 @@ instrument effects.
 Input: CACHE/<kic>.npz from weird_fetch.py (TIME, PDCSAP and SAP flux, SAP_QUALITY, quarter).
 
 Glitch filter (before any feature is computed):
-  - cadences flagged by the spacecraft: attitude tweak, safe mode, coarse point, Earth point, momentum dump
-    (desat), manual exclude, Argabrightening, detector anomaly, no fine point, no data (bits 1, 2, 4, 8, 32,
-    128, 2048, 8192, 16384, 32768); NaN flux;
-  - the first 0.5 d after every gap longer than 0.5 d (quarter starts, safe modes, downlinks: thermal settling);
+  - cadences flagged by the spacecraft (SAP_QUALITY values as in the Kepler Archive Manual and lightkurve):
+    attitude tweak 1, safe mode 2, coarse point 4, Earth point 8, momentum dump 32, Argabrightening 64,
+    aperture cosmic ray 128, manual exclude 256, sensitivity dropout 1024, impulsive outlier 2048,
+    Argabrightening on the CCD 4096, collateral cosmic ray 8192, detector anomaly 16384, no fine point 32768,
+    no data 65536; NaN flux. Reaction-wheel zero crossings (16) are kept;
+  - the 0.5 d after and before every gap longer than 0.5 d (quarter starts, safe modes, downlinks: thermal
+    settling, and drifts just before a safe mode);
   - lone outliers: a cadence more than 6 noise units from its neighbours' median when both neighbours are
     normal (cosmic rays and other single-cadence hits);
   - each quarter is divided by its median, so PDC's per-quarter offsets do not count as variability.
-  Rolling-band (bits 65536/131072) cadences are kept, but every dip or brightening event records the fraction
+  Rolling-band (131072 in the aperture, 262144 in the mask) cadences are kept, but every dip or brightening event records the fraction
   of its cadences carrying those flags, and the season test below records whether the variability follows
   the CCD the star lands on.
 
@@ -49,8 +52,8 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-HARD = 1 | 2 | 4 | 8 | 32 | 128 | 2048 | 8192 | 16384 | 32768
-RB = 65536 | 131072
+HARD = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536
+RB = 131072 | 262144
 CAD = 0.0204336  # days per long cadence
 
 
@@ -130,18 +133,25 @@ def periodic_model(t, f):
     for fr in freq[np.argsort(pw)[-3:]]:
         for mult in (1, 2):
             P = mult / fr
+            if P > 40.0:
+                continue
             ph = ((t - t[0]) / P) % 1.0
             nbin = 200 if P > 2 else 100
             k = np.minimum((ph * nbin).astype(int), nbin - 1)
             c = np.bincount(k, minlength=nbin)
-            prof = np.bincount(k, f, minlength=nbin) / np.maximum(c, 1)
-            # median-ish robustness: use the mean but require coverage
             if (c == 0).mean() > 0.2:
                 continue
+            # bin medians, so a single deep aperiodic event cannot shape the profile
+            o = np.argsort(k, kind='stable')
+            bnd = np.r_[0, np.cumsum(c)]
+            fo = f[o]
+            prof = np.array([np.median(fo[bnd[i]:bnd[i + 1]]) if c[i] else np.nan for i in range(nbin)])
+            filled = c > 0
+            prof[~filled] = np.interp(np.where(~filled)[0], np.where(filled)[0], prof[filled]) if (~filled).any() else 0
             res = f - prof[k]
             frac = 1 - np.var(res) / var if var > 0 else 0.0
             if best is None or frac > best[0] + 0.02:
-                best = (frac, P, prof, res)
+                best = (frac, P, prof[filled], res)
     if best is None:
         return 0.0, np.nan, 0.0, f.copy()
     frac, P, prof, res = best
@@ -160,7 +170,7 @@ def events(t, r, s, q, sign, thr=5.0, minlen=3):
         j = i
         while j + 1 < n and (x[j + 1] or (j + 2 < n and x[j + 2] and t[j + 2] - t[j] < 3.5 * CAD)) and t[j + 1] - t[j] < 3.5 * CAD:
             j += 1
-        if j - i + 1 >= minlen:
+        if int(x[i:j + 1].sum()) >= minlen:
             seg = slice(i, j + 1)
             depth = float(np.max(sign * r[seg]) / s)
             rb = float(np.mean((q[seg] & RB) != 0))
@@ -298,7 +308,7 @@ def features(path):
         sr_ = [x for x in sr_ if np.isfinite(x)]
         row[f'{nm}_sap'] = float(np.median(sr_)) if sr_ else 1.0
     # slow brightening: 1-day bins vs quarter median
-    sb = 0.0
+    sb = sd_ = 0.0
     for k in np.unique(qu):
         m = qu == k
         if m.sum() < 200:
@@ -311,7 +321,10 @@ def features(path):
         sd = 1.4826 * np.median(np.abs(np.diff(mb))) / math.sqrt(2)
         if sd > 0:
             sb = max(sb, (np.max(mb) - np.median(mb)) / sd)
+            sd_ = max(sd_, (np.median(mb) - np.min(mb)) / sd)
     row['slow_brt'] = math.log10(max(sb, 1.0))
+    # slow dimming: multi-day dips that the 3-day running median removes from the event finder
+    row['slow_dip'] = math.log10(max(sd_, 1.0))
     row['slow_sap'] = slow_sap(z, t, f, qu)
     # non-stationarity and season dependence of the residual variability
     qamp, seas = [], {}
