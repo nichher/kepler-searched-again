@@ -1,0 +1,123 @@
+diff --git a/tools/export_tps.py b/tools/export_tps.py
+index 8a1d4c05..229797fb 100644
+--- a/tools/export_tps.py
++++ b/tools/export_tps.py
+@@ -59,13 +59,23 @@ lo, hi = idx[okt][0], idx[okt][-1]
+ fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
+ fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
+ mid = fill
++# KR_MASK="P_d,t0_mjd,halfwidth_d[;...]": known transits gapped before any false-alarm transformation, so
++# a run on a star with real signals measures only what noise and systematics add (reliability runs,
++# scripts/fa_star.sh). Masked cadences become cadence gaps, as missing data.
++for _spec in filter(None, os.environ.get('KR_MASK', '').split(';')):
++    _P, _t0, _hw = (float(x) for x in _spec.split(','))
++    assert _P > 0 and _hw > 0, f'KR_MASK: bad entry {_spec!r}'
++    _m = np.abs(((mid + (2454833.0 - 2400000.5) - _t0 + 0.5 * _P) % _P) - 0.5 * _P) < _hw   # mid is BKJD here
++    present[_m] = False; flux[_m] = np.nan; sig[_m] = np.nan
++    print(f'mask P {_P} t0 {_t0} +-{_hw} d: {int(_m.sum())} cadences')
+ # KR_SCRAMBLE=1: season-preserving year scramble for false-alarm runs (tools/season_scramble.py). Slots keep
+ # their own timestamps and quarter labels; only the data move. Refused with KR_INVERT=1 or any injection:
+ # each false-alarm run is one transformation of the real data.
+ if os.environ.get('KR_SCRAMBLE') == '1':
+-    if (os.environ.get('KR_INVERT') == '1' or os.environ.get('KR_INJECT')
++    # KR_FA_COMBO=1 allows inversion on top of the scramble (both are noise transformations; reliability runs)
++    if ((os.environ.get('KR_INVERT') == '1' and os.environ.get('KR_FA_COMBO') != '1') or os.environ.get('KR_INJECT')
+             or os.environ.get('KR_INJECT_RANDOM') == '1'):
+-        sys.exit('export_tps.py: KR_SCRAMBLE=1 cannot be combined with KR_INVERT=1 or KR_INJECT / KR_INJECT_RANDOM=1')
++        sys.exit('export_tps.py: KR_SCRAMBLE=1 cannot be combined with KR_INVERT=1 (unless KR_FA_COMBO=1) or KR_INJECT / KR_INJECT_RANDOM=1')
+     from season_scramble import scramble_cols
+     _sc = scramble_cols(qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present},
+                         {'flux': np.nan, 'sig': np.nan, 'qual': 0, 'present': False})
+@@ -76,7 +86,7 @@ if os.environ.get('KR_SCRAMBLE') == '1':
+         _slot = qtr == _q
+         if _slot.any() and not present[_slot].any():
+             qtr[_slot] = -1
+-    print('season scramble: Q1-Q16 data moved by year (1<->4, 2<->3), seasons kept')
++    print(f"season scramble: Q1-Q16 data moved by year, slot years <- source years {os.environ.get('KR_YEAR_PERM', '3210')}, seasons kept")
+ half = 29.4243814 / 1440 / 2
+ bkjd2mjd = 2454833.0 - 2400000.5
+ cadgap = ~present
+diff --git a/tools/season_scramble.py b/tools/season_scramble.py
+index 419cbae9..9cff890c 100644
+--- a/tools/season_scramble.py
++++ b/tools/season_scramble.py
+@@ -13,16 +13,27 @@ source is longer the end is dropped; when shorter, the remaining slots become ga
+ import numpy as np
+ 
+ 
+-def dest_quarter(q):
+-    """Quarter whose slot receives quarter q's data."""
++def year_perm(perm=None):
++    """KR_YEAR_PERM (4 digits, a permutation of 0123): slot year y (Q4y+1..Q4y+4) receives the data of source year
++    perm[y]. Default 3210 = years reversed (the fascr10k scramble). Seasons are kept for every permutation."""
++    import os
++    perm = perm if perm is not None else os.environ.get('KR_YEAR_PERM', '3210')
++    if sorted(perm) != list('0123'):
++        raise ValueError(f'KR_YEAR_PERM must be a permutation of 0123, got {perm!r}')
++    return [int(c) for c in perm]
++
++
++def dest_quarter(q, perm=None):
++    """Source quarter of the data that slot quarter q receives (the name is historical: for the default
++    year reversal the mapping is its own inverse, so it is also where quarter q's data go)."""
+     q = int(q)
+     if 1 <= q <= 16:
+         y, s = divmod(q - 1, 4)
+-        return 4 * (3 - y) + s + 1
++        return 4 * year_perm(perm)[y] + s + 1
+     return q
+ 
+ 
+-def scramble_cols(qtr, cols, gap_values):
++def scramble_cols(qtr, cols, gap_values, perm=None):
+     """cols: dict name -> per-cadence array. gap_values: dict name -> value for a slot with no source
+     data (e.g. present=False, flux=nan). Returns new arrays; slots outside Q1-Q16 are unchanged."""
+     qtr = np.asarray(qtr)
+@@ -37,7 +48,7 @@ def scramble_cols(qtr, cols, gap_values):
+         d0, d1 = ranges[qd]
+         for k in out:
+             out[k][d0:d1] = gap_values[k]
+-        qs = dest_quarter(qd)            # the mapping is its own inverse
++        qs = dest_quarter(qd, perm)            # the mapping is its own inverse
+         if qs not in ranges:
+             continue
+         s0, s1 = ranges[qs]
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 60b63015..655f39db 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -98,7 +98,16 @@ def load_lc(files):
+                 pass
+             for k, v in zip(('cd11', 'cd12', 'cd21', 'cd22'), cd):
+                 cols[k].append(np.full(t.size, float(v)))
+-    return transform_lc({k: np.concatenate(v) for k, v in cols.items()}, os.environ.get('VET_TRANSFORM', ''))
++    lc = {k: np.concatenate(v) for k, v in cols.items()}
++    # VET_MASK (reliability runs; same spec as export_tps.py KR_MASK, "P_d,t0_mjd,halfwidth_d[;...]"): known
++    # transits flagged bad before the false-alarm transformation, exactly as the search saw them
++    for spec in filter(None, os.environ.get('VET_MASK', '').split(';')):
++        P, t0, hw = (float(x) for x in spec.split(','))
++        m = np.abs(((lc['t'] - t0 + 0.5 * P) % P) - 0.5 * P) < hw
++        lc['q'] = np.where(m, np.maximum(lc['q'], 1), lc['q'])
++        for k in ('pdc', 'sap'):
++            lc[k] = np.where(m, np.nan, lc[k])
++    return transform_lc(lc, os.environ.get('VET_TRANSFORM', ''))
+ 
+ 
+ def transform_lc(lc, how):
+@@ -109,13 +118,15 @@ def transform_lc(lc, how):
+     times, takes the source quarter's other columns in order, truncated or padded (padding flagged bad)."""
+     if not how:
+         return lc
++    if how == 'invert+scramble':                     # export_tps.py KR_SCRAMBLE=1 KR_INVERT=1 KR_FA_COMBO=1
++        return transform_lc(transform_lc(lc, 'scramble'), 'invert')
+     if how == 'invert':
+         out = dict(lc)
+         for k in ('pdc', 'sap'):
+             out[k] = 2.0 - lc[k]
+         return out
+     if how != 'scramble':
+-        raise ValueError(f'VET_TRANSFORM must be invert or scramble, got {how!r}')
++        raise ValueError(f'VET_TRANSFORM must be invert, scramble or invert+scramble, got {how!r}')
+     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+     from season_scramble import dest_quarter
+     qt = lc['qt']
