@@ -34,9 +34,11 @@ def load(kic, cache):
     return t[ok][o], f[ok][o]
 
 
-def detrend(t, f, dur_d):
+def detrend(t, f, dur_d, fixed_window=0.0):
+    """biweight; window = fixed_window if > 0 (same for candidates and controls), else max(3*dur, 0.75 d)"""
     import wotan
-    flat = wotan.flatten(t, f, method='biweight', window_length=max(3 * dur_d, 0.75))
+    w = fixed_window if fixed_window > 0 else max(3 * dur_d, 0.75)
+    flat = wotan.flatten(t, f, method='biweight', window_length=w)
     ok = np.isfinite(flat)
     return t[ok], flat[ok]
 
@@ -49,7 +51,8 @@ def run_tls(t, f, pmin, pmax, threads):
 
 
 def match(r, P, ep, dur_d):
-    """period match (incl. 1/2, 2x aliases) and epoch match within one duration (or 2 h)"""
+    """strict period match (k=1 only; tls_period is written so 1/2x and 2x aliases can be checked later)
+    and epoch match within one duration (or 2 h)"""
     if not (P and np.isfinite(P)):
         return '', ''
     rp = float(r.period)
@@ -67,6 +70,7 @@ def main():
     ap.add_argument('--variants', default='real,inv'); ap.add_argument('--searches', default='window,blind')
     ap.add_argument('--pmin', type=float, default=1.0); ap.add_argument('--pmax', type=float, default=100.0)
     ap.add_argument('--win', type=float, default=0.02)
+    ap.add_argument('--detrend-window', type=float, default=0.0, help='fixed biweight window in days (0: per-star from duration)')
     ap.add_argument('--window-periods', default='')
     ap.add_argument('--seed', type=int, default=1); ap.add_argument('--threads', type=int, default=os.cpu_count())
     a = ap.parse_args()
@@ -99,7 +103,7 @@ def main():
             for var in a.variants.split(','):
                 fv = f if var == 'real' else 2.0 - f
                 try:
-                    tt, ff = detrend(t, fv, dur_h / 24)
+                    tt, ff = detrend(t, fv, dur_h / 24, a.detrend_window)
                 except Exception as e:
                     w.writerow(dict(kic=kic, label=label, variant=var, error=('detrend: ' + repr(e))[:200])); continue
                 for s in a.searches.split(','):
