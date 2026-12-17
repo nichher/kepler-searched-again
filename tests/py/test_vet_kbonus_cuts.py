@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The KBonus v1 cuts in vet_periodic.verdict() act only with --kbonus.
 
-1. Without --kbonus, verdict() must reproduce the fails, warn and pass columns of saved main-run vet rows exactly:
-   tests/data/vet_live_main0609_sample.csv = all 65 main06-09 passes + 935 random other v2.3 rows from the vet-live
-   branch (the full 13,865 rows reproduce too; checked 2026-12-16 when the cuts went in).
+1. Without --kbonus, no KBonus cut ever fires on main-run rows (tests/data/vet_live_main0609_sample.csv = all 65
+   main06-09 passes + 935 random other v2.3 rows), and adding the KBonus cut values to a non-kbonus cuts dict changes
+   no verdict. (Before v2.4 this test also required v2.3's exact verdicts; v2.4 changes main verdicts on purpose,
+   e.g. the CROWDSAP-aware SAP/PDC test and the clipped-snr floor, so that half no longer applies.)
 2. With --kbonus, each of the three cuts fires on its own and a clean row still passes."""
 import csv, importlib.util, math, os, sys
 
@@ -32,10 +33,11 @@ def metrics(r):
 
 n = 0
 for r in csv.DictReader(open(os.path.join(ROOT, 'tests', 'data', 'vet_live_main0609_sample.csv'))):
-    o = metrics(r)
-    vp.verdict(o, 3)
-    got = (o['fails'], o['warn'], str(o['pass']))
-    assert got == (r['fails'], r['warn'], r['pass']), (r['kic'], r['period_d'], got, (r['fails'], r['warn'], r['pass']))
+    o = metrics(r); o2 = dict(o)
+    vp.verdict(o, 3, cuts={'legacy': 1})
+    vp.verdict(o2, 3, cuts=dict({'legacy': 1}, **{f'kb_{k}': v for k, v in vp.KBONUS_CUTS.items()}))
+    assert not any(w.startswith('kb-') for w in (o['fails'] + ' ' + o['warn']).split()), (r['kic'], o['fails'])
+    assert (o['fails'], o['warn'], o['pass']) == (o2['fails'], o2['warn'], o2['pass']), r['kic']
     n += 1
 assert n == 1000, n
 
