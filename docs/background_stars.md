@@ -292,6 +292,9 @@ list, the flipped-light-curve control must set the threshold, as in the main run
 
 ## 7. Recommendation
 
+**Full normal pass (2026-12-17): see `docs/background_stars_normal_pass.md`.** 63,278 sources searched (~$32.8 with
+download fees), 96 vetter passes on 21,657 new detections, uncalibrated: no candidate claims.
+
 Updated after the control (2026-12-16):
 - Do not build a new extraction: KBonus is the PSF photometry this needed.
 - Next, before any full run: a 10,000-source stage, normal + flipped (~$2 on one 3090, ~3 h), vetted on the Oracle
