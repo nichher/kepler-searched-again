@@ -117,8 +117,29 @@ def test_v25_verdict_rules():
     assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_phase=0.3))['fails'].split()
     assert 'secondary' in verdict(occ_max_frac=0.02, **sec)['fails'].split()  # long period: 3 % rule
     assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_sig=40.0, sec_depth_ppm=30.0))['fails'].split()
+    assert 'secondary' in verdict(occ_max_frac=0.1, **dict(sec, sec_sig=5.5, sec_depth_ppm=20.0))['fails'].split()  # 20 % EB
+    assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_phase=0.5 + 0.8 * 1.8 / 24 / 0.84))['fails'].split()
+    o = verdict(occ_max_frac=0.09, cuts={'legacy': 1}, **sec)
+    assert 'secondary' not in o['fails'].split()
+    o = dict(BASE, occ_max_frac=0.09, **sec); vp.verdict(o, 3, cuts={'kbonus': 1})
+    assert 'kb-secondary' not in o['fails'].split() and 'secondary-occultation' in o['warn'], o
     assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5)['fails'].split()   # legacy row
     o = verdict(chi2_p_clip=1e-5, chi2_p_ttv=0.2, ttv_coh_p=1e-6)
     assert 'inconsistent-depths' not in o['fails'].split() and 'inconsistent-depths-ttv' in o['warn']
     assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5, chi2_p_ttv=0.2, ttv_coh_p=0.3)['fails'].split()
     assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5, chi2_p_ttv=1e-5, ttv_coh_p=1e-6)['fails'].split()
+
+
+def test_v25_occ_no_overflow_long_period():
+    o = run(lc_with(8, 600.0, 0.5, 2000e-6, quarters=4), P=600.0, ep=55010.0, dur_h=0.5)
+    assert 0 <= o.get('occ_max_frac', 0) < 1e-3 or o['fails'] == 'no-data', o
+
+
+def test_v25_quarter_depth_change_still_fails():
+    """depths that change by quarter (a blend whose dilution changes with the aperture), no TTV: still a fail"""
+    lc = lc_with(9, P, DUR, 0.0)
+    ph = (lc['t'] - EP + 0.5 * P) % P - 0.5 * P
+    for q, d in enumerate((500e-6, 2500e-6, 800e-6, 2200e-6)):
+        lc['pdc'][(lc['qt'] == q) & (np.abs(ph) < 0.5 * DUR / 24)] -= d
+    o = run(lc, P=P, ep=EP, dur_h=DUR)
+    assert 'inconsistent-depths' in o['fails'].split(), o
