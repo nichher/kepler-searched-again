@@ -9,5 +9,8 @@ Check specifically:
 3. The two-pass jitter treatment: pass 1 fits fluxes + background + gradient regressors, pass 2 median-smooths the
    gradient coefficients and refits. Could this bias the per-source P/2 amplitudes or leak signal between sources?
 4. Harmonic fit and amplitude errors; combining quarters by concatenating high-passed series (phase consistency).
-5. Injection test: is the leakage matrix computed correctly (cosine component of the injected period)?
+5. K2 transit mode (shift percadence): per-cadence shift fit with Gaia-fixed flux ratios; shifts inside transit
+   and injection windows predicted from POS_CORR1/2 regressed on nearby unmasked cadences; transit_depth() local
+   linear baselines. Any time-unit error (t0 is MJD, TPF TIME is BKJD = MJD - 54832.5)?
+6. Injection test: is the leakage matrix computed correctly (cosine component of the injected period)?
 List each real bug with line number and a concrete fix. Say "no bug" for items that are fine. Be brief.
