@@ -209,6 +209,40 @@ def test_v24_centroid_warnings():
     assert 'centroid-disagree' not in o['warn'], o
 
 
+def test_v24_pooled_centroid_fallback():
+    # where the per-quarter offset cannot decide, v2.3's pooled detector-frame rule does (centroid-offset-pooled)
+    base = dict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_offset_pix=float('nan'))
+    for flag in (dict(cen_indeterminate=0, cen_offset_indeterminate=1), dict(cen_indeterminate=1),
+                 dict(cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1)):
+        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=4.0)
+        assert 'centroid-offset-pooled' in o['fails'] and o['pass'] == 0, (flag, o)
+        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=2.0)
+        assert o['pass'] == 1 and 'centroid-check' in o['warn'], (flag, o)
+        o = verdict(**base, **flag, cen_sig_det=2.0, cen_offset_pix_det=9.0)
+        assert o['pass'] == 1 and 'centroid-check' not in o['warn'], (flag, o)
+    # a determinate, calibrated offset is judged by the per-quarter rule, not the pooled one
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_sig=1.0,
+                cen_offset_pix=0.5, cen_sig_det=9.0, cen_offset_pix_det=5.0)
+    assert o['pass'] == 1 and 'centroid-offset-pooled' not in o['fails'], o
+
+
+def test_v24_unconverged_or_singular_offset_is_indeterminate():
+    # optimiser not converged -> indeterminate (review of 38eb7838, point 1); near-singular Hessian -> indeterminate
+    import scipy.optimize as so
+    real_min = so.minimize
+    def fake(f, x0, **k):
+        r = real_min(f, x0, **k); r.success = False; return r
+    so.minimize = fake
+    try:
+        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    finally:
+        so.minimize = real_min
+    assert o.get('cen_offset_converged') == 0 and o['cen_offset_indeterminate'] == 1 and not np.isfinite(o['cen_sig']), o
+    assert 'centroid-indeterminate' in o['warn'], o
+    o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    assert o.get('cen_offset_converged') == 1 and o['cen_offset_indeterminate'] == 0, o
+
+
 def test_v24_load_lc_reads_real_aperture_wcs():
     # end to end through load_lc: a temporary Kepler-format LLC file whose APERTURE header carries the real
     # KIC 11259686 Q2 keywords; the expected pixel -> sky derivative comes independently from astropy.wcs
