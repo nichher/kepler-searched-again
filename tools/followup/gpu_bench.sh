@@ -8,7 +8,7 @@ nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; nproc
 python3 -m venv /opt/v && /opt/v/bin/pip install -q setuptools transitleastsquares==2.3.0 "numba-cuda[cu12]" wotan==2.1.2 batman-package
 /opt/v/bin/python -c 'from transitleastsquares import gpu; print("tls gpu available:", gpu.available())'
 NT=$(nproc)
-/opt/v/bin/python tools/followup/tls_bench.py --out /root/gpu4y.csv --stars 4 --years 4 --threads "$NT" --backends events-gpu,events,fused-pl
+/opt/v/bin/python tools/followup/tls_bench.py --out /root/gpu4y.csv --stars 4 --years 4 --threads "$NT" --backends events-gpu,events
 cat /root/gpu4y.csv
 if [ -f Makefile.wt ]; then
   make -f Makefile.wt lib tool cuda PYTHON=/opt/v/bin/python && PATH=/usr/local/cuda/bin:$PATH /opt/v/bin/python tests/golden/wt_golden.py; echo "wt_golden exit $?"
