@@ -1,0 +1,1292 @@
+You are an independent senior reviewer (time-series astronomy, transit search statistics, numerical Python).
+Find real problems; do not pad the list. Every finding needs: severity (critical / high / medium / low), file and
+line numbers (listings are numbered), what goes wrong and when (a concrete scenario), and the smallest fix. Say
+"verified correct" briefly for parts you checked and found right. If unsure, say what test would settle it.
+
+## Context
+An amateur re-search of NASA Kepler long-cadence light curves (PDCSAP) for "unusual" transits. This review covers
+the step after the pilot (the pilot code odd_transits.py was reviewed already; only re-check it where the new code
+depends on it):
+1. Full comet search: odd_batch.py ran the lopsided comet-template search (odd_transits.run_comet) over ~200,000
+   stars on GitHub runners (odd-hosted.yml), real and flux-flipped (f -> 2-f) light curves, writing every dip with
+   SES >= some floor. odd_comet_summary.py removes times where many stars dip at once (spacecraft effects), labels
+   dips that sit on known transits/eclipses, and counts stars real vs flipped (summary.txt is its output).
+   odd_comet_shortlist.py applies the same cuts to real and flipped dips. odd_comet_vet.py measures and plots the
+   strongest; classes.csv is the by-eye sorting of the 90 dips with SES >= 50.
+2. A full-period (1-300 d) false-alarm test for the timing-wobble searches: odd_fap.py computes z-score period
+   spectra (plain fold "lin" and wobble-tolerant fold "tol1") on quiet stars, real and flipped, and odd_fap_table.py
+   sets the 99% threshold from them and re-scores planted planets.
+
+## Task
+Check for bugs and for any claim in the "Full comet run (Dec 17)" section of the write-up that the code and
+summary.txt do not support. In particular: the shared-time (bad bin) cut and whether it is applied the same way to
+real and flipped; the known-signal phase match (period/epoch units, EB secondary at phase 0.5, duration window);
+the real-vs-flipped counting (per star vs per dip; stars with both); the shortlist's symmetric cuts; the vet
+depth/duration measurement; odd_fap.py's z-score normalisation across 1-300 d and whether it is comparable to how
+the planted-planet scores were computed; odd_fap_table.py's pooled quantile and how it is applied per method.
+Also say whether calling KIC 5125633 and 9413755 "most likely bigger than Jupiter" follows from depth and the
+catalogue star radius, and whether anything in the write-up overstates what was found.
+
+
+===== FILE: llm/facts/oddfull/odd_batch.py (155 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Lopsided-dip (comet) search over a large star list, for free GitHub-hosted runners.
+     3	
+     4	For each star: download its Kepler long-cadence light curves from the public MAST S3 mirror (fetch code as in
+     5	glow_batch.py), run odd_pilot.run_comet on the real light curve AND on the flipped one (f -> 2 - f, the
+     6	false-alarm control), keep the top events of each, delete the files.
+     7	
+     8	Outputs in OUT:
+     9	  events.csv  kic,flip,rank,t_bkjd,ses,mirror_ses,asym,tau_d   (top --top events per star and per flip)
+    10	  status.txt  kic status n_files wall_s                           (a re-run skips stars already ok)
+    11	Stars are lines START .. START+COUNT-1 of --list; --skip FILE lists stars already done in an earlier wave.
+    12	"""
+    13	import argparse, os, re, shutil, sys, time
+    14	import urllib.error, urllib.request
+    15	from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, FIRST_COMPLETED, wait
+    16	
+    17	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    18	import odd_pilot as op  # noqa: E402
+    19	
+    20	S3 = 'https://stpubdata.s3.amazonaws.com'
+    21	
+    22	
+    23	def _get(url, tries=6):
+    24	    for i in range(tries):
+    25	        try:
+    26	            return urllib.request.urlopen(url, timeout=60).read()
+    27	        except urllib.error.HTTPError as e:
+    28	            if e.code < 500 or i == tries - 1:
+    29	                raise
+    30	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+    31	            if i == tries - 1:
+    32	                raise
+    33	        time.sleep(min(60, 2 ** i) + 0.1 * i)
+    34	
+    35	
+    36	def fetch_star(kic, d, threads=6):
+    37	    from astropy.io import fits
+    38	    kp = f'{kic:09d}'
+    39	    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+    40	    xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    41	    if '<IsTruncated>false</IsTruncated>' not in xml:
+    42	        raise IOError('S3 listing truncated or malformed')
+    43	    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+    44	    if not keys:
+    45	        return []
+    46	    os.makedirs(d, exist_ok=True)
+    47	
+    48	    def one(k):
+    49	        p = os.path.join(d, os.path.basename(k))
+    50	        with open(p, 'wb') as f:
+    51	            f.write(_get(f'{S3}/{k}'))
+    52	        with fits.open(p) as h:
+    53	            if not {'TIME', 'PDCSAP_FLUX', 'SAP_QUALITY'} <= set(h[1].columns.names):
+    54	                raise IOError(f'{os.path.basename(k)}: missing light-curve columns')
+    55	        return p
+    56	    with ThreadPoolExecutor(max(1, threads)) as ex:
+    57	        return list(ex.map(one, keys))
+    58	
+    59	
+    60	def run_star(args):
+    61	    kic, tmp, top, threads = args
+    62	    t0 = time.time()
+    63	    d = os.path.join(tmp, f'{kic:09d}')
+    64	    rows, nf = [], 0
+    65	    try:
+    66	        files = fetch_star(kic, d, threads)
+    67	        nf = len(files)
+    68	        if not files:
+    69	            return kic, rows, 'no-files', nf, time.time() - t0
+    70	        for flip in (0, 1):
+    71	            out = op.run_comet((kic, tmp, bool(flip), []))
+    72	            if 'error' in out:
+    73	                return kic, [], ('error:' + out['error'].replace(' ', '_'))[:160], nf, time.time() - t0
+    74	            for rank, e in enumerate(out['events'][:top], 1):
+    75	                rows.append((kic, flip, rank, e['t'], e['ses'], e['mirror_ses'], e['asym'], e['tau_d']))
+    76	        return kic, rows, 'ok', nf, time.time() - t0
+    77	    except Exception as e:  # noqa: BLE001 - one bad star must not stop a batch
+    78	        return kic, [], ('error:' + f'{type(e).__name__}:{e}'.replace(' ', '_'))[:160], nf, time.time() - t0
+    79	    finally:
+    80	        shutil.rmtree(d, ignore_errors=True)
+    81	
+    82	
+    83	def main(argv=None):
+    84	    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    85	    ap.add_argument('--list', required=True); ap.add_argument('--start', type=int, default=1)
+    86	    ap.add_argument('--count', type=int, default=0); ap.add_argument('--skip')
+    87	    ap.add_argument('--out', required=True); ap.add_argument('--tmp', required=True)
+    88	    ap.add_argument('--workers', type=int, default=os.cpu_count() or 1)
+    89	    ap.add_argument('--fetch-threads', type=int, default=6); ap.add_argument('--deadline', type=float, default=0)
+    90	    ap.add_argument('--top', type=int, default=5)
+    91	    a = ap.parse_args(argv)
+    92	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.tmp, exist_ok=True)
+    93	    ids, seen = [], set()
+    94	    with open(a.list) as fh:
+    95	        for i, line in enumerate(fh, 1):
+    96	            if i < a.start or (a.count and i >= a.start + a.count):
+    97	                continue
+    98	            s = line.split()
+    99	            if s and s[0].isdigit() and int(s[0]) not in seen:
+   100	                seen.add(int(s[0])); ids.append(int(s[0]))
+   101	    skip = set()
+   102	    if a.skip and os.path.exists(a.skip):
+   103	        skip = {int(x) for x in open(a.skip).read().split() if x.isdigit()}
+   104	    stp, evp = os.path.join(a.out, 'status.txt'), os.path.join(a.out, 'events.csv')
+   105	    if os.path.exists(stp):
+   106	        for l in open(stp):
+   107	            p = l.split()
+   108	            if len(p) >= 2 and p[0].isdigit() and not p[1].startswith('error'):
+   109	                skip.add(int(p[0]))
+   110	    todo = [k for k in ids if k not in skip]
+   111	    print(f'{len(ids)} stars in range, {len(ids) - len(todo)} skipped, {len(todo)} to run, {a.workers} workers',
+   112	          flush=True)
+   113	    new = not os.path.exists(evp)
+   114	    t_start, n, errs = time.time(), 0, 0
+   115	    with open(evp, 'a') as fe, open(stp, 'a') as fs, ProcessPoolExecutor(a.workers) as ex:
+   116	        if new:
+   117	            fe.write('kic,flip,rank,t_bkjd,ses,mirror_ses,asym,tau_d\n')
+   118	        it = iter(todo); inflight = set(); stopped = False
+   119	
+   120	        def submit():
+   121	            nonlocal stopped
+   122	            while not stopped and len(inflight) < 2 * a.workers:
+   123	                if a.deadline and time.time() > a.deadline:
+   124	                    stopped = True; break
+   125	                k = next(it, None)
+   126	                if k is None:
+   127	                    break
+   128	                inflight.add(ex.submit(run_star, (k, a.tmp, a.top, a.fetch_threads)))
+   129	        submit(); last = time.time()
+   130	        while inflight:
+   131	            fin, _ = wait(inflight, timeout=60, return_when=FIRST_COMPLETED)
+   132	            for fut in fin:
+   133	                inflight.discard(fut)
+   134	                kic, rows, st, nf, wall = fut.result()
+   135	                for r in rows:
+   136	                    fe.write(','.join(str(x) for x in r) + '\n')
+   137	                fs.write(f'{kic} {st} {nf} {wall:.1f}\n')
+   138	                n += 1; errs += st.startswith('error')
+   139	            fe.flush(); fs.flush()
+   140	            if n >= 50 and errs == n:
+   141	                print('all of the first 50 stars failed: stopping', flush=True)
+   142	                for fut in inflight:
+   143	                    fut.cancel()
+   144	                return 3
+   145	            if time.time() - last > 120:
+   146	                el = time.time() - t_start
+   147	                print(f'{n} done, {errs} errors, {3600 * n / el:.0f} stars/h', flush=True); last = time.time()
+   148	            submit()
+   149	    el = time.time() - t_start
+   150	    print(f'finished: {n} stars, {errs} errors, {el / 60:.1f} min, {3600 * n / max(el, 1):.0f} stars/h', flush=True)
+   151	    return 0
+   152	
+   153	
+   154	if __name__ == '__main__':
+   155	    sys.exit(main())
+
+
+===== FILE: llm/facts/oddfull/odd_comet_summary.py (136 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Summarize the full comet (lopsided-dip) search made by odd_batch.py / odd-hosted.yml.
+     3	
+     4	Reads events.csv(.gz) and status.txt, compares real light curves with flipped ones (the false-alarm control),
+     5	splits stars with a known planet or eclipsing binary from the rest, and marks events that fall on a known
+     6	transit or eclipse. Writes a short text summary and a candidate list.
+     7	
+     8	  python3 tools/analysis/odd_comet_summary.py --events merged/comet01/events.csv.gz \
+     9	      --status merged/comet01/status.txt --known data/known/all_known_signals.csv --out data/odd_full/comet01
+    10	"""
+    11	import argparse, collections, csv, gzip, os
+    12	
+    13	import numpy as np
+    14	
+    15	
+    16	def opener(p):
+    17	    return gzip.open(p, 'rt') if p.endswith('.gz') else open(p)
+    18	
+    19	
+    20	def load_known(path):
+    21	    k = collections.defaultdict(list)
+    22	    with open(path) as f:
+    23	        for r in csv.DictReader(f):
+    24	            try:
+    25	                kic = int(r['kic'])
+    26	            except ValueError:
+    27	                continue
+    28	            try:
+    29	                P = float(r['period_d']); t0 = float(r['epoch_bkjd']); d = float(r['duration_h'] or 0) / 24
+    30	            except (ValueError, TypeError):
+    31	                P = t0 = None; d = 0
+    32	            k[kic].append((r['source'], r['label'], P, t0, d))
+    33	    return k
+    34	
+    35	
+    36	def on_known(t, sigs):
+    37	    for src, lab, P, t0, d in sigs:
+    38	        if not P or P <= 0 or t0 is None:
+    39	            continue
+    40	        ph = ((t - t0) / P + 0.5) % 1 - 0.5
+    41	        if abs(ph * P) < max(d, 0.1) + 0.25:
+    42	            return lab
+    43	        if src != 'KOI':  # eclipsing binary: also the secondary eclipse near phase 0.5
+    44	            ph2 = ((t - t0) / P) % 1 - 0.5
+    45	            if abs(ph2 * P) < max(d, 0.1) + 0.25:
+    46	                return lab + ' (2nd)'
+    47	    return ''
+    48	
+    49	
+    50	def main():
+    51	    ap = argparse.ArgumentParser()
+    52	    ap.add_argument('--events', required=True); ap.add_argument('--status', required=True)
+    53	    ap.add_argument('--known', required=True); ap.add_argument('--out', required=True)
+    54	    ap.add_argument('--asym-frac', type=float, default=0.5)
+    55	    ap.add_argument('--bin', type=float, default=0.5, help='days per time bin for the shared-time cut')
+    56	    ap.add_argument('--clust', type=float, default=3.0, help='a bin is bad if its count > clust*median+3')
+    57	    a = ap.parse_args()
+    58	    os.makedirs(a.out, exist_ok=True)
+    59	    known = load_known(a.known)
+    60	    st = collections.Counter(); ok = set()
+    61	    with opener(a.status) as f:
+    62	        for line in f:
+    63	            p = line.split()
+    64	            if len(p) >= 2:
+    65	                st[p[1].split(':')[0]] += 1
+    66	                if p[1] == 'ok':
+    67	                    ok.add(int(p[0]))
+    68	    # best lopsided event per star and flip
+    69	    best = {}
+    70	    allev = []
+    71	    with opener(a.events) as f:
+    72	        for r in csv.DictReader(f):
+    73	            kic = int(r['kic']); flip = int(r['flip'])
+    74	            ses = float(r['ses']); asym = float(r['asym']); t = float(r['t_bkjd'])
+    75	            lop = asym >= a.asym_frac * ses
+    76	            allev.append((kic, flip, t, ses, asym, float(r['tau_d']), lop))
+    77	            if lop and ses > best.get((kic, flip), (0,))[0]:
+    78	                best[(kic, flip)] = (ses, t, asym, float(r['tau_d']))
+    79	    # Events that many stars share at the same time are spacecraft effects, not comets: count lopsided
+    80	    # SES>=10 events (real and flipped pooled) per time bin and drop every event in bins far above the median.
+    81	    lt = np.array([e[2] for e in allev if e[6] and e[3] >= 10])
+    82	    lo, hi = np.floor(lt.min() / a.bin), np.floor(lt.max() / a.bin)
+    83	    cnt = np.bincount((np.floor(lt / a.bin) - lo).astype(int), minlength=int(hi - lo) + 1)
+    84	    limit = a.clust * np.median(cnt) + 3
+    85	    bad = {int(i + lo) for i in np.nonzero(cnt > limit)[0]}
+    86	    with open(os.path.join(a.out, 'bad_times.txt'), 'w') as f:
+    87	        f.write(f'# {a.bin}-day bins with more than {limit:.1f} lopsided SES>=10 events (real+flipped); bin start in BKJD, count\n')
+    88	        for i in sorted(bad):
+    89	            f.write(f'{i * a.bin:.1f} {cnt[i - int(lo)]}\n')
+    90	    nall = len(allev)
+    91	    allev = [e for e in allev if int(np.floor(e[2] / a.bin)) not in bad]
+    92	    best = {}
+    93	    for kic, flip, t, ses, asym, tau, lop in allev:
+    94	        if lop and ses > best.get((kic, flip), (0,))[0]:
+    95	            best[(kic, flip)] = (ses, t, asym, tau)
+    96	    lines = [f'shared-time cut: {len(bad)} bins of {a.bin} d with > {limit:.1f} events ({len(bad) * a.bin:.0f} d of '
+    97	             f'{len(cnt) * a.bin:.0f}); events kept {len(allev)} of {nall}']
+    98	    lines += [f'stars: {len(ok)} ok; status counts {dict(st)}', f'lopsided = asym >= {a.asym_frac} x SES', '']
+    99	    lines.append('stars with a lopsided dip at or above SES (real | flipped), split by known planet/EB on the star')
+   100	    lines.append('SES   all-real all-flip   noknown-real noknown-flip   known-real known-flip')
+   101	    for T in (10, 12, 15, 20, 25, 30, 40):
+   102	        c = collections.Counter()
+   103	        for (kic, flip), (ses, *_ ) in best.items():
+   104	            if ses >= T:
+   105	                c[('all', flip)] += 1
+   106	                c[('kn' if kic in known else 'nk', flip)] += 1
+   107	        lines.append(f'{T:>4} {c["all",0]:>8} {c["all",1]:>8}   {c["nk",0]:>12} {c["nk",1]:>12}   {c["kn",0]:>10} {c["kn",1]:>10}')
+   108	    # candidate list: real lopsided events, not on a known transit/eclipse
+   109	    cands = []
+   110	    for kic, flip, t, ses, asym, tau, lop in allev:
+   111	        if flip or not lop or ses < 10:
+   112	            continue
+   113	        lab = on_known(t, known.get(kic, []))
+   114	        fbest = best.get((kic, 1), (0,))[0]
+   115	        cands.append((ses, kic, t, asym, tau, lab, fbest, kic in known))
+   116	    cands.sort(reverse=True)
+   117	    with open(os.path.join(a.out, 'candidates.csv'), 'w') as f:
+   118	        w = csv.writer(f)
+   119	        w.writerow(['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 'on_known_signal', 'star_has_known', 'flipped_best_lopsided_ses'])
+   120	        for ses, kic, t, asym, tau, lab, fb, hk in cands:
+   121	            w.writerow([kic, t, ses, asym, tau, lab, int(hk), fb])
+   122	    nk = [c for c in cands if not c[5]]
+   123	    lines += ['', f'real lopsided events with SES >= 10: {len(cands)}; on a known transit/eclipse: {len(cands) - len(nk)}',
+   124	              f'not on a known signal: {len(nk)} events on {len(set(c[1] for c in nk))} stars', '',
+   125	              'top 25 not on a known signal (kic, t_bkjd, SES, asym, tau, star has known signal, flipped best):']
+   126	    for ses, kic, t, asym, tau, lab, fb, hk in nk[:25]:
+   127	        lines.append(f'  {kic:>9} {t:10.3f} {ses:6.1f} {asym:6.1f} {tau:5.2f} {int(hk)} {fb:6.1f}')
+   128	    for kic in (3542116, 11084727):
+   129	        ev = sorted([e for e in allev if e[0] == kic and e[1] == 0], key=lambda e: -e[3])
+   130	        lines.append(f'check KIC {kic}: ' + ', '.join(f'{e[2]:.2f}/{e[3]:.1f}{"L" if e[6] else ""}' for e in ev[:5]))
+   131	    open(os.path.join(a.out, 'summary.txt'), 'w').write('\n'.join(lines) + '\n')
+   132	    print('\n'.join(lines))
+   133	
+   134	
+   135	if __name__ == '__main__':
+   136	    main()
+
+
+===== FILE: llm/facts/oddfull/odd_comet_shortlist.py (67 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Shortlist of comet-like (lopsided) dips from the full comet search, with the same cuts applied to the
+     3	flipped light curves so the flipped count estimates how many of the real ones are noise.
+     4	
+     5	Cuts, for each flip f (0 real, 1 flipped) separately:
+     6	  - lopsided: asym >= 0.5 x SES; SES between --smin and --smax (very deep dips are eclipses, not comets)
+     7	  - not in a shared-time bin (bad_times.txt from odd_comet_summary.py: dips many stars share are spacecraft effects)
+     8	  - the star has no known planet, TCE or eclipsing binary (data/known/all_known_signals.csv)
+     9	  - the same star's other flip has no lopsided dip above --fmax (a star that dips both ways is just noisy)
+    10	  - at most --nmax such dips on the star (exocomets so far show a handful; many means a variable star)
+    11	
+    12	  python3 tools/analysis/odd_comet_shortlist.py --dir data/odd_full/comet01 --known data/known/all_known_signals.csv
+    13	"""
+    14	import argparse, collections, csv, gzip, os
+    15	
+    16	
+    17	def main():
+    18	    ap = argparse.ArgumentParser()
+    19	    ap.add_argument('--dir', required=True); ap.add_argument('--known', required=True)
+    20	    ap.add_argument('--smin', type=float, default=20); ap.add_argument('--smax', type=float, default=300)
+    21	    ap.add_argument('--fmax', type=float, default=8); ap.add_argument('--nmax', type=int, default=3)
+    22	    ap.add_argument('--bin', type=float, default=0.5)
+    23	    a = ap.parse_args()
+    24	    known = set()
+    25	    with open(a.known) as f:
+    26	        for r in csv.DictReader(f):
+    27	            try:
+    28	                known.add(int(r['kic']))
+    29	            except ValueError:
+    30	                pass
+    31	    bad = set()
+    32	    with open(os.path.join(a.dir, 'bad_times.txt')) as f:
+    33	        for line in f:
+    34	            if not line.startswith('#'):
+    35	                bad.add(round(float(line.split()[0]) / a.bin))
+    36	    ev = []
+    37	    best = collections.defaultdict(float)
+    38	    with gzip.open(os.path.join(a.dir, 'events_ses10.csv.gz'), 'rt') as f:
+    39	        for r in csv.DictReader(f):
+    40	            kic, flip, t = int(r['kic']), int(r['flip']), float(r['t_bkjd'])
+    41	            ses, asym = float(r['ses']), float(r['asym'])
+    42	            if asym < 0.5 * ses or int(t // a.bin) in bad:
+    43	                continue
+    44	            best[(kic, flip)] = max(best[(kic, flip)], ses)
+    45	            ev.append((kic, flip, t, ses, asym, float(r['tau_d'])))
+    46	    out = {}
+    47	    for flip in (0, 1):
+    48	        s = [e for e in ev if e[1] == flip and a.smin <= e[3] <= a.smax and e[0] not in known
+    49	             and best.get((e[0], 1 - flip), 0) < a.fmax]
+    50	        n = collections.Counter(e[0] for e in s)
+    51	        out[flip] = [e for e in s if n[e[0]] <= a.nmax]
+    52	    nr, nf = len(set(e[0] for e in out[0])), len(set(e[0] for e in out[1]))
+    53	    print(f'cuts: SES {a.smin}-{a.smax}, other flip < {a.fmax}, <= {a.nmax} dips per star')
+    54	    print(f'stars: real {nr}, flipped {nf}  (dips: real {len(out[0])}, flipped {len(out[1])})')
+    55	    for lo, hi in ((20, 30), (30, 50), (50, 100), (100, 300)):
+    56	        r = len({e[0] for e in out[0] if lo <= e[3] < hi}); fl = len({e[0] for e in out[1] if lo <= e[3] < hi})
+    57	        print(f'   SES {lo}-{hi}: real {r} stars, flipped {fl}')
+    58	    path = os.path.join(a.dir, f'shortlist_ses{a.smin:g}.csv')
+    59	    with open(path, 'w') as f:
+    60	        w = csv.writer(f); w.writerow(['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 'flipped_best_ses'])
+    61	        for e in sorted(out[0], key=lambda e: -e[3]):
+    62	            w.writerow([e[0], e[2], e[3], e[4], e[5], best.get((e[0], 1), 0)])
+    63	    print('wrote', path)
+    64	
+    65	
+    66	if __name__ == '__main__':
+    67	    main()
+
+
+===== FILE: llm/facts/oddfull/odd_comet_vet.py (103 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Look at shortlisted lopsided dips from the full comet search: for each dip, measure depth, length and
+     3	shape on the detrended light curve and draw a panel (raw PDCSAP flux over 6 days, detrended flux over
+     4	1.5 days) so a person can tell a comet-like tail from an eclipse, a data glitch or a variable star.
+     5	
+     6	  python3 tools/analysis/odd_comet_vet.py --shortlist data/odd_full/comet01/shortlist_ses20.csv --smin 50 \
+     7	      --cache /tmp/vetcache --out data/odd_full/comet01/vet50
+     8	Writes dips.csv (one row per dip) and sheet_NN.png contact sheets (12 dips each).
+     9	"""
+    10	import argparse, csv, os, sys
+    11	
+    12	import numpy as np
+    13	
+    14	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    15	import odd_transits as ot  # noqa: E402
+    16	import odd_pilot as op  # noqa: E402
+    17	import odd_batch as ob  # noqa: E402
+    18	
+    19	
+    20	def measure(tg, r, t0):
+    21	    """Depth (ppm, 3-cadence median at the bottom), points below half depth before/after the bottom,
+    22	    and post-dip deficit over the next 1 day relative to the scatter."""
+    23	    w = (tg > t0 - 0.75) & (tg < t0 + 1.5)
+    24	    x, y = tg[w], r[w]
+    25	    ok = np.isfinite(y)
+    26	    if ok.sum() < 20:
+    27	        return None
+    28	    sm = np.convolve(np.where(ok, y, np.nan), np.ones(3) / 3, mode='same')
+    29	    i = int(np.nanargmin(sm))
+    30	    depth = -sm[i]
+    31	    out = r[(tg > t0 - 3) & (tg < t0 + 3) & ~((tg > t0 - 0.75) & (tg < t0 + 1.5))]
+    32	    sig = 1.4826 * np.nanmedian(np.abs(out - np.nanmedian(out))) if np.isfinite(out).sum() > 20 else np.nan
+    33	    half = sm < -depth / 2
+    34	    j = i
+    35	    while j > 0 and half[j - 1]:
+    36	        j -= 1
+    37	    k = i
+    38	    while k < len(sm) - 1 and half[k + 1]:
+    39	        k += 1
+    40	    return {'t_min': round(float(x[i]), 3), 'depth_ppm': round(float(depth) * 1e6, 1),
+    41	            'snr_point': round(float(depth / sig), 1) if sig > 0 else '',
+    42	            'fall_h': round(float((x[i] - x[j]) * 24), 2), 'rise_h': round(float((x[k] - x[i]) * 24), 2),
+    43	            'n_valid_window': int(ok.sum())}
+    44	
+    45	
+    46	def main():
+    47	    ap = argparse.ArgumentParser()
+    48	    ap.add_argument('--shortlist', required=True); ap.add_argument('--smin', type=float, default=50)
+    49	    ap.add_argument('--cache', required=True); ap.add_argument('--out', required=True)
+    50	    ap.add_argument('--keep-cache', action='store_true')
+    51	    a = ap.parse_args()
+    52	    import matplotlib
+    53	    matplotlib.use('Agg')
+    54	    import matplotlib.pyplot as plt
+    55	    os.makedirs(a.out, exist_ok=True)
+    56	    rows = [r for r in csv.DictReader(open(a.shortlist)) if float(r['ses']) >= a.smin]
+    57	    rows.sort(key=lambda r: (-float(r['ses'])))
+    58	    res = []
+    59	    panels = []
+    60	    for r in rows:
+    61	        kic, t0 = int(r['kic']), float(r['t_bkjd'])
+    62	        d = os.path.join(a.cache, f'{kic:09d}')
+    63	        try:
+    64	            if not os.path.isdir(d) or not os.listdir(d):
+    65	                ob.fetch_star(kic, d)
+    66	            t, f = ot.load(kic, a.cache)
+    67	            tg, rr, _ = op.prep(kic, a.cache, False, 3.0)
+    68	        except Exception as e:
+    69	            print(kic, 'error', repr(e)); continue
+    70	        m = measure(tg, rr, t0) or {}
+    71	        row = {'kic': kic, 't_bkjd': t0, 'ses': r['ses'], 'asym': r['asym'], 'tau_d': r['tau_d'], **m}
+    72	        res.append(row); print(row, flush=True)
+    73	        w6 = (t > t0 - 3) & (t < t0 + 3)
+    74	        w1 = (tg > t0 - 0.5) & (tg < t0 + 1.0)
+    75	        panels.append((kic, t0, r['ses'], m.get('depth_ppm'), t[w6], f[w6], tg[w1], rr[w1]))
+    76	        if not a.keep_cache:
+    77	            for p in os.listdir(d):
+    78	                os.remove(os.path.join(d, p))
+    79	    keys = ['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 't_min', 'depth_ppm', 'snr_point', 'fall_h', 'rise_h', 'n_valid_window']
+    80	    with open(os.path.join(a.out, 'dips.csv'), 'w') as fo:
+    81	        w = csv.DictWriter(fo, keys); w.writeheader()
+    82	        for row in res:
+    83	            w.writerow({k: row.get(k, '') for k in keys})
+    84	    for s in range(0, len(panels), 12):
+    85	        chunk = panels[s:s + 12]
+    86	        fig, ax = plt.subplots(len(chunk), 2, figsize=(11, 1.6 * len(chunk)), squeeze=False)
+    87	        for i, (kic, t0, ses, dep, t6, f6, t1, r1) in enumerate(chunk):
+    88	            med = np.nanmedian(f6) if np.isfinite(f6).any() else 1
+    89	            ax[i, 0].plot(t6 - t0, f6 / med - 1, ',', color='k'); ax[i, 0].axvline(0, color='r', lw=0.5)
+    90	            ax[i, 0].set_ylabel(f'{kic}', fontsize=7)
+    91	            ax[i, 1].plot((t1 - t0) * 24, r1 * 1e6, '.', ms=2, color='k'); ax[i, 1].axvline(0, color='r', lw=0.5)
+    92	            ax[i, 1].set_title(f'KIC {kic}  t={t0:.2f}  SES {ses}  depth {dep} ppm', fontsize=7, pad=2)
+    93	            for j in (0, 1):
+    94	                ax[i, j].tick_params(labelsize=6)
+    95	        ax[-1, 0].set_xlabel('days from dip (raw PDCSAP)', fontsize=7)
+    96	        ax[-1, 1].set_xlabel('hours from dip (detrended, ppm)', fontsize=7)
+    97	        fig.tight_layout(h_pad=0.3)
+    98	        fig.savefig(os.path.join(a.out, f'sheet_{s // 12:02d}.png'), dpi=90); plt.close(fig)
+    99	    print('done', len(res), 'dips')
+   100	
+   101	
+   102	if __name__ == '__main__':
+   103	    main()
+
+
+===== FILE: llm/facts/oddfull/odd_fap.py (99 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Full-period false-alarm test for the timing-wobble search (unusual-transits pilot, docs/odd_transits_pilot.md).
+     3	
+     4	The planted-planet test scored each method against a narrow period window around the planted period. A real search
+     5	looks at every period, so its threshold must be the highest z that blank stars reach ANYWHERE in 1..PMAX days. For
+     6	each star in --list (real and flipped light curve) and each transit length in --durs, this computes the strict fold
+     7	('lin') and wobble-tolerant fold ('tol1', each transit free within +-1 transit length) spectra over PMIN..PMAX days,
+     8	z-normalises them as the pilot did (median/MAD over +-0.1 dex in period), and writes the top peaks.
+     9	
+    10	Output OUT/fap.jsonl: {kic, flip, dur_h, method, max_z, top: [[P, z, mes], ...]} per (star, flip, dur, method);
+    11	OUT/status.txt: kic status wall_s.
+    12	"""
+    13	import argparse, json, os, shutil, sys, time
+    14	from concurrent.futures import ProcessPoolExecutor
+    15	import numpy as np
+    16	
+    17	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    18	import odd_pilot as op, odd_transits as ot  # noqa: E402
+    19	from odd_batch import fetch_star  # noqa: E402
+    20	
+    21	CAD = ot.CAD
+    22	
+    23	
+    24	def zspec_fast(P, m, halfdex=0.1, minn=8):
+    25	    lp = np.log10(np.asarray(P)); m = np.asarray(m, float)
+    26	    lo = np.searchsorted(lp, lp - halfdex, 'left'); hi = np.searchsorted(lp, lp + halfdex, 'right')
+    27	    z = np.full(m.size, np.nan)
+    28	    for i in range(m.size):
+    29	        if hi[i] - lo[i] < minn or not np.isfinite(m[i]):
+    30	            continue
+    31	        x = m[lo[i]:hi[i]]; x = x[np.isfinite(x)]
+    32	        med = np.median(x); mad = 1.4826 * np.median(np.abs(x - med))
+    33	        if mad > 0:
+    34	            z[i] = (m[i] - med) / mad
+    35	    return z
+    36	
+    37	
+    38	def tops(P, z, m, k=5, sep_dex=0.02):
+    39	    out = []; lp = np.log10(P)
+    40	    for i in np.argsort(np.where(np.isfinite(z), -z, np.inf)):
+    41	        if not np.isfinite(z[i]) or len(out) >= k:
+    42	            break
+    43	        if any(abs(lp[i] - np.log10(p)) < sep_dex for p, _, _ in out):
+    44	            continue
+    45	        out.append([round(float(P[i]), 4), round(float(z[i]), 2), round(float(m[i]), 2)])
+    46	    return out
+    47	
+    48	
+    49	def one(args):
+    50	    kic, tmp, flip, dh, pmin, pmax = args
+    51	    tg, r, _ = op.prep(kic, tmp, bool(flip), 2.0)
+    52	    nd = max(1, int(round(dh / 24 / CAD))); D = nd * CAD
+    53	    s, _ = ot.ses(r, np.ones(nd)); valid = np.isfinite(s)
+    54	    rows = []
+    55	    for name, k in (('lin', 0), ('tol1', nd)):
+    56	        P, M = ot.fold_spectrum(s, valid, pmin, pmax, max(D, 2 * k * CAD), tol_cad=k)
+    57	        P = np.asarray(P); M = np.asarray(M)
+    58	        z = zspec_fast(P, M)
+    59	        t = tops(P, z, M)
+    60	        rows.append({'kic': kic, 'flip': flip, 'dur_h': dh, 'method': name,
+    61	                     'max_z': t[0][1] if t else None, 'top': t})
+    62	    return rows
+    63	
+    64	
+    65	def main():
+    66	    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    67	    ap.add_argument('--list', required=True); ap.add_argument('--start', type=int, default=1)
+    68	    ap.add_argument('--count', type=int, default=0)
+    69	    ap.add_argument('--out', required=True); ap.add_argument('--tmp', required=True)
+    70	    ap.add_argument('--durs', default='2.5,5'); ap.add_argument('--pmin', type=float, default=1.0)
+    71	    ap.add_argument('--pmax', type=float, default=300.0)
+    72	    ap.add_argument('--workers', type=int, default=os.cpu_count() or 1)
+    73	    a = ap.parse_args()
+    74	    ids = [int(l.split()[0]) for i, l in enumerate(open(a.list), 1)
+    75	           if l.split() and i >= a.start and (not a.count or i < a.start + a.count)]
+    76	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.tmp, exist_ok=True)
+    77	    durs = [float(x) for x in a.durs.split(',')]
+    78	    with open(os.path.join(a.out, 'fap.jsonl'), 'a') as fo, open(os.path.join(a.out, 'status.txt'), 'a') as fs, \
+    79	            ProcessPoolExecutor(a.workers) as ex:
+    80	        for kic in ids:
+    81	            t0 = time.time(); d = os.path.join(a.tmp, f'{kic:09d}')
+    82	            try:
+    83	                if not fetch_star(kic, d):
+    84	                    fs.write(f'{kic} no-files 0\n'); continue
+    85	                jobs = [(kic, a.tmp, f, dh, a.pmin, a.pmax) for f in (0, 1) for dh in durs]
+    86	                for rows in ex.map(one, jobs):
+    87	                    for r in rows:
+    88	                        fo.write(json.dumps(r) + '\n')
+    89	                fs.write(f'{kic} ok {time.time() - t0:.0f}\n')
+    90	            except Exception as e:  # noqa: BLE001
+    91	                fs.write(f'{kic} error:{type(e).__name__}:{str(e)[:80].replace(" ", "_")} {time.time() - t0:.0f}\n')
+    92	            finally:
+    93	                shutil.rmtree(d, ignore_errors=True)
+    94	            fo.flush(); fs.flush()
+    95	            print(kic, f'{time.time() - t0:.0f}s', flush=True)
+    96	
+    97	
+    98	if __name__ == '__main__':
+    99	    main()
+
+
+===== FILE: llm/facts/oddfull/odd_fap_table.py (38 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Full-period false-alarm thresholds for the wobble search (odd_fap.py output) and what they do to the
+     3	planted-planet recovery of the pilot (inj2). A star counts as a false alarm when its highest z over all
+     4	periods (1-300 d) and both transit lengths reaches the threshold; the threshold is set so that about 1 % of
+     5	blank stars (real and flipped light curves pooled) cross it.
+     6	
+     7	  python3 tools/analysis/odd_fap_table.py data/odd_full/fap01/fap.jsonl data/odd_pilot/results/inj2.jsonl
+     8	"""
+     9	import collections, json, sys
+    10	
+    11	import numpy as np
+    12	
+    13	fap, inj = sys.argv[1], sys.argv[2]
+    14	F = [json.loads(l) for l in open(fap)]
+    15	best = collections.defaultdict(float)  # (kic, flip, method) -> max z over both durations
+    16	for r in F:
+    17	    k = (r['kic'], r['flip'], r['method'])
+    18	    best[k] = max(best[k], r['max_z'])
+    19	th = {}
+    20	for m in ('lin', 'tol1'):
+    21	    z = np.array(sorted(v for (kic, f, mm), v in best.items() if mm == m))
+    22	    zr = np.array(sorted(v for (kic, f, mm), v in best.items() if mm == m and f == 0))
+    23	    zf = np.array(sorted(v for (kic, f, mm), v in best.items() if mm == m and f == 1))
+    24	    th[m] = float(np.quantile(z, 0.99))
+    25	    print(f'{m}: {len(zr)} real + {len(zf)} flipped star runs; max z real {zr.max():.2f}, flipped {zf.max():.2f}; '
+    26	          f'95%/99% of pooled: {np.quantile(z, 0.95):.2f}/{th[m]:.2f}')
+    27	    for zt in (6, 7, 8, 9, 10, 12):
+    28	        print(f'   z>={zt}: real {np.sum(zr >= zt)}  flipped {np.sum(zf >= zt)}')
+    29	R = [r for r in map(json.loads, open(inj)) if r['kic'] != 8739797 and r['mes_target'] > 0]
+    30	print('\nplanted planets found at the full-period 99 % threshold (pilot thresholds were lin 10.45, tol1 4.63)')
+    31	for label, sel in (('MES 14-20', lambda r: r['mes_target'] >= 14), ('MES 8-10', lambda r: r['mes_target'] < 14)):
+    32	    print(label, '| wobble 0 / 1 / 2 / 4 transit lengths')
+    33	    for m in ('lin', 'tol1'):
+    34	        cells = []
+    35	        for v in (0, 1, 2, 4):
+    36	            s = [r for r in R if r['amp_dur'] == v and sel(r)]
+    37	            cells.append('%d/%d' % (sum(r[m + '_z'] >= th[m] for r in s), len(s)))
+    38	        print('  %-5s' % m, '  '.join(cells))
+
+
+===== FILE: llm/facts/oddfull/odd_transits.py (277 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Odd-transit pilot (stretch goal: planets that don't follow the solar system's tidy pattern).
+     3	
+     4	NASA's search (and ours) folds each light curve on a strictly periodic ephemeris with box-shaped
+     5	dips. Three kinds of real transits break that assumption:
+     6	
+     7	  ttv   transits whose times wobble (planets tugging each other); the fold smears them.
+     8	  cbp   planets around two stars (circumbinary); transit times and durations change from one
+     9	        transit to the next by days and hours, and the eclipses of the two stars dominate the curve.
+    10	  comet lopsided dips: a sharp ingress and a slow, tail-like egress (exocomets, disintegrating
+    11	        planets).
+    12	
+    13	Shared machinery on a uniform 29.4-minute grid (gaps are NaN):
+    14	  load()      PDCSAP long-cadence flux, quality 0 only, per-quarter normalised; --invert flips the
+    15	              flux (dips become bumps) for the false-alarm control used throughout this project.
+    16	  detrend()   running median (window W days) per continuous segment, masked cadences excluded.
+    17	  ses()       single-event statistic of a template (box or comet) at every cadence: depth estimate
+    18	              divided by the local robust scatter of that depth estimate (+-3 d), so red noise at the
+    19	              template's own time scale is in the denominator.
+    20	  qats()      quasi-periodic search (after Carter & Agol 2013, QATS): the best chain of events whose
+    21	              consecutive spacings lie in [P - dP, P + dP], found by dynamic programming; a strictly
+    22	              periodic fold is the special case dP = 0. Chains may run through data gaps (those slots
+    23	              add nothing). Statistic: sum of SES on the chain / sqrt(number of chain events with data).
+    24	  fold_mes()  the ordinary strictly periodic fold (best epoch, fine period search near a given P),
+    25	              as the baseline the odd searches are compared with.
+    26	
+    27	This is a pilot tool: everything here is measured against known systems and flipped/control stars
+    28	before any claim. Subcommands write JSON lines; see tools/analysis/odd_pilot.py for the scoring.
+    29	"""
+    30	import glob, json, math, os, sys
+    31	import numpy as np
+    32	from scipy.ndimage import maximum_filter1d
+    33	
+    34	CAD = 29.4243814 / 1440.0
+    35	
+    36	
+    37	def load(kic, cache, invert=False):
+    38	    from astropy.io import fits
+    39	    d = os.path.join(cache, f'{kic:09d}')
+    40	    T, F = [], []
+    41	    for p in sorted(glob.glob(os.path.join(d, f'kplr{kic:09d}-*_llc.fits'))):
+    42	        with fits.open(p) as h:
+    43	            t = np.asarray(h[1].data['TIME'], float)
+    44	            f = np.asarray(h[1].data['PDCSAP_FLUX'], float)
+    45	            q = np.asarray(h[1].data['SAP_QUALITY'], int)
+    46	        ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
+    47	        if ok.sum() < 100:
+    48	            continue
+    49	        f = f[ok] / np.nanmedian(f[ok])
+    50	        T.append(t[ok]); F.append(f)
+    51	    if not T:
+    52	        raise IOError(f'no light curve for {kic}')
+    53	    t = np.concatenate(T); f = np.concatenate(F)
+    54	    o = np.argsort(t); t, f = t[o], f[o]
+    55	    if invert:
+    56	        f = 2.0 - f
+    57	    return t, f
+    58	
+    59	
+    60	def to_grid(t, f):
+    61	    t0 = t[0]
+    62	    i = np.round((t - t0) / CAD).astype(int)
+    63	    n = i[-1] + 1
+    64	    g = np.full(n, np.nan)
+    65	    g[i] = f
+    66	    return t0 + np.arange(n) * CAD, g
+    67	
+    68	
+    69	def detrend(tg, fg, window=2.0, mask=None, node=0.25, clip_sign=1):
+    70	    """Running median per continuous segment (gaps > 1 d split segments). mask: True = exclude from
+    71	    the trend (e.g. eclipses), those cadences are set NaN in the output.
+    72	    clip_sign: +1 clips cadences more than 5 sigma ABOVE the trend (flares, cosmic rays in a real light curve);
+    73	    -1 clips those more than 5 sigma BELOW it, which is the same cut mirrored for a flipped (f -> 2 - f) light
+    74	    curve, so that a flipped control is processed exactly as the mirror image of the real one."""
+    75	    f = fg.copy()
+    76	    if mask is not None:
+    77	        f[mask] = np.nan
+    78	    out = np.full_like(f, np.nan)
+    79	    good = np.isfinite(f)
+    80	    idx = np.flatnonzero(good)
+    81	    if idx.size == 0:
+    82	        return out
+    83	    br = np.flatnonzero(np.diff(tg[idx]) > 1.0)
+    84	    for seg in np.split(idx, br + 1):
+    85	        ts, fs = tg[seg], f[seg]
+    86	        if ts[-1] - ts[0] < 0.5:
+    87	            continue
+    88	        nodes = np.arange(ts[0], ts[-1] + node, node)
+    89	        med = np.full(nodes.size, np.nan)
+    90	        lo = np.searchsorted(ts, nodes - window / 2); hi = np.searchsorted(ts, nodes + window / 2)
+    91	        for k in range(nodes.size):
+    92	            if hi[k] - lo[k] >= 10:
+    93	                med[k] = np.median(fs[lo[k]:hi[k]])
+    94	        ok = np.isfinite(med)
+    95	        if ok.sum() < 2:
+    96	            continue
+    97	        trend = np.interp(ts, nodes[ok], med[ok])
+    98	        out[seg] = fs / trend - 1.0
+    99	    # clip outliers above the trend (flares, cosmic rays) only; dips are the signal. For a flipped light curve
+   100	    # the flares lie below the trend, so the mirrored cut (clip_sign=-1) is applied instead.
+   101	    r = out[np.isfinite(out)]
+   102	    if r.size:
+   103	        s = 1.4826 * np.median(np.abs(r - np.median(r)))
+   104	        out[clip_sign * out > 5 * s] = np.nan
+   105	    return out
+   106	
+   107	
+   108	def comet_kernel(tau_d, nmax=None):
+   109	    """Sharp ingress, exponential egress (Rappaport-style exocomet / dust-tail profile), unit peak,
+   110	    truncated at 4 tau. Returned left-to-right in time."""
+   111	    n = int(math.ceil(4 * tau_d / CAD)) + 1
+   112	    k = np.exp(-np.arange(n) * CAD / tau_d)
+   113	    return k
+   114	
+   115	
+   116	def ses(r, kernel, block=1.0, halfwin=3.0, minfrac=0.75):
+   117	    """Matched-filter depth estimate of a unit-depth template `kernel` (positive = dip) centred
+   118	    on each cadence of residual series r (NaN = no data), divided by the local robust scatter of
+   119	    that depth series. Returns (ses, depth)."""
+   120	    k = np.asarray(kernel, float)
+   121	    n = k.size
+   122	    x = np.where(np.isfinite(r), -r, 0.0)
+   123	    v = np.isfinite(r).astype(float)
+   124	    num = np.convolve(x, k[::-1], mode='full')[: x.size + n - 1]
+   125	    den = np.convolve(v, (k * k)[::-1], mode='full')[: x.size + n - 1]
+   126	    cov = np.convolve(v, k[::-1] * 0 + 1, mode='full')[: x.size + n - 1]
+   127	    # template starting at cadence j: entries j..j+n-1 -> full-conv index j+n-1; centre at j + n//2
+   128	    j = np.arange(x.size) - n // 2
+   129	    jj = j + n - 1
+   130	    okj = (j >= 0) & (jj < num.size)
+   131	    dep = np.full(x.size, np.nan)
+   132	    good = np.zeros(x.size, bool)
+   133	    good[okj] = (cov[jj[okj]] >= minfrac * n) & (den[jj[okj]] > 0)
+   134	    dep[good] = num[jj[good]] / den[jj[good]]
+   135	    # local robust scatter of the depth series
+   136	    nb = int(round(block / CAD)); hw = int(round(halfwin / block))
+   137	    # the scatter needs several kernel lengths of depth samples: widen the window for long kernels (a template
+   138	    # longer than ~2.3 d, e.g. a comet tail with tau >= 0.5 d, would otherwise never get a scatter estimate)
+   139	    hw = max(hw, int(math.ceil((3 * n / nb - 1) / 2)))
+   140	    nblk = int(math.ceil(x.size / nb))
+   141	    sig = np.full(nblk, np.nan)
+   142	    for b in range(nblk):
+   143	        lo = max(0, (b - hw) * nb); hi = min(x.size, (b + hw + 1) * nb)
+   144	        d = dep[lo:hi]; d = d[np.isfinite(d)]
+   145	        if d.size >= 3 * n and d.size >= 20:
+   146	            sig[b] = 1.4826 * np.median(np.abs(d - np.median(d)))
+   147	    okb = np.isfinite(sig) & (sig > 0)
+   148	    if okb.sum() == 0:
+   149	        return np.full(x.size, np.nan), dep
+   150	    sig = np.interp(np.arange(nblk), np.flatnonzero(okb), sig[okb])
+   151	    s = dep / np.repeat(sig, nb)[: x.size]
+   152	    return s, dep
+   153	
+   154	
+   155	def trailing_max(a, w):
+   156	    """m[i] = max(a[max(0, i-w+1) : i+1])."""
+   157	    if w <= 1:
+   158	        return a.copy()
+   159	    pad = np.concatenate([np.full(w - 1, -np.inf), a])
+   160	    m = maximum_filter1d(pad, size=w, origin=(w - 1) // 2 if w % 2 else w // 2 - 1 + 0, mode='nearest')
+   161	    # maximum_filter1d with origin o centres the window at i+o; we want window [i-w+1, i]
+   162	    return m[w - 1:]
+   163	
+   164	
+   165	def _trailing_max_checked(a, w):
+   166	    m = trailing_max(a, w)
+   167	    return m
+   168	
+   169	
+   170	def qats(s, lmin, lmax, return_chain=False):
+   171	    """Best chain sum: S[j] = s[j] + max(S[k], k in [j-lmax, j-lmin]); chains start in [0, lmax)
+   172	    and end in [N-lmax, N). s must have NaN replaced by 0 (gaps). Returns (best_sum, end, S)."""
+   173	    N = s.size
+   174	    S = s.copy()
+   175	    w = lmax - lmin + 1
+   176	    b = lmin
+   177	    while b < N:
+   178	        e = min(b + lmin, N)
+   179	        lo = max(0, b - lmax)
+   180	        seg = S[lo:b]
+   181	        tm = trailing_max(seg, w)
+   182	        # for j in [b, e): window end = j - lmin -> index (j - lmin - lo) in seg
+   183	        ends = np.arange(b, e) - lmin - lo
+   184	        prev = tm[ends]
+   185	        js = np.arange(b, e)
+   186	        start_ok = js < lmax
+   187	        prev = np.where(start_ok, np.maximum(prev, 0.0), prev)
+   188	        S[b:e] = s[b:e] + prev
+   189	        b = e
+   190	    tail = S[max(0, N - lmax):]
+   191	    end = max(0, N - lmax) + int(np.argmax(tail))
+   192	    return float(S[end]), end, S
+   193	
+   194	
+   195	def backtrack(S, s, end, lmin, lmax):
+   196	    chain = [end]
+   197	    j = end
+   198	    while j >= lmax or (j >= lmin and S[j] - s[j] > 1e-12):
+   199	        lo = max(0, j - lmax); hi = j - lmin + 1
+   200	        if hi <= lo:
+   201	            break
+   202	        k = lo + int(np.argmax(S[lo:hi]))
+   203	        if j < lmax and S[k] <= 0:
+   204	            break
+   205	        chain.append(k); j = k
+   206	    return chain[::-1]
+   207	
+   208	
+   209	def qats_spectrum(s, valid, pmin, pmax, frac, dur_d):
+   210	    """Quasi-periodic search over mean spacing P: windows [P-dP, P+dP], dP = max(frac*P, dur),
+   211	    P stepping by dP. Returns list of (P, mes, n_valid, chain)."""
+   212	    s0 = np.where(np.isfinite(s), s, 0.0)
+   213	    out = []
+   214	    P = pmin
+   215	    span = s.size * CAD
+   216	    while P <= pmax and span / P >= 2.0:
+   217	        dP = max(frac * P, dur_d)
+   218	        lmin = max(1, int(math.floor((P - dP) / CAD))); lmax = int(math.ceil((P + dP) / CAD))
+   219	        best, end, S = qats(s0, lmin, lmax)
+   220	        ch = backtrack(S, s0, end, lmin, lmax)
+   221	        nv = int(sum(valid[c] for c in ch))
+   222	        if nv >= 2:
+   223	            mes = float(sum(s0[c] for c in ch)) / math.sqrt(nv)
+   224	            out.append((P, mes, nv, ch))
+   225	        P += dP
+   226	    return out
+   227	
+   228	
+   229	def fold_mes(s, valid, period, rel=0.003, t_span=None, dur_d=0.1):
+   230	    """Strictly periodic fold: best (MES, period, epoch index) for periods within period*(1 +- rel),
+   231	    period step small enough that the phase drifts < dur/2 over the data."""
+   232	    s0 = np.where(np.isfinite(s), s, 0.0)
+   233	    v = valid.astype(float)
+   234	    N = s.size
+   235	    T = N * CAD
+   236	    step = max(period * dur_d / (2 * T), 1e-6)
+   237	    best = (-np.inf, period, 0)
+   238	    i = np.arange(N)
+   239	    for P in np.arange(period * (1 - rel), period * (1 + rel) + step, step):
+   240	        nb = int(math.ceil(P / CAD))
+   241	        ph = np.floor(((i * CAD) % P) / CAD).astype(int)
+   242	        ph[ph >= nb] = nb - 1
+   243	        num = np.bincount(ph, weights=s0, minlength=nb)
+   244	        cnt = np.bincount(ph, weights=v, minlength=nb)
+   245	        with np.errstate(invalid='ignore', divide='ignore'):
+   246	            mes = np.where(cnt >= 2, num / np.sqrt(np.maximum(cnt, 1)), -np.inf)
+   247	        k = int(np.argmax(mes))
+   248	        if mes[k] > best[0]:
+   249	            best = (float(mes[k]), float(P), k)
+   250	    return best
+   251	
+   252	
+   253	def fold_spectrum(s, valid, pmin, pmax, dstep, tol_cad=0):
+   254	    """Fold MES over periods pmin..pmax with phase drift <= dstep/2 over the data. tol_cad > 0 first
+   255	    replaces each SES by its max over +-tol_cad cadences: a 'TTV-tolerant fold' that lets every
+   256	    transit sit anywhere within +-tol of a linear ephemeris (noise floor rises accordingly; the
+   257	    spectrum is normalised per star by zspec). Returns (P array, MES array)."""
+   258	    s0 = np.where(np.isfinite(s), s, -np.inf if tol_cad else 0.0)
+   259	    if tol_cad:
+   260	        s0 = maximum_filter1d(s0, size=2 * tol_cad + 1, mode='constant', cval=-np.inf)
+   261	        s0 = np.where(np.isfinite(s0), s0, 0.0)
+   262	        v = (maximum_filter1d(valid.astype(np.int8), size=2 * tol_cad + 1) > 0).astype(float)
+   263	    else:
+   264	        v = valid.astype(float)
+   265	    N = s0.size; T = N * CAD
+   266	    i = np.arange(N) * CAD
+   267	    Ps, Ms = [], []
+   268	    P = pmin
+   269	    while P <= pmax:
+   270	        nb = int(math.ceil(P / CAD))
+   271	        ph = np.minimum((np.mod(i, P) / CAD).astype(np.int64), nb - 1)
+   272	        num = np.bincount(ph, weights=s0, minlength=nb)
+   273	        cnt = np.bincount(ph, weights=v, minlength=nb)
+   274	        mes = np.where(cnt >= 2, num / np.sqrt(np.maximum(cnt, 1)), -np.inf)
+   275	        Ps.append(P); Ms.append(float(mes.max()))
+   276	        P += max(P * dstep / (2 * T), 1e-5)
+   277	    return np.array(Ps), np.array(Ms)
+
+
+===== FILE: llm/facts/oddfull/odd-hosted.yml.txt (79 lines) =====
+     1	name: odd-transits comet search on GitHub-hosted runners (free)
+     2	# Push a change to oddhosted.conf on branch claude/project-thread-hy3y6t: runs tools/analysis/odd_batch.py over
+     3	# lines START..START+COUNT-1 of LIST, split across the matrix; real and flipped light curves per star.
+     4	# Results: one merged artifact odd-<STAGE> (events.csv.gz, status.txt, batch.log); nothing is pushed anywhere.
+     5	on:
+     6	  push:
+     7	    branches: [claude/project-thread-hy3y6t]
+     8	    paths: [oddhosted.conf]
+     9	permissions:
+    10	  contents: read
+    11	concurrency:
+    12	  group: odd-hosted-${{ github.sha }}
+    13	jobs:
+    14	  shard:
+    15	    runs-on: ubuntu-latest
+    16	    timeout-minutes: 355
+    17	    strategy:
+    18	      fail-fast: false
+    19	      matrix:
+    20	        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    21	    steps:
+    22	      - uses: actions/checkout@v4
+    23	      - name: Install numpy, scipy, astropy
+    24	        run: sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy python3-scipy python3-astropy > /dev/null
+    25	      - name: Search this part
+    26	        env:
+    27	          PART: ${{ matrix.part }}
+    28	        run: |
+    29	          set +e -uo pipefail
+    30	          source oddhosted.conf
+    31	          per=$(( (COUNT + JOBS - 1) / JOBS ))
+    32	          start=$(( START + PART * per ))
+    33	          end=$(( START + COUNT ))
+    34	          count=$(( end - start )); [ "$count" -gt "$per" ] && count=$per
+    35	          [ "$count" -gt 0 ] || { echo "nothing to do"; exit 0; }
+    36	          OUT=$PWD/out/$STAGE-p$PART; mkdir -p "$OUT" /tmp/oddtmp
+    37	          stop=$(( $(date +%s) + RUN_MIN * 60 ))
+    38	          echo "lines $start + $count, $(nproc) CPUs"
+    39	          python3 -I tools/analysis/odd_batch.py --list "$LIST" --start "$start" --count "$count" \
+    40	            ${SKIP:+--skip "$SKIP"} --out "$OUT" --tmp /tmp/oddtmp --workers "$(nproc)" --fetch-threads 6 \
+    41	            --deadline "$stop" > "$OUT/batch.log" 2>&1; rc=$?
+    42	          echo "exit $rc"; tail -20 "$OUT/batch.log"
+    43	          gzip -f "$OUT/events.csv" 2>/dev/null
+    44	          true
+    45	      - uses: actions/upload-artifact@v4
+    46	        if: always()
+    47	        with:
+    48	          name: odd-part-${{ matrix.part }}
+    49	          path: out/
+    50	          retention-days: 14
+    51	  collect:
+    52	    needs: shard
+    53	    if: always()
+    54	    runs-on: ubuntu-latest
+    55	    steps:
+    56	      - uses: actions/checkout@v4
+    57	      - uses: actions/download-artifact@v4
+    58	        with:
+    59	          pattern: odd-part-*
+    60	          path: parts
+    61	          merge-multiple: true
+    62	      - name: Merge the parts
+    63	        run: |
+    64	          set -uo pipefail
+    65	          source oddhosted.conf
+    66	          M=merged/$STAGE; mkdir -p "$M"
+    67	          cat parts/$STAGE-p*/status.txt > "$M/status.txt" 2>/dev/null || true
+    68	          first=1
+    69	          for f in parts/$STAGE-p*/events.csv.gz; do
+    70	            [ -f "$f" ] || continue
+    71	            if [ $first = 1 ]; then zcat "$f"; first=0; else zcat "$f" | tail -n +2; fi
+    72	          done | gzip > "$M/events.csv.gz"
+    73	          for d in parts/$STAGE-p*/; do echo "== $d"; tail -3 "$d/batch.log" 2>/dev/null; done > "$M/batch.log"
+    74	          echo "stars: $(wc -l < "$M/status.txt")"; awk '{print $2}' "$M/status.txt" | cut -d: -f1 | sort | uniq -c
+    75	      - uses: actions/upload-artifact@v4
+    76	        with:
+    77	          name: odd-merged
+    78	          path: merged/
+    79	          retention-days: 30
+
+
+===== FILE: llm/facts/oddfull/summary.txt (45 lines) =====
+     1	shared-time cut: 180 bins of 0.5 d with > 42.0 events (90 d of 1470); events kept 782754 of 1998263
+     2	stars: 199995 ok; status counts {'ok': 199995, 'no-files': 39, 'error': 4}
+     3	lopsided = asym >= 0.5 x SES
+     4	
+     5	stars with a lopsided dip at or above SES (real | flipped), split by known planet/EB on the star
+     6	SES   all-real all-flip   noknown-real noknown-flip   known-real known-flip
+     7	  10    11481    10392           7568         7863         3913       2529
+     8	  12     7393     6309           4318         4548         3075       1761
+     9	  15     4495     3464           2104         2337         2391       1127
+    10	  20     2614     1542            780          972         1834        570
+    11	  25     1956      847            409          519         1547        328
+    12	  30     1637      493            254          289         1383        204
+    13	  40     1367      179            151           98         1216         81
+    14	
+    15	real lopsided events with SES >= 10: 18966; on a known transit/eclipse: 8196
+    16	not on a known signal: 10770 events on 8756 stars
+    17	
+    18	top 25 not on a known signal (kic, t_bkjd, SES, asym, tau, star has known signal, flipped best):
+    19	    5632781   1506.039 6006.8 3201.1  0.10 1   74.5
+    20	    7374253    245.613 3947.9 2788.8  0.10 0    0.0
+    21	    7374253    215.658 3358.6 2765.6  0.10 0    0.0
+    22	    9509207   1580.275 3059.7 2456.4  0.25 1   10.7
+    23	    7105691   1538.018 2293.6 2040.4  0.25 1    5.4
+    24	    9509207    458.429 2131.3 2075.3  0.10 1   10.7
+    25	   10473003   1452.952 2006.9 1165.5  0.25 1    0.0
+    26	   10450536    174.341 2005.5 1856.0  0.25 1   12.2
+    27	    7374253    208.567 1985.8 1259.3  0.10 0    0.0
+    28	    9509207    529.457 1793.2 1585.2  0.10 1   10.7
+    29	    9509207   1353.053 1767.5 1466.8  0.10 1   10.7
+    30	    8451871    641.516 1762.4 1723.2  0.25 1    7.5
+    31	    9509207    486.771 1755.1 1756.5  0.10 1   10.7
+    32	    7204722   1326.266 1587.9 1352.0  0.10 1    4.5
+    33	    8451871    768.286 1569.1 1476.5  0.25 1    7.5
+    34	    4741349    469.608 1301.2  674.2  0.10 0   13.4
+    35	    7204722   1409.022 1299.0 1159.2  0.10 1    4.5
+    36	    5944707    161.039 1220.4  695.8  0.10 0    7.4
+    37	   11126267   1084.822 1193.5 1193.0  0.25 1    9.1
+    38	    5944707    139.155 1186.8  611.5  0.10 0    7.4
+    39	    8168680   1151.535 1137.1  724.8  0.25 0    4.3
+    40	   11808778    359.285  947.6  662.1  0.10 0    7.8
+    41	    3946749    680.461  868.9  651.0  0.25 1    0.0
+    42	   11808778    367.888  826.2  491.8  0.10 0    7.8
+    43	    6889430    362.207  715.5  497.6  0.25 0    0.0
+    44	check KIC 3542116: 1267.91/27.1L, 991.75/21.4, 792.76/9.2L, 1250.80/6.5L
+    45	check KIC 11084727: 1075.95/16.1L, 1112.57/6.9L, 840.37/4.7L, 555.28/4.7L
+
+
+===== FILE: llm/facts/oddfull/classes.csv (91 lines) =====
+     1	kic,t_bkjd,ses,depth_ppm,class,note,published_single_transit_lists
+     2	7947784,1377.329,267.75,49409.9,single_dip_candidate,"~5% deep, ~10 h, slightly lopsided",1901.01974 1904.04980
+     3	6234593,1147.92,250.18,84500.1,single_dip_candidate,~8.5% deep single dip,1901.01974 1904.04980
+     4	5125633,670.323,243.23,83662.2,single_dip_candidate,"~8.4% deep, ~5 h; star 0.67 Rsun (KIC) so object ~1.9 Jupiter radii: likely a single eclipse by a small star",
+     5	4040873,1546.274,233.41,54030.9,variable_star,star varies on similar time scale,
+     6	4040873,1540.553,214.03,75129.6,variable_star,star varies on similar time scale,
+     7	3103137,846.321,209.82,81773.3,gap_or_short,very short dip next to a data gap or one-cadence glitch,
+     8	11618063,179.551,204.28,34514.7,variable_star,star varies on similar time scale,
+     9	11808778,407.979,188.63,23356.1,variable_star,star varies on similar time scale,
+    10	3219237,1103.357,181.71,196444.7,variable_star,star varies on similar time scale,
+    11	5351968,123.134,147.69,5243.0,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    12	2709773,122.644,143.57,3440.7,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    13	9026233,160.609,137.49,16846.4,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    14	12784248,746.932,133.08,95112.7,variable_star,star varies on similar time scale,
+    15	5351968,127.221,132.0,4099.9,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    16	5897036,1270.235,129.63,1885.2,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    17	9992904,1316.968,123.66,3926.2,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    18	8462852,792.558,120.48,126661.1,known_object,Boyajian's Star; this is its famous 15% dip near day 792,
+    19	6786176,279.104,119.5,3355.7,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    20	6286707,151.394,118.91,15967.8,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    21	7282080,706.207,114.04,34257.2,gap_or_short,very short dip next to a data gap or one-cadence glitch,
+    22	12784248,736.021,110.63,90371.8,variable_star,star varies on similar time scale,
+    23	9221352,1466.5,108.92,3410.3,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    24	5726652,126.812,107.8,4834.0,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    25	8454245,1494.455,106.53,23451.8,variable_star,very noisy faint star; no real dip,
+    26	11868264,1330.269,106.41,9802.1,variable_star,star varies on similar time scale,
+    27	9413755,1475.591,102.99,9254.6,single_dip_candidate,"~0.93% deep, ~12 h; star 1.8 Rsun (KIC) so object ~1.7 Jupiter radii: a giant planet, brown dwarf or small star",
+    28	7288354,402.523,101.48,32451.8,gap_or_short,very short dip next to a data gap or one-cadence glitch,
+    29	5435628,128.733,100.88,4587.7,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    30	4265107,128.794,99.12,2395.9,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    31	2570881,122.644,98.85,4670.3,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    32	3548372,122.644,94.73,3933.5,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    33	5354827,128.794,93.17,5100.4,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    34	7870909,126.036,89.44,4000.0,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    35	7219964,124.38,89.23,2928.8,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    36	6286707,141.136,89.1,16556.8,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    37	12784248,744.398,88.6,114556.7,variable_star,star varies on similar time scale,
+    38	6842945,143.343,88.38,7716.4,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    39	6286707,148.022,88.25,15878.3,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    40	2709773,127.201,88.24,3395.6,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    41	8040522,748.221,86.11,122880.5,variable_star,star varies on similar time scale,
+    42	6634307,129.162,85.89,3341.6,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    43	9409599,1324.897,85.33,37170.8,gap_or_short,very short dip next to a data gap or one-cadence glitch,1904.04980
+    44	6389215,126.056,85.3,3061.9,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    45	7451378,1170.091,83.27,6498.2,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    46	8036316,1056.03,82.01,3311.1,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    47	4265107,126.056,80.01,1922.4,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    48	6389215,128.794,77.54,3684.5,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    49	7038805,1270.277,76.91,2689.9,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    50	8803016,780.586,76.4,5934.6,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    51	2437296,709.927,75.93,19587.1,variable_star,star varies on similar time scale,
+    52	10190048,1260.51,73.21,27852.2,single_dip_candidate,"~2.8% deep, ~8 h",1904.04980
+    53	6523018,1510.944,72.81,4429.5,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    54	6679282,128.795,71.03,5855.2,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    55	6679282,125.648,68.01,2978.7,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    56	5623581,1472.955,66.94,5163.2,single_dip_candidate,"~0.5% deep, ~25 h, flat bottom",1904.04980
+    57	6067005,129.162,66.04,4089.4,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    58	11868264,992.175,65.76,23160.8,variable_star,star varies on similar time scale,
+    59	8426957,784.345,65.3,5022.3,single_dip_candidate,"~0.5% deep, ~30 h, flat bottom",1607.08237 1901.01974 1904.04980
+    60	2570881,127.221,64.51,4732.6,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    61	7532476,791.74,64.38,9090.7,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    62	12453876,567.974,63.56,2165.7,variable_star,star varies on similar time scale,
+    63	8508736,942.135,62.81,27175.6,repeating_eclipse,two ~3% dips about 2 h long (days 261 and 942); likely an unlisted eclipsing pair,1904.04980
+    64	11868264,1333.171,62.67,21140.9,variable_star,star varies on similar time scale,
+    65	3548372,127.2,61.16,4092.7,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    66	9230350,121.867,61.0,4889.0,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    67	5350051,1387.055,60.66,312.4,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    68	5515044,134.577,59.78,5379.4,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    69	8508736,261.308,59.52,25911.3,repeating_eclipse,two ~3% dips about 2 h long (days 261 and 942); likely an unlisted eclipsing pair,1904.04980
+    70	7768819,128.14,59.37,2630.2,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    71	3854781,128.794,59.17,1682.8,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    72	5515044,141.321,58.9,7286.6,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    73	10058021,600.995,58.87,15077.2,gap_or_short,very short dip next to a data gap or one-cadence glitch,1904.04980
+    74	6850354,124.83,57.58,3189.5,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    75	6029249,128.795,57.57,3071.4,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    76	6029249,125.525,56.7,1687.1,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    77	11969635,142.28,56.13,14568.5,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    78	5264991,127.221,56.05,4017.1,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    79	8881888,145.203,55.01,13715.2,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    80	10345815,813.401,54.57,2438.2,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    81	8611599,797.772,54.33,94515.9,variable_star,star varies on similar time scale,
+    82	2437296,701.222,54.29,18514.7,variable_star,star varies on similar time scale,
+    83	6131405,128.733,54.0,4258.3,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    84	2437296,1443.043,53.8,17110.9,variable_star,star varies on similar time scale,
+    85	6067005,126.097,53.52,2394.2,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    86	5111742,381.803,53.01,3854.7,pixel_dropout,instant drop then slow recovery: detector sensitivity dropout,
+    87	8881888,142.097,52.73,11725.7,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    88	1864258,999.572,51.48,8971.2,variable_star,star varies on similar time scale,
+    89	5536266,882.896,51.13,12802.8,variable_star,"~2 d smooth dip; flipped light curve has a SES 34 dip too, so star variability",
+    90	9728629,134.372,50.52,5833.9,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+    91	5438661,127.221,50.2,2145.3,q1_systematics,"in the first weeks of the mission (BKJD 120-155), when the camera was settling",
+
+
+===== FILE: llm/facts/oddfull/odd_transits_pilot.md (141 lines) =====
+     1	# Unusual-transits pilot (stretch goal)
+     2	
+     3	**Question (Nick, Dec 16):** are there planets that don't behave like the ones in our solar system, and does a
+     4	search built for neat, evenly spaced transits miss them? Before any full run we tested cheap searches on systems
+     5	already known to be odd, to see whether they find them, and on control stars, to see how often they find
+     6	something that isn't there. **Nothing here is a new planet or a claim of one.**
+     7	
+     8	Code: `tools/analysis/odd_transits.py` (search pieces) and `tools/analysis/odd_pilot.py` (the pilot runs).
+     9	Star lists and the published transit times used as answers are in `data/odd_pilot/`. All runs used Kepler
+    10	long-cadence PDCSAP light curves from MAST's public S3 bucket, on one 4-core machine (free).
+    11	
+    12	## Three kinds of odd transit
+    13	
+    14	| Kind | Known examples tested | Search | Found the known cases? | False alarms on controls | Full-run cost |
+    15	|---|---|---|---|---|---|
+    16	| **Timing wobbles** (a second planet tugs the transits early and late) | Kepler-9, KOI-142, Kepler-30, KOI-1474 and 7 other wobblers | QATS (a search that lets each gap between transits vary) and a wobble-tolerant fold (each transit may slide by up to one transit length) | Strong wobblers: yes, QATS gives much more signal than a strict fold (KOI-142 MES 55 → 233, Kepler-30 b 23 → 159, Kepler-9 b 158 → 294; the tolerant fold gives KOI-142 218). Planted planets: at MES 14–20 with wobbles of 1–2 transit lengths, the tolerant fold found 40 of 60 and the plain fold 27 of 60; at MES 8–10 the plain fold is better and wobbling ones are mostly missed | Wide QATS on quiet stars: max z 12.2 (a spotted star at 16 d); 0 of 131 controls above z 12.5. Planted-test thresholds set on 117 blank runs | Python: ~4 CPU-minutes per star per pass, ~14,000 CPU-hours for 200,000 stars, too much. As a pre-step in front of the existing GPU fold it would cost about one more main-search pass (tens of dollars up to ~$170); needs a GPU test |
+    17	| **Two-star (circumbinary) planets** (transits whose times and depths change from one crossing to the next) | Kepler-38, -47, -64, -413, -453, -1647, -1661 (published transit times); Kepler-16, -34, -35 (no time tables found) | Remove the binary's eclipses, then list the deepest single dips | 5 of 8 systems with data have a real crossing among the first 10 of their 15 listed dips (deepest first) (Kepler-453 top dip SES 46, Kepler-1661 3 of 3, Kepler-64 4 of 16, Kepler-38 2 of 5, Kepler-413 3 of 8); Kepler-47's transits are too shallow (0 of 32); Kepler-1647's fall in eclipse gaps | 40 ordinary eclipsing binaries: 12 have a leftover dip at SES ≥10 and 4 at ≥20 (flipped: 6 and 0). Leftover eclipses swamp a single-dip list; an orbit-consistency step is needed before this is a search | ~2,900 Kepler eclipsing binaries at a few seconds each: free |
+    18	| **Lopsided or changing dips** (comet tails, dust from a disintegrating planet) | KIC 3542116 and KIC 11084727 (exocomets), KIC 12557548 and KOI-2700 (disintegrating) | Comet-shaped template (sharp start, slow tail) against its mirror image; depth scatter and post-transit dimming for the dust planets | All 6 published comet dips of KIC 3542116 are in its top 7 (SES 27, 21, 15, 9, 6, 6); KIC 11084727's top dip falls in its published window. Post-transit dimming: KIC 12557548 6.0σ, KOI-2700 2.5σ, ordinary planets ≤1.8σ | 60 quiet stars: lopsided dips with SES ≥15 in 3 (flipped: 1), ≥20 in 1 (flipped: 1). Depth scatter alone also flags multi-planet and wobbling systems, so only the post-transit dimming is specific | ~1 CPU-second per star, ~60–100 CPU-hours for 200,000 stars: free on GitHub runners or Oracle/Vultr credits |
+    19	
+    20	## Details
+    21	
+    22	### Timing wobbles
+    23	
+    24	- **QATS on known wobblers** (period range 2–300 d, gaps allowed to vary by ±1.5 %): every strong known wobbler
+    25	  came out far above a strict periodic fold. In multi-planet systems the strongest planet hides the weaker ones
+    26	  (Kepler-9 c is found, but KOI-277.02 and KOI-137 siblings are not), so a full search would need to mask each
+    27	  find and search again. KOI-1474 was found at half its period.
+    28	- **First planted test (400 planets, MES 7–16):** wide QATS found none. With per-transit signal this low,
+    29	  letting every gap move adds more noise than it gains. QATS only pays off when single transits are already
+    30	  visible.
+    31	- **Second planted test (360 runs: 240 planted, 120 blank, half of the blank ones flipped)** on 60 quiet stars,
+    32	  periods 6–90 d, transit lengths 2.5 or 5 h, wobble amplitude 0, 1, 2 or 4 transit lengths. Each method's
+    33	  threshold is the second-highest z in the blank runs (about 1 % false alarms); one control star with a real
+    34	  6-day stellar signal (KIC 8739797) was dropped from the blanks and plants.
+    35	
+    36	  | Found at MES 14–20 | no wobble | 1 length | 2 lengths | 4 lengths |
+    37	  |---|---|---|---|---|
+    38	  | Plain fold | 26/28 | 19/31 | 8/29 | 6/31 |
+    39	  | Tolerant fold (±1 length) | 24/28 | 25/31 | 15/29 | 9/31 |
+    40	  | Tolerant fold (±3 lengths) | 15/28 | 17/31 | 14/29 | 10/31 |
+    41	  | Narrow QATS | 23/28 | 21/31 | 19/29 | 12/31 |
+    42	
+    43	  At MES 8–10 the plain fold found 19 of 33 non-wobbling plants and every method found at most 6 of ~30
+    44	  wobbling ones. Wobbles of 4 transit lengths are mostly missed by everything.
+    45	- **Caveat:** these thresholds come from a narrow period window around each plant. A search over all periods
+    46	  makes many more tries and needs a higher threshold, so a full-period blank test comes before any full run.
+    47	- **Known limit of the QATS code:** it picks the transit sequence with the largest summed signal and only then
+    48	  divides by the square root of the number of transits. Carter & Agol's version weighs that count inside the
+    49	  search, so ours leans toward sequences with more, weaker transits. It did not stop the known wobblers being
+    50	  found, but a full run should use the proper objective.
+    51	- The background-stars work (PR #12) is building a wobble-aware *vetter* test; this pilot is only the
+    52	  *search* side.
+    53	
+    54	### Two-star planets
+    55	
+    56	Eclipses are cut out by folding at the binary's period; the cut is decided on the unflipped light curve so the
+    57	flipped control loses the same stretches. Dips within half a day of a data gap are skipped (edges gave large
+    58	false dips). The QATS period search on these stars gave z of only 2–5 for the known planets, because the
+    59	crossing times change too much, so a list of single dips is the useful output. The next step would be checking
+    60	whether two or more dips fit one orbit around the binary.
+    61	
+    62	### Lopsided and changing dips
+    63	
+    64	The comet template finds known exocomet dips well. On quiet controls its false alarms are rare but not zero; a
+    65	spotted star (KIC 7699517) gives a large symmetric dip that the mirror test rejects. For disintegrating planets,
+    66	dimming that continues after the transit (dust trailing the planet) separates the two known cases from ordinary
+    67	planets; depth scatter from transit to transit does not, because timing wobbles and multi-planet blending also
+    68	cause it.
+    69	
+    70	Only comet tails of 0.1 and 0.25 days are searched. Longer tails (0.5 and 1 day) were silently skipped in the
+    71	first version because of a bug the review found; once fixed, they picked up starspot wobbles (22 of 60 quiet
+    72	stars gave a lopsided dip at SES ≥15), so they were left out. The known exocomet dips are all found with the
+    73	short tails.
+    74	
+    75	## Full comet run (Dec 17)
+    76	
+    77	The lopsided-dip search ran over the whole Kepler star list (199,995 of 200,038 stars; 39 had no files, 4
+    78	failed) on free GitHub runners, real and flipped light curves alike (`odd-hosted.yml`, results in
+    79	`data/odd_full/comet01/`).
+    80	
+    81	**Spacecraft effects first.** A dip seen by many stars at the same time is the spacecraft, not a comet. Times
+    82	where far more stars than usual (more than 3 × median + 3, in half-day bins, real and flipped pooled) have a
+    83	lopsided dip of SES ≥ 10 were cut: 180 bins, about 6% of the mission. This also cuts one of the six known
+    84	KIC 3542116 comet dips (day 1175.6), so a few real dips are lost this way.
+    85	
+    86	**Faint dips are noise.** Stars with no known transit or eclipse that have a lopsided dip, real vs flipped:
+    87	
+    88	| SES at least | 10 | 15 | 20 | 30 | 40 |
+    89	|---|---|---|---|---|---|
+    90	| Real | 7,568 | 2,104 | 780 | 254 | 151 |
+    91	| Flipped | 7,863 | 2,337 | 972 | 289 | 98 |
+    92	
+    93	Below SES ~40 the flipped curves give as many lopsided dips as the real ones (flipped flares and starspots), so
+    94	a faint lopsided dip on its own means nothing. Using the same cuts on both (no known signal, at most 3 such dips
+    95	per star, nothing comparable in the other flip), the real curves have more only at the top: SES 50–100, 48 stars
+    96	vs 25; SES 100–300, 25 vs 2 (`shortlist_ses20.csv`).
+    97	
+    98	**What the strongest dips are.** The 90 dips with SES ≥ 50 on those 73 stars were drawn and sorted by eye
+    99	(`vet50/`, `tools/analysis/odd_comet_vet.py`):
+   100	
+   101	- 41 are in the first weeks of the mission (days 120–155), when the camera was still settling.
+   102	- 14 are pixel sensitivity dropouts (an instant drop and a slow recovery, which looks exactly like a comet tail).
+   103	- 20 are variable or very noisy stars, and 5 are very short dips at data gaps.
+   104	- 1 is **Boyajian's Star** (KIC 8462852), its famous 15% dip at day 792, found with no prior knowledge.
+   105	- 2 are two matching 3% dips on KIC 8508736: probably an eclipsing pair with a long period (the star is in
+   106	  Kawahara & Masuda's 2019 list).
+   107	- 7 are clean single deep dips. 5 of them (KIC 7947784, 6234593, 10190048, 8426957, 5623581) are already in
+   108	  published long-period single-transit lists (Herman et al. 2019, Kawahara & Masuda 2019,
+   109	  Foreman-Mackey et al. 2016; `data/known/known_longperiod_kics.csv`). Two are not in those lists:
+   110	  KIC 5125633 (8.4% deep, ~5 h, day 670.3) and KIC 9413755 (0.93% deep, ~12 h, day 1475.6). From the catalogue
+   111	  star sizes both objects come out bigger than Jupiter (about 1.9 and 1.7 Jupiter radii), so they are most
+   112	  likely single eclipses by small stars, or a brown dwarf or giant planet. One dip each; nothing more can be
+   113	  said from Kepler alone.
+   114	
+   115	So the full run found no new comet. It does show the search works at scale: it independently recovered the
+   116	best-known odd dip in Kepler and five published single transits, and the false-alarm rate is now measured.
+   117	
+   118	## What a full run would need
+   119	
+   120	1. A full-period blank test for the wobble-tolerant fold, to set its real threshold.
+   121	2. A GPU version (the tolerant fold is a max filter in front of the existing fold), with a cost test on a few
+   122	   thousand stars before any spend.
+   123	3. For two-star planets, an orbit-consistency check on the single-dip lists.
+   124	4. ~~The lopsided-dip search over all stars~~: done Dec 17 (above).
+   125	
+   126	## Review (Dec 16)
+   127	
+   128	A second model (DeepSeek via OpenRouter; the run fell back to Tencent's hy4-flash) reviewed the code and this
+   129	write-up. Two code bugs were fixed: long comet templates got no noise estimate and were silently skipped, and
+   130	the flipped controls did not remove flares the way the real curves remove outliers (a flare turns into a dip
+   131	when flipped). The planted-planet test was rerun with the fix; only the ±3-length tolerant fold's row moved (its threshold fell). With the fix the flipped controls changed a little (wobble search on flipped quiet stars: max z
+   132	10.4 → 7.8; flipped eclipsing-binary leftovers at SES ≥20: 2 → 0 of 40) and the comet results did not change.
+   133	Three labels in this write-up were also corrected (QATS vs tolerant fold, transit lengths, the two-star dip
+   134	count).
+   135	
+   136	## Sources for the answer key
+   137	
+   138	Published transit times from arXiv 1208.3712 (Kepler-38), 1904.07255 (Kepler-47), 1210.3612 and 1210.3850
+   139	(Kepler-64), 1401.7275 (Kepler-413), 1409.1605 (Kepler-453), 1512.00189 (Kepler-1647), 2001.02840 (Kepler-1661)
+   140	and 1708.06069 (KIC 3542116; the KIC 11084727 dip window is read from a figure in the same paper). The
+   141	Kepler-1661 times are model predictions from its paper.
