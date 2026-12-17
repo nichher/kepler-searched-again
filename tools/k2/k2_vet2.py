@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--bad-sigma", type=float, default=5.0)
     ap.add_argument("--min-n", type=int, default=3)
     ap.add_argument("--min-wo", type=float, default=0.6)
+    ap.add_argument("--min-wo-abs", type=float, default=5.0)   # as k2_summarize.py: MES without the largest event < 5
     ap.add_argument("--min-mes", type=float, default=7.1)
     ap.add_argument("--max-cdpp", type=float, default=2000.0)
     ap.add_argument("--common", type=int, default=4)
@@ -77,7 +78,8 @@ def main():
             mes, n = float(r["mes"]), int(r["n"])
             if n < a.min_n:
                 fails.append("few_transits")
-            if float(r["mes_wo"]) < a.min_wo * mes:
+            # same rule as the first pass, k2_summarize.py (DeepSeek audit 2026-12-17: the absolute floor was missing)
+            if float(r["mes_wo"]) < a.min_wo * mes or float(r["mes_wo"]) < a.min_wo_abs:
                 fails.append("single_event")
             if mes < a.min_mes:
                 fails.append("low_mes")

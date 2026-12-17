@@ -138,6 +138,8 @@ def main():
             ny, nx = O.shape
             Dm = per_ev.mean(0)
             nev = len(per_ev)
+            if nev < 2:   # bootstrap errors are zero with one event: SNRs would be ~1e12 (DeepSeek audit 2026-12-17)
+                raise RuntimeError("fewer than 2 events with pixel data")
             ap = (AP & 2) > 0
             o["n_events"] = nev; o["n_in"] = n_in
             boot = np.array([per_ev[RNG.integers(0, nev, nev)].mean(0) for _ in range(200)])

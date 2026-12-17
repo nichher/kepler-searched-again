@@ -109,7 +109,7 @@ def simbad_refs(rows, out):
     vot = votable(rows)
     q = ("SELECT t.epic, b.main_id, COUNT(h.oidbibref) AS nref FROM basic AS b "
          "JOIN TAP_UPLOAD.t AS t ON 1=CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', t.ra, t.dec, 5/3600.)) "
-         "LEFT OUTER JOIN has_ref AS h ON h.oidbibref = b.oid GROUP BY t.epic, b.main_id")
+         "LEFT OUTER JOIN has_ref AS h ON h.oidref = b.oid GROUP BY t.epic, b.main_id")   # has_ref.oidref is the object (DeepSeek audit 2026-12-17; was oidbibref)
     for url in SIMBAD:
         try:
             txt = tap_upload(url, q, vot, timeout=180); open(f"{out}/raw/simbad_refs.csv", "w").write(txt)
