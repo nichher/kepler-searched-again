@@ -1,0 +1,48 @@
+name: odd-transits fetch results into the branch
+# The session's network can't download GitHub artifacts, so this job does it: push a change to oddfetch.conf
+# (RUN_ID of a finished odd-hosted or odd-fap run, KIND comet|fap, STAGE). It downloads that run's merged artifact,
+# keeps the small parts (summary, candidates, events with SES >= 10, status; whole fap.jsonl) under
+# data/odd_full/$STAGE/ and commits them to this same branch.
+on:
+  push:
+    branches: [claude/project-thread-hy3y6t]
+    paths: [oddfetch.conf]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read settings
+        id: c
+        run: source oddfetch.conf && echo "run=$RUN_ID" >> "$GITHUB_OUTPUT" && echo "art=$ARTIFACT" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.c.outputs.art }}
+          path: art
+          run-id: ${{ steps.c.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Install numpy
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy > /dev/null
+      - name: Keep the small parts and commit
+        run: |
+          set -euo pipefail
+          source oddfetch.conf
+          find art -type f | head -20
+          D=data/odd_full/$STAGE; mkdir -p "$D"
+          if [ "$KIND" = comet ]; then
+            E=$(find art -name events.csv.gz | head -1); S=$(find art -name status.txt | head -1)
+            python3 -I tools/analysis/odd_comet_summary.py --events "$E" --status "$S" \
+              --known data/known/all_known_signals.csv --out "$D"
+            zcat "$E" | awk -F, 'NR==1 || $5+0 >= 10' | gzip -n > "$D/events_ses10.csv.gz"
+            gzip -nc "$S" > "$D/status.txt.gz"
+            cp "$(dirname "$E")/batch.log" "$D/" 2>/dev/null || true
+          else
+            cp "$(find art -name fap.jsonl | head -1)" "$D/"; gzip -nc "$(find art -name status.txt | head -1)" > "$D/status.txt.gz"
+          fi
+          ls -la "$D"
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$D"; git commit -q -m "Odd transits: $STAGE results from run $RUN_ID (fetched by odd-fetch.yml)"
+          for i in 1 2 3 4; do git pull -q --rebase origin "$GITHUB_REF_NAME" && git push -q origin "HEAD:$GITHUB_REF_NAME" && break; sleep $((i*10)); done
