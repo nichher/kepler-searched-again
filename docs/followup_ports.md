@@ -42,7 +42,12 @@ Four synthetic 4-year stars with planted quadratic-limb-darkened transits (rp/rs
 
 - All backends give the same best period and very similar SDE; the one miss (star 1, P 29.69 d) is found by none
   (all pick 6.499 d), so it is the data, not a backend.
-- **TLS bug found:** `events-gpu` calls `numpy.row_stack`, which recent numpy removed; `tls_bench.py` aliases it to
+- **Bug found (not in TLS):** `events-gpu` failed with `module 'numpy' has no attribute 'row_stack'`. The call is in
+  numba-cuda 0.30.4 (`numba_cuda/numba/cuda/np/arrayobj.py:6859`, `overload(np.row_stack)` for numpy >= 2.0), which
+  TLS's GPU backend imports; numpy 2.5 removed `row_stack`, and plain numba already guards the same line with
+  `numpy_version < (2, 5)`. Already reported upstream as NVIDIA/numba-cuda issue #907 (fix proposed in numba-cuda PR
+  #916); until it is released, pin `numpy<2.5` (as Apache Arrow and NeMo do). `tls_bench.py` aliases it to
+  `numpy.vstack` instead, which gives the same result.
   `numpy.vstack`. Worth reporting upstream (hippke/tls).
 - For a few hundred candidates, the CPU backends on free GitHub runners are enough (about 1 min per star on 4 cores).
   All ~170k stars on `events-gpu` would be about 180 RTX 3090 hours, roughly $30-36 on Vast.

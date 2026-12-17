@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
-    if not hasattr(np, "row_stack"):   # TLS 2.3.0 events-gpu calls numpy.row_stack, removed in recent numpy
+    if not hasattr(np, "row_stack"):   # numba-cuda 0.30.4 (used by TLS events-gpu) registers numpy.row_stack, removed in numpy 2.5 (numba-cuda #907)
         np.row_stack = np.vstack
     import wotan, transitleastsquares as tls
     rng = np.random.default_rng(a.seed)
