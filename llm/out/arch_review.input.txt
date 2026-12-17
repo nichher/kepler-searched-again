@@ -1,0 +1,528 @@
+Review these archive-fetch tools for bugs. arch_fetch.py runs on a free GitHub runner and downloads, for the whole Kepler field (RA 279.5-302.5, Dec 36-53 deg), (a) DACE public spectroscopy via dace-query (Spectroscopy.query_region over a grid of 1.6-deg cones, then get_timeseries for every object found), (b) the IA2 TNG (HARPS-N) archive via anonymous TAP (BASE/sync), (c) a SOPHIE reachability probe, and (d) ASAS-SN Sky Patrol v2 light curves (pyasassn) for a position list. arch-fetch.yml runs it and encrypts outputs (AES key wrapped with an RSA public key via openssl pkeyutl OAEP) before uploading an artifact; nothing may leak per-object results to the public log, and the workflow must stay read-only (contents: read, no credential persistence). ground_fetch.py is the older ZTF/ASAS-SN fetcher with the same ASAS-SN column workaround. fixes.diff: IA2 /sync fix and SOPHIE/ESO handling in the HARPS pilot, and nearest-source selection for ASAS-SN in ground_check.py.
+Find real bugs only: cone grid gaps (does a 2-deg grid of 1.6-deg-radius cones with RA step 2/cos(dec) cover the box, including corners?), duplicate frames across cones and the dedupe key, DACE API misuse (query_region/get_timeseries arguments, limit, output_format, column names), TAP misuse, CSV parsing of quoted fields, the pyasassn cone_search call (radius units, catalog/cols arguments), anything in the workflow that could print per-object data, fail to encrypt, leave plaintext in the artifact, or misuse openssl (pbkdf2 key file, OAEP), shell quoting, and the nearest-source logic (RA wrap, cos(dec), index alignment). For each: line, concrete failure, fix. If none, say NONE. Under 800 words.
+
+
+===== FILE: llm/facts/arch/arch_fetch.py (207 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Field-wide archival spectroscopy / photometry fetch for the Kepler field (free GitHub runner).
+     3	
+     4	The cloud sessions cannot reach DACE, IA2 or the ASAS-SN API, so this runs on a runner. It needs no
+     5	target list for the spectroscopy part: it downloads what the archives hold for the whole Kepler field,
+     6	and the cross-match with any candidate list is done offline elsewhere.
+     7	
+     8	  dace    DACE public spectroscopy (HARPS, HARPS-N, SOPHIE, CORALIE, ESPRESSO ...), anonymous public
+     9	          mode: frame metadata for a grid of cones covering the field, then the public RV time series
+    10	          of every object found.
+    11	  ia2     IA2 TNG archive (HARPS-N), anonymous TAP: lists the tables, then science frames in the field box.
+    12	  sophie  one HEAD-style probe of the OHP SOPHIE archive (records the HTTP status; SOPHIE RVs come via DACE).
+    13	  asassn  ASAS-SN Sky Patrol v2 light curves for an optional coordinate file (columns row,ra,dec; no names).
+    14	
+    15	Usage: arch_fetch.py OUTDIR STEP [STEP ...] [--coords FILE]
+    16	Prints only counts and statuses; per-object results go to OUTDIR.
+    17	"""
+    18	import argparse, csv, io, json, os, sys, time, traceback, urllib.parse, urllib.request
+    19	
+    20	FIELD = dict(ra0=279.5, ra1=302.5, dec0=36.0, dec1=53.0)   # Kepler field box (deg), generous
+    21	IA2 = 'https://archives.ia2.inaf.it/vo/tap/projects'
+    22	
+    23	
+    24	def log(*a):
+    25	    print(*a, flush=True)
+    26	
+    27	
+    28	def get(url, timeout=60, data=None, tries=3):
+    29	    last = None
+    30	    for i in range(tries):
+    31	        try:
+    32	            with urllib.request.urlopen(url, data=data, timeout=timeout) as r:
+    33	                return r.status, r.read()
+    34	        except urllib.error.HTTPError as e:
+    35	            return e.code, e.read()[:2000]
+    36	        except Exception as e:
+    37	            last = e
+    38	            time.sleep(3 * (i + 1))
+    39	    raise last
+    40	
+    41	
+    42	def tap(base, q, timeout=300):
+    43	    """Synchronous ADQL query. The endpoint is BASE/sync (the HARPS pilot called BASE itself and got
+    44	    the service's HTML home page back)."""
+    45	    d = urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': q}).encode()
+    46	    return get(base.rstrip('/') + '/sync', timeout=timeout, data=d)
+    47	
+    48	
+    49	def cones():
+    50	    """Cone centres (radius 1.6 deg) on a 2-deg grid over the field box."""
+    51	    out, dec = [], FIELD['dec0'] + 1.0
+    52	    while dec < FIELD['dec1']:
+    53	        import math
+    54	        step = 2.0 / max(math.cos(math.radians(dec)), 0.3)
+    55	        ra = FIELD['ra0'] + step / 2
+    56	        while ra < FIELD['ra1']:
+    57	            out.append((ra, dec))
+    58	            ra += step
+    59	        dec += 2.0
+    60	    return out
+    61	
+    62	
+    63	def step_dace(out):
+    64	    from astropy.coordinates import SkyCoord, Angle
+    65	    import astropy.units as u
+    66	    from dace_query.spectroscopy import Spectroscopy
+    67	    os.makedirs(f'{out}/dace', exist_ok=True)
+    68	    frames, nerr = {}, 0
+    69	    for k, (ra, dec) in enumerate(cones()):
+    70	        try:
+    71	            r = Spectroscopy.query_region(SkyCoord(ra * u.deg, dec * u.deg), Angle(1.6, u.deg), limit=100000,
+    72	                                          output_format='pandas')
+    73	            for _, row in r.iterrows():
+    74	                key = row.get('file_rootpath', None) or f'{k}_{_}'
+    75	                frames[key] = row.to_dict()
+    76	        except Exception as e:
+    77	            nerr += 1
+    78	            log(f'dace cone {k}: {type(e).__name__}')
+    79	    log(f'dace: {len(frames)} frames, {nerr} cone errors')
+    80	    if not frames:
+    81	        return
+    82	    import pandas as pd
+    83	    df = pd.DataFrame(list(frames.values()))
+    84	    df.to_csv(f'{out}/dace/frames.csv.gz', index=False)
+    85	    namecol = next((c for c in ('obj_id_catname', 'obj_id_daceid', 'obj_id') if c in df.columns), None)
+    86	    log(f'dace: frame columns {list(df.columns)[:50]}')
+    87	    if namecol is None:
+    88	        return
+    89	    names = sorted(set(str(x) for x in df[namecol].dropna()))
+    90	    log(f'dace: {len(names)} objects with frames; fetching public RV time series')
+    91	    ok = 0
+    92	    for n in names:
+    93	        try:
+    94	            ts = Spectroscopy.get_timeseries(n, sorted_by_instrument=False, output_format='pandas')
+    95	            if ts is not None and len(ts):
+    96	                safe = ''.join(ch if ch.isalnum() or ch in '-_.+' else '_' for ch in n)[:80]
+    97	                ts.to_csv(f'{out}/dace/ts_{safe}.csv.gz', index=False)
+    98	                ok += 1
+    99	        except Exception as e:
+   100	            log(f'dace ts: {type(e).__name__}')
+   101	    log(f'dace: {ok} objects with RV time series')
+   102	
+   103	
+   104	def step_ia2(out):
+   105	    os.makedirs(f'{out}/ia2', exist_ok=True)
+   106	    st, b = tap(IA2, "select schema_name, table_name, description from TAP_SCHEMA.tables")
+   107	    open(f'{out}/ia2/tables.csv', 'wb').write(b)
+   108	    txt = b.decode('utf-8', 'replace')
+   109	    log(f'ia2 tables: HTTP {st}, {len(txt.splitlines())} lines, html={txt.lstrip().startswith("<")}')
+   110	    if st in (401, 403):
+   111	        log('ia2: authentication required for TAP (anonymous access refused)')
+   112	        return
+   113	    tabs = [r.get('table_name', '') for r in csv.DictReader(io.StringIO(txt))]
+   114	    want = [t for t in tabs if any(k in t.lower() for k in ('tng', 'harps', 'hn', 'giano'))]
+   115	    log(f'ia2 candidate tables: {want[:20]}')
+   116	    for t in want[:8]:
+   117	        st, b = tap(IA2, f"select column_name from TAP_SCHEMA.columns where table_name='{t}'")
+   118	        cols = [c.strip().strip('"') for c in b.decode('utf-8', 'replace').splitlines()[1:]]
+   119	        open(f'{out}/ia2/cols_{t.replace(".", "_")}.txt', 'w').write('\n'.join(cols))
+   120	        lc = {c.lower(): c for c in cols}
+   121	        ra = next((lc[c] for c in ('s_ra', 'ra', 'ra_deg', 'ra_targ', 'tel_targ_alpha') if c in lc), None)
+   122	        de = next((lc[c] for c in ('s_dec', 'dec', 'dec_deg', 'dec_targ', 'tel_targ_delta') if c in lc), None)
+   123	        if not (ra and de):
+   124	            log(f'ia2 {t}: no ra/dec columns among {len(cols)}')
+   125	            continue
+   126	        q = (f"select * from {t} where {ra} between {FIELD['ra0']} and {FIELD['ra1']} "
+   127	             f"and {de} between {FIELD['dec0']} and {FIELD['dec1']}")
+   128	        st, b = tap(IA2, q, timeout=900)
+   129	        open(f'{out}/ia2/rows_{t.replace(".", "_")}.csv', 'wb').write(b)
+   130	        log(f'ia2 {t}: HTTP {st}, {max(0, b.count(chr(10).encode()) - 1)} rows')
+   131	
+   132	
+   133	def step_sophie(out):
+   134	    os.makedirs(f'{out}/sophie', exist_ok=True)
+   135	    for u in ('https://atlas.obs-hp.fr/sophie/', 'http://atlas.obs-hp.fr/sophie/'):
+   136	        try:
+   137	            st, b = get(u, timeout=30, tries=1)
+   138	            log(f'sophie {u}: HTTP {st}, {len(b)} bytes')
+   139	        except Exception as e:
+   140	            log(f'sophie {u}: {type(e).__name__}')
+   141	
+   142	
+   143	ASAS_WANT = ['asas_sn_id', 'ra_deg', 'dec_deg']
+   144	
+   145	
+   146	def asassn_cone(client, ra, dec, radius_deg):
+   147	    """The client checks requested columns against the schema the server reports; the default column list
+   148	    (master_list asks for 'catalog_sources') fails that check since Dec 2026. Use stellar_main with columns
+   149	    that the reported schema holds, falling back to master_list."""
+   150	    last = None
+   151	    for cat in ('stellar_main', 'master_list'):
+   152	        try:
+   153	            names = list(client.catalogs.__dict__[cat]['col_names'])
+   154	        except Exception:
+   155	            names = []
+   156	        cols = [c for c in ASAS_WANT if c in names] or ['asas_sn_id']
+   157	        try:
+   158	            lcs = client.cone_search(ra_deg=ra, dec_deg=dec, radius=radius_deg, units='deg', catalog=cat,
+   159	                                     cols=cols, download=True, threads=1)
+   160	            return lcs, cat
+   161	        except ValueError as e:
+   162	            last = e
+   163	    raise last
+   164	
+   165	
+   166	def step_asassn(out, coords):
+   167	    os.makedirs(f'{out}/asassn', exist_ok=True)
+   168	    if not coords:
+   169	        log('asassn: no --coords file'); return
+   170	    from pyasassn.client import SkyPatrolClient
+   171	    client = SkyPatrolClient()
+   172	    rows = list(csv.DictReader(open(coords)))
+   173	    ok = 0
+   174	    for r in rows:
+   175	        try:
+   176	            lcs, cat = asassn_cone(client, float(r['ra']), float(r['dec']), 8.0 / 3600)
+   177	            if lcs is not None and len(lcs.data):
+   178	                lcs.data.to_csv(f"{out}/asassn/{r['row']}.csv.gz", index=False)
+   179	                try:
+   180	                    lcs.catalog_info.to_csv(f"{out}/asassn/{r['row']}_cat.csv", index=False)
+   181	                except Exception:
+   182	                    pass
+   183	                ok += 1
+   184	        except Exception as e:
+   185	            log(f'asassn row: {type(e).__name__}: {str(e)[:120]}')
+   186	    log(f'asassn: {ok}/{len(rows)} positions with light curves')
+   187	
+   188	
+   189	def main():
+   190	    ap = argparse.ArgumentParser()
+   191	    ap.add_argument('out')
+   192	    ap.add_argument('steps', nargs='+')
+   193	    ap.add_argument('--coords', default='')
+   194	    a = ap.parse_args()
+   195	    os.makedirs(a.out, exist_ok=True)
+   196	    for s in a.steps:
+   197	        t0 = time.time()
+   198	        try:
+   199	            {'dace': lambda: step_dace(a.out), 'ia2': lambda: step_ia2(a.out), 'sophie': lambda: step_sophie(a.out),
+   200	             'asassn': lambda: step_asassn(a.out, a.coords)}[s]()
+   201	        except Exception:
+   202	            traceback.print_exc()
+   203	        log(f'step {s}: {time.time() - t0:.0f} s')
+   204	
+   205	
+   206	if __name__ == '__main__':
+   207	    sys.exit(main())
+
+
+===== FILE: llm/facts/arch/arch-fetch.yml (62 lines) =====
+     1	name: archival RV/spectra + ASAS-SN fetch (free runners, no spend)
+     2	# Push to branch arch-check touching tools/archive/** -> tools/archive/arch_fetch.py.
+     3	# Spectroscopy (DACE public mode, IA2 TNG anonymous TAP, SOPHIE probe) is fetched field-wide, with no target
+     4	# list. ASAS-SN uses tools/archive/coords.csv (positions only, no names). Outputs are encrypted to
+     5	# tools/archive/arch_pub.pem and uploaded as a workflow artifact; nothing is committed, and logs carry
+     6	# only counts and HTTP statuses.
+     7	on:
+     8	  push:
+     9	    branches: [arch-check]
+    10	    paths: [tools/archive/**, .github/workflows/arch-fetch.yml]
+    11	  workflow_dispatch:
+    12	permissions:
+    13	  contents: read
+    14	concurrency:
+    15	  group: arch-fetch
+    16	  cancel-in-progress: false
+    17	jobs:
+    18	  fetch:
+    19	    if: github.event_name != 'pull_request'
+    20	    runs-on: ubuntu-24.04
+    21	    timeout-minutes: 330
+    22	    strategy:
+    23	      fail-fast: false
+    24	      matrix:
+    25	        part: [spectro, asassn]
+    26	    steps:
+    27	      - uses: actions/checkout@v4
+    28	        with:
+    29	          persist-credentials: false
+    30	      - name: deps
+    31	        run: |
+    32	          python3 -m pip install --quiet numpy pandas astropy dace-query requests
+    33	          if [ "${{ matrix.part }}" = asassn ]; then python3 -m pip install --quiet git+https://github.com/asas-sn/skypatrol.git || echo "pyasassn install failed"; fi
+    34	      - name: fetch
+    35	        run: |
+    36	          mkdir -p /tmp/o
+    37	          if [ "${{ matrix.part }}" = spectro ]; then
+    38	            timeout 300m python3 tools/archive/arch_fetch.py /tmp/o/data sophie ia2 dace || echo "exit $?"
+    39	          else
+    40	            timeout 300m python3 tools/archive/arch_fetch.py /tmp/o/data asassn --coords tools/archive/coords.csv || echo "exit $?"
+    41	          fi
+    42	      - name: encrypt
+    43	        if: always()
+    44	        run: |
+    45	          set -e
+    46	          cd /tmp/o
+    47	          tar czf data.tgz data 2>/dev/null || tar czf data.tgz --files-from /dev/null
+    48	          openssl rand -out k.bin 32
+    49	          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.tgz.enc -pass file:k.bin
+    50	          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/archive/arch_pub.pem" \
+    51	            -pkeyopt rsa_padding_mode:oaep -in k.bin -out k.bin.enc
+    52	          rm -f k.bin data.tgz
+    53	          D=data; rm -rf -- "/tmp/o/${D:?}"
+    54	          ls -l /tmp/o
+    55	      - uses: actions/upload-artifact@v4
+    56	        if: always()
+    57	        with:
+    58	          name: arch-${{ matrix.part }}
+    59	          path: |
+    60	            /tmp/o/data.tgz.enc
+    61	            /tmp/o/k.bin.enc
+    62	          retention-days: 7
+
+
+===== FILE: llm/facts/arch/ground_fetch.py (136 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""ZTF / ASAS-SN pilot: download ground-based light curves for a list of Kepler stars.
+     3	
+     4	Runs on a free GitHub runner (the cloud sessions cannot reach IRSA or ASAS-SN). For each row of
+     5	--targets (columns kic, ra, dec) it saves
+     6	  OUT/ztf/<kic>.csv     every ZTF PSF-photometry point within --radius arcsec (IRSA light-curve API,
+     7	                        all public data releases, bands g, r, i; columns as IRSA returns them)
+     8	  OUT/asassn/<kic>.csv  every ASAS-SN Sky Patrol v2 point within --radius arcsec (pyasassn client)
+     9	and OUT/fetch_log.csv with one line per star and source (status, number of points, seconds).
+    10	Nothing is filtered here; ground_check.py does the analysis.
+    11	"""
+    12	import argparse
+    13	import sys, csv, os, sys, time, traceback, urllib.parse, urllib.request
+    14	
+    15	IRSA = 'https://irsa.ipac.caltech.edu/cgi-bin/ZTF/nph_light_curves'
+    16	
+    17	
+    18	def get(url, tries=5, timeout=180):
+    19	    for i in range(tries):
+    20	        try:
+    21	            return urllib.request.urlopen(url, timeout=timeout).read()
+    22	        except Exception:
+    23	            if i == tries - 1:
+    24	                raise
+    25	            time.sleep(5 * (i + 1))
+    26	
+    27	
+    28	def ztf(ra, dec, radius_arcsec):
+    29	    q = {'POS': f'CIRCLE {ra} {dec} {radius_arcsec / 3600.0:.6f}', 'BANDNAME': 'g,r,i', 'FORMAT': 'csv'}
+    30	    return get(IRSA + '?' + urllib.parse.urlencode(q)).decode()
+    31	
+    32	
+    33	def asassn_client():
+    34	    from pyasassn.client import SkyPatrolClient
+    35	    c = SkyPatrolClient()
+    36	    # print what the server says its catalogs hold, so a schema change shows in the job log
+    37	    try:
+    38	        for name in ('master_list', 'stellar_main'):
+    39	            df = c.catalogs.__dict__.get(name)
+    40	            cols = list(df['col_names']) if df is not None and 'col_names' in df else None
+    41	            print(f'ASAS-SN schema {name}: {cols if cols is None else cols[:40]}', file=sys.stderr)
+    42	        print(f'ASAS-SN catalogs: {sorted(k for k in c.catalogs.__dict__ if k != "counts")}', file=sys.stderr)
+    43	    except Exception as e:
+    44	        print(f'ASAS-SN schema print failed: {e!r}', file=sys.stderr)
+    45	    return c
+    46	
+    47	
+    48	WANT = ['asas_sn_id', 'ra_deg', 'dec_deg']
+    49	
+    50	
+    51	def asassn(client, ra, dec, radius_arcsec):
+    52	    """Cone search with light curves. The client's default master_list column list asks for 'catalog_sources',
+    53	    which the server no longer reports (Dec 2026), so the client raises 'not a column name' before asking.
+    54	    Ask stellar_main (no extra column appended) for the columns its reported schema holds; fall back to
+    55	    master_list with the same rule. Returns (light curves, catalog index)."""
+    56	    last = None
+    57	    for cat in ('stellar_main', 'master_list'):
+    58	        try:
+    59	            names = list(client.catalogs.__dict__[cat]['col_names'])
+    60	        except Exception:
+    61	            names = []
+    62	        cols = [c for c in WANT if c in names] or ['asas_sn_id']
+    63	        try:
+    64	            lcs = client.cone_search(ra_deg=ra, dec_deg=dec, radius=radius_arcsec / 3600.0, units='deg',
+    65	                                     catalog=cat, cols=cols, download=True, threads=1)
+    66	        except ValueError as e:
+    67	            last = e
+    68	            continue
+    69	        if lcs is None:
+    70	            return None, None
+    71	        return lcs.data, getattr(lcs, 'catalog_info', None)
+    72	    raise last
+    73	
+    74	
+    75	def main():
+    76	    ap = argparse.ArgumentParser()
+    77	    ap.add_argument('--targets', required=True)
+    78	    ap.add_argument('--out', required=True)
+    79	    ap.add_argument('--radius', type=float, default=3.0)
+    80	    ap.add_argument('--radius-asassn', type=float, default=8.0, help='arcsec (ASAS-SN pixels are 8 arcsec)')
+    81	    ap.add_argument('--no-asassn', action='store_true')
+    82	    ap.add_argument('--no-ztf', action='store_true')
+    83	    ap.add_argument('--only', default='', help='comma-separated KICs')
+    84	    a = ap.parse_args()
+    85	    os.makedirs(f'{a.out}/ztf', exist_ok=True)
+    86	    os.makedirs(f'{a.out}/asassn', exist_ok=True)
+    87	    rows = list(csv.DictReader(open(a.targets)))
+    88	    if a.only:
+    89	        keep = {int(x) for x in a.only.split(',')}
+    90	        rows = [r for r in rows if int(r['kic']) in keep]
+    91	    client, cerr = None, ''
+    92	    if not a.no_asassn:
+    93	        try:
+    94	            client = asassn_client()
+    95	        except Exception as e:
+    96	            cerr = f'client: {type(e).__name__}: {e}'.replace(',', ';').replace('\n', ' ')[:300]
+    97	            traceback.print_exc()
+    98	    log = open(f'{a.out}/fetch_log.csv', 'w')
+    99	    log.write('kic,source,status,n,seconds,detail\n')
+   100	    for r in rows:
+   101	        kic, ra, dec = int(r['kic']), float(r['ra']), float(r['dec'])
+   102	        t0 = time.time()
+   103	        if not a.no_ztf:
+   104	            try:
+   105	                txt = ztf(ra, dec, a.radius)
+   106	                open(f'{a.out}/ztf/{kic}.csv', 'w').write(txt)
+   107	                n = max(0, txt.count('\n') - 1)
+   108	                log.write(f'{kic},ztf,ok,{n},{time.time()-t0:.1f},\n')
+   109	            except Exception as e:
+   110	                msg = f'{type(e).__name__}: {e}'.replace(',', ';').replace('\n', ' ')[:200]
+   111	                log.write(f'{kic},ztf,error,0,{time.time()-t0:.1f},{msg}\n')
+   112	        log.flush()
+   113	        if a.no_asassn:
+   114	            continue
+   115	        t0 = time.time()
+   116	        if client is None:
+   117	            log.write(f'{kic},asassn,error,0,0,{cerr}\n'); continue
+   118	        try:
+   119	            df, idx = asassn(client, ra, dec, a.radius_asassn)
+   120	            if idx is not None:
+   121	                idx.to_csv(f'{a.out}/asassn/{kic}_index.csv', index=False)
+   122	            if df is None or len(df) == 0:
+   123	                log.write(f'{kic},asassn,none,0,{time.time()-t0:.1f},\n')
+   124	            else:
+   125	                df.to_csv(f'{a.out}/asassn/{kic}.csv', index=False)
+   126	                log.write(f'{kic},asassn,ok,{len(df)},{time.time()-t0:.1f},\n')
+   127	        except Exception as e:
+   128	            msg = f'{type(e).__name__}: {e}'.replace(',', ';').replace('\n', ' ')[:300]
+   129	            log.write(f'{kic},asassn,error,0,{time.time()-t0:.1f},{msg}\n')
+   130	            traceback.print_exc()
+   131	        log.flush()
+   132	    log.close()
+   133	
+   134	
+   135	if __name__ == '__main__':
+   136	    sys.exit(main())
+
+
+===== FILE: llm/facts/arch/fixes.diff (109 lines) =====
+     1	diff --git a/tools/harps/harps_archive.py b/tools/harps/harps_archive.py
+     2	index e913e864..38029d08 100644
+     3	--- a/tools/harps/harps_archive.py
+     4	+++ b/tools/harps/harps_archive.py
+     5	@@ -31,8 +31,14 @@ def get(url, timeout=120, data=None):
+     6	 
+     7	 
+     8	 def tap_csv(base, query, timeout=180, fmt='csv'):
+     9	-    url = base + '?' + urllib.parse.urlencode({'request': 'doQuery', 'lang': 'ADQL', 'format': fmt, 'query': query})
+    10	-    return get(url, timeout)
+    11	+    # synchronous TAP lives at BASE/sync; IA2 was called without it and answered with its HTML home page
+    12	+    if not base.rstrip('/').endswith('/sync'):
+    13	+        base = base.rstrip('/') + '/sync'
+    14	+    url = base + '?' + urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': fmt, 'QUERY': query})
+    15	+    try:
+    16	+        return get(url, timeout)
+    17	+    except urllib.error.HTTPError as e:  # keep the service's error text: ESO answered a bare 'HTTP Error 400'
+    18	+        raise RuntimeError(f'HTTP {e.code}: {e.read()[:300].decode("utf-8", "replace")}') from None
+    19	 
+    20	 
+    21	 def note(sid, source, found, detail=''):
+    22	@@ -195,8 +201,10 @@ for base in IA2:
+    23	     try:
+    24	         t = tap_csv(base, "select table_name from TAP_SCHEMA.tables", 120)
+    25	         save('ia2_tables.csv', t)
+    26	-        tabs = [l.strip().strip('"') for l in t.splitlines()[1:]]
+    27	-        cand = [x for x in tabs if 'tng' in x.lower()]
+    28	+        if t.lstrip().startswith('<'):
+    29	+            raise RuntimeError('TAP returned HTML, not a table list')
+    30	+        tabs = [l.split(',')[0].strip().strip('"') for l in t.splitlines()[1:]]
+    31	+        cand = [x for x in tabs if any(k in x.lower() for k in ('tng', 'harps'))]
+    32	         print('IA2 tng tables', cand)
+    33	         for x in cand:
+    34	             c = tap_csv(base, f"select column_name from TAP_SCHEMA.columns where table_name='{x}'", 120)
+    35	@@ -244,7 +252,9 @@ section('sophie')
+    36	 for sid, (ra, de) in coords.items():
+    37	     try:
+    38	         o = urllib.parse.quote(f'{ra:.5f} {de:+.5f}')
+    39	-        t = get(f'http://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 120)
+    40	+        # https, short timeout: the archive answers 403 to automated clients (Dec 2026) rather than timing out;
+    41	+        # SOPHIE RVs also come through DACE (section 3)
+    42	+        t = get(f'https://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 30)
+    43	         n = len([l for l in t.splitlines() if l.strip() and not l.startswith('#')])
+    44	         if n:
+    45	             save(f'sophie_{sid}.txt', t)
+    46	diff --git a/tools/analysis/ground_check.py b/tools/analysis/ground_check.py
+    47	index c983cdf5..549d68a0 100644
+    48	--- a/tools/analysis/ground_check.py
+    49	+++ b/tools/analysis/ground_check.py
+    50	@@ -68,9 +68,35 @@ def load_ztf(path, ra, dec, max_sep=1.5, min_n=20):
+    51	     return pd.concat(out, ignore_index=True), notes
+    52	 
+    53	 
+    54	-def load_asassn(path, min_n=20):
+    55	+def _asassn_pick(a, path, ra, dec):
+    56	+    """Choose one ASAS-SN source when the cone holds several: the one nearest (ra, dec) when positions are
+    57	+    known (from the light-curve columns or the <kic>_index.csv / <row>_cat.csv catalog file saved beside it),
+    58	+    else the one with the most points. The old rule (most points) picks a brighter neighbour, which has more
+    59	+    good-quality epochs, over a faint target."""
+    60	+    pos = None
+    61	+    if {'ra_deg', 'dec_deg'} <= set(a.columns):
+    62	+        pos = a.groupby('asas_sn_id')[['ra_deg', 'dec_deg']].first()
+    63	+    else:
+    64	+        for side in (path.replace('.csv.gz', '_cat.csv').replace('.csv', '_index.csv'),
+    65	+                     path.replace('.csv', '_cat.csv')):
+    66	+            if side != path and os.path.exists(side):
+    67	+                c = pd.read_csv(side)
+    68	+                if {'asas_sn_id', 'ra_deg', 'dec_deg'} <= set(c.columns):
+    69	+                    pos = c.drop_duplicates('asas_sn_id').set_index('asas_sn_id')[['ra_deg', 'dec_deg']]
+    70	+                    break
+    71	+    counts = a.asas_sn_id.value_counts()
+    72	+    if pos is not None and ra is not None and dec is not None:
+    73	+        pos = pos[pos.index.isin(counts.index)]
+    74	+        if len(pos):
+    75	+            d = np.hypot((pos.ra_deg - ra) * np.cos(np.radians(dec)), pos.dec_deg - dec) * 3600
+    76	+            best = d.idxmin()
+    77	+            return best, f'{len(counts)} sources in cone; kept nearest {best} ({d[best]:.1f} arcsec, {counts[best]} points)'
+    78	+    return counts.index[0], f'{len(counts)} sources in cone; kept {counts.index[0]} ({counts.iloc[0]} points; no positions, most points)'
+    79	+
+    80	+
+    81	+def load_asassn(path, min_n=20, ra=None, dec=None):
+    82	     """ASAS-SN Sky Patrol v2: quality G, finite magnitude errors; one series per (source id, camera, filter).
+    83	-    When the cone holds more than one source, only the source with the most points is kept."""
+    84	+    When the cone holds more than one source, the one nearest the target is kept (see _asassn_pick)."""
+    85	     if not os.path.exists(path):
+    86	         return None, ['no file']
+    87	     a = pd.read_csv(path)
+    88	@@ -78,9 +104,9 @@ def load_asassn(path, min_n=20):
+    89	     if len(a) == 0:
+    90	         return None, ['no points']
+    91	     if 'asas_sn_id' in a.columns and a.asas_sn_id.nunique() > 1:
+    92	-        counts = a.asas_sn_id.value_counts()
+    93	-        notes.append(f'{len(counts)} sources in cone; kept {counts.index[0]} ({counts.iloc[0]} points)')
+    94	-        a = a[a.asas_sn_id == counts.index[0]]
+    95	+        best, why = _asassn_pick(a, path, ra, dec)
+    96	+        notes.append(why)
+    97	+        a = a[a.asas_sn_id == best]
+    98	     q = a['quality'].astype(str).str.upper() == 'G' if 'quality' in a.columns else np.ones(len(a), bool)
+    99	     a = a[q & np.isfinite(a.mag_err) & (a.mag_err > 0) & (a.mag_err < 0.25) & (a.mag < 30)]
+   100	     out = []
+   101	@@ -312,7 +338,7 @@ def main():
+   102	             continue
+   103	         rep = {'role': r['role'], 'note': r['note']}
+   104	         z, zn = load_ztf(f'{a.data}/ztf/{kic}.csv', ra, dec)
+   105	-        s, sn = load_asassn(f'{a.data}/asassn/{kic}.csv')
+   106	+        s, sn = load_asassn(f'{a.data}/asassn/{kic}.csv', ra=ra, dec=dec)
+   107	         rep['notes'] = {'ztf': zn[:6], 'asassn': sn[:6]}
+   108	         frames = {}
+   109	         for name, df in (('ztf', z), ('asassn', s)):

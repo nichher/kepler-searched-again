@@ -1,0 +1,22 @@
+**arch_fetch.py**
+- L51–59 `cones()`: top gap — last Dec center is 51°, cone reaches 52.6°, so Dec 52.6–53 is never queried. RA loop stops at `ra < ra1` with 2° on-sky spacing, so the last center can be up to 2° before `ra1`; edge/corner points then exceed the 1.6° radius. Fix: extend centers beyond the box by ≥1.6°, or use a half-spacing offset and add a final row/column.
+- L74–75 dedupe: `file_rootpath` can be NaN/`pd.NA`; NaN is truthy so all missing values collapse to one key, `pd.NA` raises `TypeError` and aborts the cone; fallback `f'{k}_{_}'` is cone/row-index-specific, so frames repeated across overlapping cones are never deduped. Also `file_rootpath` alone may not uniquely identify a frame. Fix: use a stable frame key (`file_rootpath`/`file_name` or `obj_id_daceid`+`ins_name`+`night`+file), test with `pd.isna`, and dedupe after concatenation.
+- L71 DACE `query_region`: `limit=100000` exceeds dace-query/server caps (typically 10 000), causing truncation/error; paginate or use ≤10 000 per cone. `output_format='pandas'` is valid.
+- L85–89 `namecol`: preferring `obj_id_catname` drops frames/objects where only `obj_id_daceid` exists, and `get_timeseries` may require the DACE ID; choose per row with fallback and dedupe names. L96 filename truncation/sanitization can collide (`HD 123` vs `HD_123`); append a hash.
+- L106–130 IA2: no `st==200`/HTML check before parsing tables/columns/rows; L118 `splitlines()[1:]` is not CSV parsing — quoted fields/commas/CRLF break it; use `csv.DictReader`. L130 newline counting is wrong for quoted newlines; count CSV rows. L114 substring `'hn'` matches unrelated names like `technique`; `want[:8]` can skip the real HARPS-N table; use exact token matching. L117/L126 interpolate table/column identifiers unquoted; quote/validate them.
+- L151–158 ASAS-SN `cone_search`: current pyasassn expects radius units arcsec/arcmin; `radius=8.0/3600, units='deg'` is rejected/mis-scaled. Call `radius=8.0, units='arcsec'` (or convert correctly). `cols` reduced to `['asas_sn_id']` can lose positions/photometry and then nearest-source falls back to most points; request required columns and catch non-`ValueError` failures before fallback.
+- L178 uses raw `r['row']` as output filename: path traversal/overwrite if row contains `/` or duplicate; sanitize to basename. L180 `to_csv(index=False)` can drop `asas_sn_id` if it is the index; `reset_index()` first.
+- L185 logs `str(e)[:120]` per ASAS-SN row; exception text may contain source IDs/coordinates, violating no-per-object-log rule. Log only `type(e).__name__`. L202 traceback can also print exception text; suppress/type-only. L172 file handle not closed (minor).
+
+**arch-fetch.yml**
+- L49 `-pass file:k.bin` with 32 random binary bytes: OpenSSL reads the first line only, stopping at newline/NUL; entropy may be truncated and if the first byte is `\n` encryption fails. Fix: generate a newline-free ASCII passphrase (`openssl rand -hex 32 > k.hex`) and use `-pass file:k.hex`, or use `-K`/`-iv`. OAEP L50 is otherwise okay; ensure the decryptor uses the same OAEP digest (add `rsa_oaep_md:sha256` if needed). Only encrypted files are uploaded; no plaintext artifact leak found.
+- L38/L40 `|| echo "exit $?"` masks failure but does not leak data; acceptable.
+
+**ground_fetch.py**
+- L121 `idx.to_csv(..., index=False)` drops `asas_sn_id` if catalog index is the ID, preventing nearest-source selection; reset index. L130 `traceback.print_exc()` can leak exception details per star; log type only. L57–72 only catches `ValueError`; other client/schema errors abort fallback.
+
+**fixes.diff / ground_check.py**
+- `_asassn_pick` L75: RA difference not wrapped across 0/360; use `((pos.ra_deg - ra + 180) % 360 - 180) * cos(dec)`. Target-Dec `cos` is acceptable for these small cones. Drop NaN positions before `idxmin`.
+- L64–69 side-file path construction is broken for `.csv.gz`: first `replace('.csv.gz','_cat.csv')` yields `_cat.csv`, then `.replace('.csv','_index.csv')` yields `_cat_index.csv`; the next expression leaves `.csv.gz`. Use pathlib/suffix-aware names for `_cat.csv`/`_index.csv`.
+- Side-file and light-curve `asas_sn_id` may parse with different dtypes; cast both to `str` before `isin`/index alignment, otherwise `pos` becomes empty and selection falls back to most points.
+- fixes.diff L30 `l.split(',')[0]` is not CSV-safe; use `csv.DictReader`. L43 SOPHIE line count should reject HTTP error/HTML bodies.
