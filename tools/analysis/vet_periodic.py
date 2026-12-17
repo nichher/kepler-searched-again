@@ -317,7 +317,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
     #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
     # (centroid-depth cross-covariance kept), over quarters chosen by EXPECTED depth snr (below); the covariance of o
     # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
-    out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}
+    out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}   # already CROWDSAP-scaled: null fits reuse them as they are
     # quarter selection on the EXPECTED depth snr (the mission depth over this quarter's depth error), not on the
     # measured quarterly depth, which correlates with the shift through Cov(s, d) (review of 9b012f1, item 0.1).
     # The mission-average depth is itself measured from this light curve: an accepted approximation (it averages all
