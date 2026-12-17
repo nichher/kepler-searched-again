@@ -426,7 +426,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2),
                n_other=n_other, n_masked_other=n_masked)
     cr = lc.get('crowd')
-    out['crowdsap'] = round(float(np.nanmedian(cr)), 3) if cr is not None and np.isfinite(cr).any() else np.nan
+    out['crowdsap'] = float(np.nanmedian(cr)) if cr is not None and np.isfinite(cr).any() else np.nan
     # per-transit depths
     ok_noise = bool(np.isfinite(sig1) and sig1 > 1e-12)  # 0 / subnormal / NaN / inf noise: weights undefined
     tr = event_depths(res, ph, epn, dur, nin, sig1, qt) if ok_noise else []
@@ -529,6 +529,9 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     if cr is not None:
         ci = intr & np.isfinite(sres) & np.isfinite(cr)
         out['crowd_intr'] = float(np.mean(cr[ci])) if ci.any() else np.nan
+        # an unweighted mean over the same cadences as the SAP box: the transit profile is sampled alike in every quarter,
+        # so this equals the dip-weighted mean up to partial transits at gaps, small next to the factor-2 cut (DeepSeek
+        # re-review suggested dip weights; not taken: the PDC residuals as weights are noisy and can be negative)
     # wings: a transit returns to the baseline right after egress; starspot or ellipsoidal modulation
     # and wide eclipses leave the flux low over several durations. Detrend with +-3 durations masked
     # and compare the dip at 0.75-2.5 durations from the centre with the in-transit dip.
@@ -708,7 +711,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
 VERSION = '2.4'
 # vet() keeps full precision; values are rounded only when written (Code Router review, S4: thresholds on rounded
 # values moved boundary cases, e.g. cen_sig 2.996 -> 3.00)
-OUT_ROUND = dict(depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max_frac=3, odd_even_sig=2, sec_sig=2, sec_depth_ppm=1,
+OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max_frac=3, odd_even_sig=2, sec_sig=2, sec_depth_ppm=1,
                  sap_ratio=2, crowd_intr=3, wing_frac=3, wing_sig=2, cen_dx_mpix=3, cen_dy_mpix=3, cen_sig=2,
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3)
