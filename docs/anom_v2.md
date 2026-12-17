@@ -41,7 +41,7 @@ No new download of the whole sample was needed. Stage 1 reuses the brightening e
 * **Stage 1** (`stage1.py`, features only). The strongest brightening must be outside the mask, at least 8σ and at least 0.1 d long. The next brightening must be under 40% as strong, with at most 4 brightenings in all. The event must not be rollband, must not be shared in time with other stars (Poisson p ≥ 1e-3 against the local background) and must not sit on a periodic star (per_frac < 0.8). 521 stars pass.
 * **Stage 2** (`stage2.py`). Within ±3 d, the light curve is fitted with a Paczyński curve on a line, a flare (FRED) on a line and an asymmetric Gaussian. An event passes with Δχ² > 100 over a line, Paczyński at least as good as a flare, rise/decay between 0.5 and 2, a good fit (reduced χ² < 3, or < 3% of the event's χ² left unexplained), SAP/PDC between 0.5 and 2, and the event not at a data gap. 34 stars pass.
 * **Stage 3** (`stage3.py`). The peak must be more than 2× the star's own 5–95% range in the rest of the quarter, which removes rotational maxima of spotted stars. The time from half maximum to peak must be at least 0.1 d, which removes flares. Without that rise-time cut, 9 of the 12 events left after the contrast cut were flares by eye, and the cut removes exactly those 9. **3 events remain.**
-* **Flipped-curve control.** The identical pipeline was run on the dip lists with the light curve negated: 452 → 38 → 22 → **19**. These are mostly real single eclipses and transits, including 3 KOIs and 6 more TCE stars. So the pipeline does find symmetric events, and the control is an upper bound on the false-positive rate.
+* **Flipped-curve control.** The identical pipeline was run on the dip lists with the light curve negated: 452 → 38 → 22 → **19**. These are mostly real single eclipses and transits, including 3 KOIs and 5 more TCE stars. So the pipeline does find symmetric events, and the control is an upper bound on the false-positive rate.
 * **Injection recovery** (`inject.py`). There were 906 Paczyński injections into one random quarter of 151 random stars, with tE 0.05–3 d (log-uniform), u0 0.05–1 and peak S/N 5–300 (log-uniform). Each injected light curve was run through `weird_features.features()` and all three stages. Of the injections, 11% fell inside the mask. Recovery outside the mask is shown below as end-to-end / stage 1 only:
 
 | tE (d) | S/N 5–20 | S/N 20–60 | S/N 60–300 |
@@ -59,12 +59,12 @@ The search is sensitive to events with tE 0.15–1.5 d and S/N > 20, recovering 
 
 ```
 python3 tools/analysis/weird_score.py features.csv --koi koi.csv --tce tce.csv --known known.csv \
-    --mask data/glitch_mask/weird_full_intervals.csv --out ranked_v2.csv
-python3 tools/analysis/single_event/stage1.py features.csv data/glitch_mask/weird_full_intervals.csv s1    # s1_brt.csv, s1_dip.csv
+    --mask weird_full_intervals.csv --out ranked_v2.csv   # mask CSV: data/glitch_mask/ on branch glitch-mask
+python3 tools/analysis/single_event/stage1.py features.csv weird_full_intervals.csv s1    # s1_brt.csv, s1_dip.csv
 # lists kic,t from s1_*.csv -> qfetch.py LIST.csv LCDIR (one quarter per star; use a separate LCDIR for the dip list)
 python3 tools/analysis/single_event/stage2.py q_brt.csv LCDIR 1 s2_brt.csv
 python3 tools/analysis/single_event/stage2.py q_dip.csv LCDIR_DIP -1 s2_dip.csv
 python3 tools/analysis/single_event/stage3.py s2_brt.csv LCDIR s2_dip.csv LCDIR_DIP
-python3 tools/analysis/single_event/inject.py INJ_LCDIR data/glitch_mask/weird_full_intervals.csv 6 SEED inj.csv
+python3 tools/analysis/single_event/inject.py INJ_LCDIR weird_full_intervals.csv 6 SEED inj.csv
 python3 tools/analysis/single_event/injsum.py inj.csv
 ```
