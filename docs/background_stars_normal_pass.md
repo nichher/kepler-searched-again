@@ -15,12 +15,13 @@ the pilot, stage 1 and stage 2 sources excluded and DR25 targets dropped except 
 |---|---:|
 | Listed | 131,784 |
 | With a result | 122,914 |
-| Searched (status ok; 3 more by the fallback path) | 63,278 |
+| Searched (63,278 status ok + 3 by the fallback path) | 63,281 |
 | Not searchable (< 2 quarters pass the PSFFRAC gate) | 59,633 |
 | No result (machines lost; left in `retry.txt` or never written) | 8,870 (6.7 %) |
 
 Runs: part A 49908173244, part B 49975537279, part B retries 50064389126 (7,757 of 15,884 retried sources came back;
-the rest failed to find or keep a host). 8,870 sources have no result; a second retry would cost ~$1-2 and was not run.
+the rest failed to find or keep a host). 8,870 sources have no result; a second retry would cost ~$1-2 and was not run. Counts below
+use the 63,278 status-ok sources.
 
 ## Cost (Vast, from invoices)
 
@@ -47,7 +48,9 @@ its coincidence count is unlikely by chance, from an analytic binomial null per 
 window matches the epoch with probability 1 - (1 - min(1, 1 d / P))^k, k its detections in the window;
 p < 1e-3), or if it sits in a period pile-up (a log-period bin over 0.5-30 d more than 3x its 31-bin running median
 and >= 20 detections). The first version used 3 epoch shuffles. A DeepSeek Flash review showed that was too noisy for a 1e-3
-tail, and that the pile-up median could never flag the edge bins, so both were fixed before the final classification.
+tail, and that the pile-up median could never flag the edge bins. A second review noted that Binomial(n, mean p) is only
+an approximation when sources have different numbers of detections in the window, so the tail is now the exact
+Poisson-binomial (checked against a 400,000-trial simulation). All three were fixed before the final classification.
 
 Detections at MES >= 7.1 (65,665 on 40,722 sources):
 
@@ -55,40 +58,42 @@ Detections at MES >= 7.1 (65,665 on 40,722 sources):
 |---|---:|---:|
 | leak (known signal on the source, its stamp's target or the neighbouring KOI host) | 2,364 | 2,364 |
 | target (DR25 target, kept KOI hosts) | 402 | 402 |
-| systematic | 62,077 | 41,242 |
-| new | 822 | **21,657** (on 17,248 sources) |
+| systematic | 62,077 | 41,248 |
+| new | 822 | **21,651** (on 17,244 sources) |
 
 The detections pile up at long periods: 56,000 of 65,665 have P = 20-30 d, with spikes at 22.9 d and against the
-30-d cap. These are artifacts of the light curves, not planets.
+30-d cap. The spikes are light-curve artifacts; the long-period excess is not treated as planet candidates.
 
 The speed-ups in the same file (per-source leak index, period-window search instead of all pairs) give byte-identical
 output on 5,000- and 20,000-source subsets (29 s -> 4 s on 20,000).
 
 ## Vetting (free runners)
 
-All 21,657 *new* rows were vetted with `vet_periodic.py --kbonus` (v1 KBonus cuts, unchanged since stage 2; today's
+All 21,651 *new* rows were vetted with `vet_periodic.py --kbonus` (v1 KBonus cuts, unchanged since stage 2; today's
 SAP/CROWDSAP change does not apply because `--kbonus` skips the SAP/PDC test). Runs 50105062356 (24,119 rows from
 the first, shuffle-based classification) and 50107781483 (the 316 rows the corrected rule added; the 2,778 it
-removed are not counted). 0 sources failed to download; 573 rows had no usable data.
+removed, and the 6 the exact null removed, are not counted). 0 sources failed to download; 573 rows had no usable
+data and count as fails (pass rate on the 21,078 usable rows: 0.46 %).
 
-| Period | Vetted | Pass |
+| Period | Submitted | Pass |
 |---|---:|---:|
 | 0.5-3 d | 1,510 | 30 |
 | 3-10 d | 1,340 | 45 |
 | 10-20 d | 3,249 | 13 |
-| 20-30 d | 15,558 | 8 |
-| **All** | **21,657** | **96 on 96 sources (0.44 %)** |
+| 20-30 d | 15,552 | 8 |
+| **All** | **21,651** | **96 vetter passes on 96 sources (0.44 %)** |
 
-Most common failures: snr-clipped (19,495), snr (15,023), one-event (12,752), kb-seasonal (11,804). Of the 96 passes,
+Most common failures: snr-clipped (19,489), snr (15,019), one-event (12,749), kb-seasonal (11,801). Of the 96 passes,
 42 are deeper than 1,000 ppm (6 deeper than 1 %), which on faint background stars usually means eclipsing binaries;
-22 carry warnings (wide-dip 11, no-season 9, centroid-check 4). Passes: `candidates/kbonus/kbfull_passes.csv`.
+22 carry at least one warning (26 flags: wide-dip 11, no-season 9, centroid-check 4, ph05-sparse 2). The vetter-pass
+rows (not candidates) are in `candidates/kbonus/kbfull_passes.csv`.
 
 ## What this does and does not show
 
 **The false-alarm comparison is not like-for-like.** No flipped run exists for these sources. The only flipped
 references are from the stages:
 - **Stage 1:** after the v1 cuts, 0 flipped passes among ~10,600 flipped candidates vetted.
-- **Stage 2:** 2 passes among 1,037 vetted flipped background candidates (0.19 %), against 1 among 1,185 real.
+- **Stage 2:** 2 passes among 1,037 vetted flipped background candidates (0.19 %), against 1 among 1,185 unflipped (normal-run) candidates.
 
 Both stages were classified with the default coincidence rule at stage scale, which keeps a different mix of
 candidates. The full pass under `--chance-coinc` keeps many more short-period detections, the kind most likely to pass.
@@ -100,8 +105,8 @@ real. Expected contents include:
   only the source, its stamp target and the nearest KOI host);
 - systematics that the chance-corrected rule no longer removes.
 
-**Conclusion:** the full normal pass ran (63,278 sources searched, ~$32.8 including downloads), and the classifier now
-works at this scale. No new background planet is claimed. Next steps, in order:
+**Conclusion:** the full normal pass ran (63,278 sources searched, ~$32.8 including downloads). The classifier now runs at
+this scale and no longer labels ordinary chance coincidences as systematic; its false-alarm behaviour is unmeasured. No new background planet is claimed. Next steps, in order:
 1. A flipped pass of the 25 % subsample (`data/lists/kbonus_full_flip25_pids.txt`, part of the calibrated set),
    classified and vetted exactly like this.
 2. Focal-plane contamination matching against all known signals.
