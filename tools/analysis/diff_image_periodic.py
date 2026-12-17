@@ -37,6 +37,7 @@ from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
 from diff_image import KEPLER_PIX_ARCSEC, wmean  # noqa: E402
 
 NBOOT = 300
+NOISE_DRAWS = 50        # pixel-noise refits of the mean difference image (position error floor)
 
 
 def all_tpfs(kic, cache):
@@ -216,12 +217,21 @@ def analyse_group(qs, rng):
                depth_err_cadence_ppm=round(float(depth_err_cad), 1),
                peak_snr=round(float(np.nanmax((diff / sig)[box])), 2), corr=round(corr, 3),
                psf_width_px=round(width, 2))
-    for name, (x, y), bs in (('centroid', (cxd, cyd), boots_c), ('psf', (sx, sy), boots_s)):
+    # the block bootstrap understates POSITION errors too with few transits (zero with one): keep the larger of it and
+    # a pixel-noise error from refitting the mean difference image with its own white noise added (DeepSeek audit
+    # 2026-12-17; before, a 1-transit group had error 0 and was dropped from the combination, 2-3 were overconfident)
+    sig0 = np.where(np.isfinite(sig), sig, 0.0)
+    noise_c, noise_s = [], []
+    for _ in range(NOISE_DRAWS):
+        c, s_ = est(diff + sig0 * rng.standard_normal(shape))
+        noise_c.append(sky_offset(wcs, radec, *c)); noise_s.append(sky_offset(wcs, radec, *s_))
+    for name, (x, y), bs, ns in (('centroid', (cxd, cyd), boots_c, noise_c), ('psf', (sx, sy), boots_s, noise_s)):
         bs = np.array(bs)
-        e = np.nanstd(bs, 0)
+        e = np.fmax(np.nan_to_num(np.nanstd(bs, 0)), np.nanstd(np.array(ns), 0))
         out[name] = dict(east_arcsec=round(sky_offset(wcs, radec, x, y)[0], 3),
                          north_arcsec=round(sky_offset(wcs, radec, x, y)[1], 3),
-                         err_east=round(float(e[0]), 3), err_north=round(float(e[1]), 3))
+                         err_east=max(round(float(e[0]), 3), 0.001) if np.isfinite(e[0]) else np.nan,
+                         err_north=max(round(float(e[1]), 3), 0.001) if np.isfinite(e[1]) else np.nan)
     out['image_centroid'] = dict(zip(('east_arcsec', 'north_arcsec'),
                                      [round(v, 3) for v in sky_offset(wcs, radec, cx_o, cy_o)]))
     return out, img2, diff, diff / sig, inap, (xt, yt), (cxd, cyd), (sx, sy)
@@ -273,7 +283,7 @@ def analyse_quarters(qs, neighbours=()):
             res_groups.append(g)
             images.append((g, snr, inap, tg, cd, sh))
     res = dict(groups=res_groups, centroid=combine(res_groups, 'centroid'), psf=combine(res_groups, 'psf'))
-    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 for g in res_groups])
+    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 if np.isfinite(g['depth_err_ppm']) else 0.0 for g in res_groups])
     res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
     res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
     # positions mean nothing when the pixels show no dip: both methods then fit noise

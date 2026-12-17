@@ -952,7 +952,8 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
     int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
     if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
   }
-  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
+  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, n > 64 ? n : 64);   /* fallback path writes nk <= nar <= n values (DeepSeek audit 2026-12-17) */
+  ALLOC(cw, n); ALLOC(ar, n);
   ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
   ALLOC(aar, n);
   int n_astro_set = 0, anyavail = 0;

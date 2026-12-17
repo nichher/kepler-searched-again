@@ -23,10 +23,12 @@ for i in $(seq 150); do
 done
 [ -n "$S" ] || { log "never reachable (status ${st:-?}; $(vastai ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
 git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
-for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && break; sleep 20; done
+ok=0; for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && { ok=1; break; }; sleep 20; done
+# a failed copy or start used to fall through to 190 minutes of polling on a billed machine (DeepSeek audit 2026-12-17)
+[ "$ok" = 1 ] || { log "copy failed"; exit 3; }
 # run detached on the machine; poll with short connections so a dropped SSH session does not lose the run
 SSHQ="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=20 -o ServerAliveInterval=15 -p $P $S"
-$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || log "start failed"
+$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || { log "start failed"; exit 3; }
 for i in $(seq 190); do
   sleep 60
   $SSHQ "test -f /root/test.done" 2>/dev/null && break
