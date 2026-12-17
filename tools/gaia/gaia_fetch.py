@@ -115,15 +115,22 @@ def cone1(row):
     return gaia(q)
 
 
-t0 = time.time()
-with ThreadPoolExecutor(int(os.environ.get('THREADS', '10'))) as ex:
-    res = list(ex.map(cone1, rows))
-bad = [r[0] for r, t in zip(rows, res) if t is None]
-log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
-frames = [t.to_pandas() for t in res if t is not None and len(t)]
-if not frames:
-    sys.exit('no DR3 cone')
-cone = pd.concat(frames, ignore_index=True)
+if os.environ.get('CONE_CSV'):
+    # reuse a saved cone table (the 4,052 per-star cone queries take ~70 min on a free runner)
+    cone = pd.read_csv(os.environ['CONE_CSV'])
+    log('cone table from', os.environ['CONE_CSV'], len(cone), 'rows')
+else:
+    t0 = time.time()
+    with ThreadPoolExecutor(int(os.environ.get('THREADS', '10'))) as ex:
+        res = list(ex.map(cone1, rows))
+    bad = [r[0] for r, t in zip(rows, res) if t is None]
+    log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
+    frames = [t.to_pandas() for t in res if t is not None and len(t)]
+    if not frames:
+        sys.exit('no DR3 cone')
+    cone = pd.concat(frames, ignore_index=True)
+# the archive returns SOURCE_ID upper-case (run 49984354499 crashed on cone.source_id); use lower-case names
+cone.columns = [str(c).lower() for c in cone.columns]
 cone.to_csv(os.path.join(OUT, 'dr3_cone4.csv'), index=False)
 log('saved dr3_cone4.csv', len(cone), 'rows')
 

@@ -27,7 +27,9 @@ def rd(d, name):
         p = os.path.join(d, n)
         if os.path.exists(p):
             try:
-                return pd.read_csv(p, low_memory=False)
+                df = pd.read_csv(p, low_memory=False)
+                df.columns = [str(c).lower() for c in df.columns]   # the archive returns e.g. SOURCE_ID
+                return df
             except pd.errors.EmptyDataError:
                 return pd.DataFrame()
     return None
