@@ -9,7 +9,7 @@ grep -v '^#' data/lists/scorecard_quiet600.txt | grep -v '^\s*$' > /tmp/sco_all.
 for i in $(seq 0 $((N - 1))); do awk -v n=$N -v i=$i '(NR - 1) % n == i' /tmp/sco_all.txt > /tmp/sco_$i.txt; done
 start=$(date +%s)
 seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c \
-  "\$PY tools/analysis/vet_scorecard.py /tmp/sco_{}.txt \$OUT/inj{}.csv --seed \$((20300000 + {})) --per-star $PER \
+  "\$PY tools/analysis/vet_scorecard.py /tmp/sco_{}.txt \$OUT/inj{}.csv --seed \$((20310000 + {})) --per-star $PER \
      --cache \$CACHE \
      --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py > /tmp/sco_log{}.txt 2>&1; tail -1 /tmp/sco_log{}.txt"
 echo "== wall $(( $(date +%s) - start )) s"
