@@ -1,5 +1,5 @@
 #!/bin/bash
-# Vetter queue V05 (branch vetter-queue 2caa6485) vs nasa-gpu v2.4 (b8c06e77) on the Oracle runner: held-out DR25
+# Vetter queue V05 (branch vetter-queue 506894c3) vs nasa-gpu v2.4 (b8c06e77) on the Oracle runner: held-out DR25
 # (438 confirmed, 590 FPs, --known all DR25 KOIs), inverted false alarms (fainv10k, 2,235) and the scorecard (8 per quiet star).
 set -o pipefail
 mkdir -p "$OUT"; N=22
