@@ -45,9 +45,47 @@ def main():
     ap.add_argument('features'); ap.add_argument('--koi'); ap.add_argument('--tce'); ap.add_argument('--known')
     ap.add_argument('--shared-min', type=int, default=0, help='0: chosen from the sample size')
     ap.add_argument('--seed', type=int, default=20261216)
+    ap.add_argument('--mask', help='shared-glitch intervals CSV (start_bkjd,end_bkjd,...): events inside are removed before scoring')
+    ap.add_argument('--nbins', type=int, default=60, help='data-quantity bins (n_good quantiles) for the feature correction')
+    ap.add_argument('--minbin', type=int, default=1500, help='minimum reference stars per data-quantity bin')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     rows = [r for r in csv.DictReader(open(a.features)) if r.get('status') == 'ok']
+    # v2 (2026-12-17 review fixes): (1) shared-glitch mask: events inside masked intervals are dropped from each
+    # star's top-event lists, the strongest-event feature (dip_max / brt_max) is recomputed from the remaining
+    # top events and the event count is lowered by the number masked; the masked share of the strongest events is
+    # kept for labelling. Only each star's five strongest events per kind are stored, so this is exact for the
+    # *_max features and a lower bound for the counts; tail/amp-type features cannot be corrected without a rerun.
+    ivals = []
+    if a.mask:
+        for m in csv.DictReader(open(a.mask)):
+            ivals.append((float(m['start_bkjd']), float(m['end_bkjd'])))
+        ivals.sort()
+    starts = np.array([v[0] for v in ivals]); ends = np.array([v[1] for v in ivals])
+
+    def in_mask(t):
+        if not ivals:
+            return False
+        k = np.searchsorted(starts, t, side='right') - 1
+        return k >= 0 and t <= ends[k]
+    for r in rows:
+        wsum = wm = 0.0
+        for nm in ('dip', 'brt'):
+            toks = [x for x in (r.get(f'{nm}_top') or '').split(';') if x]
+            keep, nmask = [], 0
+            for k, tok in enumerate(toks):
+                t = float(tok.split(':')[0])
+                w = 1.0 / (k + 1)
+                wsum += w
+                if in_mask(t):
+                    nmask += 1; wm += w
+                else:
+                    keep.append(tok)
+            if nmask:
+                r[f'{nm}_top'] = ';'.join(keep)
+                r[f'{nm}_max'] = str(math.log10(max([float(x.split(':')[1]) for x in keep], default=1.0)))
+                r[f'n_{nm}'] = str(max(0, int(float(r[f'n_{nm}'])) - nmask))
+        r['masked_frac'] = wm / wsum if wsum else 0.0
     known = {}
     if a.known:
         for r in csv.DictReader(open(a.known)):
@@ -59,13 +97,37 @@ def main():
         rows = [r for r, b in zip(rows, bad) if not b]
         X = X[~bad]
     n = len(rows)
+    # v2: data-quantity correction. Short data sets ranked high (45% of the old top-300 unexplained had < ~6
+    # quarters vs 12% overall), and a mean/MAD re-centring is not enough: short-data stars have heavier tails
+    # (slow_brt p99 1.64 at n_good 14-15.5k vs 1.38 at full length). So each feature is rank-normalized against
+    # the reference stars holding a similar amount of data (n_good quantile bins, --nbins, each >= --minbin
+    # reference stars). The clip scales with each bin's size (0.5/(N+1); was a fixed 1e-4, which tied ~20 stars
+    # per feature at 197k), so the top star of every bin is distinct, and less data means a smaller maximum score.
     from scipy.stats import norm, rankdata
     isref = np.array([int(r['kic']) not in known for r in rows])
+    ng = np.array([float(r['n_good']) for r in rows])
+    edges = np.unique(np.quantile(ng[isref], np.linspace(0, 1, a.nbins + 1)))
+    b = np.clip(np.searchsorted(edges, ng, side='right') - 1, 0, len(edges) - 2)
+    for k in range(len(edges) - 2, 0, -1):        # merge bins with too few reference stars into the bin below
+        if np.sum((b == k) & isref) < a.minbin:
+            b[b == k] = k - 1
+    for k in range(len(edges) - 1):               # a too-small lowest bin merges upward
+        if 0 < np.sum((b == k) & isref) < a.minbin:
+            up = b[b > k]
+            if len(up): b[b == k] = up.min()
+        break
     Z = np.empty_like(X)
-    for j in range(X.shape[1]):
-        rv = np.sort(X[isref, j])
-        lo = np.searchsorted(rv, X[:, j], side='left'); hi = np.searchsorted(rv, X[:, j], side='right')
-        Z[:, j] = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), 1e-4, 1 - 1e-4))
+    for k in np.unique(b):
+        m = b == k; mr = m & isref
+        eps = 0.5 / (int(mr.sum()) + 1)
+        for j in range(X.shape[1]):
+            rv = np.sort(X[mr, j])
+            lo = np.searchsorted(rv, X[m, j], side='left'); hi = np.searchsorted(rv, X[m, j], side='right')
+            Z[m, j] = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), eps, 1 - eps))
+    print(f'{len(np.unique(b))} data-quantity bins, smallest {min(int(np.sum((b == k) & isref)) for k in np.unique(b))} reference stars', file=sys.stderr)
+    # v2: per_frac is one-sided: a low periodic fraction is not weird (3.7k stars have per_frac < 0 from noise in
+    # the variance subtraction, and drove 'per_frac -6' at the top of the unexplained list)
+    jp = FEATS.index('per_frac'); Z[:, jp] = np.maximum(Z[:, jp], 0.0)
     from sklearn.ensemble import IsolationForest
     ref = np.array([int(r['kic']) not in known for r in rows])   # the random sample defines "normal"
     iso = IsolationForest(n_estimators=1000, random_state=a.seed, n_jobs=-1).fit(Z[ref])
@@ -130,11 +192,16 @@ def main():
             tce.add(int(r['kepid']))
 
     p_if, p_ex = pr(s_if), pr(s_ex)
-    order = np.argsort(-weird)
+    # v2: the percentiles saturate for stars beyond every reference star; break those ties with the raw scores
+    tb = (rankdata(s_if) + rankdata(s_ex)) / (2.0 * n)
+    order = np.lexsort((-tb, -np.round(weird, 6)))
+    zt = [int(np.sum(Z[:, j] >= Z[:, j].max() - 1e-9)) for j in range(Z.shape[1])]   # ties at the high (weird) end
+    print('top-Z ties: ' + ' '.join(f'{FEATS[j]}={zt[j]}' for j in range(len(zt)) if zt[j] > 1), file=sys.stderr)
+    print(f'top-|Z| ties per feature: max {max(zt)}, median {int(np.median(zt))}', file=sys.stderr)
     with open(a.out, 'w', newline='') as fh:
         w = csv.writer(fh)
         w.writerow(['rank', 'kic', 'category', 'weirdness', 'iforest_pct', 'extreme_pct', 'drivers', 'shared', 'rb', 'season',
-                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm', 'dip_sap', 'brt_sap', 'q_ramp', 'edge', 'slow_sap'])
+                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm', 'dip_sap', 'brt_sap', 'q_ramp', 'edge', 'slow_sap', 'n_good', 'masked_frac'])
         for rk, i in enumerate(order, 1):
             r = rows[i]
             k = int(r['kic'])
@@ -153,8 +220,8 @@ def main():
             # gap-edge share is reported but not used to label: in testing it also fired on a real heartbeat star
             if k in known:
                 cat = 'answer_key'
-            elif shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only or early:
-                cat = 'glitch?' + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
+            elif r['masked_frac'] >= 0.5 or shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only or early:
+                cat = 'glitch?' + ('_masked' if r['masked_frac'] >= 0.5 else '') + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
                     ('_rollband' if rb > 0.5 else '') + ('_pdconly' if pdc_only else '') + ('_q01' if early else '')
             elif koi.get(k) or k in tce:
                 cat = 'known_signal'
@@ -162,12 +229,12 @@ def main():
                 cat = 'periodic_variable'
             else:
                 cat = 'unexplained'
-            w.writerow([rk, k, cat, f'{weird[i]:.2f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
+            w.writerow([rk, k, cat, f'{weird[i]:.4f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
                         f'{rb:.2f}', f'{float(r["season"]):.2f}', '|'.join(sorted(set(koi.get(k, [])))),
                         int(k in tce), ':'.join(known[k]) if k in known else '', r['dip_top'], r['brt_top'],
                         (f'{10 ** float(r["per_p"]):.3f}' if float(r['per_frac']) > 0 else ''), f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}',
                         r.get('dip_sap', ''), r.get('brt_sap', ''), r.get('q_ramp', ''),
-                        r.get(f'{strongest}_edge', ''), r.get('slow_sap', '')])
+                        r.get(f'{strongest}_edge', ''), r.get('slow_sap', ''), r['n_good'], f"{r['masked_frac']:.2f}"])
     print(f'{n} stars ranked ({int(ref.sum())} in the reference sample)', file=sys.stderr)
 
 
