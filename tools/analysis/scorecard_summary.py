@@ -65,8 +65,18 @@ def snr_bin(r):
 
 
 def off_bin(r):
-    x = float(r.get('off_arcsec') or 0)
-    return '<8"' if x < 8 else '8-12"' if x < 12 else '>12"'      # the fail rule is at 3 px = 11.94"
+    # the vetter sees the source's offset from the out-of-transit photocentre (off_from_photocentre_arcsec; off_arcsec
+    # for rows written before it existed); the fail rule is at 3 px = 11.94"
+    x = float(r.get('off_from_photocentre_arcsec') or r.get('off_arcsec') or 0)
+    return '<8"' if x < 8 else '8-11.94"' if x <= 11.94 else '>11.94"'
+
+
+def pc_bin(r):
+    x = r.get('photocentre_arcsec')
+    if x in ('', None):
+        return 'unknown'
+    x = float(x)
+    return '<3.98" (1 px)' if x < 3.98 else '1-3 px' if x <= 11.94 else '>3 px'
 
 
 def crowd_bin(r):
@@ -95,7 +105,8 @@ for v in versions:
     # stratified tables (rows with the needed column only; setup errors and missing rows are in the totals above)
     for kind, name, key, order in (('on', 'injected SNR', snr_bin, ('0-7', '7-10', '10-20', '20+')),
                                    ('on', 'crowding', crowd_bin, ('<0.8', '0.8-0.95', '>=0.95')),
-                                   ('off', 'source offset', off_bin, ('<8"', '8-12"', '>12"')),
+                                   ('on', 'photocentre offset from the target', pc_bin, ('<3.98" (1 px)', '1-3 px', '>3 px')),
+                                   ('off', 'source offset from the photocentre', off_bin, ('<8"', '8-11.94"', '>11.94"')),
                                    ('off', 'injected SNR', snr_bin, ('0-7', '7-10', '10-20', '20+'))):
         sel = [r for r in rows if r['version'] == v and r['kind'] == kind and r.get('outcome') in ('pass', 'pass-with-warning', 'fail', 'error')]
         parts = []

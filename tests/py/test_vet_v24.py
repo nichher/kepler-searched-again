@@ -369,6 +369,8 @@ def test_v24_sap_ratio_uses_in_transit_crowding():
     # verdict prefers crowd_intr; rows without it fall back to crowdsap
     assert 'sap-pdc' not in verdict(sap_ratio=0.3, crowd_intr=0.3, crowdsap=0.1)['fails']
     assert 'sap-pdc' in verdict(sap_ratio=0.3, crowdsap=0.1)['fails']
+    assert 'sap-pdc-indeterminate' not in verdict(sap_ratio=0.0004, crowdsap=0.0004)['warn']   # raw, not rounded to 0
+    assert vp.round_row(dict(crowdsap=0.12345))['crowdsap'] == 0.123
 
 
 def test_v24_crowdsap_zero_is_indeterminate():
