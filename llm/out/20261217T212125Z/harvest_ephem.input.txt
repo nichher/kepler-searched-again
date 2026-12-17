@@ -1,0 +1,158 @@
+Review two short Python scripts used to flag contaminated Kepler transit detections by ephemeris matching (after Coughlin et al. 2014): ephem_match.py finds known signals or other detections on DIFFERENT stars whose period matches a small integer ratio m:n of the candidate's and whose transit times coincide (>= 80% of the longer-period signal's transits within half the longer duration of a transit of the other) over the Kepler baseline; ephem_chance.py repeats the match with the candidate's epoch moved to random phases to estimate chance matches within 30 arcmin. Find real bugs only (wrong drift/phase logic, wrong ratio direction, angular-separation errors, MJD/BKJD mix-ups, chance estimate biased, cases that silently skip candidates). For each: line, concrete failure, fix. If correct, say so briefly. Under 800 words.
+
+
+===== FILE: llm/facts/harvest/ephem_match.py (115 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Ephemeris matching (after Coughlin et al. 2014, AJ 147, 119): flag a detection whose period and epoch match a
+     3	known signal (KOI, TCE, Kirk EB) or another detection on a DIFFERENT star, as possible contamination.
+     4	
+     5	A pair (P1, T1) / (P2, T2) matches when P1/P2 is close to a ratio m:n in RATIOS so that, over the Kepler baseline
+     6	(~1,470 d), the accumulated drift of P1 against (m/n) P2 stays under half the longer duration, AND the epochs line
+     7	line up: >= 80 % of the longer-period signal's transits fall within that window of a transit of the other. Each match carries the angular separation and Kepler magnitudes,
+     8	so the reader can judge (Coughlin: direct PRF overlap within ~1', or column anomaly / reflection over larger
+     9	distances on the same CCD). Usage:
+    10	  ephem_match.py CANDS.csv KNOWN.csv POS.csv --out matches.csv
+    11	CANDS: kic, period_d, epoch_mjd, duration_h[, ra, dec]   KNOWN: source, kic, label, disposition, period_d,
+    12	epoch_bkjd, duration_h   POS: kepid, ra, dec, kepmag
+    13	"""
+    14	import argparse, csv, math
+    15	from fractions import Fraction
+    16	
+    17	BASELINE = 1470.0          # d, Kepler Q0-Q17
+    18	BKJD_TO_MJD = 54832.5
+    19	RATIOS = [Fraction(a, b) for a in range(1, 6) for b in range(1, 6) if math.gcd(a, b) == 1]
+    20	
+    21	
+    22	def sep_arcmin(ra1, de1, ra2, de2):
+    23	    r = math.radians
+    24	    c = (math.sin(r(de1)) * math.sin(r(de2)) + math.cos(r(de1)) * math.cos(r(de2)) * math.cos(r(ra1 - ra2)))
+    25	    return math.degrees(math.acos(max(-1.0, min(1.0, c)))) * 60
+    26	
+    27	
+    28	T0, T1 = 54953.0, 56424.0   # Kepler data span, MJD
+    29	
+    30	
+    31	def times(p, t, lo=T0, hi=T1):
+    32	    import numpy as np
+    33	    k0 = math.ceil((lo - t) / p); k1 = math.floor((hi - t) / p)
+    34	    return np.arange(k0, k1 + 1) * p + t
+    35	
+    36	
+    37	def match(p1, t1, d1, p2, t2, d2):
+    38	    """ratio string when p1 ~ (m/n) p2 (drift over the baseline < half the longer duration) and >= 80 % of the
+    39	    longer-period signal's transits fall within that half-duration of a transit of the other; else None."""
+    40	    import numpy as np
+    41	    win = 0.5 * max(d1, d2)
+    42	    for q in RATIOS:
+    43	        pp = p2 * q.numerator / q.denominator
+    44	        if abs(p1 - pp) * BASELINE / max(p1, pp) > win:
+    45	            continue
+    46	        (pl, tl), (ps, ts) = ((p1, t1), (p2, t2)) if p1 >= p2 else ((p2, t2), (p1, t1))
+    47	        tt = times(pl, tl)
+    48	        if not len(tt):
+    49	            continue
+    50	        ph = (tt - ts) % ps
+    51	        hit = np.minimum(ph, ps - ph) < win
+    52	        if hit.mean() >= 0.8:
+    53	            return f'{q.numerator}:{q.denominator}'
+    54	    return None
+    55	
+    56	
+    57	def main():
+    58	    ap = argparse.ArgumentParser()
+    59	    ap.add_argument('cands'); ap.add_argument('known'); ap.add_argument('pos')
+    60	    ap.add_argument('--out', required=True); ap.add_argument('--max-sep', type=float, default=600.0, help='arcmin')
+    61	    a = ap.parse_args()
+    62	    pos = {}
+    63	    for r in csv.DictReader(open(a.pos)):
+    64	        try:
+    65	            pos[r['kepid']] = (float(r['ra']), float(r['dec']), float(r['kepmag'] or 'nan'))
+    66	        except ValueError:
+    67	            pass
+    68	    known = []
+    69	    for r in csv.DictReader(open(a.known)):
+    70	        try:
+    71	            p = float(r['period_d']); t = float(r['epoch_bkjd']) + BKJD_TO_MJD
+    72	            d = float(r['duration_h'] or 3) / 24
+    73	        except ValueError:
+    74	            continue
+    75	        if p > 0 and r['kic'] in pos:
+    76	            known.append((r['source'], r['kic'], f"{r['label']} {r['disposition']}".strip(), p, t, d))
+    77	    cands = list(csv.DictReader(open(a.cands)))
+    78	    out = []
+    79	    for c in cands:
+    80	        k = c['kic']
+    81	        if c.get('ra'):
+    82	            ra, de, km = float(c['ra']), float(c['dec']), float('nan')
+    83	        elif k in pos:
+    84	            ra, de, km = pos[k]
+    85	        else:
+    86	            continue
+    87	        p1, t1, d1 = float(c['period_d']), float(c['epoch_mjd']), float(c['duration_h']) / 24
+    88	        pool = known + [('CAND', o['kic'], 'candidate', float(o['period_d']), float(o['epoch_mjd']),
+    89	                         float(o['duration_h']) / 24) for o in cands if o['kic'] != k]
+    90	        for src, kk, lab, p2, t2, d2 in pool:
+    91	            if kk == k:
+    92	                continue
+    93	            q = match(p1, t1, d1, p2, t2, d2)
+    94	            if not q:
+    95	                continue
+    96	            if kk in pos:
+    97	                ra2, de2, km2 = pos[kk]
+    98	            else:
+    99	                o = next((o for o in cands if o['kic'] == kk), None)
+   100	                if not o or not o.get('ra'):
+   101	                    continue
+   102	                ra2, de2, km2 = float(o['ra']), float(o['dec']), float('nan')
+   103	            s = sep_arcmin(ra, de, ra2, de2)
+   104	            if s <= a.max_sep:
+   105	                out.append(dict(kic=k, period_d=p1, match_src=src, match_kic=kk, match_label=lab, match_period=p2,
+   106	                                ratio=q, sep_arcmin=round(s, 2), kepmag_match=km2))
+   107	    with open(a.out, 'w', newline='') as f:
+   108	        w = csv.DictWriter(f, fieldnames=['kic', 'period_d', 'match_src', 'match_kic', 'match_label', 'match_period',
+   109	                                          'ratio', 'sep_arcmin', 'kepmag_match'])
+   110	        w.writeheader(); w.writerows(out)
+   111	    print(f'{len(out)} matches for {len({o["kic"] for o in out})} of {len(cands)} candidates')
+   112	
+   113	
+   114	if __name__ == '__main__':
+   115	    main()
+
+
+===== FILE: llm/facts/harvest/ephem_chance.py (36 lines) =====
+     1	"""Chance-match control for ephem_match: the same candidates with their epochs moved to random phases (N trials);
+     2	counts matches within each separation bin, real vs mean shifted, per candidate."""
+     3	import csv, random, sys, math
+     4	sys.path.insert(0, sys.path[0])
+     5	import ephem_match as E
+     6	
+     7	cands = list(csv.DictReader(open(sys.argv[1]))); N = int(sys.argv[4]) if len(sys.argv) > 4 else 20
+     8	pos = {r['kepid']: (float(r['ra']), float(r['dec'])) for r in csv.DictReader(open(sys.argv[3])) if r['ra'] and r['dec']}
+     9	known = []
+    10	for r in csv.DictReader(open(sys.argv[2])):
+    11	    try:
+    12	        p = float(r['period_d']); t = float(r['epoch_bkjd']) + E.BKJD_TO_MJD; d = float(r['duration_h'] or 3) / 24
+    13	    except ValueError:
+    14	        continue
+    15	    if p > 0 and r['kic'] in pos:
+    16	        known.append((r['kic'], p, t, d, pos[r['kic']]))
+    17	LIM = 30.0
+    18	rng = random.Random(1)
+    19	print('kic,period_d,real_lt2,real_lt30,chance_lt2,chance_lt30')
+    20	for c in cands:
+    21	    k = c['kic']; ra, de = (float(c['ra']), float(c['dec'])) if c.get('ra') else pos.get(k, (None, None))
+    22	    if ra is None:
+    23	        continue
+    24	    p1, t1, d1 = float(c['period_d']), float(c['epoch_mjd']), float(c['duration_h']) / 24
+    25	    near = [(kk, p, t, d, E.sep_arcmin(ra, de, *pp)) for kk, p, t, d, pp in known if kk != k and abs(pp[1] - de) < LIM / 60 + 0.01]
+    26	    near = [x for x in near if x[4] <= LIM]
+    27	    def count(tt):
+    28	        a = b = 0
+    29	        for kk, p, t, d, s in near:
+    30	            if E.match(p1, tt, d1, p, t, d):
+    31	                b += 1; a += s <= 2
+    32	        return a, b
+    33	    r2, r30 = count(t1); c2 = c30 = 0
+    34	    for _ in range(N):
+    35	        x, y = count(t1 + rng.random() * p1); c2 += x; c30 += y
+    36	    print(f'{k},{p1},{r2},{r30},{c2/N:.2f},{c30/N:.2f}')
