@@ -1,0 +1,109 @@
+diff --git a/scripts/analysis/vq_oracle.sh b/scripts/analysis/vq_oracle.sh
+new file mode 100644
+index 00000000..919f3f54
+--- /dev/null
++++ b/scripts/analysis/vq_oracle.sh
+@@ -0,0 +1,29 @@
++#!/bin/bash
++# Vetter queue V05 (branch vetter-queue 2caa6485) vs nasa-gpu v2.4 (b8c06e77) on the Oracle runner: held-out DR25
++# (438 confirmed, 590 FPs, --known all DR25 KOIs), inverted false alarms (fainv10k, 2,235) and the scorecard (8 per quiet star).
++set -o pipefail
++mkdir -p "$OUT"; N=22
++declare -A F=([v24]=tools/analysis/vet_periodic_v24b.py [v25]=tools/analysis/vet_periodic_v25.py)
++echo "################ heldout"
++IN=data/revet/heldout/heldout_all.csv
++for i in $(seq 0 $((N - 1))); do head -1 $IN > /tmp/vq_ho$i.csv; tail -n +2 $IN | awk -F, -v n=$N -v i=$i '$1 % n == i' >> /tmp/vq_ho$i.csv; done
++for v in v24 v25; do
++  f=${F[$v]}
++  seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c "\$PY $f /tmp/vq_ho{}.csv --outdir \$OUT/ho_$v/s{} --cache \$CACHE --min-events 3 --known data/known/dr25_koi_ephem.csv > /tmp/vq_hol_${v}_{}.txt 2>&1; tail -1 /tmp/vq_hol_${v}_{}.txt"
++done
++echo "################ fa"
++C=data/lists/scorecard_fainv10k_cands.csv
++for i in $(seq 0 $((N - 1))); do head -1 $C > /tmp/vq_fa$i.csv; tail -n +2 $C | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/vq_fa$i.csv; done
++for v in v24 v25; do
++  f=${F[$v]}
++  seq 0 $((N - 1)) | VET_TRANSFORM=invert nice -n 19 xargs -P $N -I{} bash -c "\$PY $f /tmp/vq_fa{}.csv --outdir \$OUT/fa_$v/s{} --cache \$CACHE --min-events 3 --known data/known/dr25_koi_ephem.csv > /tmp/vq_fal_${v}_{}.txt 2>&1; tail -1 /tmp/vq_fal_${v}_{}.txt"
++done
++$PY scripts/analysis/vq_summary.py "$OUT" 2>&1 | tee "$OUT/vq_summary.txt"
++echo "################ scorecard"
++PER=8
++grep -v '^#' data/lists/scorecard_quiet600.txt | grep -v '^\s*$' > /tmp/vq_sco_all.txt
++for i in $(seq 0 $((N - 1))); do awk -v n=$N -v i=$i '(NR - 1) % n == i' /tmp/vq_sco_all.txt > /tmp/vq_sco_$i.txt; done
++seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c \
++  "\$PY tools/analysis/vet_scorecard.py /tmp/vq_sco_{}.txt \$OUT/inj{}.csv --seed \$((20330000 + {})) --per-star $PER \
++     --cache \$CACHE --versions v24=tools/analysis/vet_periodic_v24b.py,v25=tools/analysis/vet_periodic_v25.py > /tmp/vq_scol{}.txt 2>&1; tail -1 /tmp/vq_scol{}.txt"
++$PY tools/analysis/scorecard_summary.py --inj "$OUT/inj*.csv" --stars data/lists/scorecard_quiet600.txt --per-star $PER 2>&1 | tee "$OUT/scorecard_summary.txt"
+diff --git a/scripts/analysis/vq_summary.py b/scripts/analysis/vq_summary.py
+new file mode 100644
+index 00000000..ea9c1256
+--- /dev/null
++++ b/scripts/analysis/vq_summary.py
+@@ -0,0 +1,50 @@
++"""Vetter queue V05 evaluation summary: held-out DR25 and inverted false alarms, v2.4 (nasa-gpu) vs v2.5 (vetter-queue)."""
++import csv, glob, math, sys, collections
++OUT = sys.argv[1]
++def wilson(k, n, z=1.96):
++    if not n: return float('nan'), float('nan')
++    p = k / n; d = 1 + z * z / n; c = (p + z * z / (2 * n)) / d; h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
++    return c - h, c + h
++truth = {}
++for r in csv.DictReader(open('data/revet/heldout/heldout_all.csv')):
++    truth[(int(r['kic']), round(float(r['period_d']), 6))] = (r['disposition'], r.get('koi', r.get('label', '')))
++res = {}
++for v in ('v24', 'v25'):
++    rows = [r for f in sorted(glob.glob(f'{OUT}/ho_{v}/s*/metrics.csv')) for r in csv.DictReader(open(f))]
++    res[v] = {(int(r['kic']), round(float(r['period_d']), 6)): r for r in rows}
++    for disp in ('CONFIRMED', 'FALSE POSITIVE'):
++        keys = [k for k, d in truth.items() if d[0] == disp]
++        got = [res[v][k] for k in keys if k in res[v]]
++        p = sum(r.get('pass') == '1' for r in got); lo, hi = wilson(p, len(keys))
++        print(f'HO {v} {disp}: {p} pass of {len(keys)} ({len(got)} vetted) = {p / len(keys):.3f} [{lo:.3f}, {hi:.3f}]')
++        fc = collections.Counter(x for r in got if r.get('pass') != '1' for x in str(r.get('fails', '')).split())
++        print(f'   fails: ' + ', '.join(f'{k}={n}' for k, n in fc.most_common(12)))
++        wc = collections.Counter(x for r in got if r.get('pass') == '1' for x in str(r.get('warn', '')).split())
++        print(f'   new warns on passes: secondary-occultation={wc["secondary-occultation"]} inconsistent-depths-ttv={wc["inconsistent-depths-ttv"]}')
++for disp in ('CONFIRMED', 'FALSE POSITIVE'):
++    keys = [k for k, d in truth.items() if d[0] == disp and k in res['v24'] and k in res['v25']]
++    for k in keys:
++        a, b = res['v24'][k], res['v25'][k]
++        if (a.get('pass') == '1') != (b.get('pass') == '1'):
++            print(f'HO {disp} change {k[0]} {k[1]} {truth[k][1]}: v24 {a.get("pass")} [{a.get("fails")}] -> v25 {b.get("pass")} '
++                  f'[{b.get("fails")}] warn={b.get("warn")} sec_phase={b.get("sec_phase")} occ={b.get("occ_max_frac")} '
++                  f'ttv_p={b.get("chi2_p_ttv")} coh={b.get("ttv_coh_p")} rms={b.get("ttv_rms_min")}')
++TARGETS = {11904151: 'Kepler-10', 5383248: 'Kepler-96', 11807274: 'Kepler-50', 7434875: 'Kepler-247', 8494142: 'Kepler-145',
++           10937029: 'Kepler-553', 4735826: 'K03184', 6021193: 'K02148'}
++for k in sorted(res['v25']):
++    if k[0] in TARGETS:
++        a, b = res['v24'].get(k, {}), res['v25'][k]
++        print(f'TARGET {TARGETS[k[0]]} {k}: v24 pass={a.get("pass")} [{a.get("fails")}] v25 pass={b.get("pass")} [{b.get("fails")}] '
++              f'warn={b.get("warn")} chi2_p_clip={b.get("chi2_p_clip")} ttv_p={b.get("chi2_p_ttv")} coh={b.get("ttv_coh_p")} '
++              f'rms={b.get("ttv_rms_min")} sec_sig={b.get("sec_sig")} sec_ppm={b.get("sec_depth_ppm")} sec_phase={b.get("sec_phase")} '
++              f'depth={b.get("depth_ppm")} occ={b.get("occ_max_frac")}')
++fa = {}
++for v in ('v24', 'v25'):
++    rows = [r for f in glob.glob(f'{OUT}/fa_{v}/s*/metrics.csv') for r in csv.DictReader(open(f))]
++    fa[v] = {(r['kic'], r['period_d']): r for r in rows}
++    k = sum(r.get('pass') == '1' for r in rows); lo, hi = wilson(k, 2235)
++    print(f'FA {v}: {k} pass of 2235 ({len(rows)} rows) = {k / 2235:.4f} [{lo:.4f}, {hi:.4f}]')
++for k in fa['v25']:
++    a, b = fa['v24'].get(k, {}), fa['v25'][k]
++    if (a.get('pass') == '1') != (b.get('pass') == '1'):
++        print(f'FA change {k}: v24 {a.get("pass")} [{a.get("fails")}] -> v25 {b.get("pass")} [{b.get("fails")}] warn={b.get("warn")}')
+diff --git a/vet.conf b/vet.conf
+index f9d773fd..e51a8f28 100644
+--- a/vet.conf
++++ b/vet.conf
+@@ -1,8 +1,7 @@
+ # Settings for .github/workflows/vet-oracle.yml (push to branch vet-oracle-run; Oracle self-hosted runner)
+ # (earlier settings: see git history of this file)
+-# fin1 (2026-12-17): PR #13 final evaluation at vet-v24 0a01c46d: main06-09 re-vet (13,825 rows), then fainv10k inverted
+-# false alarms, held-out DR25 (438 confirmed, 590 FPs) and the scorecard (8 per quiet star), v2.3 vs v2.4.
+-CANDIDATES=data/revet_main0609_all_candidates.csv
+-VET_ARGS="--min-events 3 --known data/known/dr25_koi_ephem.csv"
+-ORACLE_SHARDS=22
+-ORACLE_SCRIPT=scripts/analysis/final_oracle.sh
++# vq1 (2026-12-17): vetter queue V05 (vetter-queue 2caa6485, v2.5: TTV-aware depth test, occultation allowance) vs
++# nasa-gpu v2.4 b8c06e77: held-out DR25 with --known, inverted false alarms, scorecard. No main re-vet (CANDIDATES empty).
++CANDIDATES=
++VET_ARGS=
++ORACLE_SCRIPT=scripts/analysis/vq_oracle.sh
