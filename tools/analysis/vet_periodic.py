@@ -89,7 +89,7 @@ def load_lc(files):
                 cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
             cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
             # v2.4: this quarter's pixel -> sky matrix (deg per pixel; CD_ij = CDELT_i PC_ij) from the aperture
-            # image's WCS, so centroid shifts can be combined on the sky (the field rotates 90 deg each season)
+            # image's WCS, so centroid shifts can be combined on the sky (each quarter's own CD matrix; module 13 mirrors between seasons)
             cd = [np.nan] * 4
             try:
                 a = h[2].header
@@ -308,7 +308,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
                                f"{x['ss'][1] * 3.6e6:.4g}:{x['dq'] * 1e6:.4g}" for x in quarters)
     # Source offset o (arcsec on the sky) from s_q = d_q o: maximum likelihood with each quarter's residual covariance
     #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
-    # (centroid-depth cross-covariance kept), over quarters whose depth is positive at >= 2 sigma; the covariance of o
+    # (centroid-depth cross-covariance kept), over quarters chosen by EXPECTED depth snr (below); the covariance of o
     # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
     out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}
     # quarter selection on the EXPECTED depth snr (the mission depth over this quarter's depth error), not on the
@@ -347,16 +347,27 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
         return out
     o = res_o.x
     h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
-    H = np.zeros((2, 2)); f0 = m2lnl(o)
-    for i in range(2):
-        for j in range(2):
-            ei = np.eye(2)[i] * h; ej = np.eye(2)[j] * h
-            H[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej) + m2lnl(o - ei - ej)) / (4 * h * h)
+
+    def hessian(step):
+        Hs = np.zeros((2, 2))
+        for i in range(2):
+            for j in range(2):
+                ei = np.eye(2)[i] * step; ej = np.eye(2)[j] * step
+                Hs[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej)
+                            + m2lnl(o - ei - ej)) / (4 * step * step)
+        return 0.5 * (Hs + Hs.T)
+    H = hessian(h)
     try:
         # positive definite with a scaled tolerance (review of 38eb7838, point 2): a near-singular Hessian is not a result
-        H = 0.5 * (H + H.T)
         ev = np.linalg.eigvalsh(H) if np.all(np.isfinite(H)) else np.array([np.nan])
         if not np.all(np.isfinite(ev)) or ev.max() <= 0 or ev.min() <= 1e-8 * ev.max():
+            raise np.linalg.LinAlgError
+        # finite-difference stability (MAI-2 review of the scorecard branch, point 6): the eigenvalues must agree
+        # within 25 % between steps h and 4h, or the covariance is not trusted (a likelihood with structure on the
+        # scale of the step, or a step lost in round-off)
+        ev4 = np.linalg.eigvalsh(hessian(4 * h))
+        out['offset_hess_rel'] = float(np.max(np.abs(ev4 - ev) / ev))
+        if not np.all(np.isfinite(ev4)) or out['offset_hess_rel'] > 0.25:
             raise np.linalg.LinAlgError
         cov = 2.0 * np.linalg.inv(H)
         if not np.all(np.isfinite(cov)):
