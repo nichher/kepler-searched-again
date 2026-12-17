@@ -26,15 +26,13 @@ assert r == 0, r
 dW = max(np.nanmax(np.abs(tr[off[i]:off[i + 1]] / W[i] - 1)) for i in range(N))
 print(f"{N} stars, {npts} points: wotan {tw:.2f}s ({npts/tw/1e6:.2f} Mpt/s); C batch {os.cpu_count()} threads {tc:.2f}s "
       f"({npts/tc/1e6:.2f} Mpt/s, {tw/tc:.1f}x); C vs wotan max rel {dW:.1e}", flush=True)
-if os.path.exists("tools/wt_detrend_cuda"):
-    with open("/tmp/ms.csv", "w") as fh:
-        fh.write("star,time,flux\n")
-        for i in range(N):
-            np.savetxt(fh, np.column_stack([np.full(ts[i].size, i), ts[i], fs[i]]), fmt=["%d", "%.12f", "%.17g"], delimiter=",")
-    out = subprocess.run(["tools/wt_detrend_cuda", "--multi-star", "--window", "0.75", "--bench", "5", "--output", "/tmp/cu.csv", "/tmp/ms.csv"],
-                         capture_output=True, text=True)
-    print("cuda rc", out.returncode, out.stderr[-1500:])
-    if out.returncode == 0:
-        g = np.genfromtxt("/tmp/cu.csv", delimiter=",", names=True)
-        d = np.nanmax(np.abs(g["trend"] / tr - 1))
-        print(f"CUDA vs C max rel {d:.1e}")
+if os.path.exists("libwt_slide_cuda.so"):   # CUDA port through ctypes (no CSV round trip)
+    cu = ctypes.CDLL(os.path.abspath("libwt_slide_cuda.so")); g = np.empty_like(F)
+    def run():
+        return cu.wt_flatten_batch_cuda(T.ctypes.data_as(P), F.ctypes.data_as(P), None, ctypes.c_size_t(N),
+                   off.ctypes.data_as(ctypes.c_void_p), ctypes.c_double(0.75), ctypes.c_double(0.0),
+                   ctypes.c_double(-1.0), ctypes.c_double(-1.0), ctypes.c_int(1), g.ctypes.data_as(P))
+    r = run(); assert r == 0, r                       # warm-up (context creation)
+    t0 = time.perf_counter(); r = run(); tg = time.perf_counter() - t0; assert r == 0, r
+    d = np.nanmax(np.abs(g / tr - 1))
+    print(f"CUDA batch {tg:.2f}s ({npts/tg/1e6:.2f} Mpt/s, {tw/tg:.1f}x wotan, {tc/tg:.1f}x C); CUDA vs C max rel {d:.1e}", flush=True)
