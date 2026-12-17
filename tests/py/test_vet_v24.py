@@ -330,3 +330,18 @@ if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_v24'):
             f(); print('ok', name)
+
+
+def test_sap_ratio_judged_against_crowdsap():
+    """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
+    import importlib.util, pathlib
+    p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
+    spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vp)
+    base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
+                chi2_p_clip=0.5, max_frac=0.1)
+    for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
+                              (0.2, 1.0, True)):
+        o = dict(base, crowdsap=crowd, sap_ratio=ratio)
+        vp.verdict(o, 3)
+        assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))

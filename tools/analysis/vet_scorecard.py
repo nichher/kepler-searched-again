@@ -145,8 +145,10 @@ for kic in stars:
                     cd = np.array([[lc['cd11'][i0], lc['cd12'][i0]], [lc['cd21'][i0], lc['cd22'][i0]]])
                     if not np.all(np.isfinite(cd)):
                         continue
-                    dpix = np.linalg.solve(cd, -depth * src)          # photocentre moves away from the dimming source
-                    lc['cx'][sel] += dpix[0]; lc['cy'][sel] += dpix[1]
+                    # photocentre moves away from the dimming source, in proportion to the dip at each cadence
+                    # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
+                    upix = np.linalg.solve(cd, -src)
+                    lc['cx'][sel] += dip[sel] * upix[0]; lc['cy'][sel] += dip[sel] * upix[1]
             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
             for name, m in vers:
                 try:
@@ -170,6 +172,7 @@ for kic in stars:
                     r['vet_' + k] = o.get(k, '')
                 rows.append(r)
     print(kic, 'done', flush=True)
+os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
 with open(a.out, 'w', newline='') as f:
     cols = []
     for r in rows:
