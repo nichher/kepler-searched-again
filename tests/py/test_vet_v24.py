@@ -243,6 +243,26 @@ def test_v24_unconverged_or_singular_offset_is_indeterminate():
     assert o.get('cen_offset_converged') == 1 and o['cen_offset_indeterminate'] == 0, o
 
 
+
+def test_v24_unstable_hessian_is_indeterminate():
+    # MAI-2 review (scorecard branch, point 6): the covariance is trusted only when the finite-difference Hessian's
+    # eigenvalues agree between steps h and 4h. A normal fit reports the agreement; a forced 50 % disagreement makes the
+    # offset indeterminate.
+    o = run(kepler_lc(71, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    assert o['cen_offset_indeterminate'] == 0 and np.isfinite(o['cen_sig']), o
+    real_eig = np.linalg.eigvalsh
+    calls = {'n': 0}
+    def fake(a, *k, **kw):
+        calls['n'] += 1
+        ev = real_eig(a, *k, **kw)
+        return ev * 1.5 if calls['n'] % 2 == 0 else ev          # the 4h Hessian disagrees by 50 %
+    np.linalg.eigvalsh = fake
+    try:
+        o = run(kepler_lc(71, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    finally:
+        np.linalg.eigvalsh = real_eig
+    assert o['cen_offset_indeterminate'] == 1 and 'centroid-indeterminate' in o['warn'], o
+
 def test_v24_load_lc_reads_real_aperture_wcs():
     # end to end through load_lc: a temporary Kepler-format LLC file whose APERTURE header carries the real
     # KIC 11259686 Q2 keywords; the expected pixel -> sky derivative comes independently from astropy.wcs
