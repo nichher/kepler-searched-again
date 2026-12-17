@@ -46,6 +46,10 @@ Centroid rule (2026-12-17, after the scorecard, held-out and inverted false-alar
 shift and offset (cen_sig_det, cen_offset_pix_det, now CROWDSAP-scaled) decide unless the star's pixel axes change
 orientation between quarters (cen_mirrored, module 13), where the per-quarter sky fit decides; a fail-level sky offset
 the pooled rule does not confirm warns (centroid-sky-offset); centroid-disagree only on mirrored stars.
+Orientation is judged on the parity and rotation angle (spread > 10 degrees) of the quarters holding transits; a
+transit quarter without WCS makes it unknown (centroid-orientation-unknown); a mirrored star's sky fit decides only with
+>= 2 fit quarters, and a pooled veto its sky fit does not confirm warns (centroid-pooled-offset); the pooled offset is
+CROWDSAP-scaled only for 0 < CROWDSAP < 1 (raw kept as cen_offset_pix_raw); the cen_sig >= 5 warning needs > 0.5 px.
 Verdict `pass` = snr >= 7, snr_clip >= 7 (v2.4), n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
 >= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio / crowd_intr < 2, not (cen_sig >= 3
 and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
@@ -252,15 +256,25 @@ def window_cov(cols, sel, nin, t, min_windows=30, max_cond=1e4, return_windows=F
     return C
 
 
-def _mirrored(cds):
-    """True when the quarters' pixel -> sky matrices do not share one orientation (module 13 mirrors its axes between
-    seasons; a rotated or flipped matrix differs from the first by more than 25 % of its norm): only then can a real
-    sky offset cancel in the mission-average detector-frame shift."""
-    if len(cds) < 2:
-        return False
-    c0 = cds[0]; n0 = np.linalg.norm(c0)
-    return bool(any(np.sign(np.linalg.det(c)) != np.sign(np.linalg.det(c0)) or np.linalg.norm(c - c0) > 0.25 * n0
-                    for c in cds[1:]))
+def _orientation(cds):
+    """1 when the pixel -> sky matrices of the quarters that hold transits do not share one orientation (parity differs,
+    as module 13 mirrors its axes between seasons, or the rotation angles spread over more than 10 degrees): only then
+    can a real sky offset cancel in the mission-average detector-frame shift; 0 otherwise (Code Router review of the
+    rule: compare parity and the rotation factor, not a matrix norm)."""
+    good = [c for c in cds if np.all(np.isfinite(c)) and np.linalg.cond(c) < 1e3]
+    if len(good) < 2:
+        return 0
+    par = [np.sign(np.linalg.det(c)) for c in good]
+    if len(set(par)) > 1:
+        return 1
+    ang = []
+    for c in good:
+        u, _, vt = np.linalg.svd(c)
+        r = u @ vt                                            # the rotation (or reflection) factor
+        ang.append(math.degrees(math.atan2(r[1, 0], r[0, 0])))
+    rel = [(a - ang[0] + 180) % 360 - 180 for a in ang]
+    spread = max(rel) - min(rel)
+    return int(spread > 10.0)
 
 
 def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, fix_dq=None):
@@ -277,18 +291,22 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
     det_A = np.zeros((2, 2)); det_b = np.zeros(2)
     sky_A = np.zeros((2, 2)); sky_b = np.zeros(2)
     quarters, nq_wcs, nq_short = [], 0, 0
-    cds_seen = []
+    cds_seen = []; orient_unknown = False
     rx = lc['cx'] - detrend(t, lc['cx'], qt, mask, win); ry = lc['cy'] - detrend(t, lc['cy'], qt, mask, win)
     for q in np.unique(qt):
         sel = qt == q
         cd = np.array([[lc['cd11'][sel][0], lc['cd12'][sel][0]], [lc['cd21'][sel][0], lc['cd22'][sel][0]]])
-        if not np.all(np.isfinite(cd)):
+        if not np.all(np.isfinite(cd)) or np.linalg.cond(cd) > 1e3:
+            # a quarter with transits but no usable WCS: its orientation is unknown
+            if (intr & sel & np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)).any():
+                orient_unknown = True
             continue
         nq_wcs += 1
-        cds_seen.append(cd)
         fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
         it = intr & sel & fin
         k = int(it.sum())
+        if k > 0:
+            cds_seen.append(cd)                  # a quarter whose in-transit cadences enter the pooled shift
         C3 = window_cov((rx, ry, res), oot & sel & fin, nin, t)
         if k == 0 or C3 is None:
             nq_short += int(k > 0)
@@ -335,8 +353,10 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
         sky_A += Wq; sky_b += Wq @ ss
         quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
     if not quarters:
-        return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_mirrored(cds_seen)) if nq_wcs else None
-    out = dict(indeterminate=False, nq=len(quarters), nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_mirrored(cds_seen))
+        return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_orientation(cds_seen),
+                    orient_unknown=orient_unknown) if nq_wcs else None
+    out = dict(indeterminate=False, nq=len(quarters), nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_orientation(cds_seen),
+               orient_unknown=orient_unknown)
     def sig(v, A):
         return float(math.sqrt(max(v @ A @ v, 0.0)))
     Sd = np.linalg.solve(det_A, det_b); out['det_shift'] = Sd; out['det_sig'] = sig(Sd, det_A)
@@ -593,10 +613,11 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
     # the mission-average shift follows the whole aperture's dip, CROWDSAP x the PDC depth: scale the pooled offset as
     # the per-quarter fit does (missing CROWDSAP -> 1; <= 0 -> indeterminate)
+    # (only 0 < CROWDSAP < 1 rescales; a missing, zero or > 1 value leaves the raw offset, so the v2.3 veto is never
+    # weakened by a bad crowding value: Code Router review of the rule)
     cwi = out.get('crowd_intr', np.nan)
-    if np.isfinite(cwi) and cwi <= 0:
-        out['cen_offset_pix'] = np.nan
-    elif np.isfinite(cwi) and np.isfinite(out['cen_offset_pix']):
+    out['cen_offset_pix_raw'] = out['cen_offset_pix']
+    if np.isfinite(cwi) and 0 < cwi < 1 and np.isfinite(out['cen_offset_pix']):
         out['cen_offset_pix'] = out['cen_offset_pix'] / cwi
     out['cen_sig_det'] = out['cen_sig']; out['cen_offset_pix_det'] = out['cen_offset_pix']
     sky = centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=depth)
@@ -640,7 +661,9 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         # (Code Router review, S3: named in warn as no-wcs rather than silent)
         out['cen_no_wcs'] = 1
     if sky is not None:
-        out['cen_mirrored'] = int(sky.get('mirrored', False))
+        out['cen_mirrored'] = int(sky.get('mirrored', 0))
+        if sky.get('orient_unknown'):
+            out['cen_orient_unknown'] = 1
         out['cen_n_quarters'] = sky['nq']
         if sky['indeterminate']:
             out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_indeterminate'] = 1
@@ -815,7 +838,9 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # 1.49 px), and it passed an inverted false alarm (KIC 10724621: pooled 4.2 px at 45 sigma, sky 1.8 sigma). So the
     # pooled detector-frame rule (crowding-scaled offset) decides unless the axes are mirrored; a fail-level sky offset
     # the pooled rule does not confirm only warns (centroid-sky-offset).
-    use_sky = not pooled and o.get('cen_mirrored') == 1
+    use_sky = not pooled and o.get('cen_mirrored') == 1 and o.get('cen_n_quarters_fit', 2) >= 2
+    if not pooled and o.get('cen_mirrored') == 1 and not use_sky:
+        warn.append('centroid-one-quarter')      # a mirrored star whose sky fit has one quarter: the pooled rule decides
     if not use_sky:
         if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0:
             f.append('centroid-offset-pooled' if pooled else 'centroid-offset')
@@ -833,10 +858,20 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         else:
             warn.append('centroid-check'); warn.append('centroid-one-quarter')
     elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
+    if use_sky and g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0 and not any(x.startswith('centroid-offset') for x in f):
+        # a mirrored star whose pooled shift would have failed (v2.3 veto) but whose sky fit does not confirm it: a
+        # difference image decides (Code Router review of the rule)
+        warn.append('centroid-pooled-offset')
+        if 'centroid-check' not in warn:
+            warn.append('centroid-check')
+    if o.get('cen_orient_unknown') == 1:
+        warn.append('centroid-orientation-unknown')
     # v2.4: a strong shift with a small implied offset still asks for a difference image (KIC 9412623 cen_sig 7.8 at
-    # 0.80 px, KIC 10121344 5.1 at 0.93 px in main06-09), whichever estimator decides (Code Router review, S5)
-    if ((g('cen_sig') if use_sky else g('cen_sig_det')) >= 5 and 'centroid-check' not in warn
-            and not any(x.startswith('centroid-offset') for x in f)):
+    # 0.80 px, KIC 10121344 5.1 at 0.93 px in main06-09), whichever estimator decides (Code Router review, S5); not
+    # below 0.5 px, where a high-SNR planet's tiny photocentre motion in a crowded aperture is expected (scorecard:
+    # 1,611 on-target warnings without the floor)
+    cs5, co5 = (g('cen_sig'), g('cen_offset_pix')) if use_sky else (g('cen_sig_det'), g('cen_offset_pix_det'))
+    if cs5 >= 5 and co5 > 0.5 and 'centroid-check' not in warn and not any(x.startswith('centroid-offset') for x in f):
         warn.append('centroid-check')
     if o.get('cen_no_wcs') == 1:
         warn.append('no-wcs')
