@@ -170,6 +170,8 @@ if coldesc is not None:
 nb = cn.get('dr3_neighbourhood', [])
 c3 = next((c for c in nb if 'dr3' in c.lower() and 'source_id' in c.lower()), None)
 c4 = next((c for c in nb if 'dr4' in c.lower() and 'source_id' in c.lower()), None)
+if c4 is None and c3 and c3 != 'source_id' and 'source_id' in nb:
+    c4 = 'source_id'   # the published gaiadr4.dr3_neighbourhood names the DR4 id plain source_id (and dr3_source_id)
 log('dr3_neighbourhood columns', nb, '->', c3, c4)
 ids4 = []
 if c3 and c4:
