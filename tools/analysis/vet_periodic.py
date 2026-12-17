@@ -256,12 +256,17 @@ def window_cov(cols, sel, nin, t, min_windows=30, max_cond=1e4, return_windows=F
     return C
 
 
+def _cd_ok(cd):
+    """one validity rule for a quarter's pixel -> sky matrix, shared by the sky fit and the orientation test"""
+    return bool(np.all(np.isfinite(cd)) and np.linalg.cond(cd) < 1e3)
+
+
 def _orientation(cds):
     """1 when the pixel -> sky matrices of the quarters that hold transits do not share one orientation (parity differs,
     as module 13 mirrors its axes between seasons, or the rotation angles spread over more than 10 degrees): only then
     can a real sky offset cancel in the mission-average detector-frame shift; 0 otherwise (Code Router review of the
     rule: compare parity and the rotation factor, not a matrix norm)."""
-    good = [c for c in cds if np.all(np.isfinite(c)) and np.linalg.cond(c) < 1e3]
+    good = [c for c in cds if _cd_ok(c)]
     if len(good) < 2:
         return 0
     par = [np.sign(np.linalg.det(c)) for c in good]
@@ -296,16 +301,17 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
     for q in np.unique(qt):
         sel = qt == q
         cd = np.array([[lc['cd11'][sel][0], lc['cd12'][sel][0]], [lc['cd21'][sel][0], lc['cd22'][sel][0]]])
-        if not np.all(np.isfinite(cd)) or np.linalg.cond(cd) > 1e3:
-            # a quarter with transits but no usable WCS: its orientation is unknown
-            if (intr & sel & np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)).any():
-                orient_unknown = True
+        # in-transit cadences that enter the pooled shift: either centroid axis finite (the pooled mean is per axis)
+        pooled_in = (intr & sel & (np.isfinite(rx) | np.isfinite(ry))).any()
+        if not _cd_ok(cd):
+            if pooled_in:
+                orient_unknown = True            # a quarter in the pooled shift whose orientation is unknown
             continue
         nq_wcs += 1
         fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
         it = intr & sel & fin
         k = int(it.sum())
-        if k > 0:
+        if pooled_in:
             cds_seen.append(cd)                  # a quarter whose in-transit cadences enter the pooled shift
         C3 = window_cov((rx, ry, res), oot & sel & fin, nin, t)
         if k == 0 or C3 is None:
@@ -323,7 +329,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
         # no target dip to scale, so the quarter cannot give an offset (Code Router review, M1)
         if np.isfinite(cq) and cq <= 0:
             continue
-        cq = cq if np.isfinite(cq) else 1.0
+        cq = cq if np.isfinite(cq) and cq <= 1 else 1.0          # > 1 is not a valid share: never shrink the offset
         dq *= cq; vd *= cq * cq; cds_pix = cds_pix * cq
         vd_sel = vd                              # the depth error used to choose quarters
         if fix_dq is not None:
@@ -838,9 +844,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # 1.49 px), and it passed an inverted false alarm (KIC 10724621: pooled 4.2 px at 45 sigma, sky 1.8 sigma). So the
     # pooled detector-frame rule (crowding-scaled offset) decides unless the axes are mirrored; a fail-level sky offset
     # the pooled rule does not confirm only warns (centroid-sky-offset).
-    use_sky = not pooled and o.get('cen_mirrored') == 1 and o.get('cen_n_quarters_fit', 2) >= 2
-    if not pooled and o.get('cen_mirrored') == 1 and not use_sky:
-        warn.append('centroid-one-quarter')      # a mirrored star whose sky fit has one quarter: the pooled rule decides
+    use_sky = (not pooled and o.get('cen_mirrored') == 1 and o.get('cen_n_quarters_fit', 0) >= 2
+               and o.get('cen_orient_unknown') != 1)          # sky decides only with known orientation and >= 2 quarters
+    if not pooled and o.get('cen_mirrored') == 1 and o.get('cen_n_quarters_fit', 0) < 2:
+        # a per-quarter offset fitted from ONE quarter is that quarter's shift over its depth (a quarter-local centroid
+        # systematic): it never decides; the pooled rule does (Code Router reviews, S3 and the rule review)
+        warn.append('centroid-one-quarter')
     if not use_sky:
         if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0:
             f.append('centroid-offset-pooled' if pooled else 'centroid-offset')
@@ -851,12 +860,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
             if 'centroid-check' not in warn:
                 warn.append('centroid-check')
     elif g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0:
-        # a per-quarter offset fitted from ONE quarter is that quarter's shift over its depth: a quarter-local centroid
-        # systematic would fail the star, so it only warns (Code Router review, S3)
-        if o.get('cen_n_quarters_fit', 2) >= 2:
-            f.append('centroid-offset')
-        else:
-            warn.append('centroid-check'); warn.append('centroid-one-quarter')
+        f.append('centroid-offset')              # sky rule: mirrored star, known orientation, >= 2 fit quarters
     elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
     if use_sky and g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0 and not any(x.startswith('centroid-offset') for x in f):
         # a mirrored star whose pooled shift would have failed (v2.3 veto) but whose sky fit does not confirm it: a
@@ -871,7 +875,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # below 0.5 px, where a high-SNR planet's tiny photocentre motion in a crowded aperture is expected (scorecard:
     # 1,611 on-target warnings without the floor)
     cs5, co5 = (g('cen_sig'), g('cen_offset_pix')) if use_sky else (g('cen_sig_det'), g('cen_offset_pix_det'))
-    if cs5 >= 5 and co5 > 0.5 and 'centroid-check' not in warn and not any(x.startswith('centroid-offset') for x in f):
+    if cs5 >= 5 and (not np.isfinite(co5) or co5 > 0.5) and 'centroid-check' not in warn and not any(x.startswith('centroid-offset') for x in f):
         warn.append('centroid-check')
     if o.get('cen_no_wcs') == 1:
         warn.append('no-wcs')
