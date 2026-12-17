@@ -1,0 +1,862 @@
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+index def2e69f..81d4c4c7 100644
+--- a/.github/workflows/tests.yml
++++ b/.github/workflows/tests.yml
+@@ -40,6 +40,7 @@ jobs:
+         run: |
+           python3 -m pip install --quiet numpy scipy pandas astropy matplotlib
+           python3 tests/py/test_vet_periodic.py
++          python3 tests/py/test_vet_v24.py
+           python3 tests/py/test_batch_candidates.py
+           bash -n scripts/vet_live.sh scripts/vet_live_env.sh
+           python3 tests/py/test_gp_depth.py
+diff --git a/tests/py/test_vet_periodic.py b/tests/py/test_vet_periodic.py
+index 5e086db2..d81b0aaa 100644
+--- a/tests/py/test_vet_periodic.py
++++ b/tests/py/test_vet_periodic.py
+@@ -216,13 +216,13 @@ def test_v23_snr_and_cut_boundaries():
+     base = dict(kic='1', period_d=5.0, n_tr=50, depth_ppm=400.0, odd_even_sig=0, sec_sig=0, sec_depth_ppm=0,
+                 chi2_p_clip=0.5, max_frac=0.05, sap_ratio=1.0, cen_sig=0, cen_offset_pix=0, wing_frac=0,
+                 wing_sig=0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9,
+-                ph05_n=50, ph05_snr=0.0, ph05_frac=0.0, ph05_share=0.05)
++                ph05_n=50, ph05_snr=0.0, ph05_frac=0.0, ph05_share=0.05, snr_clip=9.0)   # v2.4 needs snr_clip
+     for snr, ms, ok in ((7.0, 7.0, 1), (6.999, 7.0, 0), (7.1, 7.1, 1), (7.09, 7.1, 0), (5.5, 5.5, 1)):
+-        o = dict(base, snr=snr); vp.verdict(o, 3, ms)
++        o = dict(base, snr=snr, snr_clip=snr); vp.verdict(o, 3, ms)   # v2.4: snr_clip is required (no clip here)
+         assert o['pass'] == ok, (snr, ms, o)
+-    o = dict(base, snr=9, half_z=4.0); vp.verdict(o, 3); assert o['pass'] == 1, o     # strict > 4
+-    o = dict(base, snr=9, half_z=4.01); vp.verdict(o, 3); assert 'half-mission' in o['fails'], o
+-    o = dict(base, snr=9, half_z=4.01); vp.verdict(o, 3, cuts=dict(half_z=5)); assert o['pass'] == 1, o
++    o = dict(base, snr=9, snr_clip=9, half_z=4.0); vp.verdict(o, 3); assert o['pass'] == 1, o     # strict > 4
++    o = dict(base, snr=9, snr_clip=9, half_z=4.01); vp.verdict(o, 3); assert 'half-mission' in o['fails'], o
++    o = dict(base, snr=9, snr_clip=9, half_z=4.01); vp.verdict(o, 3, cuts=dict(half_z=5)); assert o['pass'] == 1, o
+     o = dict(base, snr=9, ph05_frac=-0.5, ph05_snr=5); vp.verdict(o, 3); assert 'antiphase' in o['fails'], o
+     o = dict(base, snr=9, ph05_frac=-0.5, ph05_snr=5, ph05_n=2); vp.verdict(o, 3)
+     assert o['pass'] == 1 and 'ph05-sparse' in o['warn'], o
+diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+new file mode 100644
+index 00000000..c9da951b
+--- /dev/null
++++ b/tests/py/test_vet_v24.py
+@@ -0,0 +1,359 @@
++#!/usr/bin/env python3
++"""vet_periodic v2.4 (synthetic, no network), after the MAI-2 review of 946b5dd:
++1. a short-period transit (dur / P > 0.1) without a secondary is not failed as 'secondary';
++2. snr_clip: required in every mode, missing or non-finite fails ('no-snr-clip') unless --legacy-rows, and the threshold
++   applies to the raw value (6.995 fails a 7.0 floor);
++3. real Kepler WCS fixture (KIC 11259686's aperture CD matrix, which is the same in all four seasons), centroid noise
++   correlated between MOM_CENTR1 and MOM_CENTR2, and gaps: a source offset is recovered on the sky within its error,
++   and pure noise gives cen_sig ~ 1 (the full 2-D covariance and gap-aware windows keep it calibrated);
++4. per-quarter depths: the same sky offset seen through quarters with different dilution is still recovered;
++5. a synthetic 90-degree rotation of the matrix between quarters (algebra check only: real stars keep one matrix);
++6. null-epoch calibration: with red centroid noise, pure noise gives a calibrated cen_sig ~ 1 while a real offset stays;
++7. warnings: centroid-check at cen_sig >= 5 at any offset, centroid-disagree for a strong v2.3 mission-average
++   centroid with a weak per-quarter one."""
++import math, os, sys
++import numpy as np
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_vet_periodic import fake_lc, run  # noqa: E402
++import vet_periodic as vp  # noqa: E402
++REAL_LOAD_LC = vp.load_lc      # test_vet_periodic.run() monkeypatches vp.load_lc; the FITS test needs the real one
++
++# KIC 11259686, aperture image WCS (CDELT_i * PC_ij), deg / pixel; identical in seasons 0-3 (modules 15/3/11/23, output 3)
++KEPLER_CD = np.array([[5.174893e-04, -9.926917e-04], [-9.786211e-04, -5.093498e-04]])
++EP, P, DUR_H = 55000.3, 5.0, 3.0
++
++
++def kepler_lc(seed, depth=400e-6, offset_arcsec=(0.0, 0.0), rho=0.7, cen_noise=2e-3, dilution=None, cds=None, cen_red=0.0):
++    """fake_lc's 4 quarters with real WCS, correlated centroid noise, a 2-day gap in each quarter, and an in-transit
++    centroid shift = depth_q x source offset (sky offset -> pixels through the quarter's matrix)."""
++    rng = np.random.default_rng(seed + 100000)            # independent of fake_lc's flux noise (same seed there)
++    lc = fake_lc(seed, depth=0.0)
++    t, qt = lc['t'], lc['qt']
++    ph = (t - EP + 0.5 * P) % P - 0.5 * P
++    intr = np.abs(ph) < 0.5 * DUR_H / 24
++    keep = np.ones(t.size, bool)
++    for q in range(4):                                     # a gap of 2 days inside every quarter
++        t0 = t[qt == q][0] + 40
++        keep &= ~((qt == q) & (t > t0) & (t < t0 + 2))
++    g = rng.standard_normal((2, t.size))
++    lc['cx'] = 500 + cen_noise * g[0]
++    lc['cy'] = 300 + cen_noise * (rho * g[0] + math.sqrt(1 - rho * rho) * g[1])
++    if cen_red:   # AR(1) centroid drift on ~6 h scales: window means scatter more than white noise predicts
++        a = math.exp(-vp.CAD / 0.25)
++        for key in ('cx', 'cy'):
++            e = rng.standard_normal(t.size) * cen_red * math.sqrt(1 - a * a); x = np.zeros(t.size)
++            for i in range(1, t.size):
++                x[i] = a * x[i - 1] + e[i]
++            lc[key] = lc[key] + x
++    for k in ('cd11', 'cd12', 'cd21', 'cd22'):
++        lc[k] = np.zeros(t.size)
++    off = np.asarray(offset_arcsec, float) / 3600
++    for q in range(4):
++        sel = qt == q
++        cd = KEPLER_CD if cds is None else cds[q]
++        lc['cd11'][sel], lc['cd12'][sel], lc['cd21'][sel], lc['cd22'][sel] = cd[0, 0], cd[0, 1], cd[1, 0], cd[1, 1]
++        dq = depth * (1.0 if dilution is None else dilution[q])
++        lc['pdc'][sel & intr] -= dq; lc['sap'][sel & intr] -= dq
++        dpix = np.linalg.solve(cd, dq * off)               # the photocentre moves by depth x offset
++        lc['cx'][sel & intr] += dpix[0]; lc['cy'][sel & intr] += dpix[1]
++    return {k: v[keep] for k, v in lc.items()}
++
++
++def test_v24_short_period_no_false_secondary():
++    Ps, dur = 1.2, 4.0                                     # dur / P = 0.14: the old scan's phase 0.1 is in the primary
++    o = run(fake_lc(11, depth=600e-6, P=Ps, dur_h=dur), P=Ps, dur_h=dur)
++    assert o['n_tr'] > 200, o
++    assert 'secondary' not in o['fails'], o
++    assert not (o['sec_sig'] >= 5), o
++    assert np.isnan(o['sec_phase']) or min(o['sec_phase'], 1 - o['sec_phase']) * Ps >= dur / 24, o
++
++
++BASE = dict(snr=7.2, snr_clip=6.5, n_tr=100, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=100.0,
++            chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=0.0, cen_offset_pix=0.0, wing_frac=0.0,
++            wing_sig=0.0, period_d=5.0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9,
++            ph05_frac=0.0, ph05_snr=0.0, ph05_n=10, ph05_share=0.1)
++
++
++def verdict(cuts=None, **kw):
++    o = dict(BASE, **kw); vp.verdict(o, 3, cuts=cuts); return o
++
++
++def test_v24_snr_clip_rules():
++    for cuts in (None, dict(kbonus=1)):
++        o = verdict(cuts); assert 'snr-clipped' in o['fails'].split() and o['pass'] == 0, (cuts, o)
++    assert verdict(snr_clip=7.5)['pass'] == 1
++    o = dict(BASE); del o['snr_clip']; vp.verdict(o, 3)
++    assert 'no-snr-clip' in o['fails'].split() and o['pass'] == 0, o           # fails closed
++    o = verdict(snr_clip=float('nan')); assert 'no-snr-clip' in o['fails'].split(), o
++    o = dict(BASE); del o['snr_clip']; vp.verdict(o, 3, cuts=dict(legacy=1))
++    assert 'no-snr-clip' in o['warn'].split() and 'no-snr-clip' not in o['fails'], o
++    o = verdict(snr=7.2, snr_clip=6.995); assert 'snr-clipped' in o['fails'].split(), o   # raw value, not round(.,2)
++    d = np.r_[np.full(99, 0.65), 8.0]                     # the review note's glitch example
++    assert d.sum() / math.sqrt(d.size) > 7.0 > d[:99].sum() / math.sqrt(99)
++
++
++def test_v24_real_wcs_offset_recovered_and_null_calibrated():
++    true = (4.0, -2.0)                                     # arcsec, a neighbour at 4.5" (~1.1 px)
++    o = run(kepler_lc(21, depth=1500e-6, offset_arcsec=true))
++    assert o['cen_n_quarters'] == 4 and o['cen_indeterminate'] == 0, o
++    assert o['cen_sig'] > 5, o
++    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
++        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], o
++    null = [run(kepler_lc(s, depth=1500e-6))['cen_sig'] for s in range(30, 42)]
++    # 2-D significance of pure noise: median sqrt(chi2_2 median) ~ 1.18; a diagonal covariance with rho = 0.7
++    # noise would misplace it
++    assert 0.6 < float(np.median(null)) < 2.0, null
++
++
++def test_v24_quarter_dilution_does_not_bias_offset():
++    true = (3.0, 3.0)
++    o = run(kepler_lc(23, depth=2000e-6, offset_arcsec=true, dilution=(1.0, 0.5, 1.0, 0.5)))
++    assert o['cen_sig'] > 5, o
++    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
++        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], o
++
++
++def test_v24_rotated_matrices_algebra():
++    s = 3.98 / 3600
++    cds = []
++    for a in (0, 90, 180, 270):                            # algebra check: real stars keep one matrix (see the docstring)
++        c, si = math.cos(math.radians(a)), math.sin(math.radians(a))
++        cds.append(s * np.array([[c, -si], [si, c]]))
++    true = (4.0, 0.0)
++    o = run(kepler_lc(25, depth=1500e-6, offset_arcsec=true, cds=cds))
++    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'], o
++
++
++def test_v24_centroid_null_calibration():
++    # red centroid noise: the raw significance of pure noise is inflated, the null-epoch scale brings it back to ~1
++    raw, cal, scale = [], [], []
++    for sd in range(50, 58):
++        o = run(kepler_lc(sd, depth=1500e-6, cen_red=4e-3))
++        raw.append(o['cen_sig_raw']); cal.append(o['cen_sig']); scale.append(o.get('cen_null_scale', 1.0))
++    assert float(np.median(scale)) > 1.3, (scale, raw)
++    assert float(np.median(raw)) > float(np.median(cal)), (raw, cal)
++    assert 0.5 < float(np.median(cal)) < 2.2, (cal, raw, scale)
++    o = run(kepler_lc(60, depth=3000e-6, offset_arcsec=(6.0, 0.0), cen_red=4e-3))   # a real offset survives it
++    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'], o
++    assert o['cen_null_n'] >= 3 and o['cen_sig'] <= o['cen_sig_raw'], o
++
++
++def test_v24_null_offsets_when_transits_miss_quarters():
++    # long periods: the real transits fall in a few quarters and a null epoch in others. The null offset fit must
++    # still run there (mission depth, this quarter's own error), not drop every quarter. The real epoch's quarterly
++    # depths are replaced by quarters that never occur, as for a null epoch in other quarters.
++    real = vp.centroid_on_sky
++    def disjoint(*a, **k):
++        if k.get('fix_dq') is not None:
++            k['fix_dq'] = {999: (1e-3, 1e-12)}
++        return real(*a, **k)
++    vp.centroid_on_sky = disjoint
++    try:
++        o = run(kepler_lc(52, depth=1500e-6, cen_red=4e-3))
++    finally:
++        vp.centroid_on_sky = real
++    assert o.get('cen_null_n_offset', 0) >= 3 and not o.get('cen_offset_uncalibrated'), o
++
++
++# real per-season aperture CD matrices (deg / pixel) from the CD survey of the main06-09 passes (2026-12-16)
++REAL_CD = {
++    '7619120': [[5.440843e-04, 9.496941e-04, -9.590008e-04, 5.490742e-04], [5.455649e-04, 9.486994e-04, -9.578114e-04, 5.505182e-04],
++                [5.451751e-04, 9.490262e-04, -9.584200e-04, 5.501254e-04], [5.456684e-04, 9.499594e-04, -9.581922e-04, 5.500727e-04]],
++    '7604328': [[-5.972369e-04, 9.208704e-04, 9.258159e-04, 6.006584e-04], [9.209089e-04, -5.973458e-04, 6.007471e-04, 9.260635e-04],
++                [-5.975325e-04, 9.207619e-04, 9.260302e-04, 6.008672e-04], [9.208038e-04, -5.975222e-04, 6.007526e-04, 9.259634e-04]],
++    '9463288': [[6.033913e-04, -9.412023e-04, -9.292176e-04, -5.952043e-04], [-9.408640e-04, 6.034366e-04, -5.948276e-04, -9.286075e-04],
++                [6.034319e-04, -9.411481e-04, -9.288528e-04, -5.948106e-04], [-9.416336e-04, 6.035183e-04, -5.947333e-04, -9.290336e-04]],
++}
++
++
++def test_v24_real_season_matrices_ordinary_and_module13():
++    # review of 9b012f1, finding 3: real four-season WCS. An ordinary star (one matrix in all seasons): the per-quarter
++    # detector-frame and sky-frame shift significances agree. The two module-13 stars swap their pixel axes in
++    # alternate seasons: a sky-fixed offset chosen to cancel in detector coordinates is still found on the sky.
++    for kic, cds in REAL_CD.items():
++        M = [np.array(c).reshape(2, 2) for c in cds]
++        if kic == '7619120':
++            off = (5.0, -3.0)
++        else:                                              # season-0 pixel shift (1, -1) -> season-1 shift (-1, 1)
++            v = M[0] @ np.array([1.0, -1.0]); off = tuple(v / np.hypot(*v) * 6.0)             # 6 arcsec on the sky
++        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=off, cds=M))
++        assert o['cen_shift_sig'] > 5 and o['cen_sig'] > 5, (kic, o)
++        for got, want in ((o['cen_offset_ra_arcsec'], off[0]), (o['cen_offset_dec_arcsec'], off[1])):
++            assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], (kic, got, want, o)
++        r = o['cen_sig_det_coherent'] / o['cen_shift_sig_raw']
++        if kic == '7619120':
++            assert 0.8 < r < 1.25, (kic, r, o)            # same frame up to a fixed rotation
++        else:
++            assert r < 0.5, (kic, r, o)                    # mirrored seasons cancel in detector coordinates
++
++
++def test_v24_centroid_warnings():
++    for cs, off in ((7.84, 0.80), (5.13, 0.925)):        # KIC 9412623, KIC 10121344 (main06-09)
++        o = verdict(snr=20.0, snr_clip=20.0, cen_sig=cs, cen_offset_pix=off)
++        assert 'centroid-check' in o['warn'] and o['pass'] == 1, o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=4.9, cen_offset_pix=0.8); assert 'centroid-check' not in o['warn'], o
++    # centroid-disagree compares two shift significances, and only on a determinate per-quarter result
++    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig_raw=0.7, cen_sig_det=9.0, cen_indeterminate=0)
++    assert 'centroid-disagree' in o['warn'] and o['pass'] == 1, o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig_raw=3.5, cen_sig_det=9.0, cen_indeterminate=0)
++    assert 'centroid-disagree' not in o['warn'], o
++    # raw vs raw: a calibrated value below 3 with a raw value above 3 does not trigger it
++    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=1.0, cen_shift_sig_raw=4.0, cen_sig_det=9.0, cen_indeterminate=0)
++    assert 'centroid-disagree' not in o['warn'], o
++    # an indeterminate OFFSET (no quarter with an expected depth snr >= 2) also warns (review of 9b012f1, item 0.2)
++    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_indeterminate=0, cen_offset_indeterminate=1)
++    assert 'centroid-indeterminate' in o['warn'] and o['pass'] == 1, o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=1)
++    assert 'centroid-disagree' not in o['warn'] and 'centroid-indeterminate' in o['warn'], o
++    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig_raw=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
++    assert 'centroid-disagree' not in o['warn'], o
++
++
++def test_v24_pooled_centroid_fallback():
++    # where the per-quarter offset cannot decide, v2.3's pooled detector-frame rule does (centroid-offset-pooled)
++    base = dict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_offset_pix=float('nan'))
++    for flag in (dict(cen_indeterminate=0, cen_offset_indeterminate=1), dict(cen_indeterminate=1),
++                 dict(cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1)):
++        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=4.0)
++        assert 'centroid-offset-pooled' in o['fails'] and o['pass'] == 0, (flag, o)
++        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=2.0)
++        assert o['pass'] == 1 and 'centroid-check' in o['warn'], (flag, o)
++        o = verdict(**base, **flag, cen_sig_det=2.0, cen_offset_pix_det=9.0)
++        assert o['pass'] == 1 and 'centroid-check' not in o['warn'], (flag, o)
++    # a determinate, calibrated offset is judged by the per-quarter rule, not the pooled one
++    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_sig=1.0,
++                cen_offset_pix=0.5, cen_sig_det=9.0, cen_offset_pix_det=5.0)
++    assert o['pass'] == 1 and 'centroid-offset-pooled' not in o['fails'], o
++
++
++def test_v24_unconverged_or_singular_offset_is_indeterminate():
++    # optimiser not converged -> indeterminate (review of 38eb7838, point 1); near-singular Hessian -> indeterminate
++    import scipy.optimize as so
++    real_min = so.minimize
++    def fake(f, x0, **k):
++        r = real_min(f, x0, **k); r.success = False; return r
++    so.minimize = fake
++    try:
++        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
++    finally:
++        so.minimize = real_min
++    assert o.get('cen_offset_converged') == 0 and o['cen_offset_indeterminate'] == 1 and not np.isfinite(o['cen_sig']), o
++    assert 'centroid-indeterminate' in o['warn'], o
++    o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
++    assert o.get('cen_offset_converged') == 1 and o['cen_offset_indeterminate'] == 0, o
++
++
++
++def test_v24_unstable_hessian_is_indeterminate():
++    # MAI-2 review (scorecard branch, point 6): the covariance is trusted only when the finite-difference Hessian's
++    # eigenvalues agree between steps h and 4h. A normal fit reports the agreement; a forced 50 % disagreement makes the
++    # offset indeterminate.
++    o = run(kepler_lc(71, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
++    assert o['cen_offset_indeterminate'] == 0 and np.isfinite(o['cen_sig']), o
++    real_eig = np.linalg.eigvalsh
++    calls = {'n': 0}
++    def fake(a, *k, **kw):
++        calls['n'] += 1
++        ev = real_eig(a, *k, **kw)
++        return ev * 1.5 if calls['n'] % 2 == 0 else ev          # the 4h Hessian disagrees by 50 %
++    np.linalg.eigvalsh = fake
++    try:
++        o = run(kepler_lc(71, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
++    finally:
++        np.linalg.eigvalsh = real_eig
++    assert o['cen_offset_indeterminate'] == 1 and 'centroid-indeterminate' in o['warn'], o
++
++def test_v24_load_lc_reads_real_aperture_wcs():
++    # end to end through load_lc: a temporary Kepler-format LLC file whose APERTURE header carries the real
++    # KIC 11259686 Q2 keywords; the expected pixel -> sky derivative comes independently from astropy.wcs
++    import tempfile
++    from astropy.io import fits
++    from astropy.wcs import WCS
++    hdr = dict(CTYPE1='RA---TAN', CTYPE2='DEC--TAN', CRVAL1=298.2689294574333, CRVAL2=48.91673529380066,
++               CRPIX1=3.5, CRPIX2=4.5, CDELT1=-0.001104176140632, CDELT2=0.001104176140631647,
++               PC1_1=-0.4686597, PC1_2=0.8990302, PC2_1=-0.8862879, PC2_2=-0.4612198, CUNIT1='deg', CUNIT2='deg')
++    n = 200
++    cols = [fits.Column(name=c, format='D', array=v) for c, v in (
++        ('TIME', 200.0 + np.arange(n) * vp.CAD), ('PDCSAP_FLUX', np.ones(n)), ('SAP_FLUX', np.ones(n)),
++        ('MOM_CENTR1', np.full(n, 500.0)), ('MOM_CENTR2', np.full(n, 300.0)))] + \
++        [fits.Column(name='SAP_QUALITY', format='J', array=np.zeros(n, int))]
++    with tempfile.TemporaryDirectory() as d:
++        f = os.path.join(d, 'kplr011259686-2009259160929_llc.fits')
++        ap = fits.ImageHDU(np.ones((8, 7), np.int32), name='APERTURE')
++        for k, v in hdr.items():
++            ap.header[k] = v
++        fits.HDUList([fits.PrimaryHDU(header=fits.Header([('QUARTER', 2)])),
++                      fits.BinTableHDU.from_columns(cols, name='LIGHTCURVE'), ap]).writeto(f)
++        lc = REAL_LOAD_LC([f])
++        cd = np.array([[lc['cd11'][0], lc['cd12'][0]], [lc['cd21'][0], lc['cd22'][0]]])
++        w = WCS(fits.open(f)[2].header)
++        x0, y0 = 3.0, 4.0
++        c0 = w.pixel_to_world_values(x0, y0); cx = w.pixel_to_world_values(x0 + 0.01, y0); cy = w.pixel_to_world_values(x0, y0 + 0.01)
++        dec0 = math.radians(c0[1])
++        J = np.array([[(cx[0] - c0[0]) * math.cos(dec0), (cy[0] - c0[0]) * math.cos(dec0)],
++                      [cx[1] - c0[1], cy[1] - c0[1]]]) / 0.01     # d(RA cos dec, Dec) / d(col, row), deg per pixel
++        assert np.allclose(cd, J, rtol=2e-3, atol=1e-9), (cd, J)
++        assert lc['qt'][0] == 2 and np.all(lc['cd11'] == lc['cd11'][0])
++
++
++def test_v24_windows_do_not_cross_gaps():
++    # every n-cadence window lies inside one contiguous run: no window spans a gap (review of 9b012f1, item 0.6)
++    lc = kepler_lc(41, depth=1500e-6, rho=0.0)
++    t, qt = lc['t'], lc['qt']
++    sel = qt == 0
++    wins = vp.window_cov((lc['cx'], lc['cy']), sel, 6, t, return_windows=True)
++    assert len(wins) > 30
++    runs = set()
++    for r, w in wins:
++        assert np.all(np.diff(t[w]) < 1.5 * vp.CAD), (r, t[w])          # consecutive cadences only
++        runs.add(r)
++    assert len(runs) >= 2                                               # the 2-day gap splits the quarter
++    # a window that bridged the gap would hold cadences on both sides of it
++    tg = t[sel][0] + 40
++    assert not any((t[w] < tg).any() and (t[w] > tg + 2).any() for r, w in wins)
++
++
++def test_v24_offset_coverage_over_seeds():
++    # ~95 % of 2-D 2-sigma regions (chi2_2 < 5.99) should contain the true offset; a mis-sized covariance fails this
++    true = np.array([4.0, -2.0]); hits = 0; n = 60
++    for sd in range(100, 100 + n):
++        o = run(kepler_lc(sd, depth=1500e-6, offset_arcsec=tuple(true)))
++        d = np.array([o['cen_offset_ra_arcsec'], o['cen_offset_dec_arcsec']]) - true
++        sr, sd_, c = o['cen_offset_ra_err_arcsec'], o['cen_offset_dec_err_arcsec'], o['cen_offset_corr']
++        C = np.array([[sr * sr, c * sr * sd_], [c * sr * sd_, sd_ * sd_]])
++        hits += float(d @ np.linalg.solve(C, d)) < 5.99
++    # nominal 95 %: P(hits < 52 | n = 60, p = 0.95) ~ 0.3 %, so >= 52 (87 %) is a meaningful lower bound
++    assert hits >= 52, hits
++
++
++if __name__ == '__main__':
++    for name, f in list(globals().items()):
++        if name.startswith('test_v24'):
++            f(); print('ok', name)
++
++
++def test_sap_ratio_judged_against_crowdsap():
++    """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
++    import importlib.util, pathlib
++    p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
++    spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(vp)
++    base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
++                chi2_p_clip=0.5, max_frac=0.1)
++    for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
++                              (0.2, 1.0, True)):
++        o = dict(base, crowdsap=crowd, sap_ratio=ratio)
++        vp.verdict(o, 3)
++        assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
++
++
++def test_v24_crowded_offset_scaled_by_crowdsap():
++    """CROWDSAP 0.5: the aperture's fractional dip is half the PDC depth, so the photocentre moves by
++    0.5 x depth x offset; the fitted offset must still be the full offset (DeepSeek audit 2026-12-17)."""
++    true = (5.0, -3.0)
++    lc = kepler_lc(31, depth=2000e-6, offset_arcsec=(0.5 * true[0], 0.5 * true[1]))   # shift as for crowd 0.5
++    lc['crowd'] = np.full(lc['t'].size, 0.5)
++    o = run(lc)
++    assert o['cen_sig'] > 5, o
++    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
++        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.5, (got, want, o)
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index f3f5da81..60b63015 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -33,10 +33,14 @@ transits; window max(1 d, 4 x duration)):
+                         the same star (another planet, an EB) are cut out before anything is measured
+                         (+-1 duration around each; entries at the candidate's period or 2x, 1/2x skipped)
+   crowdsap              median CROWDSAP of the quarters (target's share of the aperture flux)
+-Verdict `pass` = snr >= 7, n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
++v2.4: the secondary scan skips windows touching the primary; snr_clip >= min_snr in every mode; cen_sig and
++cen_offset_pix are combined on the sky per quarter (WCS of the aperture image), the detector-frame values kept as
++cen_sig_det / cen_offset_pix_det.
++Verdict `pass` = snr >= 7, snr_clip >= 7 (v2.4), n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
+ >= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3
+ and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
+-centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3 (look at a difference image); wide-dip when
++centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
++difference image); wide-dip when
+ |wing_frac| > 0.3 and |wing_sig| > 3; annual-period for 330-400 d (Kepler's orbit, ~372 d, brings systematics).
+ Tuned on s20k (Dec 15 2026): 185 of 195 confirmed DR25 planets pass (v1: 98), 197 of 245 DR25 false
+ positives fail, with --known = all DR25 KOIs. v2.1 (15 % floor, max_frac after the clip) on held-out
+@@ -68,17 +72,32 @@ import matplotlib.pyplot as plt  # noqa: E402
+ 
+ 
+ def load_lc(files):
+-    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy', 'crowd')}
++    cols = {k: [] for k in ('t', 'pdc', 'sap', 'q', 'qt', 'cx', 'cy', 'crowd', 'cd11', 'cd12', 'cd21', 'cd22')}
+     for f in files:
+         with fits.open(f) as h:
+             d = h[1].data; qn = h[0].header.get('QUARTER', -1)
+-            cols['crowd'].append(np.full(len(d), float(h[1].header.get('CROWDSAP', np.nan) or np.nan)))
++            cw = h[1].header.get('CROWDSAP')         # 0 is a valid value; a missing keyword or empty string is NaN
++            try:
++                cwf = float(cw) if cw is not None and str(cw).strip() != '' else np.nan
++            except (TypeError, ValueError):
++                cwf = np.nan
++            cols['crowd'].append(np.full(len(d), cwf))
+             t = np.asarray(d['TIME'], float) + BKJD_TO_MJD
+             for k, c in (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX')):
+                 x = np.asarray(d[c], float); m = np.nanmedian(x); cols[k].append(x / m if m else x)
+             for k, c in (('cx', 'MOM_CENTR1'), ('cy', 'MOM_CENTR2')):
+                 cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
+             cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
++            # v2.4: this quarter's pixel -> sky matrix (deg per pixel; CD_ij = CDELT_i PC_ij) from the aperture
++            # image's WCS, so centroid shifts can be combined on the sky (each quarter's own CD matrix; module 13 mirrors between seasons)
++            cd = [np.nan] * 4
++            try:
++                a = h[2].header
++                cd = [a['CDELT1'] * a['PC1_1'], a['CDELT1'] * a['PC1_2'], a['CDELT2'] * a['PC2_1'], a['CDELT2'] * a['PC2_2']]
++            except (IndexError, KeyError, TypeError):
++                pass
++            for k, v in zip(('cd11', 'cd12', 'cd21', 'cd22'), cd):
++                cols[k].append(np.full(t.size, float(v)))
+     return transform_lc({k: np.concatenate(v) for k, v in cols.items()}, os.environ.get('VET_TRANSFORM', ''))
+ 
+ 
+@@ -156,6 +175,7 @@ def noise_per_window(res, oot, n):
+ 
+ 
+ NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
++CEN_NULL_PHASES = (0.17, 0.29, 0.41, 0.59, 0.71, 0.83)     # centroid null epochs (v2.4)
+ 
+ 
+ def other_mask(t, P, others):
+@@ -192,6 +212,182 @@ def chi2_wm(d, w):
+     return float(np.sum(w * (d - dm) ** 2)), len(d) - 1
+ 
+ 
++def window_cov(cols, sel, nin, t, min_windows=30, max_cond=1e4, return_windows=False):
++    """Covariance of n-cadence means of the columns (rows of `cols`), from windows formed only inside contiguous runs
++    of `sel` cadences (a time gap > 1.5 cadences ends a run), so no window bridges a gap or a quarter edge
++    (v2.4, review finding 2). None when fewer than min_windows windows exist (the caller treats that as indeterminate)."""
++    idx = np.flatnonzero(sel)
++    if idx.size < nin * min_windows:
++        return None
++    br = np.flatnonzero(np.diff(t[idx]) > 1.5 * CAD) + 1
++    means, wins = [], []
++    for r, run in enumerate(np.split(idx, br)):
++        for j in range(run.size // nin):
++            w = run[j * nin:(j + 1) * nin]
++            means.append([c[w].mean() for c in cols]); wins.append((r, w))
++    if return_windows:                         # test-only: returns before the min-window count and conditioning checks below
++        return wins
++    if len(means) < min_windows:
++        return None
++    C = np.cov(np.array(means).T, ddof=1)
++    # a near-singular estimate (few windows for 3 parameters, a constant column) is unusable (review of cd6a7df)
++    if not np.all(np.isfinite(C)) or np.any(np.diag(C) <= 0):
++        return None
++    dn = 1 / np.sqrt(np.diag(C))                    # judge the conditioning on the correlation matrix: the columns
++    if np.linalg.cond(C * np.outer(dn, dn)) > max_cond:   # differ in scale by orders of magnitude
++        return None
++    return C
++
++
++def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, fix_dq=None):
++    """Per quarter: the in-transit centroid shift s_q (pixels, MOM_CENTR1/2) and transit depth d_q, with their joint
++    covariance from out-of-transit n-cadence means inside contiguous runs. Then (v2.4, MAI-2 review):
++    - s_q is rotated to the sky with the quarter's pixel -> sky matrix, covariance CD C CD^T (off-diagonal kept);
++    - the source offset o (sky, deg) is fitted to s_q = d_q * o over the quarters (generalised least squares with the
++      depth error propagated, iterated), so a quarter whose depth is diluted differently does not bias o;
++    - the shift is also combined in detector coordinates without rotation: a shift that is coherent there but
++      cancels on the sky is a detector-frame effect (detector-centroid warning).
++    Returns a dict, or None when no quarter has the WCS (the old detector-frame values then stand)."""
++    if not all(k in lc for k in ('cd11', 'cd12', 'cd21', 'cd22')):
++        return None
++    det_A = np.zeros((2, 2)); det_b = np.zeros(2)
++    sky_A = np.zeros((2, 2)); sky_b = np.zeros(2)
++    quarters, nq_wcs, nq_short = [], 0, 0
++    rx = lc['cx'] - detrend(t, lc['cx'], qt, mask, win); ry = lc['cy'] - detrend(t, lc['cy'], qt, mask, win)
++    for q in np.unique(qt):
++        sel = qt == q
++        cd = np.array([[lc['cd11'][sel][0], lc['cd12'][sel][0]], [lc['cd21'][sel][0], lc['cd22'][sel][0]]])
++        if not np.all(np.isfinite(cd)):
++            continue
++        nq_wcs += 1
++        fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
++        it = intr & sel & fin
++        k = int(it.sum())
++        C3 = window_cov((rx, ry, res), oot & sel & fin, nin, t)
++        if k == 0 or C3 is None:
++            nq_short += int(k > 0)
++            continue
++        sd = np.array([rx[it].mean(), ry[it].mean()]); dq = float(-res[it].mean())
++        Cs = C3[:2, :2] * nin / k; vd = float(C3[2, 2]) * nin / k
++        cds_pix = C3[:2, 2] * nin / k * -1.0     # Cov(s, d): d is minus the residual mean
++        # the flux-weighted centroid (MOM_CENTR, same aperture as SAP) moves by the fractional dip of the WHOLE aperture,
++        # which is CROWDSAP x the PDC depth: scale the PDC depth so the fitted offset is the source's, not CROWDSAP x it
++        # (DeepSeek audit 2026-12-17). Missing or non-positive CROWDSAP -> 1.
++        cq = lc['crowd'][sel] if 'crowd' in lc else np.array([np.nan])
++        cq = float(np.nanmedian(cq)) if np.isfinite(cq).any() else np.nan
++        cq = cq if np.isfinite(cq) and cq > 0 else 1.0
++        dq *= cq; vd *= cq * cq; cds_pix = cds_pix * cq
++        vd_sel = vd                              # the depth error used to choose quarters
++        if fix_dq is not None:
++            # null epochs (review of 36954605, point 2): the depth is FIXED at the real epoch's quarterly depth, so the
++            # depth-error and shift-depth cross-covariance terms are dropped from the null likelihood (they belong to
++            # one epoch's noise; mixing two epochs' would be inconsistent). Quarters are still chosen on the real
++            # epoch's depth error. A quarter with no real transit (long periods: the null epoch falls in other
++            # quarters) gets the mission depth and this epoch's depth error for the choice. So a null fit can use
++            # quarters the real fit did not (review of 38eb7838, point 3): accepted, because the null scale measures the
++            # star's red-noise inflation of the centroid errors, which is set by the star and its pixels rather than by
++            # which quarters hold a transit; restricting nulls to the real fit's quarters leaves long-period signals
++            # (1-3 transit quarters) with too few null fits to calibrate at all.
++            if int(q) in fix_dq:
++                dq, vd_sel = fix_dq[int(q)]
++            elif depth_ref is not None and np.isfinite(depth_ref):
++                dq = float(depth_ref) * cq
++            else:
++                continue
++            vd = 0.0; cds_pix = np.zeros(2)
++        try:
++            Wd = np.linalg.inv(Cs)
++        except np.linalg.LinAlgError:
++            continue
++        det_A += Wd; det_b += Wd @ sd
++        ss = cd @ sd; Cq = cd @ Cs @ cd.T
++        Wq = np.linalg.inv(Cq)
++        sky_A += Wq; sky_b += Wq @ ss
++        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
++    if not quarters:
++        return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short) if nq_wcs else None
++    out = dict(indeterminate=False, nq=len(quarters), nq_wcs=nq_wcs, nq_short=nq_short)
++    def sig(v, A):
++        return float(math.sqrt(max(v @ A @ v, 0.0)))
++    Sd = np.linalg.solve(det_A, det_b); out['det_shift'] = Sd; out['det_sig'] = sig(Sd, det_A)
++    Ss = np.linalg.solve(sky_A, sky_b); out['sky_shift'] = Ss; out['shift_sig'] = sig(Ss, sky_A)
++    out['quarters'] = ';'.join(f"{x['q']}:{x['sd'][0] * 1e3:.4g}:{x['sd'][1] * 1e3:.4g}:{x['ss'][0] * 3.6e6:.4g}:"
++                               f"{x['ss'][1] * 3.6e6:.4g}:{x['dq'] * 1e6:.4g}" for x in quarters)
++    # Source offset o (arcsec on the sky) from s_q = d_q o: maximum likelihood with each quarter's residual covariance
++    #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
++    # (centroid-depth cross-covariance kept), over quarters chosen by EXPECTED depth snr (below); the covariance of o
++    # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
++    out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}
++    # quarter selection on the EXPECTED depth snr (the mission depth over this quarter's depth error), not on the
++    # measured quarterly depth, which correlates with the shift through Cov(s, d) (review of 9b012f1, item 0.1).
++    # The mission-average depth is itself measured from this light curve: an accepted approximation (it averages all
++    # quarters, so no single quarter's noise sets the cut), noted in the review of 36954605, point 5.
++    dref = depth_ref if depth_ref is not None else np.nan
++    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref / math.sqrt(x['vd_sel']) >= 2
++            and np.all(np.isfinite(x['cds']))]
++    out['nq_fit'] = len(fitq)
++    if not fitq:
++        out['offset_indeterminate'] = True
++        return out
++    k_as = 3600.0                                          # deg -> arcsec: the fit works in arcsec
++    Q = [(x['dq'], x['ss'] * k_as, x['Cq'] * k_as ** 2, x['vd'], x['cds'] * k_as) for x in fitq]
++    def m2lnl(o):
++        tot = 0.0
++        for dq, ss, Cq, vd, cds in Q:
++            S = Cq + np.outer(o, o) * vd - np.outer(o, cds) - np.outer(cds, o)
++            sgn, ld = np.linalg.slogdet(S)
++            if sgn <= 0:
++                return 1e300
++            r = ss - dq * o
++            tot += r @ np.linalg.solve(S, r) + ld
++        return tot
++    A0 = sum(dq ** 2 * np.linalg.inv(Cq) for dq, ss, Cq, vd, cds in Q)
++    b0 = sum(dq * np.linalg.inv(Cq) @ ss for dq, ss, Cq, vd, cds in Q)
++    o0 = np.linalg.solve(A0, b0)
++    from scipy.optimize import minimize
++    res_o = minimize(m2lnl, o0, method='Nelder-Mead', options=dict(xatol=1e-6, fatol=1e-8, maxiter=20000))
++    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4);
++    # an optimum that did not converge (res_o.success False) is reported but not trusted: vet() treats it as
++    # indeterminate (review of 38eb7838, point 1)
++    out['offset_converged'] = bool(res_o.success)
++    if not np.all(np.isfinite(res_o.x)) or not np.isfinite(res_o.fun) or res_o.fun >= 1e299:
++        out['offset_indeterminate'] = True
++        return out
++    o = res_o.x
++    h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
++
++    def hessian(step):
++        Hs = np.zeros((2, 2))
++        for i in range(2):
++            for j in range(2):
++                ei = np.eye(2)[i] * step; ej = np.eye(2)[j] * step
++                Hs[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej)
++                            + m2lnl(o - ei - ej)) / (4 * step * step)
++        return 0.5 * (Hs + Hs.T)
++    H = hessian(h)
++    try:
++        # positive definite with a scaled tolerance (review of 38eb7838, point 2): a near-singular Hessian is not a result
++        ev = np.linalg.eigvalsh(H) if np.all(np.isfinite(H)) else np.array([np.nan])
++        if not np.all(np.isfinite(ev)) or ev.max() <= 0 or ev.min() <= 1e-8 * ev.max():
++            raise np.linalg.LinAlgError
++        # finite-difference stability (MAI-2 review of the scorecard branch, point 6): the eigenvalues must agree
++        # within 25 % between steps h and 4h, or the covariance is not trusted (a likelihood with structure on the
++        # scale of the step, or a step lost in round-off)
++        ev4 = np.linalg.eigvalsh(hessian(4 * h))
++        out['offset_hess_rel'] = float(np.max(np.abs(ev4 - ev) / ev))
++        if not np.all(np.isfinite(ev4)) or out['offset_hess_rel'] > 0.25:
++            raise np.linalg.LinAlgError
++        cov = 2.0 * np.linalg.inv(H)
++        if not np.all(np.isfinite(cov)):
++            raise np.linalg.LinAlgError
++    except np.linalg.LinAlgError:
++        out['offset_indeterminate'] = True                 # a non-positive-definite Hessian is not a result
++        return out
++    out['offset'] = o; out['offset_cov'] = cov
++    out['offset_sig'] = float(math.sqrt(max(o @ np.linalg.solve(cov, o), 0.0)))
++    return out
++
++
+ def vet(c, files, others=(), _lc=None, _sub=False):
+     P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
+     raw = _lc if _lc is not None else load_lc(files)
+@@ -279,7 +475,8 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+     # glitch, chi2_p_clip and max_frac do not, so a glitch could carry snr past the floor while the rest passed
+     # (KBonus pilot: 900133920, 900119344). Used by --kbonus only, so main-run verdicts are unchanged.
+     wr = 1 / e_raw[keep] ** 2
+-    out['snr_clip'] = round(float(np.sum(wr * d[keep]) / np.sum(wr) * math.sqrt(np.sum(wr))), 2)
++    # full precision here: the verdict applies its threshold to the raw value, the CSV writer rounds (review finding 6)
++    out['snr_clip'] = float(np.sum(wr * d[keep]) / np.sum(wr) * math.sqrt(np.sum(wr)))
+     if _sub:
+         # phase-0.5 box for the parent: the same clip as the transit, the snr on the unfloored errors (as
+         # 'snr'), and the largest single event's share of the box's own sign (a brightening counts too)
+@@ -299,6 +496,9 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+     phase = ((t - ep) / P) % 1.0
+     best = (0.0, np.nan, np.nan)
+     for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
++        # v2.4: a window whose edge touches the primary's measures the primary (short periods: dur / P > 0.1)
++        if min(p0, 1 - p0) * P < dur:
++            continue
+         m = np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P
+         dd, k = box(res, m)
+         if k >= nin:
+@@ -345,6 +545,82 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+         out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
+     else:
+         out['cen_offset_pix'] = np.nan
++    # v2.4: the mission average above is in detector coordinates. Whether a star's pixel axes keep their sky
++    # orientation between seasons is read from each quarter's APERTURE WCS, never assumed: most stars keep one
++    # matrix, stars on module 13 swap (mirror) their axes in alternate seasons (CD survey, 2026-12-16), which
++    # partly cancels a real sky offset in the mission average. Measure the shift per quarter, rotate it onto
++    # the sky with that quarter's WCS and combine there (inverse covariance). The detector-frame values stay
++    # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
++    out['cen_sig_det'] = out['cen_sig']; out['cen_offset_pix_det'] = out['cen_offset_pix']
++    sky = centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=depth)
++    cen_scale = 1.0; cen_scale_shift = 1.0
++    if sky is not None and not sky['indeterminate']:
++        # null-epoch calibration (v2.4): the same estimator at epochs with no transit. Real centroids have red noise,
++        # so the window covariance underestimates the error; the median null shift chi2 (2 dof) over its expected
++        # median 2 ln 2 gives the variance scale, as null_chi2red does for the depths. Only scales >= 1 are applied.
++        # Each estimator is calibrated from its own null values (review of 9b012f1, item 0.5): the shift significance
++        # from null shifts, the offset significance from the offset fitted at the null epoch with the REAL epoch's
++        # quarterly depths (same weights, same quarters, noise-only shifts).
++        nulls, nulls_off = [], []
++        for f in CEN_NULL_PHASES:
++            if min(f, 1 - f) * P < 2 * dur:
++                continue
++            epk = ep + f * P
++            phk = (t - epk + 0.5 * P) % P - 0.5 * P
++            intrk = np.abs(phk) < 0.5 * dur
++            mk = mask | (np.abs(phk) < 1.0 * dur)
++            resk = lc['pdc'] / detrend(t, lc['pdc'], qt, mk, win) - 1
++            sk = centroid_on_sky(lc, t, qt, mk, intrk, ~mk & np.isfinite(resk), win, nin, resk, depth_ref=depth,
++                                 fix_dq=sky.get('qdq'))
++            if sk is not None and not sk['indeterminate']:
++                nulls.append(sk['shift_sig'] ** 2)
++                if 'offset_sig' in sk and not sk.get('offset_indeterminate') and sk.get('offset_converged', True):
++                    nulls_off.append(sk['offset_sig'] ** 2)
++        m2 = 2 * math.log(2)                     # median of chi2 with 2 dof
++        if len(nulls) >= 3:
++            cen_scale_shift = math.sqrt(max(1.0, float(np.median(nulls)) / m2))
++            out['cen_null_scale_shift'] = round(cen_scale_shift, 3); out['cen_null_n'] = len(nulls)
++        if len(nulls_off) >= 3:
++            cen_scale = math.sqrt(max(1.0, float(np.median(nulls_off)) / m2))
++            out['cen_null_scale'] = round(cen_scale, 3); out['cen_null_n_offset'] = len(nulls_off)
++            out['cen_null_max_sig'] = round(math.sqrt(max(nulls_off)), 2)
++        else:
++            # fewer than 3 usable offset nulls: the offset significance stays uncalibrated (scale 1), never borrowed
++            # from the shift scale (review of 36954605, point 3); 'centroid-uncalibrated' is named in warn
++            out['cen_offset_uncalibrated'] = 1
++    if sky is not None:
++        out['cen_n_quarters'] = sky['nq']
++        if sky['indeterminate']:
++            out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_indeterminate'] = 1
++        else:
++            out['cen_indeterminate'] = 0
++            out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
++            out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
++            out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale_shift, 2)
++            out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
++            out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
++            if 'offset_converged' in sky:
++                out['cen_offset_converged'] = int(sky['offset_converged'])
++            # an optimiser that did not converge is not trusted (review of 38eb7838, point 1): indeterminate, so the
++            # pooled detector-frame rule decides in verdict()
++            if sky.get('offset_indeterminate') or 'offset' not in sky or not sky.get('offset_converged', True):
++                out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
++            else:
++                # offset = in-transit centroid shift per unit fractional depth, i.e. MINUS the direction of a
++                # contaminating source relative to the target (the photocentre moves away from a dimming source)
++                off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
++                out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
++                out['cen_offset_ra_err_arcsec'] = round(float(math.sqrt(cov[0, 0])), 3)
++                out['cen_offset_dec_err_arcsec'] = round(float(math.sqrt(cov[1, 1])), 3)
++                out['cen_offset_corr'] = round(float(cov[0, 1] / math.sqrt(cov[0, 0] * cov[1, 1])), 3)
++                out['cen_offset_err_arcsec'] = round(float(math.sqrt(np.trace(cov))), 3)
++                # the implied source offset from the photocentre, fitted per quarter (review findings 1, 4)
++                out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
++                out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
++                out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
++                out['cen_offset_indeterminate'] = 0
++            out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
++            out['cen_quarters'] = sky['quarters']   # q:dx_mpix:dy_mpix:dra_mas:ddec_mas:depth_ppm per quarter
+     # v2.2 consistency (stellar or neighbour variability passes the box tests): depth in the two halves of
+     # the mission, in the four seasons (each season puts the star on another CCD, with another aperture),
+     # and a box of the same duration at phase 0.5 (a sinusoid shows as a brightening there, a signal at
+@@ -375,13 +651,16 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+                 return np.nan, np.nan, np.nan
+             h = np.median(tc[sub]); d1, e1 = wm(sub & (tc < h)); d2, e2 = wm(sub & (tc >= h)); dall, _ = wm(sub)
+             hz = abs(d1 - d2) / math.hypot(e1, e2) if np.isfinite(d1 + d2) else np.nan
++            # season chi-square about the weighted mean of the transits the season groups use: transits spanning two
++            # quarters (q_ < 0) are in no season, so they stay out of the mean too (DeepSeek audit 2026-12-17)
++            dsea, _ = wm(sub & (q_ >= 0))
+             chi, k, sd = 0.0, 0, []
+             for sn in range(4):
+                 ds, es = wm(sub & (q_ >= 0) & (q_ % 4 == sn))
+                 if np.isfinite(ds):
+-                    chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
++                    chi += ((ds - dsea) / es) ** 2; k += 1; sd.append(ds)
+             sp = float(stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+-            smf = min(sd) / dall if k >= 2 and dall > 0 else np.nan
++            smf = min(sd) / dsea if k >= 2 and dsea > 0 else np.nan
+             return hz, sp, smf
+         hz, sp, smf = groups(keep.copy())
+         hza, spa, _ = groups(np.ones(len(d_), bool))
+@@ -402,7 +681,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
+ 
+ 
+-VERSION = '2.3'
++VERSION = '2.4'
+ # v2.2 consistency cutoffs (set on held-out main01+02, checked on s20k; see verdict); CLI options override
+ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
+ 
+@@ -422,16 +701,53 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+     if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'): f.append('secondary')
+     if not g('chi2_p_clip') > 1e-3: f.append('inconsistent-depths')
+     if not g('max_frac') < 0.5: f.append('one-event')
++    # v2.4: the snr must hold without the clipped events in every mode (a single glitch could carry 'snr' over the
++    # floor: 99 events at 0.65 sigma + one at 8 sigma give snr 7.2, snr_clip 6.5). A missing or non-finite snr_clip
++    # fails ('no-snr-clip'), except for rows from older versions re-scored with --legacy-rows (cuts['legacy']), where
++    # it is only named in warn (review finding 5).
++    sc = g('snr_clip')
++    if not np.isfinite(sc):
++        (warn if cu.get('legacy') else f).append('no-snr-clip')
++    elif not sc >= min_snr: f.append('snr-clipped')
+     if cu.get('kbonus'):
+         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
+-        # tests the neighbour, not this source; and the snr must hold without the clipped events
+-        if not g('snr_clip') >= min_snr: f.append('snr-clipped')
+-    elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
++        # tests the neighbour, not this source
++        pass
++    else:
++        # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
++        # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
++        # CROWDSAP 0.4 gave sap_ratio ~0.4 and failed). Missing or non-positive CROWDSAP -> 1 as before.
++        cw = g('crowdsap'); cw = cw if np.isfinite(cw) and cw > 0 else 1.0
++        if not 0.5 < g('sap_ratio') / cw < 2: f.append('sap-pdc')
+     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+-    if g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
++    # v2.4 pooled fallback (2026-12-17, agreed with Duet): where the per-quarter offset is indeterminate (no quarter
++    # passes the expected-snr cut, optimiser not converged, Hessian not positive definite), uncalibrated (< 3 null
++    # offsets) or the shift itself is indeterminate, v2.3's pooled detector-frame rule decides (cen_sig_det,
++    # cen_offset_pix_det), named centroid-offset-pooled. Without it, weak near-threshold signals could no longer fail
++    # the centroid test (568 of 2,246 snr >= 7 rows in the full main06-09 re-vet at 38eb7838).
++    pooled = (o.get('cen_indeterminate') == 1 or o.get('cen_offset_indeterminate') == 1
++              or o.get('cen_offset_uncalibrated') == 1)
++    if pooled:
++        if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0: f.append('centroid-offset-pooled')
++        elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
++    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
+     elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
++    # v2.4: a strong shift with a small implied offset still asks for a difference image (KIC 9412623 cen_sig 7.8 at
++    # 0.80 px, KIC 10121344 5.1 at 0.93 px in main06-09)
++    elif g('cen_sig') >= 5: warn.append('centroid-check')
++    # v2.4: the v2.3 pooled shift significance (cen_sig_det) is strong but the per-quarter combined shift significance
++    # is not: an estimator disagreement (two shift significances, both raw; review of 9b012f1, item 0.3). Neither
++    # result clears the star on its own. Pixel axes keep their sky orientation for most stars but are mirrored in
++    # alternate seasons on module 13, which is why the per-quarter matrices are used.
++    if (o.get('cen_indeterminate') == 0 and np.isfinite(g('cen_shift_sig_raw')) and np.isfinite(g('cen_sig_det'))
++            and g('cen_sig_det') >= 5 and g('cen_shift_sig_raw') < 3):
++        warn.append('centroid-disagree')
++    if o.get('cen_indeterminate') == 1 or o.get('cen_offset_indeterminate') == 1:
++        warn.append('centroid-indeterminate')
++    elif o.get('cen_offset_uncalibrated') == 1:
++        warn.append('centroid-uncalibrated')
+     if not 0 < g('depth_ppm') < 50000: f.append('depth')
+     # dip not confined to the transit window (modulation, wide eclipse): see wing_frac in vet()
+     # warning only: as a failure it cost 4 of 207 held-out confirmed planets (main01+02) for 1 false positive
+@@ -501,6 +817,7 @@ def main():
+     ap.add_argument('--season-max-p', type=pos_float, default=V22_CUTS['season_p'], help='season chi2 p below this ... (1e-3)')
+     ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
+     ap.add_argument('--kbonus', action='store_true', help='KBonus background sources: no SAP/PDC test, snr on clipped events')
++    ap.add_argument('--legacy-rows', action='store_true', help='rows from versions before 2.4: a missing snr_clip only warns (no-snr-clip)')
+     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
+     a = ap.parse_args()
+     if a.min_events < 1:
+@@ -509,6 +826,8 @@ def main():
+                 season_p=a.season_max_p, season_frac=a.season_min_frac)
+     if a.kbonus:
+         cuts['kbonus'] = 1
++    if a.legacy_rows:
++        cuts['legacy'] = 1
+     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
+     print('vet_periodic', cfg, file=sys.stderr)
+     known = {}
+@@ -536,6 +855,8 @@ def main():
+     for o in outs:
+         keys += [k for k in o if k not in keys]
+     with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
++        for o in outs:                     # rounded for output only (the verdict used the raw value)
++            if isinstance(o.get('snr_clip'), float) and np.isfinite(o['snr_clip']): o['snr_clip'] = round(o['snr_clip'], 2)
+         w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(outs)
+     print(f"{sum(o.get('pass', 0) for o in outs)} of {len(outs)} pass", file=sys.stderr)
+ 
