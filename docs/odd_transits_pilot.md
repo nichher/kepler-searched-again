@@ -37,7 +37,7 @@ long-cadence PDCSAP light curves from MAST's public S3 bucket, on one 4-core mac
   |---|---|---|---|---|
   | Plain fold | 26/28 | 19/31 | 8/29 | 6/31 |
   | Tolerant fold (±1 length) | 24/28 | 25/31 | 15/29 | 9/31 |
-  | Tolerant fold (±3 lengths) | 11/28 | 16/31 | 12/29 | 9/31 |
+  | Tolerant fold (±3 lengths) | 15/28 | 17/31 | 14/29 | 10/31 |
   | Narrow QATS | 23/28 | 21/31 | 19/29 | 12/31 |
 
   At MES 8–10 the plain fold found 19 of 33 non-wobbling plants and every method found at most 6 of ~30
@@ -85,7 +85,7 @@ short tails.
 A second model (DeepSeek via OpenRouter; the run fell back to Tencent's hy4-flash) reviewed the code and this
 write-up. Two code bugs were fixed: long comet templates got no noise estimate and were silently skipped, and
 the flipped controls did not remove flares the way the real curves remove outliers (a flare turns into a dip
-when flipped). With the fix the flipped controls changed a little (wobble search on flipped quiet stars: max z
+when flipped). The planted-planet test was rerun with the fix; only the ±3-length tolerant fold's row moved (its threshold fell). With the fix the flipped controls changed a little (wobble search on flipped quiet stars: max z
 10.4 → 7.8; flipped eclipsing-binary leftovers at SES ≥20: 2 → 0 of 40) and the comet results did not change.
 Three labels in this write-up were also corrected (QATS vs tolerant fold, transit lengths, the two-star dip
 count).
