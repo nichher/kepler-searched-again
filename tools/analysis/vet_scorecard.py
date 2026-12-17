@@ -14,6 +14,14 @@ parameter (was a box); SAP depth scaled by CROWDSAP (was identical to PDC); know
 of quarters, outcome and centroid decision path recorded. Known limits, not fixed: the blend shift assumes the
 baseline photocentre is at the target and does not check that the source falls inside each quarter's aperture
 (review points 6 and 7), so off-target results measure the centroid test on idealised blends, not real ones.
+Code Router review of PR #13 (2026-12-17): draws are seeded per star (SeedSequence([seed, kic])), so shards no longer
+repeat the same parameter sequence (S2); --photocentre neighbour (default) puts the out-of-transit photocentre off the
+target where the star is crowded: the neighbours' light (1 - CROWDSAP of the aperture) is placed at a random 4-15
+arcsec, the photocentre sits at (1 - CROWDSAP) x that point, and every in-transit shift is measured from it: on-target
+transits move the photocentre by +aperture dip x photocentre (towards the target) and blends by -aperture dip x
+(source - photocentre). That is the crowded-star case the vetter meets in real data (S1); --photocentre target keeps
+the old idealised model. The neighbours' position is drawn, not read from Gaia, so this tests the vetter's response
+to crowding geometry, not any particular star.
 Output: one row per (injection, version) with the injected parameters and the vetter's pass / fails / warn / cen_* columns."""
 import argparse, csv, importlib.util, math, os, sys
 import numpy as np
@@ -23,6 +31,7 @@ ap.add_argument('stars'); ap.add_argument('out'); ap.add_argument('--versions', 
 ap.add_argument('--seed', type=int, default=20261216); ap.add_argument('--cache', default='lc_cache')
 ap.add_argument('--per-star', type=int, default=1)
 ap.add_argument('--known', default='data/known/all_known_signals.csv')
+ap.add_argument('--photocentre', choices=('neighbour', 'target'), default='neighbour')
 a = ap.parse_args()
 vers = []
 for item in a.versions.split(','):
@@ -31,7 +40,6 @@ for item in a.versions.split(','):
     argv, sys.argv = sys.argv, ['x']; spec.loader.exec_module(m); sys.argv = argv
     vers.append((name, m))
 vp0 = vers[-1][1]
-rng = np.random.default_rng(a.seed)
 stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
 # a quiet star has no known signal: drop any KIC in the known-signal catalogue, compared as integers (the catalogue
 # zero-pads some IDs; review of the scorecard, point 4)
@@ -113,6 +121,7 @@ for kic in stars:
     t = base['t']
     if not np.isfinite(t).any() or 'cd11' not in base:
         setup_error(kic, 'no finite time or no aperture WCS'); continue
+    rng = np.random.default_rng(np.random.SeedSequence([a.seed, int(kic)]))   # per star: independent of sharding (S2)
     for j in range(a.per_star):
         P = float(math.exp(rng.uniform(math.log(1.0), math.log(40.0))))
         ep = float(np.nanmin(t) + rng.uniform(0, P))
@@ -120,6 +129,7 @@ for kic in stars:
         depth = float(math.exp(rng.uniform(math.log(80e-6), math.log(3000e-6))))
         off = float(rng.uniform(4.0, 15.0)); pa = float(rng.uniform(0, 2 * math.pi))
         b = float(rng.uniform(0.0, 0.9))
+        nb_off = float(rng.uniform(4.0, 15.0)); nb_pa = float(rng.uniform(0, 2 * math.pi))       # neighbours' light centre
         src = np.array([off * math.sin(pa), off * math.cos(pa)]) / 3600.0          # (dRA cos dec, dDec), deg
         model = transit_model(t, P, ep, dur_h / 24, depth, b)
         intr = model < 1 - 1e-9                                                     # cadences touched by the transit
@@ -130,13 +140,17 @@ for kic in stars:
         oot = np.isfinite(base['pdc']) & ~box(t, P, ep, 3 * dur_h / 24)
         sig = 1.4826 * np.nanmedian(np.abs(base['pdc'][oot] - np.nanmedian(base['pdc'][oot]))) if oot.any() else np.nan
         inj_snr = float(np.nansum(dip[np.isfinite(base['pdc'])] ** 2) ** 0.5 / sig) if sig and np.isfinite(sig) else np.nan
+        # out-of-transit photocentre relative to the target, sky deg, per cadence (crowding differs by quarter)
+        nb = np.array([nb_off * math.sin(nb_pa), nb_off * math.cos(nb_pa)]) / 3600.0
+        pc_frac = (1 - crowd) if a.photocentre == 'neighbour' else np.zeros_like(crowd)
         cov = dict(crowd_med=round(float(np.nanmedian(crowd)), 4), n_quarters=int(len(np.unique(base['q'][np.isfinite(t)]))),
-                   impact_b=round(b, 3), injected_snr=round(inj_snr, 2) if np.isfinite(inj_snr) else '')
+                   impact_b=round(b, 3), photocentre_arcsec=round(float(np.nanmedian(pc_frac)) * nb_off, 2),
+                   injected_snr=round(inj_snr, 2) if np.isfinite(inj_snr) else '')
         for kind in ('on', 'off'):
             lc = {k: v.copy() for k, v in base.items()}
             lc['pdc'] = lc['pdc'] * (1 - dip)
             lc['sap'] = lc['sap'] * (1 - dip * crowd)
-            if kind == 'off':
+            if kind == 'off' or a.photocentre == 'neighbour':
                 for q in np.unique(lc['qt']):
                     sel = (lc['qt'] == q) & intr
                     if not sel.any():
@@ -147,15 +161,21 @@ for kic in stars:
                         continue
                     # photocentre moves away from the dimming source, in proportion to the dip at each cadence
                     # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
-                    upix = np.linalg.solve(cd, -src)
                     # the flux-weighted centroid follows the WHOLE aperture's fractional dip, dip x CROWDSAP (the SAP
-                    # dip above), not the PDC depth (DeepSeek check of the fix, 2026-12-17)
+                    # dip above), not the PDC depth (DeepSeek check of the fix, 2026-12-17); the shift points away
+                    # from the dimming source as seen from the photocentre: -(source - photocentre), with the target
+                    # at the origin for on-target transits (Code Router review, S1)
                     ap_dip = dip[sel] * crowd[sel]
-                    lc['cx'][sel] += ap_dip * upix[0]; lc['cy'][sel] += ap_dip * upix[1]
+                    pc = np.outer(pc_frac[sel], nb)                                   # photocentre per cadence, deg
+                    s_rel = (src if kind == 'off' else np.zeros(2))[None, :] - pc
+                    dpix = np.linalg.solve(cd, (-(ap_dip[:, None] * s_rel)).T)        # 2 x n pixels
+                    lc['cx'][sel] += dpix[0]; lc['cy'][sel] += dpix[1]
             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
             for name, m in vers:
                 try:
                     o, _ = m.vet(c, files, (), _lc={k: v.copy() for k, v in lc.items()}); m.verdict(o, 3)
+                    if hasattr(m, 'round_row'):
+                        m.round_row(o)          # rounded after the verdict, as vet_periodic writes it
                 except Exception as ex:
                     o = dict(fails=f'error: {str(ex)[:60]}', **{'pass': 0})
                 r = dict(kic=kic, inj=j, kind=kind, version=name, period_d=round(P, 5), epoch_mjd=round(ep, 5),
