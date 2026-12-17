@@ -134,29 +134,35 @@ for r in rows:
     r['coinc_exp'] = ''; r['pileup'] = ''
     if r['cls'] == 'new' and r['coinc'] >= 2 and not a.chance_coinc: r['cls'] = 'systematic'
 if a.chance_coinc and rows:
+    # Chance null, analytic (DeepSeek review 2026-12-17: a mean of 3 shuffled counts was too noisy for a 1e-3 tail).
+    # For row r, every other source with a detection in r's period window matches r's epoch by chance with
+    # p = 1 - (1 - q)^k, q = min(1, 1 d / P_r) (epochs within +-0.5 d modulo P_r) and k its rows in the window;
+    # the count of matching sources is then binomial-like: tail from binom(n, mean p) over those n sources.
     import numpy as np
-    from scipy.stats import poisson
-    _E = np.array([o['epoch_mjd'] for o in _byP]); _P = np.array(_Ps); _S = [o['pid'] for o in _byP]
-    def _count(ep):   # coincidences per row of _byP for epochs ep (same rule as _same)
-        out = np.zeros(len(_P), int)
-        for i in range(len(_P)):
-            lo = bisect.bisect_left(_Ps, _P[i] / 1.0051); hi = bisect.bisect_right(_Ps, _P[i] / 0.9949)
-            j = np.arange(lo, hi); j = j[np.abs(_P[i] / _P[j] - 1) <= 0.005]
-            dd = (ep[i] - ep[j]) % _P[i]; m = np.minimum(dd, _P[i] - dd) < 0.5
-            out[i] = len({_S[k] for k in j[m] if _S[k] != _S[i]})
-        return out
-    rng = np.random.default_rng(1)
-    lam = sum(_count(_E[0] + rng.uniform(0, _P)) for _ in range(3)) / 3
-    lb = np.linspace(math.log(0.5), math.log(30), 301)
-    h, _ = np.histogram(np.log(_P), lb)
+    from scipy.stats import binom
+    for r in rows:
+        lo = bisect.bisect_left(_Ps, r['period_d'] / 1.0051); hi = bisect.bisect_right(_Ps, r['period_d'] / 0.9949)
+        k = collections.Counter(o['pid'] for o in _byP[lo:hi]
+                                if o['pid'] != r['pid'] and abs(r['period_d'] / o['period_d'] - 1) <= 0.005)
+        q = min(1.0, 1.0 / r['period_d'])
+        ps = [1 - (1 - q) ** m for m in k.values()]
+        n = len(ps); pm = sum(ps) / n if n else 0.0
+        r['coinc_exp'] = round(n * pm, 3)
+        r['_chance'] = r['coinc'] >= 2 and n > 0 and binom.sf(r['coinc'] - 1, n, pm) < 1e-3
+    # period pile-up: log-period histogram over 0.5-30 d; reflect at the edges (mode='nearest' made the edge bins
+    # their own median, so a spike against the 30-d cap could never be flagged); periods outside the range are not
+    # in any pile-up (they were clipped into the edge bins)
     from scipy.ndimage import median_filter
-    base = median_filter(h.astype(float), size=31, mode='nearest')
+    lb = np.linspace(math.log(0.5), math.log(30), 301)
+    h, _ = np.histogram([math.log(o['period_d']) for o in rows if 0.5 <= o['period_d'] <= 30], lb)
+    base = median_filter(h.astype(float), size=31, mode='reflect')
     pile = (h > 3 * np.maximum(base, 1)) & (h >= 20)
-    bi = np.clip(np.digitize(np.log(_P), lb) - 1, 0, len(h) - 1)
-    for i, o in enumerate(_byP):
-        o['coinc_exp'] = round(float(lam[i]), 2); o['pileup'] = int(pile[bi[i]])
-        chance = o['coinc'] >= 2 and poisson.sf(o['coinc'] - 1, max(lam[i], 1e-3)) < 1e-3
-        if o['cls'] == 'new' and (chance or pile[bi[i]]): o['cls'] = 'systematic'
+    for r in rows:
+        inr = 0.5 <= r['period_d'] <= 30
+        b = min(int(np.searchsorted(lb, math.log(r['period_d']), side='right')) - 1, len(h) - 1) if inr else -1
+        r['pileup'] = int(inr and bool(pile[b]))
+        if r['cls'] == 'new' and (r.pop('_chance') or r['pileup']): r['cls'] = 'systematic'
+        r.pop('_chance', None)
 rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
     w = csv.writer(fh)
