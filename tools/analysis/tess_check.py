@@ -31,9 +31,9 @@ def mjd_to_btjd(mjd):
     return mjd + 2400000.5 - BTJD0
 
 
-def period_sigma(P, dur_h, n_tr):
+def period_sigma(P, dur_h, n_tr, span_d=KEPLER_SPAN_D):
     """Rough 1-sigma error of a Kepler TPS period: ~0.2 of a duration per transit timing over the 4-year span."""
-    return 0.2 * (dur_h / 24.0) * P / KEPLER_SPAN_D / math.sqrt(max(n_tr, 1))
+    return 0.2 * (dur_h / 24.0) * P / span_d / math.sqrt(max(n_tr, 1))
 
 
 def box_depth(t, f, P, t0, dur_d):
@@ -130,8 +130,19 @@ def load_tois(path):
     return tois
 
 
-def kic_to_tic(kic):
+def kic_to_tic(kic, ra=None, dec=None):
+    """TIC id, contamination ratio and Tmag. K2 targets (kic given as 'EPIC <id>') are matched by position:
+    the nearest TIC star within 3 arcsec of ra, dec (deg)."""
     from astroquery.mast import Catalogs
+    if str(kic).upper().startswith('EPIC'):
+        from astropy.coordinates import SkyCoord
+        import astropy.units as u
+        t = Catalogs.query_region(SkyCoord(float(ra), float(dec), unit='deg'), radius=3 * u.arcsec, catalog='TIC')
+        if not len(t):
+            return '', 0.0, float('nan')
+        t.sort('dstArcSec')
+        r = t[0]
+        return str(r['ID']), _finite(r['contratio']) if 'contratio' in t.colnames else 0.0, _finite(r['Tmag'], np.nan)
     try:
         t = Catalogs.query_criteria(catalog='Tic', KIC=int(kic))
         if len(t):
@@ -218,7 +229,7 @@ def check(c, tois, cache):
     res = dict(kic=kic, period_d=P, depth_ppm=c['depth_ppm'], tic='', tmag='', toi_match='', other_tois='', tess_source='',
                sectors=0, ntr_cov=0, snr_exp=0.0, depth_exp=depth, sig_pred=np.nan, depth_pred=np.nan,
                sig_best=np.nan, depth_best=np.nan, phase_known=0, have_tess=0)
-    tic, contra, tmag = kic_to_tic(kic)
+    tic, contra, tmag = kic_to_tic(kic, c.get('ra'), c.get('dec'))
     res.update(tic=tic, tmag='' if not np.isfinite(tmag) else round(tmag, 2))
     if not tic:
         res['label'], res['note'] = 'TESS-silent', 'no TIC match'
@@ -239,7 +250,7 @@ def check(c, tois, cache):
         res.update(have_tess=1, tess_source=src, sectors=nsec)
         t0 = mjd_to_btjd(float(c['epoch_mjd']))
         n_cyc = (np.median(t) - t0) / P
-        sp = period_sigma(P, dur_d * 24, ntr_k)
+        sp = period_sigma(P, dur_d * 24, ntr_k, float(c.get('span_d') or KEPLER_SPAN_D))  # K2: one ~80-d campaign
         drift = abs(n_cyc) * sp
         res['phase_known'] = int(drift < 0.5 * dur_d)
         tc = t0 + round(n_cyc) * P
