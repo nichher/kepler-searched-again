@@ -33,36 +33,37 @@ def exo(adql):
     raise RuntimeError('exoplanet archive failed')
 
 
-from astroquery.gaia import Gaia  # noqa: E402
-Gaia.ROW_LIMIT = -1
+ESA = 'https://gea.esac.esa.int/tap-server/tap/sync'
+# The archive's table-upload route was failing (HTTP 408/500) on 2026-12-17, while plain queries answered in ~1.5 s,
+# so everything here is plain queries: one cone per star, then "source_id in (...)" lists.
 
 
-def gaia(adql, upload=None, name='t1', tries=3):
-    """Run an async ADQL job, optionally with an uploaded astropy Table; return a Table or None."""
+def gaia(adql, tries=4):
+    """Plain synchronous ADQL query (POST, form-encoded; no table upload). Returns an astropy Table or None."""
+    data = urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'votable', 'QUERY': adql}).encode()
     for i in range(tries):
         try:
-            if upload is not None:
-                path = f'/tmp/upload_{name}.xml'
-                upload.write(path, format='votable', overwrite=True)
-                job = Gaia.launch_job_async(adql, upload_resource=path, upload_table_name=name, verbose=False)
-            else:
-                job = Gaia.launch_job_async(adql, verbose=False)
-            return job.get_results()
+            raw = urllib.request.urlopen(urllib.request.Request(ESA, data=data), timeout=300).read()
+            return Table.read(io.BytesIO(raw), format='votable')
         except Exception as e:
-            log(f'gaia try {i}: {type(e).__name__}: {str(e)[:500]}')
-            time.sleep(20 * (i + 1))
+            log(f'gaia try {i}: {type(e).__name__}: {str(e)[:300]} | {adql[:120]}')
+            time.sleep(5 * (i + 1) ** 2)
     return None
 
 
-def save(tab, fname):
-    if tab is None:
-        log('NOT SAVED (query failed):', fname)
-        return
-    for c in tab.colnames:  # flatten masked/multidim columns for CSV
-        if tab[c].ndim > 1:
-            tab[c] = [str(list(v)) for v in tab[c]]
-    tab.write(os.path.join(OUT, fname), format='csv', overwrite=True)
-    log(f'{fname}: {len(tab)} rows, {len(tab.colnames)} cols')
+def by_ids(tmpl, ids, chunk=400):
+    """Run tmpl.format(ids='1,2,3') over chunks of ids and stack the results."""
+    parts, failed = [], 0
+    for lo in range(0, len(ids), chunk):
+        r = gaia(tmpl.format(ids=','.join(str(int(x)) for x in ids[lo:lo + chunk])))
+        if r is None:
+            failed += 1
+            log('chunk failed', lo)
+        elif len(r):
+            parts.append(r)
+    if parts:
+        return vstack(parts, metadata_conflicts='silent')
+    return None if failed else Table()
 
 
 # 1. KIC positions and magnitudes (DR25 stellar table)
@@ -74,7 +75,6 @@ txt = exo("select kepid, ra, dec, kepmag, teff, logg, radius, mass from keplerst
 st = {int(r['kepid']): r for r in csv.DictReader(io.StringIO(txt))}
 rows = [(k, float(st[k]['ra']), float(st[k]['dec']), float(st[k]['kepmag'] or 'nan')) for k in kics if k in st]
 log('with DR25 coordinates', len(rows), 'missing', len(kics) - len(rows))
-up = Table(rows=rows, names=('kic', 'ra', 'dec', 'kepmag'), dtype=('i8', 'f8', 'f8', 'f8'))
 with open(os.path.join(OUT, 'kic_coords.csv'), 'w') as f:
     w = csv.writer(f)
     w.writerow(['kic', 'ra', 'dec', 'kepmag', 'teff', 'logg', 'radius', 'mass'])
@@ -90,17 +90,26 @@ DR3COLS = ('source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, parallax_over_
            'duplicated_source, non_single_star, radial_velocity, radial_velocity_error, rv_nb_transits, '
            'rv_chisq_pvalue, rv_renormalised_gof, rv_amplitude_robust, rv_expected_sig_to_noise, grvs_mag, '
            'rv_template_teff, phot_bp_rp_excess_factor, phot_variable_flag')
-cols = ', '.join('g.' + c.strip() for c in DR3COLS.split(','))
-q = (f"select t.kic, t.kepmag, {cols}, DISTANCE(POINT(t.ra, t.dec), POINT(g.ra, g.dec))*3600 as sep "
-     f"from tap_upload.t1 as t join gaiadr3.gaia_source as g "
-     f"on 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE(t.ra, t.dec, 4.0/3600.0))")
-cone = None
-for lo in range(0, len(up), 3000):  # chunks keep each job small
-    part = gaia(q, up[lo:lo + 3000], 't1')
-    if part is None:
-        log('cone chunk failed', lo)
-        continue
-    cone = part if cone is None else vstack([cone, part])
+from concurrent.futures import ThreadPoolExecutor
+
+
+def cone1(row):
+    k, ra, dec, kp = row
+    q = (f"select {k} as kic, {kp if np.isfinite(kp) else 'NULL'} as kepmag, {DR3COLS}, "
+         f"DISTANCE(POINT({ra}, {dec}), POINT(ra, dec))*3600 as sep from gaiadr3.gaia_source "
+         f"where 1=CONTAINS(POINT(ra, dec), CIRCLE({ra}, {dec}, {4.0 / 3600}))")
+    return gaia(q)
+
+
+t0 = time.time()
+with ThreadPoolExecutor(int(os.environ.get('THREADS', '6'))) as ex:
+    res = list(ex.map(cone1, rows))
+bad = [r[0] for r, t in zip(rows, res) if t is None]
+log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
+good = [t for t in res if t is not None and len(t)]
+for t in good:
+    t['kepmag'] = t['kepmag'].astype(float)
+cone = vstack(good, metadata_conflicts='silent') if good else None
 save(cone, 'dr3_cone4.csv')
 if cone is None:
     sys.exit('no DR3 cone')
@@ -117,16 +126,14 @@ for r in cone:
         best[k] = (score, int(r['source_id']))
 ids3 = sorted({v[1] for v in best.values()})
 all3 = sorted({int(s) for s in cone['source_id']})
-log('matched', len(best), 'of', len(up), '; DR3 ids in cones', len(all3))
-idt = Table([all3], names=('source_id',), dtype=('i8',))
+log('matched', len(best), 'of', len(rows), '; DR3 ids in cones', len(all3))
 
 # 3. DR3 non-single-star tables
 for tbl in ('nss_two_body_orbit', 'nss_acceleration_astro', 'nss_non_linear_spectro', 'nss_vim_fl'):
-    save(gaia(f"select n.* from gaiadr3.{tbl} as n join tap_upload.ids as i on n.source_id = i.source_id",
-              idt, 'ids'), f'dr3_{tbl}.csv')
+    save(by_ids(f"select * from gaiadr3.{tbl} where source_id in ({{ids}})", all3), f'dr3_{tbl}.csv')
 # DR3 variability (eclipsing binary / planetary transit classification)
-save(gaia("select v.* from gaiadr3.vari_classifier_result as v join tap_upload.ids as i "
-          "on v.source_id = i.source_id", idt, 'ids'), 'dr3_vari_classifier_result.csv')
+save(by_ids("select * from gaiadr3.vari_classifier_result where source_id in ({ids})", all3),
+     'dr3_vari_classifier_result.csv')
 
 # 4. DR4: column descriptions first (a new release; the analysis reads names from here)
 dr4_tables = ['dr3_neighbourhood', 'gaia_source', 'nss_two_body_orbit', 'nss_acceleration_astro',
@@ -151,25 +158,15 @@ c4 = next((c for c in nb if 'dr4' in c.lower() and 'source_id' in c.lower()), No
 log('dr3_neighbourhood columns', nb, '->', c3, c4)
 ids4 = []
 if c3 and c4:
-    nbt = gaia(f"select n.* from gaiadr4.dr3_neighbourhood as n join tap_upload.ids as i on n.{c3} = i.source_id",
-               idt, 'ids')
+    nbt = by_ids(f"select * from gaiadr4.dr3_neighbourhood where {c3} in ({{ids}})", all3)
     save(nbt, 'dr4_dr3_neighbourhood.csv')
     if nbt is not None:
         ids4 = sorted({int(x) for x in nbt[c4]})
-if not ids4:  # fall back to a positional match of the best DR3 sources
-    log('no neighbourhood ids; using a 1" cone around the DR3 best matches')
-    bt = Table(rows=[(int(r['source_id']), float(r['ra']), float(r['dec'])) for r in cone
-                     if int(r['source_id']) in set(ids3)], names=('dr3_id', 'ra', 'dec'))
-    p = gaia("select t.dr3_id, g.source_id from tap_upload.b as t join gaiadr4.gaia_source as g "
-             "on 1=CONTAINS(POINT(g.ra, g.dec), CIRCLE(t.ra, t.dec, 1.0/3600.0))", bt, 'b')
-    save(p, 'dr4_posmatch.csv')
-    if p is not None:
-        ids4 = sorted({int(x) for x in p['source_id']})
+if not ids4:
+    log('no DR3->DR4 neighbourhood ids; DR4 tables skipped')
 log('DR4 ids', len(ids4))
-id4 = Table([ids4], names=('source_id',), dtype=('i8',))
 if ids4:
-    save(gaia("select g.* from gaiadr4.gaia_source as g join tap_upload.ids as i on g.source_id = i.source_id",
-              id4, 'ids'), 'dr4_gaia_source.csv')
+    save(by_ids("select * from gaiadr4.gaia_source where source_id in ({ids})", ids4, 200), 'dr4_gaia_source.csv')
     for tbl in dr4_tables[2:]:
         if tbl in ('all_source_astrometry',):
             continue  # epoch-level table: leads only, below
@@ -177,6 +174,5 @@ if ids4:
         if cols4 and 'source_id' not in cols4:
             log('skip', tbl, '(no source_id column):', cols4[:12])
             continue
-        save(gaia(f"select n.* from gaiadr4.{tbl} as n join tap_upload.ids as i on n.source_id = i.source_id",
-                  id4, 'ids'), f'dr4_{tbl}.csv')
+        save(by_ids(f"select * from gaiadr4.{tbl} where source_id in ({{ids}})", ids4), f'dr4_{tbl}.csv')
 log('done')
