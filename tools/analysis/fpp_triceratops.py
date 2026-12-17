@@ -25,6 +25,14 @@ import numpy as np
 BKJD_TO_MJD = 54832.5
 
 
+def _plain(x):
+    """lightkurve 2.5 returns astropy MaskedNDArray columns; plain float arrays with masked values as NaN."""
+    v = getattr(x, "value", x)
+    if hasattr(v, "filled"):
+        v = v.filled(np.nan)
+    return np.asarray(v, dtype=float)
+
+
 def get_lc(kic, P, ep_bkjd, dur_h, kois, cache):
     import lightkurve as lk
     sr = lk.search_lightcurve(f"KIC {kic}", mission="Kepler", author="Kepler", exptime=1800)
@@ -32,15 +40,15 @@ def get_lc(kic, P, ep_bkjd, dur_h, kois, cache):
     ts, fs = [], []
     for lc in lcs:
         lc = lc.remove_nans().normalize()
-        t = lc.time.value
+        t = _plain(lc.time)
         m = np.zeros(t.size, bool)
         for (Pk, ek, dk) in kois:                       # mask the known KOI
             m |= np.abs(((t - ek + 0.5 * Pk) % Pk) - 0.5 * Pk) < 0.75 * dk / 24
         lc = lc[~m]
-        t = lc.time.value
+        t = _plain(lc.time)
         tm = np.abs(((t - ep_bkjd + 0.5 * P) % P) - 0.5 * P) < 1.0 * dur_h / 24   # this signal, wide mask
         flat = lc.flatten(window_length=73, polyorder=2, mask=tm, break_tolerance=10)
-        ts.append(flat.time.value); fs.append(flat.flux.value)
+        ts.append(_plain(flat.time)); fs.append(_plain(flat.flux))
     t = np.concatenate(ts); f = np.concatenate(fs)
     ok = np.isfinite(f)
     t, f = t[ok], f[ok]
