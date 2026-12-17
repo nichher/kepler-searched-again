@@ -20,7 +20,7 @@ NASA pipeline already found), and the answer-key class (known.csv).
 
 Usage: weird_score.py FEATURES.csv --koi dr25_koi.csv --tce dr25_tce.csv --known known.csv --out ranked.csv
 """
-import argparse, csv, math, sys
+import argparse, csv, math, os, sys
 from collections import defaultdict
 
 import numpy as np
@@ -49,7 +49,16 @@ def main():
     ap.add_argument('--nbins', type=int, default=60, help='data-quantity bins (n_good quantiles) for the feature correction')
     ap.add_argument('--minbin', type=int, default=1500, help='minimum reference stars per data-quantity bin')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--clean-ref', help='ranked CSV from an earlier pass: its glitch?-labelled stars leave the reference sample')
+    ap.add_argument('--two-pass', action='store_true', help='run a first pass, then score against the glitch-free reference')
     a = ap.parse_args()
+    if a.two_pass and not a.clean_ref:
+        import subprocess, tempfile
+        p1 = os.path.join(tempfile.mkdtemp(), 'pass1.csv')
+        argv = [x for x in sys.argv[1:] if x != '--two-pass']
+        oi = argv.index('--out'); argv[oi + 1] = p1
+        subprocess.run([sys.executable, os.path.abspath(__file__)] + argv, check=True)
+        a.clean_ref = p1
     rows = [r for r in csv.DictReader(open(a.features)) if r.get('status') == 'ok']
     # v2 (2026-12-17 review fixes): (1) shared-glitch mask: events inside masked intervals are dropped from each
     # star's top-event lists, the strongest-event feature (dip_max / brt_max) is recomputed from the remaining
@@ -74,8 +83,8 @@ def main():
             toks = [x for x in (r.get(f'{nm}_top') or '').split(';') if x]
             keep, nmask = [], 0
             for k, tok in enumerate(toks):
-                t = float(tok.split(':')[0])
-                w = 1.0 / (k + 1)
+                t, dsig = float(tok.split(':')[0]), float(tok.split(':')[1])
+                w = dsig   # v2.1: weight by event strength (was 1/(rank+1): a 24-sigma gap-edge event outweighed a 1700-sigma real one)
                 wsum += w
                 if in_mask(t):
                     nmask += 1; wm += w
@@ -104,7 +113,15 @@ def main():
     # reference stars). The clip scales with each bin's size (0.5/(N+1); was a fixed 1e-4, which tied ~20 stars
     # per feature at 197k), so the top star of every bin is distinct, and less data means a smaller maximum score.
     from scipy.stats import norm, rankdata
-    isref = np.array([int(r['kic']) not in known for r in rows])
+    # v2.1: the reference ("normal") sample can leave out the stars an earlier pass labelled glitch?. The glitch labels
+    # do not depend on the score, but they fire far more on full-length stars (67% vs 43% of the top 3000: the
+    # strongest events in 17 quarters are mostly instrumental), so ranking against a reference that still holds them
+    # made the clean full-length stars look tame and filled the unexplained list with short data sets.
+    glitchy = set()
+    if a.clean_ref:
+        glitchy = {int(r['kic']) for r in csv.DictReader(open(a.clean_ref)) if r['category'].startswith('glitch')}
+        print(f'reference sample excludes {len(glitchy)} glitch-labelled stars from {a.clean_ref}', file=sys.stderr)
+    isref = np.array([int(r['kic']) not in known and int(r['kic']) not in glitchy for r in rows])
     ng = np.array([float(r['n_good']) for r in rows])
     edges = np.unique(np.quantile(ng[isref], np.linspace(0, 1, a.nbins + 1)))
     b = np.clip(np.searchsorted(edges, ng, side='right') - 1, 0, len(edges) - 2)
@@ -123,13 +140,19 @@ def main():
         for j in range(X.shape[1]):
             rv = np.sort(X[mr, j])
             lo = np.searchsorted(rv, X[m, j], side='left'); hi = np.searchsorted(rv, X[m, j], side='right')
-            Z[m, j] = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), eps, 1 - eps))
+            zz = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), eps, 1 - eps))
+            # stars beyond every reference star (possible with --clean-ref) keep their order instead of tying at the clip
+            xv = X[m, j]
+            for side, sel in ((1, xv > rv[-1]), (-1, xv < rv[0])):
+                if sel.sum():
+                    zz[sel] += side * 0.5 * rankdata(side * xv[sel]) / (sel.sum() + 1)
+            Z[m, j] = zz
     print(f'{len(np.unique(b))} data-quantity bins, smallest {min(int(np.sum((b == k) & isref)) for k in np.unique(b))} reference stars', file=sys.stderr)
     # v2: per_frac is one-sided: a low periodic fraction is not weird (3.7k stars have per_frac < 0 from noise in
     # the variance subtraction, and drove 'per_frac -6' at the top of the unexplained list)
     jp = FEATS.index('per_frac'); Z[:, jp] = np.maximum(Z[:, jp], 0.0)
     from sklearn.ensemble import IsolationForest
-    ref = np.array([int(r['kic']) not in known for r in rows])   # the random sample defines "normal"
+    ref = isref   # the random sample (less any glitch-labelled stars, with --clean-ref) defines "normal"
     iso = IsolationForest(n_estimators=1000, random_state=a.seed, n_jobs=-1).fit(Z[ref])
     s_if = -iso.score_samples(Z)
     top3 = np.sort(np.abs(Z), axis=1)[:, -3:]

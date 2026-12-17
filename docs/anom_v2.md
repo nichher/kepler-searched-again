@@ -68,3 +68,10 @@ python3 tools/analysis/single_event/stage3.py s2_brt.csv LCDIR s2_dip.csv LCDIR_
 python3 tools/analysis/single_event/inject.py INJ_LCDIR weird_full_intervals.csv 6 SEED inj.csv
 python3 tools/analysis/single_event/injsum.py inj.csv
 ```
+
+## v2.1 follow-up (2026-12-17)
+
+* **Short-data labelling bias.** The glitch labels (mostly `_masked`: 61% of top-3000 full-length stars against 33% of short ones) fire more on full-length stars, because the strongest events in 17 quarters are mostly instrumental. With those stars still in the reference sample, clean full-length stars looked tame. `--two-pass` (or `--clean-ref PASS1.csv`) now ranks every star against a reference that leaves out the stars pass 1 labelled `glitch?` (155,790 of 196,952 reference stars remain). Stars beyond every reference value keep their order instead of tying at the clip. The short-data share of the top-300 unexplained list falls from 51% to 29%; among all unexplained stars it is 15.5%. Boyajian's star moves from rank 378 to 34.
+* **`masked_frac` bug.** The masked share was weighted by event rank (1/(k+1)), so a 24σ gap-edge event could outweigh a 1,700σ real event and mislabel the star. It is now weighted by event strength.
+* **BKJD 996.3 and 1446.1 are not spacecraft events.** The "shared" partners are on-ephemeris eclipses of known EBs and KOIs (see `data/glitch_mask/reviewed_epochs.csv` on branch glitch-mask), so the stars the review called instrumental because of them are unexplained again.
+* New top-20 unexplained stars checked by eye: mostly red-giant semi-regular variables and pulsators with seasonal noise. Two odd cases go to the private leads list.
