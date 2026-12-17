@@ -52,11 +52,13 @@ def main():
     ap.add_argument('--events', required=True); ap.add_argument('--status', required=True)
     ap.add_argument('--known', required=True); ap.add_argument('--out', required=True)
     ap.add_argument('--asym-frac', type=float, default=0.5)
+    ap.add_argument('--bin', type=float, default=0.5, help='days per time bin for the shared-time cut')
+    ap.add_argument('--clust', type=float, default=3.0, help='a bin is bad if its count > clust*median+3')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     known = load_known(a.known)
     st = collections.Counter(); ok = set()
-    with open(a.status) as f:
+    with opener(a.status) as f:
         for line in f:
             p = line.split()
             if len(p) >= 2:
@@ -74,7 +76,26 @@ def main():
             allev.append((kic, flip, t, ses, asym, float(r['tau_d']), lop))
             if lop and ses > best.get((kic, flip), (0,))[0]:
                 best[(kic, flip)] = (ses, t, asym, float(r['tau_d']))
-    lines = [f'stars: {len(ok)} ok; status counts {dict(st)}', f'lopsided = asym >= {a.asym_frac} x SES', '']
+    # Events that many stars share at the same time are spacecraft effects, not comets: count lopsided
+    # SES>=10 events (real and flipped pooled) per time bin and drop every event in bins far above the median.
+    lt = np.array([e[2] for e in allev if e[6] and e[3] >= 10])
+    lo, hi = np.floor(lt.min() / a.bin), np.floor(lt.max() / a.bin)
+    cnt = np.bincount((np.floor(lt / a.bin) - lo).astype(int), minlength=int(hi - lo) + 1)
+    limit = a.clust * np.median(cnt) + 3
+    bad = {int(i + lo) for i in np.nonzero(cnt > limit)[0]}
+    with open(os.path.join(a.out, 'bad_times.txt'), 'w') as f:
+        f.write(f'# {a.bin}-day bins with more than {limit:.1f} lopsided SES>=10 events (real+flipped); bin start in BKJD, count\n')
+        for i in sorted(bad):
+            f.write(f'{i * a.bin:.1f} {cnt[i - int(lo)]}\n')
+    nall = len(allev)
+    allev = [e for e in allev if int(np.floor(e[2] / a.bin)) not in bad]
+    best = {}
+    for kic, flip, t, ses, asym, tau, lop in allev:
+        if lop and ses > best.get((kic, flip), (0,))[0]:
+            best[(kic, flip)] = (ses, t, asym, tau)
+    lines = [f'shared-time cut: {len(bad)} bins of {a.bin} d with > {limit:.1f} events ({len(bad) * a.bin:.0f} d of '
+             f'{len(cnt) * a.bin:.0f}); events kept {len(allev)} of {nall}']
+    lines += [f'stars: {len(ok)} ok; status counts {dict(st)}', f'lopsided = asym >= {a.asym_frac} x SES', '']
     lines.append('stars with a lopsided dip at or above SES (real | flipped), split by known planet/EB on the star')
     lines.append('SES   all-real all-flip   noknown-real noknown-flip   known-real known-flip')
     for T in (10, 12, 15, 20, 25, 30, 40):
