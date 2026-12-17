@@ -72,13 +72,56 @@ first version because of a bug the review found; once fixed, they picked up star
 stars gave a lopsided dip at SES ≥15), so they were left out. The known exocomet dips are all found with the
 short tails.
 
+## Full comet run (Dec 17)
+
+The lopsided-dip search ran over the whole Kepler star list (199,995 of 200,038 stars; 39 had no files, 4
+failed) on free GitHub runners, real and flipped light curves alike (`odd-hosted.yml`, results in
+`data/odd_full/comet01/`).
+
+**Spacecraft effects first.** A dip seen by many stars at the same time is the spacecraft, not a comet. Times
+where far more stars than usual (more than 3 × median + 3, in half-day bins, real and flipped pooled) have a
+lopsided dip of SES ≥ 10 were cut: 180 bins, about 6% of the mission. This also cuts one of the six known
+KIC 3542116 comet dips (day 1175.6), so a few real dips are lost this way.
+
+**Faint dips are noise.** Stars with no known transit or eclipse that have a lopsided dip, real vs flipped:
+
+| SES at least | 10 | 15 | 20 | 30 | 40 |
+|---|---|---|---|---|---|
+| Real | 7,568 | 2,104 | 780 | 254 | 151 |
+| Flipped | 7,863 | 2,337 | 972 | 289 | 98 |
+
+Below SES ~40 the flipped curves give as many lopsided dips as the real ones (flipped flares and starspots), so
+a faint lopsided dip on its own means nothing. Using the same cuts on both (no known signal, at most 3 such dips
+per star, nothing comparable in the other flip), the real curves have more only at the top: SES 50–100, 48 stars
+vs 25; SES 100–300, 25 vs 2 (`shortlist_ses20.csv`).
+
+**What the strongest dips are.** The 90 dips with SES ≥ 50 on those 73 stars were drawn and sorted by eye
+(`vet50/`, `tools/analysis/odd_comet_vet.py`):
+
+- 41 are in the first weeks of the mission (days 120–155), when the camera was still settling.
+- 14 are pixel sensitivity dropouts (an instant drop and a slow recovery, which looks exactly like a comet tail).
+- 20 are variable or very noisy stars, and 5 are very short dips at data gaps.
+- 1 is **Boyajian's Star** (KIC 8462852), its famous 15% dip at day 792, found with no prior knowledge.
+- 2 are two matching 3% dips on KIC 8508736: probably an eclipsing pair with a long period (the star is in
+  Kawahara & Masuda's 2019 list).
+- 7 are clean single deep dips. 5 of them (KIC 7947784, 6234593, 10190048, 8426957, 5623581) are already in
+  published long-period single-transit lists (Herman et al. 2019, Kawahara & Masuda 2019,
+  Foreman-Mackey et al. 2016; `data/known/known_longperiod_kics.csv`). Two are not in those lists:
+  KIC 5125633 (8.4% deep, ~5 h, day 670.3) and KIC 9413755 (0.93% deep, ~12 h, day 1475.6). From the catalogue
+  star sizes both objects come out bigger than Jupiter (about 1.9 and 1.7 Jupiter radii), so they are most
+  likely single eclipses by small stars, or a brown dwarf or giant planet. One dip each; nothing more can be
+  said from Kepler alone.
+
+So the full run found no new comet. It does show the search works at scale: it independently recovered the
+best-known odd dip in Kepler and five published single transits, and the false-alarm rate is now measured.
+
 ## What a full run would need
 
 1. A full-period blank test for the wobble-tolerant fold, to set its real threshold.
 2. A GPU version (the tolerant fold is a max filter in front of the existing fold), with a cost test on a few
    thousand stars before any spend.
 3. For two-star planets, an orbit-consistency check on the single-dip lists.
-4. The lopsided-dip search can run now, free, over all stars; its top list would still need vetting by eye.
+4. ~~The lopsided-dip search over all stars~~: done Dec 17 (above).
 
 ## Review (Dec 16)
 
