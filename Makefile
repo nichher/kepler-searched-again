@@ -9,7 +9,7 @@ B := build
 PATCHED := compute_trial_transit_durations locate_strongest_statistics \
            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
 
-.PHONY: all test quick clean fixed mex mex-gpu check-nasa
+.PHONY: all test quick clean fixed mex check-nasa
 all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
 
 check-nasa:
@@ -65,20 +65,6 @@ mex: | $(B)
 	cd $(B)/mex && { [ median_filter_fast.mex -nt $(abspath src/mex/median_filter_fast.c) ] || \
 	  mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o median_filter_fast.mex $(abspath src/mex/median_filter_fast.c) >/dev/null; }
 	cp $(B)/mex/median_filter_fast.mex $(B)/mex_fast/median_filter.mex
-
-# GPU drop-in for NASA's fold_periods mex (KR_GPU_FOLD=1, tests/octave/kr_paths.m): NASA's full TPS in
-# Octave (vetoes, feature removal, multi-planet search unmodified) with the fold on our GPU kernels.
-# NASA's own fold is kept as fold_periods_nasa.mex (fallback for inputs kfold cannot take).
-CUDA_HOME ?= /usr/local/cuda
-mex-gpu: mex | $(B)
-	@mkdir -p $(B)/mex_gpu
-	cp $(B)/mex/fold_periods.mex $(B)/mex_gpu/fold_periods_nasa.mex
-	cd $(B)/mex_gpu && nvcc -O3 -std=c++17 -arch=native -Xcompiler -fPIC,-fopenmp -c $(abspath src/kfold_cuda.cu) -o kfold_cuda.o \
-	  && nvcc -O3 -std=c++17 -arch=native -Xcompiler -fPIC,-fopenmp -c $(abspath src/kfold_cuda_screen.cu) -o kfold_cuda_screen.o \
-	  && gcc -O3 -march=native -fPIC -fopenmp -c $(abspath src/kfold.c) -o kfold.o \
-	  && mkoctfile --mex -I$(abspath tests/octave/gate3b/mexcompat) -o fold_periods.mex $(abspath src/mex/fold_periods_gpu.c) \
-	     kfold_cuda.o kfold_cuda_screen.o kfold.o -L$(CUDA_HOME)/lib64 -lcudart -lgomp -lstdc++
-	cd $(B)/mex_gpu && CFLAGS='-O2 -ffp-contract=off' mkoctfile --mex -o compute_periods_mex.mex $(abspath src/mex/compute_periods_mex.c)
 
 # C port of NASA's TPS short-gap filling as a drop-in mex (KR_GAPFILL_MEX=1) + unit-test mex.
 # fill_short_gaps_orig.m (NASA's m-file under a new name) is the mex's fallback and check reference.

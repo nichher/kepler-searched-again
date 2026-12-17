@@ -104,12 +104,3 @@ with their date and reason; results are reported against the plan below, not a p
   about 1e-7). One search folds on a GPU at a time (`KR_GPU_SLOTS=1`): two at once ran 3.8 times
   slower each on an RTX A4000. Measured per search pass on Kepler-7: RTX 4090 1.3 s (Kahan 1.7 s),
   RTX A4000 6.3 s (Kahan 6.1 s).
-- 2026-12-14: RTX 3090 tuning sweep (Vast, Kepler-7, 1 pass, run 49218573109): screening fold 3.00 s vs
-  Kahan 4.00 s; the GPT-6.3 tuning variants (KR_SCREEN_U/TABLE/POLICY/SMALL) all 2.91-3.12 s, within
-  noise, all bit-exact against the CPU (fold_gpu_check strict gate passed on hardware). Defaults stay
-  (all variants off). Two searches per 3090 (KR_GPU_SLOTS=2): ~10% more throughput, to be confirmed on a
-  full batch before production. Next: period-tiled shared-memory kernel (L2 traffic is the limit).
-- 2026-12-14: light curves come from STScI's public AWS mirror of MAST (https://stpubdata.s3.amazonaws.com,
-  kepler/public/lightcurves/), falling back to archive.stsci.edu per file. Same files; the KEPLERID header
-  check is unchanged. Reason: in the p10kd rerun MAST timed out for most requests from Vast machines (3,649 of
-  the 10,000 pilot stars failed at download).

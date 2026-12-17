@@ -9,11 +9,8 @@ DIR=${2:-$OUT/fits}
 if [ ! -d "$DIR" ] || [ -z "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ]; then
   mkdir -p "$DIR"
   url=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
-  s3=https://stpubdata.s3.amazonaws.com/kepler/public/lightcurves/${KICP:0:4}/$KICP/
-  fl=$(curl -fsSL --retry 4 "https://stpubdata.s3.amazonaws.com/?list-type=2&prefix=kepler/public/lightcurves/${KICP:0:4}/$KICP/" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u)
-  [ -n "$fl" ] || fl=$(curl -fsSL --retry 4 "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u)
-  for f in $fl; do
-    curl -fsSL --retry 5 -o "$DIR/$f" "$s3$f" || curl -fsSL --retry 5 -o "$DIR/$f" "$url$f"
+  for f in $(curl -fsSL "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u); do
+    curl -fsSL -o "$DIR/$f" "$url$f"
   done
   [ -n "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ] || { echo "no light curves from $url"; exit 1; }
 fi
