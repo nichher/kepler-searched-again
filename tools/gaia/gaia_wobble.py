@@ -95,12 +95,15 @@ def main():
     for t in ('nss_two_body_orbit', 'nss_acceleration_astro', 'nss_non_linear_spectro', 'nss_vim_fl'):
         d = rd(F, f'dr3_{t}.csv')
         if d is not None and len(d):
+            # DR3 NSS tables call it nss_solution_type (DeepSeek audit 2026-12-17: r.solution_type raised on any row)
+            if 'solution_type' not in d and 'nss_solution_type' in d:
+                d = d.rename(columns={'nss_solution_type': 'solution_type'})
             d = d[['source_id'] + [c for c in ('solution_type', 'period', 'significance', 'eccentricity') if c in d]]
             d['table'] = t
             nss.append(d)
     nss = pd.concat(nss) if nss else pd.DataFrame(columns=['source_id', 'solution_type', 'period', 'table'])
     nss_s = nss.groupby('source_id').apply(
-        lambda g: '; '.join(f"{r.solution_type}" + (f" P={r.period:.1f}d" if 'period' in g and pd.notna(r.period) else '')
+        lambda g: '; '.join(f"{getattr(r, 'solution_type', '?')}" + (f" P={r.period:.1f}d" if 'period' in g and pd.notna(r.period) else '')
                             for r in g.itertuples()), include_groups=False).rename('dr3_nss')
     b = b.merge(nss_s, left_on='source_id', right_index=True, how='left')
     vc = rd(F, 'dr3_vari_classifier_result.csv')
