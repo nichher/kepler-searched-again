@@ -35,11 +35,12 @@ def asassn_client():
 
 
 def asassn(client, ra, dec, radius_arcsec):
+    # cols given explicitly: the client's default for master_list asks for a column the server no longer has
     lcs = client.cone_search(ra_deg=ra, dec_deg=dec, radius=radius_arcsec / 3600.0, units='deg',
-                             download=True, threads=1)
+                             cols=['asas_sn_id', 'ra_deg', 'dec_deg'], download=True, threads=1)
     if lcs is None:
-        return None
-    return lcs.data
+        return None, None
+    return lcs.data, client.index
 
 
 def main():
@@ -47,11 +48,17 @@ def main():
     ap.add_argument('--targets', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--radius', type=float, default=3.0)
+    ap.add_argument('--radius-asassn', type=float, default=8.0, help='arcsec (ASAS-SN pixels are 8 arcsec)')
     ap.add_argument('--no-asassn', action='store_true')
+    ap.add_argument('--no-ztf', action='store_true')
+    ap.add_argument('--only', default='', help='comma-separated KICs')
     a = ap.parse_args()
     os.makedirs(f'{a.out}/ztf', exist_ok=True)
     os.makedirs(f'{a.out}/asassn', exist_ok=True)
     rows = list(csv.DictReader(open(a.targets)))
+    if a.only:
+        keep = {int(x) for x in a.only.split(',')}
+        rows = [r for r in rows if int(r['kic']) in keep]
     client, cerr = None, ''
     if not a.no_asassn:
         try:
@@ -64,13 +71,15 @@ def main():
     for r in rows:
         kic, ra, dec = int(r['kic']), float(r['ra']), float(r['dec'])
         t0 = time.time()
-        try:
-            txt = ztf(ra, dec, a.radius)
-            open(f'{a.out}/ztf/{kic}.csv', 'w').write(txt)
-            n = max(0, txt.count('\n') - 1)
-            log.write(f'{kic},ztf,ok,{n},{time.time()-t0:.1f},\n')
-        except Exception as e:
-            log.write(f'{kic},ztf,error,0,{time.time()-t0:.1f},{type(e).__name__}: {str(e)[:200]}\n'.replace('\n', ' ').rstrip() + '\n')
+        if not a.no_ztf:
+            try:
+                txt = ztf(ra, dec, a.radius)
+                open(f'{a.out}/ztf/{kic}.csv', 'w').write(txt)
+                n = max(0, txt.count('\n') - 1)
+                log.write(f'{kic},ztf,ok,{n},{time.time()-t0:.1f},\n')
+            except Exception as e:
+                msg = f'{type(e).__name__}: {e}'.replace(',', ';').replace('\n', ' ')[:200]
+                log.write(f'{kic},ztf,error,0,{time.time()-t0:.1f},{msg}\n')
         log.flush()
         if a.no_asassn:
             continue
@@ -78,7 +87,9 @@ def main():
         if client is None:
             log.write(f'{kic},asassn,error,0,0,{cerr}\n'); continue
         try:
-            df = asassn(client, ra, dec, a.radius)
+            df, idx = asassn(client, ra, dec, a.radius_asassn)
+            if idx is not None:
+                idx.to_csv(f'{a.out}/asassn/{kic}_index.csv', index=False)
             if df is None or len(df) == 0:
                 log.write(f'{kic},asassn,none,0,{time.time()-t0:.1f},\n')
             else:
