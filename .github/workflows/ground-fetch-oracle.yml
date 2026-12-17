@@ -1,0 +1,45 @@
+name: ZTF and ASAS-SN light curves on the Oracle VM (self-hosted, no hosted job slots)
+# Push to branch ground-oracle-run: same download as ground-fetch.yml (ground.conf), on the Oracle runner so it does
+# not wait for hosted job slots. The self-hosted job keeps no GitHub credentials, so the data come back in the job log:
+# a gzip+base64 tar of OUT between the lines GROUND-TAR-BEGIN and GROUND-TAR-END (decode with
+# tools/analysis/ground_untar_log.py), and as an artifact.
+on:
+  push:
+    branches: [ground-oracle-run]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: [self-hosted, oracle]
+    timeout-minutes: 120
+    concurrency: {group: oracle, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps (venv, runner tool cache)
+        run: |
+          V=$RUNNER_TOOL_CACHE/kr-ground-venv
+          python3 --version
+          if "$V/bin/python" -c 'import numpy, pandas' 2>/dev/null || { rm -rf "$V"; python3 -m venv "$V" 2>/dev/null; }; then P=$V/bin/python
+          else echo "no venv module: user-site install"; P=python3; U="--user --break-system-packages"; fi
+          $P -m pip install --quiet ${U:-} numpy pandas pyarrow requests astropy
+          $P -m pip install --quiet ${U:-} git+https://github.com/asas-sn/skypatrol.git || echo "pyasassn install failed"
+          echo "PY=$P" >> "$GITHUB_ENV"
+      - name: Fetch
+        run: |
+          source ground.conf
+          O=$RUNNER_TEMP/ground_out; rm -rf "$O"; mkdir -p "$O"
+          $PY tools/analysis/ground_fetch.py --targets "$GROUND_TARGETS" --out "$O" --radius "${GROUND_RADIUS:-3}" 2>&1 | tee "$O/run.log" | tail -40
+          cat "$O/fetch_log.csv"
+          cp ground.conf "$O/"
+          tar -C "$O" -czf $RUNNER_TEMP/ground.tgz .
+          ls -l $RUNNER_TEMP/ground.tgz
+          echo GROUND-TAR-BEGIN; base64 -w 100 $RUNNER_TEMP/ground.tgz; echo GROUND-TAR-END
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ground-data
+          path: ${{ runner.temp }}/ground_out
+          retention-days: 30
