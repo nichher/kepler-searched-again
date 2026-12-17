@@ -1,0 +1,18 @@
+## Point-by-point
+
+1. **Correct.** `test_v24.py:178` now uses `v / np.hypot(*v) * 6.0` (6 arcsec, not 6 deg) and the assertion (`cen_shift_sig > 5 and cen_sig > 5`) is unchanged, so the detector/sky separation test still runs at the smaller realistic offset.
+
+2. **Null likelihood is now internally consistent.** In `centroid_on_sky`, when `fix_dq is not None`: `vd = 0.0` and `cds_pix = np.zeros(2)` (`vet_periodic.py:~281–287`), so `S = Cq` in `m2lnl` and the depth is a fixed weight — no mixed-epoch variance/covariance. For quarters with a real depth, both `dq` and `vd_sel` come from `fix_dq` (real epoch's quarterly depth/error); for quarters without one, `dq = depth_ref` (mission depth) and `vd_sel` is the null epoch's own depth error (only used in the `fitq` SNR filter, `vet_periodic.py:~316`). The mission-depth fallback does **not** systematically bias the null distribution: `offset_sig²` is still chi2-2 under correct `Cq`, since the null epoch's noise scale comes from its own `window_cov`, not from `dq`. The only residual approximation is that `dq` is the mission-mean depth rather than a (nonexistent) per-quarter real depth, which changes weighting but not the null distribution shape; acceptable.
+
+3. **Correct.** `vet_periodic.py:558–559`: when `len(nulls_off) < 3`, only `out['cen_offset_uncalibrated'] = 1` is set; `cen_scale` stays at its initial `1.0` (no shift-scale fallback). `verdict` (`vet_periodic.py:697–698`) warns `centroid-uncalibrated`.
+
+4. **PD check is on `cov = 2·H⁻¹` (`vet_periodic.py:~360–367`), equivalent to H being PD — identification is correct, but there is no tolerance (`eigvalsh(cov) <= 0` strict).** Borderline numerical noise can reject a true minimum or accept a near-degenerate one. More important: `out['offset_converged'] = bool(res_o.success)` (`vet_periodic.py:337`) is set on the **internal sky dict** and is **never propagated** to `vet`'s `out` → absent from `metrics.csv`; "reported" is not achieved. Because the non-converged finite optimum + PD-Hessian path (`vet_periodic.py:339–342`) never consults `res_o.success`, a non-converged `x` (e.g. NM stalled near `o0` before finding a large-offset minimum) can now pass `centroid-offset` that should fail, and there is no surviving `offset_converged` flag in the output to catch it.
+
+5. **Correct except the "docstring" requirement.** `load_lc` (`vet_periodic.py:79–85`) handles empty-string/type-invalid CROWDSAP → NaN (`0` still valid). `window_cov(return_windows=True)` got its test-only comment (`vet_periodic.py:228`). The quarter-selection note, however, was added as an inline code comment in `centroid_on_sky` (`vet_periodic.py:312–315`), not in any docstring — informationally present but not a docstring.
+
+## New bugs
+
+- **Medium — `offset_converged` is dead in the output.** Set on `sky` at `vet_periodic.py:337`, never copied to `out` in `vet` (`vet_periodic.py:~567–600`). Requested reporting does not reach `metrics.csv`.
+- **Low — PD check has no tolerance.** `vet_periodic.py:~365`: `np.any(np.linalg.eigvalsh(cov) <= 0)` is strict; finite-difference noise can flip a barely-positive eigenvalue → spurious `offset_indeterminate`.
+- **Low — finite-difference Hessian can be poisoned by the `1e300` sentinel.** `vet_periodic.py:~355–359`: at a real-epoch optimum near the S-non-PD boundary, some of the `o ± ei ± ej` probes can return `1e300`, producing a bogus huge H (tiny `cov` → huge `offset_sig`) or a spurious non-PD; no guard against non-`1e300` probes.
+- **Low — `centroid-uncalibrated` warning suppressed when offset is also indeterminate.** `vet_periodic.py:695–698`: `elif` means a row with both `cen_offset_indeterminate == 1` and `cen_offset_uncalibrated == 1` loses the uncalibrated warning.
