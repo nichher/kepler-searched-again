@@ -1,0 +1,97 @@
+name: TESS pairing pilot for long-period and single Kepler transits (free runners, no spend)
+# push to branch tess-pair-run: reads tesspair.conf. MODE=list builds the pilot list (NASA archive + VizieR) with
+# tools/analysis/tess_pair_list.py; MODE=deep runs tools/analysis/tess_deep.py on IN over SHARDS hosted runners.
+# Results go to branch pilot-results under results/tess_pair/<STAGE>/.
+on:
+  push:
+    branches: [tess-pair-run]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.c.outputs.shards }}
+      mode: ${{ steps.c.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        run: |
+          source tesspair.conf
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($SHARDS))))")" >> "$GITHUB_OUTPUT"
+  list:
+    needs: setup
+    if: needs.setup.outputs.mode == 'list'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build list
+        run: |
+          python3 -m pip install --quiet astroquery astropy numpy
+          source tesspair.conf
+          P=""; [ "${PROBE:-0}" = 1 ] && P=--probe
+          python3 tools/analysis/tess_pair_list.py --out out $P 2>&1 | tee out_log.txt
+          mv out_log.txt out/log.txt
+      - name: Commit to pilot-results
+        if: always()
+        run: |
+          set -u; source tesspair.conf; source scripts/res_git.sh; res_setup
+          d=res/results/tess_pair/$STAGE; mkdir -p "$d"; cp -r out/. "$d/" 2>/dev/null || true
+          res_push "tess pair $STAGE $(date -u +%FT%TZ)"
+  check:
+    needs: setup
+    if: needs.setup.outputs.mode == 'deep'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python packages
+        run: python3 -m pip install --quiet "lightkurve>=2.4" astroquery scipy matplotlib
+      - name: Synthetic tests
+        if: matrix.shard == 0
+        run: python3 tests/py/test_tess_deep.py
+      - name: Check signals
+        run: |
+          source tesspair.conf
+          mkdir -p out
+          timeout 315m python3 tools/analysis/tess_deep.py --in "$IN" --out out --shard ${{ matrix.shard }}/$SHARDS \
+            --cache /tmp/tess_cache --inj "$INJ" --nulls "$NULLS" 2>&1 | tee out/log_${{ matrix.shard }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tesspair-${{ matrix.shard }}
+          path: out/
+  collect:
+    needs: check
+    if: always() && needs.setup.outputs.mode == 'deep'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tesspair-*
+          merge-multiple: true
+          path: parts
+      - name: Commit results to pilot-results
+        run: |
+          set -u; source tesspair.conf; source scripts/res_git.sh; res_setup
+          d=res/results/tess_pair/$STAGE; mkdir -p "$d"
+          python3 - "$d/summary.csv" parts/summary_*.csv <<'PY'
+          import csv, sys
+          rows, cols = [], None
+          for p in sys.argv[2:]:
+              r = csv.DictReader(open(p, newline='')); cols = cols or r.fieldnames; rows += list(r)
+          rows.sort(key=lambda r: (r['kind'], r['label'], r['kic']))
+          w = csv.DictWriter(open(sys.argv[1], 'w', newline=''), fieldnames=cols); w.writeheader(); w.writerows(rows)
+          from collections import Counter; print(Counter((r['kind'], r['label']) for r in rows))
+          PY
+          cp parts/*.json parts/*.png parts/log_*.txt "$d/" 2>/dev/null || true
+          cp "$IN" "$d/input.csv"
+          res_push "tess pair $STAGE $(date -u +%FT%TZ)"

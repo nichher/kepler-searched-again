@@ -483,6 +483,18 @@ def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=9
     return out
 
 
+def _ranges(Ps, m, max_n=200):
+    """Contiguous runs of trial periods where m is True, as [lo, hi] pairs (at most max_n, the longest kept)."""
+    m = np.asarray(m, bool)
+    if not m.any():
+        return []
+    d = np.diff(np.concatenate([[0], m.astype(int), [0]]))
+    a, b = np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
+    if len(a) > max_n:
+        keep = np.sort(np.argsort(b - a)[::-1][:max_n]); a, b = a[keep], b[keep]
+    return [[round(float(Ps[i]), 3), round(float(Ps[j]), 3)] for i, j in zip(a, b)]
+
+
 def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdepth=None):
     """Single-transit candidate: per trial period, Kepler exclusion and TESS Bayes factor."""
     nmax_t = max(1.0, (ser.t.max() - t1) / pmin) if ser.t.size else 1.0
@@ -516,7 +528,8 @@ def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdep
     frac = lambda m: float(m.sum() / max(allowed.sum(), 1))  # noqa: E731
     out = dict(n_trial=int(len(Ps)), frac_kepler_excluded=float(kex.mean()), frac_tess_excluded=frac(res == 2),
                frac_tess_supported=frac(res == 3), frac_tess_covered=frac(allowed & (n_cov > 0)),
-               supported_periods=[round(float(p), 3) for p in Ps[res == 3][:50]])
+               supported_periods=[round(float(p), 3) for p in Ps[res == 3][:50]],
+               supported_ranges=_ranges(Ps, res == 3), excluded_ranges=_ranges(Ps, res == 2, max_n=400))
     if out['frac_tess_supported'] > 0:
         out['label'], out['note'] = 'mixed', f"TESS dips at {int((res == 3).sum())} trial periods; look by eye"
     elif out['frac_tess_excluded'] > 0.05:
