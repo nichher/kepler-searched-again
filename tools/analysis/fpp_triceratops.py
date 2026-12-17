@@ -134,7 +134,7 @@ def main():
     # Gaia DR3: no source within 12"; DR3 resolves pairs down to ~0.7" at small contrast and reaches ~dG 4-6 by 2-4"
     # (Ziegler et al. 2018, Brandeker & Cataldi 2019). Conservative curve, visual band:
     np.savetxt(cc, np.array([[0.7, 0.0], [1.0, 1.5], [1.5, 3.0], [2.0, 4.0], [3.0, 5.0], [5.0, 6.0], [12.0, 6.0]]),
-               fmt="%.2f")
+               fmt="%.2f", delimiter=",")  # triceratops reads it with delimiter=","
     for v in a.variants.split(","):
         target = tr.target(ID=a.kic, sectors=qs, mission="Kepler", search_radius=10, lightkurve_cache_dir=cache,
                            ra=radec[0], dec=radec[1])   # given, so triceratops skips its VizieR KIC lookup (404s)
