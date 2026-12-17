@@ -526,9 +526,30 @@ def test_v24_missing_data_paths():
     assert 'centroid-check' in o['warn'].split(), o
     assert vp._cd_ok(KEPLER_CD) and not vp._cd_ok(np.array([[1.0, 1.0], [1.0, 1.0 + 1e-9]]))
 
+def test_v24_uncalibrated_mirrored_sky_offset_warns():
+    """Mirrored star, < 3 null offsets (uncalibrated): the pooled rule decides, but a fail-level sky offset the pooled
+    shift does not show must still ask for a difference image (DeepSeek final check)."""
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1,
+                cen_mirrored=1, cen_n_quarters_fit=4, cen_sig=8.0, cen_offset_pix=5.0, cen_sig_det=4.0, cen_offset_pix_det=1.0)
+    assert 'centroid-offset' not in o['fails'], o
+    assert 'centroid-sky-offset' in o['warn'] and 'centroid-check' in o['warn'], o
+    # not on an unmirrored star, where the pooled shift measures the same vector
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1,
+                cen_mirrored=0, cen_n_quarters_fit=4, cen_sig=8.0, cen_offset_pix=5.0, cen_sig_det=4.0, cen_offset_pix_det=0.4)
+    assert 'centroid-sky-offset' not in o['warn'], o
+
+
+def test_v24_legacy_row_centroid_still_tested():
+    """A pre-2.4 row has only cen_sig / cen_offset_pix (detector frame): the centroid rule must use them, not skip."""
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=8.0, cen_offset_pix=5.0)
+    assert 'centroid-offset' in o['fails'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=8.0, cen_offset_pix=2.0)
+    assert 'centroid-offset' not in o['fails'] and 'centroid-check' in o['warn'], o
+
+
 if __name__ == '__main__':
     names = [n for n in list(globals()) if n.startswith('test_')]
     for name in names:
         globals()[name](); print('ok', name)
-    assert len(names) == 30 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
+    assert len(names) == 32 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
     print(f'{len(names)} tests ok')
