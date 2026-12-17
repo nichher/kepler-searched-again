@@ -700,7 +700,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
         # tests the neighbour, not this source
         pass
-    elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+    else:
+        # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
+        # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
+        # CROWDSAP 0.4 gave sap_ratio ~0.4 and failed). Missing or non-positive CROWDSAP -> 1 as before.
+        cw = g('crowdsap'); cw = cw if np.isfinite(cw) and cw > 0 else 1.0
+        if not 0.5 < g('sap_ratio') / cw < 2: f.append('sap-pdc')
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
