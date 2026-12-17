@@ -94,7 +94,7 @@ the thresholds are higher still (plain 31.7, tolerant 11.4) and both lose most p
 fold is ahead or level on wobbling plants too (plain 21/10/7, tolerant 17/10/7 at 1/2/4 lengths). The flip veto
 was applied to the blanks only; the plants' flipped curves carry no planted signal, so it would rarely touch them.
 
-So once both folds face the same all-period test, **the tolerant fold no longer beats the plain fold**: it gains
+So once both folds face the same all-period test, **the tolerant fold shows no clear overall gain over the plain fold**: it gains
 one or two wobbling plants and loses half the steady ones. The edge in the planted test came from its narrow
 window. A GPU version of the tolerant fold is not worth building. QATS still pays off on strong known wobblers
 (KOI-142), but only where single transits are already visible, which the main search finds anyway.
@@ -135,12 +135,15 @@ SES 100 and up, 25 vs 2 (`shortlist_ses20.csv`).
 - 7 are clean single deep dips. 5 of them (KIC 7947784, 6234593, 10190048, 8426957, 5623581) are already in
   published long-period single-transit lists (Herman et al. 2019, Kawahara & Masuda 2019,
   Foreman-Mackey et al. 2016; `data/known/known_longperiod_kics.csv`). Two are not in those lists:
-  KIC 5125633 (8.4% deep, ~5 h, day 670.3) and KIC 9413755 (0.93% deep, ~12 h, day 1475.6). From the catalogue
-  star sizes, if each dip is the object crossing that star, the object is about 1.9 and 1.7 Jupiter radii (from
-  the deepest point): a small star or an inflated giant planet. A single dip cannot rule out a grazing eclipse
-  or a glitch. The star's light
-  centre does not move during either dip once the slow pointing drift is removed (shift under 0.03 pixel per unit
-  depth), so both dips are on the target star. One dip each; nothing more can be said from Kepler alone.
+  KIC 5125633 (8.4% deep, ~4.9 h at half depth, day 670.3) and KIC 9413755 (0.93% deep, ~6.9 h at half depth, day 1475.6). From the catalogue
+  star sizes, if each dip is the object crossing that star, the object is nominally about 1.9 and 1.7 Jupiter radii
+  (central crossing of a uniform, undiluted disk; limb darkening, impact parameter, dilution and the KIC radius
+  error are not included, so these are rough): a small star or an inflated giant planet. A single dip cannot rule
+  out a grazing eclipse or a glitch. **Where the light comes from is not established:** an earlier note said the
+  light centre does not move during either dip, but that check was never committed and cannot be reproduced, so
+  both dips are "centroid inconclusive" until a committed centroid test (with its uncertainty) is run.
+  (Correction 2026-12-17, after the MAI-2 review: the 9413755 duration was 12 h, which was the full event window,
+  not the 6.9 h half-depth width.) One dip each; nothing more can be said from Kepler alone.
 
 So the full run found no new comet. It does show the search works at scale: it independently recovered the
 best-known odd dip in Kepler and five published single transits, and the false-alarm rate is now measured.
@@ -175,3 +178,15 @@ Published transit times from arXiv 1208.3712 (Kepler-38), 1904.07255 (Kepler-47)
 (Kepler-64), 1401.7275 (Kepler-413), 1409.1605 (Kepler-453), 1512.00189 (Kepler-1647), 2001.02840 (Kepler-1661)
 and 1708.06069 (KIC 3542116; the KIC 11084727 dip window is read from a figure in the same paper). The
 Kepler-1661 times are model predictions from its paper.
+
+
+## Review notes (MAI-2, 2026-12-17)
+- The 69 vs 27 stars above SES 50 (25 vs 2 above SES 100) reproduce from the committed event file, and real and
+  flipped curves get the same preprocessing. The counts are conditional on keeping the top five events per star;
+  a population-wide false-alarm rate would need every qualifying event kept.
+- Wobble test: at 1 % FAP the tolerant fold is slightly better on every wobbling bin (16/31 vs 15/31, 8/29 vs 6/29,
+  7/31 vs 6/31) and much worse on steady planets (12/28 vs 24/28); at 5 % it is tied or behind. Limits: the
+  flipped-curve veto lowers the noise threshold but is not applied to the planted planets, and plants are scored
+  near the planted period rather than recovered from the full spectrum. The direction stays dropped (no GPU
+  version), but "no better" is too strong; the result is mixed.
+- KIC 5125633 and 9413755: centroid not established (see above).
