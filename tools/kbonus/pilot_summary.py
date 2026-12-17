@@ -15,7 +15,7 @@ For every detection the search acted on (det 1) with MES >= --min-mes:
   new      neither
 Inverted runs give the false-alarm count at the same threshold (the control).
 """
-import argparse, collections, csv, glob, gzip, math, os, re
+import argparse, bisect, collections, csv, glob, gzip, math, os, re
 
 BKJD_TO_MJD = 54832.5
 HARM = (1, 2, 0.5, 3, 1 / 3, 4, 0.25)   # 4P and P/4 too (KOI-5513 found at P/4, KOI-2475 at 4P; 2026-12-16)
@@ -96,6 +96,7 @@ def read(d):
 
 st, det = read(a.res)
 rows = []
+leaks_by_pid = collections.defaultdict(list)   # earlier leak rows per source (was a scan of all rows: O(n^2))
 for pid, ds in det.items():
     s = src[pid]
     for d in sorted(ds, key=lambda d: d['ps']):
@@ -104,8 +105,8 @@ for pid, ds in det.items():
         lk = leak_match(d, [s['own']] + [s['tpf']] + ([s['nn']] if s['nn'] else []))
         bk = [x for x in betka.get(s['gaia'], ()) if pmatch(d['P'], x[0])]
         if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
-            for r0 in rows:
-                if r0['pid'] == pid and r0['cls'] == 'leak' and pmatch(d['P'], r0['period_d']):
+            for r0 in leaks_by_pid[pid]:
+                if pmatch(d['P'], r0['period_d']):
                     base = min(d['P'], r0['period_d']); ph = ((d['E'] - r0['epoch_mjd']) / base) % 1.0
                     tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
                     if min(ph, 1 - ph) * base < tol:   # same events as the earlier leak, not just a period alias
@@ -114,13 +115,17 @@ for pid, ds in det.items():
         rows.append(dict(pid=pid, own=s['own'], gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
                          cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
+        if cls == 'leak': leaks_by_pid[pid].append(rows[-1])
 # systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
 def _same(a, b):
     if abs(a['period_d'] / b['period_d'] - 1) > 0.005: return False
     dd = (a['epoch_mjd'] - b['epoch_mjd']) % a['period_d']
     return min(dd, a['period_d'] - dd) < 0.5
+# rows sorted by period; _same(r, o) needs o's period within [P / 1.005, P / 0.995] (a window search, not O(n^2))
+_byP = sorted(rows, key=lambda o: o['period_d']); _Ps = [o['period_d'] for o in _byP]
 for r in rows:
-    r['coinc'] = len({o['pid'] for o in rows if o['pid'] != r['pid'] and _same(r, o)})   # distinct other sources
+    lo = bisect.bisect_left(_Ps, r['period_d'] / 1.0051); hi = bisect.bisect_right(_Ps, r['period_d'] / 0.9949)
+    r['coinc'] = len({o['pid'] for o in _byP[lo:hi] if o['pid'] != r['pid'] and _same(r, o)})   # distinct other sources
     if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
 rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
