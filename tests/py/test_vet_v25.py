@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""vet_periodic v2.5 (synthetic, no network), vetter queue V05:
+1. TTV-aware depth test: a planet whose transits move on a smooth TTV curve fails the linear-ephemeris depth test but
+   passes with each transit at its own smoothed time ('inconsistent-depths-ttv' warning); the same timing jitter drawn
+   independently per transit (no TTV curve) and an eclipsing binary with varying depths still fail;
+2. occultation allowance: an ultra-short-period planet's own occultation at phase 0.5 (Kepler-10 b-like) only warns
+   ('secondary-occultation'); a secondary off phase 0.5, or deeper than a planet's occultation, still fails;
+3. rows without the v2.5 columns (older versions) keep the v2.4 verdicts."""
+import math, os, sys
+import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_vet_periodic import run  # noqa: E402
+import vet_periodic as vp  # noqa: E402
+
+EP = 55000.3
+
+
+def lc_with(seed, P, dur_h, depth, noise=150e-6, shift=None, depths=None, sec=None, quarters=4):
+    """4 quarters of 88 d; transit n centred at EP + n P + shift(n) days; depths(n) optional; sec = (phase, depth)"""
+    rng = np.random.default_rng(seed)
+    t = np.concatenate([55000 + 93 * q + np.arange(0, 88, vp.CAD) for q in range(quarters)])
+    qt = np.concatenate([np.full(np.arange(0, 88, vp.CAD).size, q) for q in range(quarters)])
+    n = np.round((t - EP) / P).astype(int)
+    s = np.array([shift(k) for k in n]) if shift else 0.0
+    ph = t - (EP + n * P + s)
+    d = np.array([depths(k) for k in n]) if depths else depth
+    pdc = 1 + noise * rng.standard_normal(t.size)
+    pdc -= np.where(np.abs(ph) < 0.5 * dur_h / 24, d, 0.0)
+    if sec:
+        p0, sd = sec
+        php = ((t - EP) / P - p0 + 0.5) % 1 - 0.5
+        pdc[np.abs(php) < 0.5 * dur_h / 24 / P] -= sd
+    sap = pdc + 20e-6 * rng.standard_normal(t.size)
+    cx = 500 + 1e-3 * rng.standard_normal(t.size); cy = 300 + 1e-3 * rng.standard_normal(t.size)
+    return dict(t=t, pdc=pdc, sap=sap, q=np.zeros(t.size, int), qt=qt, cx=cx, cy=cy)
+
+
+P, DUR = 7.8, 3.0
+AMP = 1.35 / 24         # 81 min TTV amplitude (Kepler-247-like), inside the +-half-duration search
+
+
+def ttv(k):
+    return AMP * math.sin(2 * math.pi * k / 11.0)
+
+
+def test_v25_ttv_planet_warns_not_fails():
+    o = run(lc_with(1, P, DUR, 3000e-6, shift=ttv), P=P, ep=EP, dur_h=DUR)
+    assert not o['chi2_p_clip'] > 1e-3, o                  # the linear fold smears the depths
+    assert o['chi2_p_ttv'] > 1e-3 and o['ttv_coh_p'] < 1e-3, o
+    assert 30 < o["ttv_rms_min"] < 90, o
+    assert 'inconsistent-depths' not in o['fails'].split(), o
+    assert 'inconsistent-depths-ttv' in o['warn'], o
+
+
+def test_v25_uncorrelated_jitter_still_fails():
+    rng = np.random.default_rng(7); jit = {k: rng.uniform(-AMP * 1.4, AMP * 1.4) for k in range(-5, 60)}
+    o = run(lc_with(2, P, DUR, 3000e-6, shift=lambda k: jit[k]), P=P, ep=EP, dur_h=DUR)
+    assert not o['chi2_p_clip'] > 1e-3, o
+    assert not o['ttv_coh_p'] < 1e-3, o
+    assert 'inconsistent-depths' in o['fails'].split(), o
+
+
+def test_v25_varying_depths_without_ttv_still_fail():
+    rng = np.random.default_rng(3); dd = {k: rng.uniform(500e-6, 2500e-6) for k in range(-5, 60)}
+    o = run(lc_with(4, P, DUR, None, depths=lambda k: dd[k]), P=P, ep=EP, dur_h=DUR)
+    assert 'inconsistent-depths' in o['fails'].split(), o
+
+
+def test_v25_ordinary_planet_unchanged():
+    o = run(lc_with(5, P, DUR, 400e-6), P=P, ep=EP, dur_h=DUR)
+    assert o['pass'] == 1 and np.isnan(o['chi2_p_ttv']), o
+
+
+PK, DK = 0.8375, 1.8      # Kepler-10 b: P, duration (h); R*/a ~ pi T / P = 0.28
+
+
+def test_v25_occultation_allowance_value():
+    o = run(lc_with(6, PK, DK, 150e-6, noise=40e-6), P=PK, ep=EP, dur_h=DK)
+    ra = math.pi * DK / 24 / PK
+    assert ra ** 2 < o['occ_max_frac'] <= 0.1, o            # reflected (R*/a)^2 = 0.079 plus a thermal term
+
+
+def test_v25_kepler10b_like_occultation_warns():
+    o = run(lc_with(6, PK, DK, 150e-6, noise=40e-6, sec=(0.5, 9e-6)), P=PK, ep=EP, dur_h=DK)
+    assert o['sec_sig'] >= 5 and o['sec_depth_ppm'] > 0.03 * o['depth_ppm'], o   # the v2.4 rule fails it
+    assert 'secondary' not in o['fails'].split(), o
+    assert 'secondary-occultation' in o['warn'], o
+    assert o['pass'] == 1, o
+
+
+def test_v25_eb_secondary_still_fails():
+    o = run(lc_with(6, PK, DK, 150e-6, noise=40e-6, sec=(0.5, 60e-6)), P=PK, ep=EP, dur_h=DK)
+    assert 'secondary' in o['fails'].split(), o
+
+
+def test_v25_off_phase_secondary_still_fails():
+    o = run(lc_with(6, PK, DK, 150e-6, noise=40e-6, sec=(0.3, 12e-6)), P=PK, ep=EP, dur_h=DK)
+    assert abs(o['sec_phase'] - 0.3) < 0.05, o
+    assert 'secondary' in o['fails'].split(), o
+
+
+BASE = dict(snr=12.0, snr_clip=12.0, n_tr=100, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=100.0,
+            chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=0.0, cen_offset_pix=0.0, wing_frac=0.0,
+            wing_sig=0.0, period_d=0.84, duration_h=1.8, null_chi2red=1.0, half_z=1.0, season_p=0.5,
+            season_minfrac=0.9, ph05_frac=0.0, ph05_snr=0.0, ph05_n=10, ph05_share=0.1)
+
+
+def verdict(**kw):
+    o = dict(BASE, **kw); vp.verdict(o, 3); return o
+
+
+def test_v25_verdict_rules():
+    sec = dict(sec_sig=6.0, sec_depth_ppm=6.0, sec_phase=0.5)
+    assert 'secondary' in verdict(**sec)['fails'].split()                     # legacy row: no occ_max_frac
+    o = verdict(occ_max_frac=0.09, **sec)
+    assert 'secondary' not in o['fails'].split() and 'secondary-occultation' in o['warn']
+    assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_phase=0.3))['fails'].split()
+    assert 'secondary' in verdict(occ_max_frac=0.02, **sec)['fails'].split()  # long period: 3 % rule
+    assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_sig=40.0, sec_depth_ppm=30.0))['fails'].split()
+    assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5)['fails'].split()   # legacy row
+    o = verdict(chi2_p_clip=1e-5, chi2_p_ttv=0.2, ttv_coh_p=1e-6)
+    assert 'inconsistent-depths' not in o['fails'].split() and 'inconsistent-depths-ttv' in o['warn']
+    assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5, chi2_p_ttv=0.2, ttv_coh_p=0.3)['fails'].split()
+    assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5, chi2_p_ttv=1e-5, ttv_coh_p=1e-6)['fails'].split()
