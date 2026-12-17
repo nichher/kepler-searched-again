@@ -1,0 +1,126 @@
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+index 4a93bf6b..3f404cd8 100644
+--- a/.github/workflows/tests.yml
++++ b/.github/workflows/tests.yml
+@@ -42,7 +42,9 @@ jobs:
+           # pytest collects every test_ function (the __main__ loops ran only some: test_vet_v24's ran test_v24*
+           # names defined above its guard, so later tests never ran in CI)
+           python3 -m pip install --quiet pytest
+-          python3 -m pytest -q tests/py/test_vet_periodic.py tests/py/test_vet_v24.py
++          python3 -m pytest -q tests/py/test_vet_periodic.py tests/py/test_vet_v24.py tests/py/test_vet_kbonus_cuts.py
++          python3 tests/py/test_kbonus_invert.py
++          python3 tests/py/test_kbonus_summary.py
+           python3 tests/py/test_batch_candidates.py
+           bash -n scripts/vet_live.sh scripts/vet_live_env.sh
+           python3 tests/py/test_gp_depth.py
+diff --git a/tests/py/test_vet_kbonus_cuts.py b/tests/py/test_vet_kbonus_cuts.py
+new file mode 100644
+index 00000000..5acc7931
+--- /dev/null
++++ b/tests/py/test_vet_kbonus_cuts.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""The KBonus v1 cuts in vet_periodic.verdict() act only with --kbonus.
++
++1. Without --kbonus, no KBonus cut ever fires on main-run rows (tests/data/vet_live_main0609_sample.csv = all 65
++   main06-09 passes + 935 random other v2.3 rows), and adding the KBonus cut values to a non-kbonus cuts dict changes
++   no verdict. (Before v2.4 this test also required v2.3's exact verdicts; v2.4 changes main verdicts on purpose,
++   e.g. the CROWDSAP-aware SAP/PDC test and the clipped-snr floor, so that half no longer applies.)
++2. With --kbonus, each of the three cuts fires on its own and a clean row still passes."""
++import csv, importlib.util, math, os, sys
++
++ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++spec = importlib.util.spec_from_file_location('vp', os.path.join(ROOT, 'tools', 'analysis', 'vet_periodic.py'))
++vp = importlib.util.module_from_spec(spec)
++argv, sys.argv = sys.argv, ['vet_periodic.py']
++spec.loader.exec_module(vp)
++sys.argv = argv
++
++SKIP = ('fails', 'warn', 'pass', 'vet_cfg', 'kic', 'shape')
++
++
++def metrics(r):
++    o = {}
++    for k, v in r.items():
++        if k in SKIP or v in ('', None):
++            continue
++        try:
++            o[k] = float(v)
++        except ValueError:
++            o[k] = v
++    o['n_tr'] = int(o.get('n_tr', 0))
++    return o
++
++
++n = 0
++for r in csv.DictReader(open(os.path.join(ROOT, 'tests', 'data', 'vet_live_main0609_sample.csv'))):
++    o = metrics(r); o2 = dict(o)
++    vp.verdict(o, 3, cuts={'legacy': 1})
++    vp.verdict(o2, 3, cuts=dict({'legacy': 1}, **{f'kb_{k}': v for k, v in vp.KBONUS_CUTS.items()}))
++    assert not any(w.startswith('kb-') for w in (o['fails'] + ' ' + o['warn']).split()), (r['kic'], o['fails'])
++    assert (o['fails'], o['warn'], o['pass']) == (o2['fails'], o2['warn'], o2['pass']), r['kic']
++    n += 1
++assert n == 1000, n
++
++clean = dict(snr=20.0, snr_clip=20.0, n_tr=20, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=1000.0,
++             chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=0.0, cen_offset_pix=0.0, wing_frac=0.0, wing_sig=0.0,
++             period_d=5.0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9, ph05_frac=0.0, ph05_snr=0.0,
++             ph05_n=10, ph05_share=0.1)
++KB = dict(kbonus=1)
++
++
++def fails(over, cuts=KB):
++    o = dict(clean, **over)
++    vp.verdict(o, 3, cuts=cuts)
++    return o['fails'].split()
++
++
++assert fails({}) == [] and fails({}, cuts=None) == []
++assert fails({'snr_clip': 9.0}) == ['kb-snr-clipped'] and fails({'snr_clip': 9.0}, cuts=None) == []
++assert fails({'snr_clip': 6.0}) == ['snr-clipped']                       # the old floor still names itself
++assert fails({'season_minfrac': 0.4}) == ['kb-seasonal'] and fails({'season_minfrac': 0.4}, cuts=None) == []
++assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}) == ['kb-secondary']
++assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}, cuts=None) == []
++assert fails({'sec_sig': 6.0, 'sec_depth_ppm': 100.0}) == ['secondary']  # not reported twice
++assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0}) == ['kb-secondary']
++print(f'vet_periodic: {n} saved main-run rows reproduce without --kbonus; KBonus v1 cuts act only with --kbonus: ok')
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 591ef46b..1c46f9e2 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -788,6 +788,10 @@ def round_row(o):
+ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
+ 
+ 
++# --kbonus only: flipped-control false alarms on KBonus PSF light curves have weak seasons, secondaries and clipped snr
++KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
++
++
+ def verdict(o, min_events, min_snr=7.0, cuts=None):
+     cu = dict(V22_CUTS, **(cuts or {}))
+     if o.get('fails') == 'no-data':
+@@ -813,8 +817,14 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+     elif not sc >= min_snr: f.append('snr-clipped')
+     if cu.get('kbonus'):
+         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
+-        # tests the neighbour, not this source
+-        pass
++        # tests the neighbour, not this source. The clipped-snr floor is applied above for every mode (v2.4).
++        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes as
++        # negatives and 193 confirmed planets as positives; held-out pilot flipped passes 3 -> 0. All three only
++        # with --kbonus, so main-run verdicts are unaffected (tests/py/test_vet_kbonus_cuts.py).
++        if np.isfinite(sc) and min_snr <= sc < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
++        if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
++        if (g('sec_sig') / math.sqrt(scale) >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
++                and 'secondary' not in f): f.append('kb-secondary')
+     else:
+         # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
+         # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
+@@ -977,6 +987,7 @@ def main():
+                 season_p=a.season_max_p, season_frac=a.season_min_frac)
+     if a.kbonus:
+         cuts['kbonus'] = 1
++        cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
+     if a.legacy_rows:
+         cuts['legacy'] = 1
+     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())

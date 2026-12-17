@@ -1,0 +1,87 @@
+commit e3cb301c comet_centroid, DeepSeek review: neighbours also reported relative to the out-of-dip photocentre (the frame of the regression offset); difference image refuses an empty in-dip match instead of using all cadences; median-minus-mean noise; controls drawn until 50 are valid
+
+diff --git a/tools/analysis/comet_centroid.py b/tools/analysis/comet_centroid.py
+index 880ed4cd..b9c989d2 100644
+--- a/tools/analysis/comet_centroid.py
++++ b/tools/analysis/comet_centroid.py
+@@ -214,15 +214,18 @@ def difference_image(tpf_path, t_dip, f_by_time):
+         ra_obj, dec_obj = hdr0["RA_OBJ"], hdr0["DEC_OBJ"]
+     f = np.array([f_by_time.get(round(float(x), 6), 0.0) if np.isfinite(x)
+                   else 0.0 for x in t])
+-    fmax = f.max()
+-    in_dip = f >= IN_FRAC * fmax
++    fmax = np.nanmax(f)
++    if not np.isfinite(fmax) or fmax <= 0:      # no LC cadence matched: never fall back to "all cadences in-dip"
++        raise RuntimeError("difference image: no in-dip cadences matched between LC and TPF")
++    in_dip = np.isfinite(f) & (f > 0) & (f >= IN_FRAC * fmax)
+     out_dip = (np.abs(t - t_dip) > 0.5) & (np.abs(t - t_dip) <= WINDOW_D)
+     out_dip &= np.isfinite(t)
+     in_img = np.nanmean(cube[in_dip], axis=0)
+     out_img = np.nanmedian(cube[out_dip], axis=0)
+     diff = out_img - in_img
+     # per-pixel noise of the difference from out-of-dip cadence scatter
+-    noise = np.nanstd(cube[out_dip], axis=0) / np.sqrt(max(in_dip.sum(), 1))
++    # (median of n_out minus mean of n_in: variance sigma^2 (1/n_in + (pi/2)/n_out); DeepSeek review)
++    noise = np.nanstd(cube[out_dip], axis=0) * np.sqrt(1.0 / max(in_dip.sum(), 1) + (np.pi / 2) / max(out_dip.sum(), 1))
+     # peak pixel
+     pk = np.unravel_index(np.nanargmax(diff), diff.shape)
+     # flux-weighted centroid of positive part within 3 px of peak
+@@ -233,6 +236,10 @@ def difference_image(tpf_path, t_dip, f_by_time):
+     cy = float((w * yy).sum() / w.sum())
+     # target position in stamp pixels from WCS (0-based)
+     tx, ty = wcs.world_to_pixel_values(ra_obj, dec_obj)
++    # out-of-dip photocentre in the stamp (flux-weighted, finite positive pixels): the regression offset d is
++    # relative to this photocentre, not to the catalogue target position (DeepSeek review)
++    wo = np.where(np.isfinite(out_img), np.clip(out_img, 0, None), 0.0)
++    pcx, pcy = float((wo * xx).sum() / wo.sum()), float((wo * yy).sum() / wo.sum())
+     return {
+         "shape": list(diff.shape),
+         "n_in": int(in_dip.sum()), "n_out": int(out_dip.sum()),
+@@ -244,6 +251,8 @@ def difference_image(tpf_path, t_dip, f_by_time):
+         "target_stamp_xy": [float(tx), float(ty)],
+         "peak_minus_target_px": [float(pk[1] - tx), float(pk[0] - ty)],
+         "centroid_minus_target_px": [cx - float(tx), cy - float(ty)],
++        "photocentre_stamp_xy": [pcx, pcy],
++        "photocentre_minus_target_px": [pcx - float(tx), pcy - float(ty)],
+         "diff_image": [[None if not np.isfinite(v) else round(float(v), 2)
+                         for v in row] for row in diff],
+         "_wcs": wcs,
+@@ -282,8 +291,8 @@ def analyse(kic, t_dip, depth_nom, fwhm_h, outdir):
+     # (a)+(b) for MOM (and PSF if present), errors from 50 control times
+     rng = np.random.default_rng(RNG_SEED + kic)
+     t_lo, t_hi = np.nanmin(t) + WINDOW_D, np.nanmax(t) - WINDOW_D
+-    controls = []
+-    while len(controls) < N_NULL:
++    controls = []                       # candidate control times; valid ones are kept below (up to N_NULL)
++    while len(controls) < 6 * N_NULL:
+         cand = rng.uniform(t_lo, t_hi)
+         if abs(cand - t_dip) > 3.0:      # keep clear of the real dip
+             controls.append(cand)
+@@ -294,9 +303,15 @@ def analyse(kic, t_dip, depth_nom, fwhm_h, outdir):
+             continue
+         meas = centroid_measurement(t, series[c1], series[c2], t_dip,
+                                     rel, f_clip, quality)
+-        nulls = [centroid_measurement(t, series[c1], series[c2], c0,
+-                                      rel, f_clip, quality) for c0 in controls]
+-        nulls = [n for n in nulls if n is not None]
++        nulls = []
++        for c0 in controls:              # draw until N_NULL controls are valid (gap-hit windows return None)
++            n = centroid_measurement(t, series[c1], series[c2], c0, rel, f_clip, quality)
++            if n is not None:
++                nulls.append(n)
++            if len(nulls) >= N_NULL:
++                break
++        if len(nulls) < 10:
++            raise RuntimeError(f"only {len(nulls)} valid control windows for KIC {kic}")
+         shift_err = np.std([n["shift_px"] for n in nulls], axis=0, ddof=1)
+         off_err = np.std([n["offset_px"] for n in nulls], axis=0, ddof=1)
+         # robust (MAD) errors too, in case of outlier control windows
+@@ -333,6 +348,8 @@ def analyse(kic, t_dip, depth_nom, fwhm_h, outdir):
+         nx, ny = wcs.world_to_pixel_values(nb["ra"], nb["dec"])
+         nb["stamp_xy"] = [float(nx), float(ny)]
+         nb["offset_from_target_px"] = [float(nx - tx), float(ny - ty)]
++        pcx, pcy = diff["photocentre_stamp_xy"]
++        nb["offset_from_photocentre_px"] = [float(nx - pcx), float(ny - pcy)]   # compare with MOM offset_px
+     result["gaia_neighbours_20arcsec"] = neighbours
+     return result
+ 

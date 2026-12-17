@@ -1,0 +1,52 @@
+commit 23e3f948 vet-oracle rv1: main06-09 re-vet at vet-v24 4c474b93 + fainv10k inverted false alarms v2.3 vs v2.4
+
+diff --git a/scripts/analysis/fa_oracle.sh b/scripts/analysis/fa_oracle.sh
+new file mode 100755
+index 00000000..e3e0684d
+--- /dev/null
++++ b/scripts/analysis/fa_oracle.sh
+@@ -0,0 +1,28 @@
++#!/bin/bash
++# Inverted false alarms (fainv10k, 2,235 inverted detections) vetted by v2.3 and v2.4 (vet-v24 4c474b93) on the
++# Oracle runner, 22 shards per version; summary printed. Run after the main06-09 re-vet in the same job.
++set -o pipefail
++mkdir -p "$OUT"; N=22; C=data/lists/scorecard_fainv10k_cands.csv
++for i in $(seq 0 $((N - 1))); do head -1 $C > /tmp/fa_in$i.csv; tail -n +2 $C | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/fa_in$i.csv; done
++for v in v23 v24; do
++  f=tools/analysis/vet_periodic.py; [ $v = v23 ] && f=tools/analysis/vet_periodic_v23.py
++  seq 0 $((N - 1)) | VET_TRANSFORM=invert F=$f V=$v nice -n 19 xargs -P $N -I{} bash -c \
++    '$PY $F /tmp/fa_in{}.csv --outdir $OUT/fa_$V/s{} --cache $CACHE --min-events 3 --known data/known/dr25_koi_ephem.csv > /tmp/fa_$V{}.log 2>&1; tail -1 /tmp/fa_$V{}.log'
++done
++$PY - "$OUT" <<'PYEOF'
++import csv, glob, sys, collections, math
++def wilson(k, n, z=1.96):
++    if n == 0: return (float('nan'),) * 2
++    p = k / n; d = 1 + z * z / n; c = p + z * z / (2 * n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
++    return ((c - h) / d, (c + h) / d)
++res = {}
++for v in ('v23', 'v24'):
++    rows = [r for f in glob.glob(f'{sys.argv[1]}/fa_{v}/s*/metrics.csv') for r in csv.DictReader(open(f))]
++    res[v] = {(r['kic'], r['period_d']): r for r in rows}
++    k = sum(r.get('pass') == '1' for r in rows); lo, hi = wilson(k, 2235)
++    print(f'FA {v}: {k} pass of 2235 expected ({len(rows)} rows) = {k/2235:.4f} [{lo:.4f}, {hi:.4f}]')
++    print('  passes:', ' '.join(f"{r['kic']}:{float(r['period_d']):.2f}" for r in rows if r.get('pass') == '1'))
++a, b = res['v23'], res['v24']
++print('FA v23 pass -> v24 fail:', [k for k in a if a[k].get('pass') == '1' and b.get(k, {}).get('pass') != '1'])
++print('FA v23 fail -> v24 pass:', [k for k in b if b[k].get('pass') == '1' and a.get(k, {}).get('pass') != '1'])
++PYEOF
+diff --git a/vet.conf b/vet.conf
+index 70098a05..8c529420 100644
+--- a/vet.conf
++++ b/vet.conf
+@@ -1,5 +1,8 @@
+ # Settings for .github/workflows/vet-oracle.yml (push to branch vet-oracle-run; Oracle self-hosted runner)
+ # (earlier settings: see git history of this file)
+-# sco6 (2026-12-17): 8 scorecard injections per quiet star, vetter vet-v24 4c474b93 (final Code Router check)
+-CANDIDATES=
+-ORACLE_SCRIPT=scripts/analysis/scorecard_oracle.sh
++# rv1 (2026-12-17): main06-09 re-vet (13,825 rows, from vet-v24-run) with vetter v2.4 4c474b93 (final PR #13 head),
++# replacing the provisional 2b0e1953 numbers; then the fainv10k inverted false alarms, v2.3 vs v2.4.
++CANDIDATES=data/revet_main0609_all_candidates.csv
++VET_ARGS="--min-events 3 --known data/known/dr25_koi_ephem.csv"
++ORACLE_SHARDS=22
++ORACLE_SCRIPT=scripts/analysis/fa_oracle.sh

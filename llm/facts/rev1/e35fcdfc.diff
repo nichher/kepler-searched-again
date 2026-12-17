@@ -1,0 +1,70 @@
+commit e35fcdfc Gaia pilot: reuse the saved DR3 cone table, lower-case archive column names (crash on cone.source_id), fetch + score in one job
+
+diff --git a/tools/gaia/gaia_fetch.py b/tools/gaia/gaia_fetch.py
+index 70cc498c..19ccb5f4 100644
+--- a/tools/gaia/gaia_fetch.py
++++ b/tools/gaia/gaia_fetch.py
+@@ -115,15 +115,22 @@ def cone1(row):
+     return gaia(q)
+ 
+ 
+-t0 = time.time()
+-with ThreadPoolExecutor(int(os.environ.get('THREADS', '10'))) as ex:
+-    res = list(ex.map(cone1, rows))
+-bad = [r[0] for r, t in zip(rows, res) if t is None]
+-log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
+-frames = [t.to_pandas() for t in res if t is not None and len(t)]
+-if not frames:
+-    sys.exit('no DR3 cone')
+-cone = pd.concat(frames, ignore_index=True)
++if os.environ.get('CONE_CSV'):
++    # reuse a saved cone table (the 4,052 per-star cone queries take ~70 min on a free runner)
++    cone = pd.read_csv(os.environ['CONE_CSV'])
++    log('cone table from', os.environ['CONE_CSV'], len(cone), 'rows')
++else:
++    t0 = time.time()
++    with ThreadPoolExecutor(int(os.environ.get('THREADS', '10'))) as ex:
++        res = list(ex.map(cone1, rows))
++    bad = [r[0] for r, t in zip(rows, res) if t is None]
++    log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
++    frames = [t.to_pandas() for t in res if t is not None and len(t)]
++    if not frames:
++        sys.exit('no DR3 cone')
++    cone = pd.concat(frames, ignore_index=True)
++# the archive returns SOURCE_ID upper-case (run 49984354499 crashed on cone.source_id); use lower-case names
++cone.columns = [str(c).lower() for c in cone.columns]
+ cone.to_csv(os.path.join(OUT, 'dr3_cone4.csv'), index=False)
+ log('saved dr3_cone4.csv', len(cone), 'rows')
+ 
+diff --git a/tools/gaia/gaia_wobble.py b/tools/gaia/gaia_wobble.py
+index c653da22..082891f0 100644
+--- a/tools/gaia/gaia_wobble.py
++++ b/tools/gaia/gaia_wobble.py
+@@ -27,7 +27,9 @@ def rd(d, name):
+         p = os.path.join(d, n)
+         if os.path.exists(p):
+             try:
+-                return pd.read_csv(p, low_memory=False)
++                df = pd.read_csv(p, low_memory=False)
++                df.columns = [str(c).lower() for c in df.columns]   # the archive returns e.g. SOURCE_ID
++                return df
+             except pd.errors.EmptyDataError:
+                 return pd.DataFrame()
+     return None
+diff --git a/tools/gaia/run_pilot.py b/tools/gaia/run_pilot.py
+new file mode 100644
+index 00000000..c4ee5c6a
+--- /dev/null
++++ b/tools/gaia/run_pilot.py
+@@ -0,0 +1,11 @@
++#!/usr/bin/env python3
++"""Gaia wobble pilot, fetch + score in one job (for .github/workflows/gaia-pilot.yml).
++Usage: run_pilot.py TARGETS.csv   (env OUT = output dir; CONE_CSV = saved cone table to skip the cone queries)"""
++import os, subprocess, sys
++out = os.environ['OUT']; tg = sys.argv[1]
++r = subprocess.run([sys.executable, 'tools/gaia/gaia_fetch.py', tg])
++print('fetch exit', r.returncode, flush=True)
++os.makedirs(os.path.join(out, 'score'), exist_ok=True)
++r2 = subprocess.run([sys.executable, 'tools/gaia/gaia_wobble.py', out, tg, '--out', os.path.join(out, 'score')])
++print('score exit', r2.returncode, flush=True)
++sys.exit(r.returncode or r2.returncode)
