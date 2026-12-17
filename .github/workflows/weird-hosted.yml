@@ -1,0 +1,89 @@
+name: weirdness search full run on GitHub-hosted runners (free)
+# Push a change to weirdhosted.conf on branch claude/project-thread-mmc472: runs tools/analysis/weird_batch.py
+# over lines START..START+COUNT-1 of LIST, split across the matrix. Each star is downloaded, measured and deleted.
+# Results: one merged artifact weird-merged (features.csv.gz, status.txt, batch.log); nothing is pushed anywhere.
+# Scoring (weird_score.py) is run afterwards on one machine.
+on:
+  push:
+    branches: [claude/project-thread-mmc472]
+    paths: [weirdhosted.conf]
+permissions:
+  contents: read
+concurrency:
+  group: weird-hosted-${{ github.sha }}
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numpy, scipy, astropy
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy python3-scipy python3-astropy > /dev/null
+      - name: Measure this part
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set +e -uo pipefail
+          source weirdhosted.conf
+          per=$(( (COUNT + JOBS - 1) / JOBS ))
+          start=$(( START + PART * per ))
+          end=$(( START + COUNT ))
+          count=$(( end - start )); [ "$count" -gt "$per" ] && count=$per
+          [ "$count" -gt 0 ] || { echo "nothing to do"; exit 0; }
+          OUT=$PWD/out/$STAGE-p$PART; mkdir -p "$OUT" /tmp/weirdtmp
+          stop=$(( $(date +%s) + RUN_MIN * 60 ))
+          echo "lines $start + $count, $(nproc) CPUs"
+          python3 -I tools/analysis/weird_batch.py --list "$LIST" --start "$start" --count "$count" \
+            --out "$OUT" --tmp /tmp/weirdtmp --workers "$(nproc)" --fetch-workers 8 --fetch-threads 4 \
+            --deadline "$stop" > "$OUT/batch.log" 2>&1; rc=$?
+          echo "exit $rc"; tail -20 "$OUT/batch.log"
+          gzip -f "$OUT/features.jsonl" 2>/dev/null
+          true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: weird-part-${{ matrix.part }}
+          path: out/
+          retention-days: 14
+  collect:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: weird-part-*
+          path: parts
+          merge-multiple: true
+      - name: Merge the parts
+        run: |
+          set -uo pipefail
+          source weirdhosted.conf
+          M=merged/$STAGE; mkdir -p "$M"
+          cat parts/$STAGE-p*/status.txt > "$M/status.txt" 2>/dev/null || true
+          python3 -I - "$M/features.csv" parts/$STAGE-p*/features.jsonl.gz <<'PY'
+          import csv, gzip, json, sys
+          rows, keys = [], []
+          for p in sys.argv[2:]:
+              for l in gzip.open(p, 'rt'):
+                  r = json.loads(l); rows.append(r)
+                  for k in r:
+                      if k not in keys:
+                          keys.append(k)
+          with open(sys.argv[1], 'w', newline='') as fh:
+              w = csv.DictWriter(fh, fieldnames=keys); w.writeheader(); w.writerows(rows)
+          print(len(rows), 'rows')
+          PY
+          gzip -f "$M/features.csv"
+          for d in parts/$STAGE-p*/; do echo "== $d"; tail -3 "$d/batch.log" 2>/dev/null; done > "$M/batch.log"
+          echo "stars: $(wc -l < "$M/status.txt")"; awk '{print $2}' "$M/status.txt" | cut -d: -f1 | sort | uniq -c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weird-merged
+          path: merged/
+          retention-days: 30
