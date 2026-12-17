@@ -1,0 +1,276 @@
+Below is a git commit with bug fixes to a Kepler planet-vetting tool (vet_periodic.py verdict) and its scorecard (vet_scorecard.py injects synthetic transits into quiet stars; an off-target variant also adds the photocentre shift a contaminating source 4-15 arcsec away would cause; the vetter must reject those). The fixes were:
+1. The SAP/PDC depth ratio check now compares with CROWDSAP: PDC removes contaminating flux that SAP keeps, so an on-target transit's fractional depth in SAP is depth * CROWDSAP. New rule: 0.5 < sap_ratio / crowdsap < 2, crowdsap missing or <= 0 -> 1.
+2. The injected centroid shift now follows the per-cadence dip (dip[sel] * unit shift) instead of the central depth at every in-transit cadence.
+3. The workflow creates out/ and uses pipefail.
+Also the full vet_scorecard.py after the fix.
+Check: are the fixes correct physics and code? Any new bug introduced? Edge cases (CROWDSAP near 0, NaN sap_ratio, per-quarter crowding varying, sign of the photocentre shift relative to the source direction, pipefail with tail)? Is the photocentre shift for a dimming source at offset s from the target really -dip * s (to first order, in which frame, and does it need dilution by the target's flux share)? Report real problems only, with the fix. If all correct, say so in one line per fix.
+
+
+===== FILE: llm/facts/fixcheck/fix_scorecard.diff (84 lines) =====
+     1	commit d9e3b07ee4914d00556664cf7f5bace3e82f40cb
+     2	Author: Claude <noreply@anthropic.com>
+     3	Date:   Thu Dec 17 07:58:40 2026 -0800
+     4	
+     5	    DeepSeek Flash review fixes: SAP/PDC depth ratio judged against CROWDSAP (true planets on crowded stars failed sap-pdc); off-target injection centroid shift follows the per-cadence dip, not the central depth; scorecard injection jobs create out/ and use pipefail (run 50070091255 wrote no injection rows); test
+     6	
+     7	diff --git a/.github/workflows/scorecard.yml b/.github/workflows/scorecard.yml
+     8	index 4e6d9a98..d588c39b 100644
+     9	--- a/.github/workflows/scorecard.yml
+    10	+++ b/.github/workflows/scorecard.yml
+    11	@@ -24,6 +24,7 @@ jobs:
+    12	       - name: Injections (this shard)
+    13	         run: |
+    14	           grep -v '^#' data/lists/scorecard_quiet600.txt | awk -v n=8 -v i=${{ matrix.shard }} '(NR - 1) % n == i' > /tmp/stars.txt
+    15	+          set -o pipefail; mkdir -p out
+    16	           python3 tools/analysis/vet_scorecard.py /tmp/stars.txt out/inj${{ matrix.shard }}.csv --seed $((20261216 + ${{ matrix.shard }})) \
+    17	             --cache /tmp/lc_cache --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py 2>&1 | tail -3
+    18	       - uses: actions/upload-artifact@v4
+    19	diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+    20	index 656fcc69..996d069f 100644
+    21	--- a/tests/py/test_vet_v24.py
+    22	+++ b/tests/py/test_vet_v24.py
+    23	@@ -330,3 +330,18 @@ if __name__ == '__main__':
+    24	     for name, f in list(globals().items()):
+    25	         if name.startswith('test_v24'):
+    26	             f(); print('ok', name)
+    27	+
+    28	+
+    29	+def test_sap_ratio_judged_against_crowdsap():
+    30	+    """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
+    31	+    import importlib.util, pathlib
+    32	+    p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
+    33	+    spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
+    34	+    spec.loader.exec_module(vp)
+    35	+    base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
+    36	+                chi2_p_clip=0.5, max_frac=0.1)
+    37	+    for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
+    38	+                              (0.2, 1.0, True)):
+    39	+        o = dict(base, crowdsap=crowd, sap_ratio=ratio)
+    40	+        vp.verdict(o, 3)
+    41	+        assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
+    42	diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+    43	index 12d72abe..05e532b8 100644
+    44	--- a/tools/analysis/vet_periodic.py
+    45	+++ b/tools/analysis/vet_periodic.py
+    46	@@ -700,7 +700,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+    47	         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
+    48	         # tests the neighbour, not this source
+    49	         pass
+    50	-    elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+    51	+    else:
+    52	+        # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
+    53	+        # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
+    54	+        # CROWDSAP 0.4 gave sap_ratio ~0.4 and failed). Missing or non-positive CROWDSAP -> 1 as before.
+    55	+        cw = g('crowdsap'); cw = cw if np.isfinite(cw) and cw > 0 else 1.0
+    56	+        if not 0.5 < g('sap_ratio') / cw < 2: f.append('sap-pdc')
+    57	     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+    58	     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+    59	     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+    60	diff --git a/tools/analysis/vet_scorecard.py b/tools/analysis/vet_scorecard.py
+    61	index 161093a4..93ce31f1 100644
+    62	--- a/tools/analysis/vet_scorecard.py
+    63	+++ b/tools/analysis/vet_scorecard.py
+    64	@@ -145,8 +145,10 @@ for kic in stars:
+    65	                     cd = np.array([[lc['cd11'][i0], lc['cd12'][i0]], [lc['cd21'][i0], lc['cd22'][i0]]])
+    66	                     if not np.all(np.isfinite(cd)):
+    67	                         continue
+    68	-                    dpix = np.linalg.solve(cd, -depth * src)          # photocentre moves away from the dimming source
+    69	-                    lc['cx'][sel] += dpix[0]; lc['cy'][sel] += dpix[1]
+    70	+                    # photocentre moves away from the dimming source, in proportion to the dip at each cadence
+    71	+                    # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
+    72	+                    upix = np.linalg.solve(cd, -src)
+    73	+                    lc['cx'][sel] += dip[sel] * upix[0]; lc['cy'][sel] += dip[sel] * upix[1]
+    74	             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
+    75	             for name, m in vers:
+    76	                 try:
+    77	@@ -170,6 +172,7 @@ for kic in stars:
+    78	                     r['vet_' + k] = o.get(k, '')
+    79	                 rows.append(r)
+    80	     print(kic, 'done', flush=True)
+    81	+os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
+    82	 with open(a.out, 'w', newline='') as f:
+    83	     cols = []
+    84	     for r in rows:
+
+
+===== FILE: llm/facts/fixcheck/vet_scorecard.py (180 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vetter scorecard, part 1 (first-principles check, 2026-12-16): injections into real Kepler light curves, where the
+     3	truth is known by construction. For each quiet star (no KOI / TCE / EB on it) two signals are planted at a random
+     4	ephemeris and vetted by every vetter version given, on the identical light curve:
+     5	  on   a box transit in PDC and SAP flux (a planet on the target): the vetter should PASS it (completeness)
+     6	  off  the same dip plus the photocentre shift a source OFF_ARCSEC away would cause (a blend): each quarter's
+     7	       in-transit centroid moves by -depth x (source - target), mapped to pixels through that quarter's own aperture
+     8	       WCS. The centroid test should catch it.
+     9	Usage: vet_scorecard.py STARS.txt OUT.csv --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py
+    10	       [--seed S] [--cache DIR] [--per-star 1]
+    11	Changes after the MAI-2 review (2026-12-17): limb-darkened, cadence-integrated transits with a random impact
+    12	parameter (was a box); SAP depth scaled by CROWDSAP (was identical to PDC); known-signal stars dropped by integer KIC
+    13	(5 Kirk EBs had slipped in through zero-padded IDs); setup errors written as rows; injected SNR, crowding, number
+    14	of quarters, outcome and centroid decision path recorded. Known limits, not fixed: the blend shift assumes the
+    15	baseline photocentre is at the target and does not check that the source falls inside each quarter's aperture
+    16	(review points 6 and 7), so off-target results measure the centroid test on idealised blends, not real ones.
+    17	Output: one row per (injection, version) with the injected parameters and the vetter's pass / fails / warn / cen_* columns."""
+    18	import argparse, csv, importlib.util, math, os, sys
+    19	import numpy as np
+    20	
+    21	ap = argparse.ArgumentParser()
+    22	ap.add_argument('stars'); ap.add_argument('out'); ap.add_argument('--versions', required=True)
+    23	ap.add_argument('--seed', type=int, default=20261216); ap.add_argument('--cache', default='lc_cache')
+    24	ap.add_argument('--per-star', type=int, default=1)
+    25	ap.add_argument('--known', default='data/known/all_known_signals.csv')
+    26	a = ap.parse_args()
+    27	vers = []
+    28	for item in a.versions.split(','):
+    29	    name, path = item.split('=')
+    30	    spec = importlib.util.spec_from_file_location('vp_' + name, path); m = importlib.util.module_from_spec(spec)
+    31	    argv, sys.argv = sys.argv, ['x']; spec.loader.exec_module(m); sys.argv = argv
+    32	    vers.append((name, m))
+    33	vp0 = vers[-1][1]
+    34	rng = np.random.default_rng(a.seed)
+    35	stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
+    36	# a quiet star has no known signal: drop any KIC in the known-signal catalogue, compared as integers (the catalogue
+    37	# zero-pads some IDs; review of the scorecard, point 4)
+    38	_known = set()
+    39	for _r in csv.DictReader(open(a.known)):
+    40	    try:
+    41	        _known.add(int(_r['kic']))
+    42	    except (KeyError, ValueError):
+    43	        pass
+    44	_drop = [k for k in stars if int(k) in _known]
+    45	if _drop:
+    46	    print('dropped known-signal stars:', ' '.join(_drop), file=sys.stderr)
+    47	stars = [k for k in stars if int(k) not in _known]
+    48	KEEP = ('pass', 'fails', 'warn', 'snr', 'snr_clip', 'depth_ppm', 'n_tr', 'cen_sig', 'cen_sig_det', 'cen_offset_pix',
+    49	        'cen_offset_pix_det', 'cen_shift_sig', 'cen_offset_ra_arcsec', 'cen_offset_dec_arcsec', 'cen_null_scale')
+    50	rows = []
+    51	
+    52	
+    53	def setup_error(kic, why):
+    54	    """one row per (injection, kind, version) that could not be vetted: denominators never come from completed rows
+    55	    (review of the scorecard, point 5)"""
+    56	    for j in range(a.per_star):
+    57	        for kind in ('on', 'off'):
+    58	            for name, _ in vers:
+    59	                rows.append(dict(kic=kic, inj=j, kind=kind, version=name, outcome='setup-error', vet_fails=why))
+    60	
+    61	
+    62	def box(t, P, ep, dur_d):
+    63	    ph = (t - ep + 0.5 * P) % P - 0.5 * P
+    64	    return np.abs(ph) < 0.5 * dur_d
+    65	
+    66	
+    67	U1, U2 = 0.40, 0.25                                   # quadratic limb darkening, a Sun-like Kepler-band star
+    68	CAD_D = 29.4244 / 1440.0                              # long-cadence integration time, days
+    69	NSUB = 7                                              # sub-samples per cadence (exposure integration)
+    70	
+    71	
+    72	def _overlap(z, p):
+    73	    """area of the unit disk covered by a disk of radius p at centre distance z, over pi p^2 (0..1)"""
+    74	    z = np.asarray(z, float); f = np.zeros_like(z)
+    75	    full = z <= 1 - p; f[full] = 1.0
+    76	    part = (z > 1 - p) & (z < 1 + p)
+    77	    zz = z[part]
+    78	    k0 = np.arccos(np.clip((p * p + zz * zz - 1) / (2 * p * zz), -1, 1))
+    79	    k1 = np.arccos(np.clip((1 - p * p + zz * zz) / (2 * zz), -1, 1))
+    80	    area = p * p * k0 + k1 - 0.5 * np.sqrt(np.clip(4 * zz * zz - (1 + zz * zz - p * p) ** 2, 0, None))
+    81	    f[part] = area / (math.pi * p * p)
+    82	    return f
+    83	
+    84	
+    85	def transit_model(t, P, ep, dur_d, depth, b):
+    86	    """Limb-darkened (quadratic, small-planet intensity at the planet centre) transit, integrated over each
+    87	    long cadence. dur_d is the first-to-fourth-contact duration; depth is the central depth that is asked for.
+    88	    The chord is crossed at constant speed (P >> duration). Review of the scorecard (MAI-2, point 2)."""
+    89	    norm = 1 - U1 / 3 - U2 / 6
+    90	    def I(r):
+    91	        mu = np.sqrt(np.clip(1 - r * r, 0, 1))
+    92	        return (1 - U1 * (1 - mu) - U2 * (1 - mu) ** 2) / norm
+    93	    # radius ratio giving the requested central depth at impact b
+    94	    p = math.sqrt(depth / max(I(np.array([b]))[0], 1e-3))
+    95	    half_chord = math.sqrt(max((1 + p) ** 2 - b * b, 1e-6))
+    96	    off = (np.arange(NSUB) + 0.5) / NSUB - 0.5
+    97	    flux = np.zeros_like(t)
+    98	    for o in off:
+    99	        ph = (t + o * CAD_D - ep + 0.5 * P) % P - 0.5 * P
+   100	        x = ph / (0.5 * dur_d) * half_chord
+   101	        z = np.sqrt(b * b + x * x)
+   102	        flux += p * p * _overlap(z, p) * I(np.clip(z, 0, 1))
+   103	    return 1 - flux / NSUB
+   104	
+   105	
+   106	for kic in stars:
+   107	    try:
+   108	        files = vp0.fetch(int(kic), a.cache)
+   109	        base = vp0.load_lc(files)
+   110	    except Exception as ex:
+   111	        print(kic, 'load failed', str(ex)[:80], file=sys.stderr)
+   112	        setup_error(kic, 'load failed: ' + str(ex)[:60]); continue
+   113	    t = base['t']
+   114	    if not np.isfinite(t).any() or 'cd11' not in base:
+   115	        setup_error(kic, 'no finite time or no aperture WCS'); continue
+   116	    for j in range(a.per_star):
+   117	        P = float(math.exp(rng.uniform(math.log(1.0), math.log(40.0))))
+   118	        ep = float(np.nanmin(t) + rng.uniform(0, P))
+   119	        dur_h = float(np.clip(3.0 * (P / 5.0) ** (1 / 3) * rng.uniform(0.7, 1.3), 1.0, 12.0))
+   120	        depth = float(math.exp(rng.uniform(math.log(80e-6), math.log(3000e-6))))
+   121	        off = float(rng.uniform(4.0, 15.0)); pa = float(rng.uniform(0, 2 * math.pi))
+   122	        b = float(rng.uniform(0.0, 0.9))
+   123	        src = np.array([off * math.sin(pa), off * math.cos(pa)]) / 3600.0          # (dRA cos dec, dDec), deg
+   124	        model = transit_model(t, P, ep, dur_h / 24, depth, b)
+   125	        intr = model < 1 - 1e-9                                                     # cadences touched by the transit
+   126	        # PDC removes the crowding (CROWDSAP) that SAP keeps, so a transit on the target is shallower in SAP by
+   127	        # CROWDSAP (review of the scorecard, point 3); per-quarter values, NaN -> 1
+   128	        crowd = np.where(np.isfinite(base['crowd']), base['crowd'], 1.0) if 'crowd' in base else np.ones_like(t)
+   129	        dip = 1 - model
+   130	        oot = np.isfinite(base['pdc']) & ~box(t, P, ep, 3 * dur_h / 24)
+   131	        sig = 1.4826 * np.nanmedian(np.abs(base['pdc'][oot] - np.nanmedian(base['pdc'][oot]))) if oot.any() else np.nan
+   132	        inj_snr = float(np.nansum(dip[np.isfinite(base['pdc'])] ** 2) ** 0.5 / sig) if sig and np.isfinite(sig) else np.nan
+   133	        cov = dict(crowd_med=round(float(np.nanmedian(crowd)), 4), n_quarters=int(len(np.unique(base['q'][np.isfinite(t)]))),
+   134	                   impact_b=round(b, 3), injected_snr=round(inj_snr, 2) if np.isfinite(inj_snr) else '')
+   135	        for kind in ('on', 'off'):
+   136	            lc = {k: v.copy() for k, v in base.items()}
+   137	            lc['pdc'] = lc['pdc'] * (1 - dip)
+   138	            lc['sap'] = lc['sap'] * (1 - dip * crowd)
+   139	            if kind == 'off':
+   140	                for q in np.unique(lc['qt']):
+   141	                    sel = (lc['qt'] == q) & intr
+   142	                    if not sel.any():
+   143	                        continue
+   144	                    i0 = np.flatnonzero(lc['qt'] == q)[0]
+   145	                    cd = np.array([[lc['cd11'][i0], lc['cd12'][i0]], [lc['cd21'][i0], lc['cd22'][i0]]])
+   146	                    if not np.all(np.isfinite(cd)):
+   147	                        continue
+   148	                    # photocentre moves away from the dimming source, in proportion to the dip at each cadence
+   149	                    # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
+   150	                    upix = np.linalg.solve(cd, -src)
+   151	                    lc['cx'][sel] += dip[sel] * upix[0]; lc['cy'][sel] += dip[sel] * upix[1]
+   152	            c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
+   153	            for name, m in vers:
+   154	                try:
+   155	                    o, _ = m.vet(c, files, (), _lc={k: v.copy() for k, v in lc.items()}); m.verdict(o, 3)
+   156	                except Exception as ex:
+   157	                    o = dict(fails=f'error: {str(ex)[:60]}', **{'pass': 0})
+   158	                r = dict(kic=kic, inj=j, kind=kind, version=name, period_d=round(P, 5), epoch_mjd=round(ep, 5),
+   159	                         duration_h=round(dur_h, 2), depth_ppm=round(depth * 1e6, 1), off_arcsec=round(off, 2) if kind == 'off' else 0,
+   160	                         pa_deg=round(math.degrees(pa), 1) if kind == 'off' else '')
+   161	                r.update(cov)
+   162	                r.update({('vet_' + k): o.get(k, '') for k in KEEP})
+   163	                fl = str(o.get('fails', '')); wn = str(o.get('warn', ''))
+   164	                # mutually exclusive outcomes (review of the scorecard, point 9)
+   165	                r['outcome'] = ('error' if fl.startswith('error') else 'pass' if o.get('pass') == 1 and not wn
+   166	                                else 'pass-with-warning' if o.get('pass') == 1 else 'fail')
+   167	                # which centroid rule decided (review of the scorecard, pooled fallback point)
+   168	                r['cen_path'] = ('pooled' if 'centroid-offset-pooled' in fl or o.get('cen_indeterminate') == 1
+   169	                                 or o.get('cen_offset_indeterminate') == 1 or o.get('cen_offset_uncalibrated') == 1
+   170	                                 else 'per-quarter')
+   171	                for k in ('cen_indeterminate', 'cen_offset_indeterminate', 'cen_offset_uncalibrated'):
+   172	                    r['vet_' + k] = o.get(k, '')
+   173	                rows.append(r)
+   174	    print(kic, 'done', flush=True)
+   175	os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
+   176	with open(a.out, 'w', newline='') as f:
+   177	    cols = []
+   178	    for r in rows:
+   179	        cols += [k for k in r if k not in cols]
+   180	    w = csv.DictWriter(f, fieldnames=cols or ['kic'], restval=''); w.writeheader(); w.writerows(rows)

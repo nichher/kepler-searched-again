@@ -1,0 +1,1363 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_14.txt (4 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/analysis/slb_shape.py  (branch origin/vet-v24)
+     3	tools/analysis/stellar_density.py  (branch origin/vet-v24)
+     4	tools/analysis/tess_check.py  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/tools/analysis/slb_shape.py (479 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Shape test for self-lensing-binary (SLB) candidates from the flipped-light-curve search.
+     3	A white dwarf lensing its companion gives a symmetric, roughly flat-topped brightening of
+     4	~0.05-0.2% lasting a few hours, repeating identically every orbit, with no eclipse in between.
+     5	The flipped search's top candidates were instead repeated stellar flares (fast rise, slow
+     6	exponential decay), eclipsing-binary ringing next to deep eclipses, and pulsating stars.
+     7	This tool separates them with five checks, per event and stacked over all events:
+     8	  1. Asymmetry: mean flux in the decay wing [dur/2, 3dur/2] minus the rise wing
+     9	     [-3dur/2, -dur/2], normalised by the pulse amplitude (outer wings, so the result does
+    10	     not depend on where the peak sits inside the central window), plus the mean in the
+    11	     tail window [dur, 2*dur]. Flares are strongly positive on both; a lensing pulse is ~0.
+    12	  2. Shape: chi2 of a symmetric trapezoid vs a flare template (fast exponential rise,
+    13	     slower exponential decay), fit to the stacked, per-event-detrended points near phase 0.
+    14	  3. Consistency: per-event amplitudes (and trapezoid widths where the SNR allows) against
+    15	     a constant. Lensing repeats identically; flares do not.
+    16	  4. Variability and half-orbit dip: out-of-event variability amplitude (6 h bins high-passed
+    17	     against a 2.25 d rolling median, events excluded) versus the pulse amplitude, and the
+    18	     mean depth in a duration-wide window half an orbit from the pulse. A dip much deeper
+    19	     than the pulse is a stellar eclipse, which rules out a white dwarf; a dip only
+    20	     comparable to the pulse is the white dwarf's own occultation (KOI-3278 shows one) and
+    21	     does not. A narrow deep dip within 2 d of the pulse (ringing next to an eclipse) is
+    22	     also flagged. Peak amplitude is gated too: SLB pulses are 0.05-0.2%, so a stacked peak
+    23	     above 0.3% is a flare or variable whatever its shape.
+    24	  5. Verdict: slb-like / flare / eb / variable / unclear, one line per candidate. slb-like
+    25	     additionally requires a repeating pulse: at least 2 events with data, a pulse above
+    26	     3 sigma in at least 2 events, and those significant events must be a majority of the
+    27	     events with data (covered events showing nothing count against it; events in gaps are
+    28	     already excluded). Per-event SNR is box amplitude over its white+red-noise error,
+    29	     inflated in quadrature by var_amp/3.29 (out-of-event variability on pulse timescales;
+    30	     var_amp is a p95-p5 range, and 2*1.645 = 3.29 is the Gaussian range-to-sigma
+    31	     conversion), so bumps riding on stellar wiggles do not count as significant pulses. Raw and gate SNRs are both reported. A second,
+    32	     many-event path covers the opposite regime (a real pulse too faint per event for
+    33	     the majority rule, e.g. KOI-3278: ~1-2 sigma per event over 16 events): with at
+    34	     least 6 events with data, slb-like is also reachable when the inverse-variance
+    35	     stacked amplitude (per-event gate errors, i.e. white+red noise with var_amp/3.29
+    36	     added in quadrature) is at least 5 sigma, the per-event amplitudes are consistent
+    37	     with one constant pulse (chi2 against the weighted mean, p > 0.01, so a few big
+    38	     events plus empty covered events fail), at least 2/3 of the events have positive
+    39	     amplitude, and the stacked SNR excluding the single highest-SNR event is still at
+    40	     least 3 sigma (no one event drives the stack). The many-event path only rescues a
+    41	     candidate that fails the majority rule; the eclipse, peak-amplitude, variability,
+    42	     flare-shape and symmetry checks above/below apply unchanged, so it cannot override
+    43	     an eb/flare/variable verdict. Stacked amplitude, SNR, chi2/p, positive fraction,
+    44	     binomial sign p-value and leave-best-out SNR are reported for every candidate.
+    45	     The amp_snr >= 3 detection gate uses one conservative noise error (the largest of
+    46	     the median per-event error / sqrt(nev), the stacked red noise and the stacked
+    47	     white noise), not the most optimistic of several; event-to-event amplitude
+    48	     scatter is deliberately excluded from it, since the consistency checks above are
+    49	     what judge scatter. If var_amp cannot be measured (too few variability bins),
+    50	     the gate error falls back to the median per-event error instead of silently
+    51	     dropping the variability term, and var_fallback is set in the metrics.
+    52	Input: CSV with columns kic, P (days), ep (epoch of one pulse, MJD), dur (hours), nev
+    53	(nev optional; common aliases P_d/period, ep_mjd/epoch, dur_h are accepted). Rows with
+    54	non-finite P/ep/dur, P <= 0 or dur <= 0 (or unparseable/missing values) are reported
+    55	unclear with the reason and skipped; they do not stop the run. Light curves
+    56	come from vet_events.fetch()/load() (long-cadence PDCSAP, per-quarter median normalised,
+    57	times in MJD), downloaded into --cache. The epoch is refined by up to one duration on the
+    58	stacked pulse (TPS epochs can be off by a cadence or two); the shift is reported.
+    59	Output: --outdir/metrics.csv, one verdict line per candidate on stdout, and with --plot a
+    60	stacked-fold plot per candidate. Only numpy, scipy, astropy, matplotlib.
+    61	Usage: slb_shape.py candidates.csv --cache lc_cache --outdir slb --plot
+    62	"""
+    63	import argparse, csv, math, os, sys
+    64	import numpy as np
+    65	from scipy.optimize import least_squares
+    66	from scipy import stats
+    67	import matplotlib
+    68	matplotlib.use('Agg')
+    69	import matplotlib.pyplot as plt
+    70	# vet_events lives next to this file in tools/analysis; also allow running from the repo root
+    71	for _p in (os.path.dirname(os.path.abspath(__file__)),
+    72	           os.path.join(os.getcwd(), 'tools', 'analysis')):
+    73	    if _p not in sys.path:
+    74	        sys.path.insert(0, _p)
+    75	from vet_events import fetch, load, CAD  # noqa: E402
+    76	def _col(row, *names):
+    77	    for n in names:
+    78	        if n in row and row[n] not in (None, ''):
+    79	            return row[n]
+    80	    raise KeyError(f'none of {names} in CSV row {row}')
+    81	def event_times(t, P, ep):
+    82	    """All pulse times ep + k*P inside the data span."""
+    83	    lo, hi = np.nanmin(t), np.nanmax(t)
+    84	    k = np.arange(math.ceil((lo - ep) / P), math.floor((hi - ep) / P) + 1)
+    85	    return ep + k * P
+    86	def detrend_event(t, f, q, tc, dur):
+    87	    """Points within +-win of tc with a linear baseline (fit outside +-1.5 dur) subtracted.
+    88	    Returns dt, detrended flux, per-cadence sigma (MAD of baseline residuals), red-noise
+    89	    sigma of a dur-long mean (scatter of dur-long bin means, as in vet_events.metrics)."""
+    90	    win = max(2.0, 6 * dur)
+    91	    ok = np.isfinite(t) & np.isfinite(f) & (q == 0) & (np.abs(t - tc) <= win)
+    92	    dt, x = t[ok] - tc, f[ok]
+    93	    base = np.abs(dt) >= 1.5 * dur
+    94	    if base.sum() < 20 or (np.abs(dt) <= dur / 2).sum() < 2:
+    95	        return dt, x - np.median(x) if x.size else x, np.nan, np.nan
+    96	    keep = base.copy()
+    97	    for _ in range(3):
+    98	        c = np.polyfit(dt[keep], x[keep], 1)
+    99	        rb = x[base] - np.polyval(c, dt[base])
+   100	        s0 = 1.4826 * np.median(np.abs(rb - np.median(rb)))
+   101	        if not np.isfinite(s0) or s0 == 0:
+   102	            break
+   103	        resid = x - np.polyval(c, dt)
+   104	        # asymmetric clip: a flare decay tail in the baseline is positive and must go;
+   105	        # eclipses are negative and clipped looser so the deep-dip check still sees them
+   106	        keep = base & (resid < 2 * s0) & (resid > -4 * s0)
+   107	        if keep.sum() < 20:
+   108	            keep = base
+   109	            break
+   110	    c = np.polyfit(dt[keep], x[keep], 1)
+   111	    r = x - np.polyval(c, dt)
+   112	    sig = 1.4826 * np.median(np.abs(r[base] - np.median(r[base])))
+   113	    nb = max(2, int(round(dur / CAD)))
+   114	    rb = r[base]
+   115	    k = rb.size // nb
+   116	    red = 1.4826 * np.median(np.abs(rb[:k * nb].reshape(k, nb).mean(1))) if k >= 5 else np.nan
+   117	    return dt, r, sig, red
+   118	def box_amp(dt, r, sig, red, lo, hi):
+   119	    """Mean detrended flux in [lo, hi] and its error (white + red noise, whichever larger)."""
+   120	    m = (dt >= lo) & (dt <= hi)
+   121	    if m.sum() < 1 or not np.isfinite(sig):
+   122	        return np.nan, np.nan, int(m.sum())
+   123	    err = sig / math.sqrt(m.sum())
+   124	    if np.isfinite(red):
+   125	        # red is the measured scatter of dur-long baseline bin means, so it already
+   126	        # contains the white-noise contribution sig/sqrt(nb) in quadrature; combining
+   127	        # white and red in quadrature would double-count the white part. max() keeps
+   128	        # red when it dominates and guards against a chance-underestimated red.
+   129	        err = max(err, red)
+   130	    return float(np.mean(r[m])), float(err), int(m.sum())
+   131	def trapezoid(dt, amp, cen, width, flat):
+   132	    """Symmetric trapezoid: total width `width`, flat top `flat` (0..1 of width)."""
+   133	    a = np.abs(dt - cen)
+   134	    half, fh = width / 2, flat * width / 2
+   135	    out = np.zeros_like(dt, dtype=float)
+   136	    out[a <= fh] = 1.0
+   137	    ramp = (a > fh) & (a < half)
+   138	    out[ramp] = (half - a[ramp]) / max(half - fh, 1e-9)
+   139	    return amp * out
+   140	def flare(dt, amp, cen, tau_rise, tau_decay):
+   141	    """Fast-rise exponential-decay template, peak amp at cen."""
+   142	    x = dt - cen
+   143	    return amp * np.exp(-np.where(x < 0, -x / max(tau_rise, 1e-4),
+   144	                                  x / max(tau_decay, 1e-4)))
+   145	def fit_shape(dt, r, sig, dur):
+   146	    """Fit trapezoid and flare templates to stacked points within +-3 dur. Returns dict."""
+   147	    m = np.abs(dt) <= 3 * dur
+   148	    x, y = dt[m], r[m]
+   149	    if x.size < 12 or not np.isfinite(sig) or sig <= 0:
+   150	        return dict(chi2_trap=np.nan, chi2_flare=np.nan, dchi2=np.nan,
+   151	                    trap_width_h=np.nan, flare_tau_decay_h=np.nan)
+   152	    amp0 = max(np.percentile(y, 95), sig)
+   153	    ft = least_squares(lambda p: (trapezoid(x, p[0], p[1], abs(p[2]), np.clip(p[3], 0, 0.95)) - y) / sig,
+   154	                       [amp0, 0.0, dur, 0.5],
+   155	                       bounds=([0, -dur, CAD, 0], [np.inf, dur, 6 * dur, 0.95]))
+   156	    ff = least_squares(lambda p: (flare(x, p[0], p[1], abs(p[2]), abs(p[3])) - y) / sig,
+   157	                       [amp0, -dur / 4, CAD, dur],
+   158	                       bounds=([0, -2 * dur, CAD / 4, CAD / 2], [np.inf, dur, 2 * dur, 12 * dur]))
+   159	    ct, cf = float(np.sum(ft.fun ** 2)), float(np.sum(ff.fun ** 2))
+   160	    return dict(chi2_trap=ct, chi2_flare=cf, dchi2=ct - cf,   # dchi2 > 0: flare fits better
+   161	                trap_amp=float(ft.x[0]), trap_cen_h=float(ft.x[1] * 24),
+   162	                trap_width_h=float(abs(ft.x[2]) * 24), trap_flat=float(np.clip(ft.x[3], 0, 0.95)),
+   163	                flare_amp=float(ff.x[0]), flare_tau_rise_h=float(abs(ff.x[2]) * 24),
+   164	                flare_tau_decay_h=float(abs(ff.x[3]) * 24), n_stack=int(x.size))
+   165	def _bad_input(P, ep, dur_h):
+   166	    """Reason string if P/ep/dur_h cannot be analysed, else None."""
+   167	    if not (np.isfinite(P) and np.isfinite(ep) and np.isfinite(dur_h)):
+   168	        return f'non-finite P/ep/dur (P={P}, ep={ep}, dur_h={dur_h})'
+   169	    if P <= 0:
+   170	        return f'P <= 0 (P={P})'
+   171	    if dur_h <= 0:
+   172	        return f'dur <= 0 (dur_h={dur_h})'
+   173	    return None
+   174	def analyse(t, f, q, P, ep, dur_h):
+   175	    bad = _bad_input(P, ep, dur_h)
+   176	    if bad:
+   177	        return dict(verdict='unclear', reason=f'invalid input: {bad}', nev=0)
+   178	    if t is None or np.size(t) == 0 or not np.isfinite(t).any():
+   179	        return dict(verdict='unclear', reason='no usable data', nev=0)
+   180	    dur = dur_h / 24
+   181	    tcs = event_times(t, P, ep)
+   182	    ev = [detrend_event(t, f, q, tc, dur) for tc in tcs]
+   183	    ev = [(tc, d, r, s, red) for tc, (d, r, s, red) in zip(tcs, ev)
+   184	          if np.isfinite(s) and (np.abs(d) <= dur / 2).sum() >= 2]
+   185	    if not ev:
+   186	        return dict(verdict='unclear', reason='no usable events', nev=0)
+   187	    sig = float(np.median([s for _, _, _, s, _ in ev]))
+   188	    # epoch refinement: common shift maximising the stacked box amplitude within +-dur
+   189	    best = (0.0, -np.inf)
+   190	    for sh in np.linspace(-dur, dur, 41):
+   191	        amps = [box_amp(d - sh, r, s, red, -dur / 2, dur / 2)[0] for _, d, r, s, red in ev]
+   192	        a = np.nanmean(amps)
+   193	        if np.isfinite(a) and a > best[1]:
+   194	            best = (float(sh), float(a))
+   195	    shift = best[0]
+   196	    ev = [(tc, d - shift, r, s, red) for tc, d, r, s, red in ev]
+   197	    # per-event amplitude, asymmetry, tail
+   198	    rows = []
+   199	    for tc, d, r, s, red in ev:
+   200	        amp, aerr, n = box_amp(d, r, s, red, -dur / 2, dur / 2)
+   201	        rise, rerr, _ = box_amp(d, r, s, red, -1.5 * dur, -0.5 * dur)
+   202	        dec, derr, _ = box_amp(d, r, s, red, 0.5 * dur, 1.5 * dur)
+   203	        tail, terr, _ = box_amp(d, r, s, red, dur, 2 * dur)
+   204	        asym = (dec - rise) / amp if amp > 0 else np.nan
+   205	        asym_err = math.hypot(rerr, derr) / amp if amp > 0 else np.nan
+   206	        rows.append(dict(tc=tc, amp=amp, amp_err=aerr, n=n, snr=amp / aerr if aerr > 0 else np.nan,
+   207	                         asym=asym, asym_err=asym_err,
+   208	                         tail_frac=tail / amp if amp > 0 else np.nan))
+   209	    amps = np.array([r['amp'] for r in rows]); aerrs = np.array([r['amp_err'] for r in rows])
+   210	    good = np.isfinite(amps) & np.isfinite(aerrs) & (aerrs > 0)
+   211	    amp = float(np.median(amps[good])) if good.any() else np.nan
+   212	    if good.sum() > 1:
+   213	        scat = 1.4826 * np.median(np.abs(amps[good] - amp)) / math.sqrt(good.sum())
+   214	        amp_err = float(max(scat, np.median(aerrs[good]) / math.sqrt(good.sum())))
+   215	    elif good.any():
+   216	        amp_err = float(aerrs[good][0])
+   217	    else:
+   218	        amp_err = np.nan
+   219	    chi2_cons = float(np.sum(((amps[good] - amp) / aerrs[good]) ** 2)) if good.sum() > 1 else np.nan
+   220	    dof_cons = int(good.sum() - 1)
+   221	    # stacked asymmetry / tail (all events' points pooled)
+   222	    DT = np.concatenate([d for _, d, _, _, _ in ev]); R = np.concatenate([r for _, _, r, _, _ in ev])
+   223	    # named red_stack, not red: the half-orbit loop below reuses `red` per window,
+   224	    # and amp_snr further down needs this stacked value, not the last dip window's
+   225	    red_stack = float(np.nanmedian([x[4] for x in ev])) / math.sqrt(len(ev))
+   226	    rise, rerr, _ = box_amp(DT, R, sig, red_stack, -1.5 * dur, -0.5 * dur)
+   227	    dec, derr, _ = box_amp(DT, R, sig, red_stack, 0.5 * dur, 1.5 * dur)
+   228	    tail, terr, _ = box_amp(DT, R, sig, red_stack, dur, 2 * dur)
+   229	    asym = (dec - rise) / amp if amp > 0 else np.nan
+   230	    asym_err = math.hypot(rerr, derr) / amp if amp > 0 else np.nan
+   231	    tail_frac = tail / amp if amp > 0 else np.nan
+   232	    tail_err = terr / amp if amp > 0 else np.nan
+   233	    shape = fit_shape(DT, R, sig, dur)
+   234	    # variability: 6 h bin means over the whole light curve, events and half-phase excluded,
+   235	    # per-quarter median already removed by load(); robust p95-p5 of bin means
+   236	    ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
+   237	    ph = ((t[ok] - ep - shift) / P) % 1.0
+   238	    ph = np.minimum(ph, 1 - ph)                       # distance to pulse phase, in cycles
+   239	    keep = (ph * P > 3 * dur) & (np.abs(ph - 0.5) * P > 3 * dur)
+   240	    tt, ff = t[ok][keep], f[ok][keep]
+   241	    bins = np.floor(tt / 0.25).astype(int)
+   242	    ub, inv = np.unique(bins, return_inverse=True)
+   243	    means = np.array([np.median(ff[inv == i]) for i in range(ub.size)])
+   244	    cnt = np.bincount(inv)
+   245	    means, ub = means[cnt >= 6], ub[cnt >= 6]
+   246	    if means.size > 40:
+   247	        k = 9                                     # 9 bins x 6 h ~ 2.25 d: pulse-timescale variability,
+   248	        # slow rotation/trends removed
+   249	        pad = np.pad(means, k // 2, mode='edge')
+   250	        roll = np.array([np.median(pad[i:i + k]) for i in range(means.size)])
+   251	        hp = means - roll
+   252	        var_amp = float(np.percentile(hp, 95) - np.percentile(hp, 5))
+   253	    else:
+   254	        var_amp = np.nan
+   255	    var_ratio = var_amp / amp if amp > 0 else np.nan
+   256	    # half-orbit dip: stacked detrended windows at ep + (k+1/2) P, same duration window
+   257	    dips = []
+   258	    for tc in tcs:
+   259	        d, r, s, red = detrend_event(t, f, q, tc + P / 2, dur)
+   260	        if np.isfinite(s):
+   261	            dips.append(box_amp(d, r, s, red, -dur / 2, dur / 2)[:2])
+   262	    if dips:
+   263	        dv = np.array([x[0] for x in dips]); de = np.array([x[1] for x in dips])
+   264	        g = np.isfinite(dv) & np.isfinite(de) & (de > 0)
+   265	        dip = float(np.median(dv[g])) if g.any() else np.nan
+   266	        dip_err = float(np.median(de[g]) / math.sqrt(g.sum())) if g.any() else np.nan
+   267	    else:
+   268	        dip = dip_err = np.nan
+   269	    dip_sig = -dip / dip_err if np.isfinite(dip) and dip_err > 0 else np.nan
+   270	    # deepest dip anywhere in the stacked fold near the pulse (EB ringing sits next to an eclipse):
+   271	    # binned folded curve, 1-cadence-wide phase bins within +-2 d of the pulse
+   272	    deep = np.nan; deep_frac = np.nan
+   273	    near = (np.abs(DT) <= 2.0) & (np.abs(DT) > dur)
+   274	    if near.sum() > 50:
+   275	        edges = np.arange(-2.0, 2.0, 3 * CAD)
+   276	        ib = np.digitize(DT[near], edges)
+   277	        bm = [np.median(R[near][ib == i]) for i in range(1, len(edges))
+   278	              if (ib == i).sum() >= 3]
+   279	        if bm:
+   280	            deep = float(np.min(bm))
+   281	            deep_frac = float(np.mean(np.array(bm) < -0.003))
+   282	    pk = np.abs(DT) <= dur
+   283	    peak = np.nan
+   284	    if pk.sum() > 10:
+   285	        edges = np.arange(-dur, dur, 3 * CAD)
+   286	        ib = np.digitize(DT[pk], edges)
+   287	        bm = [np.median(R[pk][ib == i]) for i in range(1, len(edges)) if (ib == i).sum() >= 2]
+   288	        peak = float(np.max(bm)) if bm else np.nan
+   289	    # var_amp is a p95-p5 range; /3.29 (= 2*1.645) is the Gaussian sigma conversion
+   290	    # (/4 underestimated sigma by ~18%). If var_amp is NaN (too few variability bins)
+   291	    # do not silently drop the term: fall back to the median per-event error, so the
+   292	    # gate error still inflates by ~sqrt(2), and flag it in the metrics.
+   293	    var_fallback = not np.isfinite(var_amp)
+   294	    if var_fallback:
+   295	        var_sig = float(np.median(aerrs[good])) if good.any() else 0.0
+   296	    else:
+   297	        var_sig = var_amp / 3.29
+   298	    for r in rows:
+   299	        r['snr_gate'] = (r['amp'] / math.hypot(r['amp_err'], var_sig)
+   300	                         if np.isfinite(r['amp_err']) and r['amp_err'] > 0 else np.nan)
+   301	    nev_sig = int(np.sum(np.array([r['snr_gate'] for r in rows], dtype=float) >= 3))
+   302	    # many-event stack: inverse-variance weighted mean of the per-event amplitudes with
+   303	    # gate errors (white+red noise, var_amp/3.29 added in quadrature, as for snr_gate).
+   304	    # Computed for every candidate so the numbers are always reported; verdict() only
+   305	    # uses it as a second path to slb-like when nev >= 6 and the majority rule fails.
+   306	    many_stack = dict(nev_stack=int(good.sum()), stack_amp_ppm=np.nan, stack_err_ppm=np.nan, stack_snr=np.nan,
+   307	                 stack_chi2=np.nan, stack_dof=0, stack_chi2_p=np.nan,
+   308	                 n_positive=0, frac_positive=np.nan, sign_binom_p=np.nan,
+   309	                 stack_snr_excl_best=np.nan, many_event_pass=False)
+   310	    if good.sum() == 1:
+   311	        many_stack.update(stack_amp_ppm=float(amps[good][0] * 1e6),
+   312	                     stack_err_ppm=float(math.hypot(aerrs[good][0], var_sig) * 1e6),
+   313	                     n_positive=int(amps[good][0] > 0),
+   314	                     frac_positive=float(amps[good][0] > 0))
+   315	        many_stack['stack_snr'] = many_stack['stack_amp_ppm'] / many_stack['stack_err_ppm']
+   316	    if good.sum() >= 2:
+   317	        a_g = amps[good]
+   318	        e_g = np.hypot(aerrs[good], var_sig)
+   319	        w = 1.0 / e_g ** 2
+   320	        mu = float(np.sum(w * a_g) / np.sum(w))
+   321	        mu_err = float(1.0 / math.sqrt(np.sum(w)))
+   322	        chi2_stack = float(np.sum(((a_g - mu) / e_g) ** 2))
+   323	        dof_stack = int(good.sum() - 1)
+   324	        n_pos = int(np.sum(a_g > 0))
+   325	        # leave-best-out: drop the event with the highest gate SNR and restack
+   326	        keep = np.ones(a_g.size, dtype=bool)
+   327	        keep[int(np.argmax(a_g / e_g))] = False
+   328	        w_loo = 1.0 / e_g[keep] ** 2
+   329	        mu_loo = float(np.sum(w_loo * a_g[keep]) / np.sum(w_loo))
+   330	        snr_loo = mu_loo * math.sqrt(np.sum(w_loo))
+   331	        many_stack = dict(nev_stack=int(good.sum()), stack_amp_ppm=mu * 1e6, stack_err_ppm=mu_err * 1e6,
+   332	                     stack_snr=mu / mu_err, stack_chi2=chi2_stack, stack_dof=dof_stack,
+   333	                     stack_chi2_p=float(stats.chi2.sf(chi2_stack, dof_stack)),
+   334	                     n_positive=n_pos, frac_positive=n_pos / a_g.size,
+   335	                     sign_binom_p=float(stats.binomtest(
+   336	                         n_pos, a_g.size, 0.5, alternative='greater').pvalue),
+   337	                     stack_snr_excl_best=float(snr_loo),
+   338	                     many_event_pass=bool(good.sum() >= 6 and mu / mu_err >= 5
+   339	                                          and stats.chi2.sf(chi2_stack, dof_stack) > 0.01
+   340	                                          and n_pos / a_g.size >= 2 / 3
+   341	                                          and snr_loo >= 3))
+   342	    out = dict(peak_ppm=peak * 1e6, nev=len(ev), nev_sig=nev_sig, **many_stack,
+   343	               event_snr=';'.join(f"{r['snr']:.1f}" for r in rows),
+   344	               event_snr_gate=';'.join(f"{r['snr_gate']:.1f}" for r in rows), shift_h=round(shift * 24, 2), amp_ppm=amp * 1e6,
+   345	               amp_err_ppm=amp_err * 1e6,
+   346	               # one conservative noise error for the detection gate: the largest of
+   347	               # median per-event error/sqrt(nev), stacked red, stacked white. Not
+   348	               # amp_err, whose scatter term would make inconsistent flares fail the
+   349	               # gate as 'unclear' instead of reaching the flare/consistency checks.
+   350	               amp_snr=float(amp / max(
+   351	                   float(np.median(aerrs[good]) / math.sqrt(good.sum())) if good.any() else 0.0,
+   352	                   red_stack if np.isfinite(red_stack) else 0.0,
+   353	                   sig / math.sqrt(max((np.abs(DT) <= dur / 2).sum(), 1))))
+   354	               if good.any() else np.nan,
+   355	               var_amp_ppm=var_amp * 1e6, var_sig_ppm=var_sig * 1e6,
+   356	               var_fallback=bool(var_fallback),
+   357	               asym=asym, asym_err=asym_err, tail_frac=tail_frac, tail_err=tail_err,
+   358	               chi2_cons=chi2_cons, dof_cons=dof_cons, var_ratio=var_ratio,
+   359	               dip_ppm=dip * 1e6, dip_sig=dip_sig, deep_ppm=deep * 1e6, deep_frac=deep_frac,
+   360	               per_event=rows, stack=(DT, R, sig), **shape)
+   361	    out['verdict'], out['reason'] = verdict(out)
+   362	    return out
+   363	def verdict(m):
+   364	    amp = m['amp_ppm']; peak = m.get('peak_ppm', np.nan)
+   365	    # eclipse half an orbit away, or a narrow deep dip next to the pulse: EB, not a white
+   366	    # dwarf. A dip only comparable to the pulse is the WD occultation (KOI-3278), not an EB.
+   367	    if np.isfinite(m['dip_sig']) and m['dip_sig'] > 5 and -m['dip_ppm'] > max(2 * amp, 3000):
+   368	        return 'eb', f"half-orbit dip {-m['dip_ppm']:.0f} ppm at {m['dip_sig']:.1f} sigma"
+   369	    if (np.isfinite(m['deep_ppm']) and m['deep_ppm'] < -max(5 * amp, 3000)
+   370	            and np.isfinite(m.get('deep_frac', np.nan)) and m['deep_frac'] < 0.15
+   371	            and (not np.isfinite(peak) or peak < 10000)):
+   372	        return 'eb', f"deep dip {m['deep_ppm']:.0f} ppm within 2 d of pulse (ringing?)"
+   373	    # amplitude gate: SLB pulses are 0.05-0.2%; a much larger brightening is flare/variable
+   374	    inconsistent = (np.isfinite(m['chi2_cons']) and m['dof_cons'] > 0
+   375	                    and m['chi2_cons'] / m['dof_cons'] > 10)
+   376	    if np.isfinite(peak) and peak > 3000:
+   377	        if np.isfinite(m['var_ratio']) and m['var_ratio'] > 3 and not (
+   378	                np.isfinite(m['dchi2']) and m['dchi2'] > 25):
+   379	            return 'variable', f"peak {peak:.0f} ppm, variability {m['var_ratio']:.1f}x pulse amplitude"
+   380	        if (np.isfinite(m['dchi2']) and m['dchi2'] > 10) or m['asym'] > 0.1 or inconsistent:
+   381	            return 'flare', (f"peak {peak:.0f} ppm >> SLB range, dchi2 {m['dchi2']:.0f}, "
+   382	                             f"asym {m['asym']:.2f}, consistency chi2 {m['chi2_cons']:.0f}/{m['dof_cons']}")
+   383	        return 'variable', f"peak {peak:.0f} ppm >> SLB range (0.05-0.2%), var {m['var_ratio']:.1f}x"
+   384	    if np.isfinite(m['var_ratio']) and m['var_ratio'] > 3:
+   385	        return 'variable', f"out-of-event variability {m['var_ratio']:.1f}x pulse amplitude"
+   386	    if not np.isfinite(amp) or amp <= 0 or m['amp_snr'] < 3:
+   387	        return 'unclear', f"pulse not significant (amp {amp:.0f} ppm, SNR {m['amp_snr']:.1f})"
+   388	    flare_shape = np.isfinite(m['dchi2']) and m['dchi2'] > 25
+   389	    asym_sig = m['asym'] / m['asym_err'] if m['asym_err'] > 0 else np.nan
+   390	    if flare_shape and (m['asym'] > 0.1 or m['tail_frac'] > 0.05 or inconsistent):
+   391	        return 'flare', (f"flare template better by dchi2={m['dchi2']:.0f}, "
+   392	                         f"asym {m['asym']:.2f}+-{m['asym_err']:.2f}, tail {m['tail_frac']:.2f}")
+   393	    many = bool(m.get('many_event_pass'))
+   394	    many_str = (f"many-event stack {m.get('stack_amp_ppm', np.nan):.0f}"
+   395	                f"+-{m.get('stack_err_ppm', np.nan):.0f} ppm, SNR {m.get('stack_snr', np.nan):.1f}, "
+   396	                f"consistency chi2 {m.get('stack_chi2', np.nan):.0f}/{m.get('stack_dof', 0)} "
+   397	                f"(p={m.get('stack_chi2_p', np.nan):.3g}), "
+   398	                f"{m.get('n_positive', 0)}/{m.get('nev_stack', m.get('nev', 0))} events positive, "
+   399	                f"stack SNR excl. best event {m.get('stack_snr_excl_best', np.nan):.1f}")
+   400	    if (m.get('nev_sig', 0) < 2 or 2 * m.get('nev_sig', 0) <= m.get('nev', 0)) and not many:
+   401	        extra = f"; many-event path failed ({many_str})" if m.get('nev', 0) >= 6 else ''
+   402	        return 'unclear', (f"pulse not repeating: {m.get('nev_sig', 0)} of {m.get('nev', 0)} events "
+   403	                           f"above 3 sigma (gate SNR {m.get('event_snr_gate', '?')}); "
+   404	                           f"need >= 2 and a majority{extra}")
+   405	    if (abs(m['asym']) < 0.35 and (abs(asym_sig) < 4 or m['dchi2'] < -50)
+   406	            and m["tail_frac"] < 0.5
+   407	            and (not np.isfinite(m['dchi2']) or m['dchi2'] < 25)
+   408	            and (not np.isfinite(m['var_ratio']) or m['var_ratio'] < 3)):
+   409	        via = f"{many_str}; " if many and 2 * m.get('nev_sig', 0) <= m.get('nev', 0) else ''
+   410	        vnote = '; var_amp fallback (too few variability bins)' if m.get('var_fallback') else ''
+   411	        return 'slb-like', (f"{via}symmetric (asym {m['asym']:.2f}+-{m['asym_err']:.2f}), "
+   412	                            f"tail {m['tail_frac']:.2f}, dchi2 {m['dchi2']:.0f}, "
+   413	                            f"var {m['var_ratio']:.1f}x, no half-orbit eclipse{vnote}")
+   414	    return 'unclear', (f"asym {m['asym']:.2f}+-{m['asym_err']:.2f}, tail {m['tail_frac']:.2f}, "
+   415	                       f"dchi2 {m['dchi2']:.0f}, var {m['var_ratio']:.1f}x, dip {m['dip_sig']:.1f} sigma")
+   416	def plot_stack(path, kic, m, dur_h):
+   417	    DT, R, sig = m['stack']
+   418	    dur = dur_h / 24
+   419	    fig, ax = plt.subplots(figsize=(7, 4))
+   420	    s = np.abs(DT) <= 3 * dur
+   421	    ax.plot(DT[s] * 24, R[s] * 1e6, '.', ms=3, color='0.6', label='stacked events')
+   422	    x = np.linspace(-3 * dur, 3 * dur, 400)
+   423	    if np.isfinite(m.get('trap_amp', np.nan)):
+   424	        ax.plot(x * 24, trapezoid(x, m['trap_amp'], m['trap_cen_h'] / 24,
+   425	                                  m['trap_width_h'] / 24, m['trap_flat']) * 1e6,
+   426	                label=f"trapezoid chi2={m['chi2_trap']:.0f}")
+   427	        ax.plot(x * 24, flare(x, m['flare_amp'], m['trap_cen_h'] / 24 - dur / 4,
+   428	                              m['flare_tau_rise_h'] / 24, m['flare_tau_decay_h'] / 24) * 1e6,
+   429	                label=f"flare chi2={m['chi2_flare']:.0f}")
+   430	    ax.axhline(0, color='k', lw=0.5)
+   431	    ax.set_xlabel('hours from pulse centre'); ax.set_ylabel('detrended flux (ppm)')
+   432	    ax.set_title(f"KIC {kic}: {m['verdict']} — {m['reason']}", fontsize=9)
+   433	    ax.legend(fontsize=8); fig.tight_layout(); fig.savefig(path, dpi=100); plt.close(fig)
+   434	def main():
+   435	    ap = argparse.ArgumentParser()
+   436	    ap.add_argument('csv'); ap.add_argument('--cache', default='lc_cache')
+   437	    ap.add_argument('--outdir', default='slb'); ap.add_argument('--plot', action='store_true')
+   438	    a = ap.parse_args()
+   439	    os.makedirs(a.outdir, exist_ok=True)
+   440	    rows = list(csv.DictReader(open(a.csv)))
+   441	    out = []
+   442	    for r in rows:
+   443	        try:
+   444	            kic = int(_col(r, 'kic', 'KIC'))
+   445	            P = float(_col(r, 'P', 'P_d', 'period', 'period_d'))
+   446	            ep = float(_col(r, 'ep', 'ep_mjd', 'epoch', 'epoch_mjd', 't0_mjd'))
+   447	            dur_h = float(_col(r, 'dur', 'dur_h', 'duration_h'))
+   448	            bad = _bad_input(P, ep, dur_h)
+   449	            if bad:
+   450	                raise ValueError(bad)
+   451	        except Exception as e:
+   452	            kic_raw = r.get('kic') or r.get('KIC') or '?'
+   453	            print(f'KIC {kic_raw}: unclear — invalid input: {e}')
+   454	            out.append(dict(kic=kic_raw, verdict='unclear',
+   455	                            reason=f'invalid input: {e}'))
+   456	            continue
+   457	        try:
+   458	            t, pdc, sap, q, qt = load(fetch(kic, a.cache))
+   459	        except Exception as e:
+   460	            print(f'{kic}: download/read failed: {e}', file=sys.stderr)
+   461	            out.append(dict(kic=kic, verdict='unclear', reason=f'download failed: {e}'))
+   462	            continue
+   463	        m = analyse(t, pdc, q, P, ep, dur_h)
+   464	        if a.plot and 'stack' in m:
+   465	            plot_stack(os.path.join(a.outdir, f'{kic}.png'), kic, m, dur_h)
+   466	        print(f"KIC {kic}: {m['verdict']} — {m['reason']} "
+   467	              f"(nev {m.get('nev')}, nev_sig {m.get('nev_sig')}, gate SNR {m.get('event_snr_gate', '?')}, "
+   468	              f"amp {m.get('amp_ppm', float('nan')):.0f} ppm, "
+   469	              f"stack {m.get('stack_amp_ppm', float('nan')):.0f}+-{m.get('stack_err_ppm', float('nan')):.0f} ppm "
+   470	              f"SNR {m.get('stack_snr', float('nan')):.1f}, chi2 p {m.get('stack_chi2_p', float('nan')):.3g}, "
+   471	              f"{m.get('n_positive')}/{m.get('nev')} positive)")
+   472	        keep = {k: v for k, v in m.items() if k not in ('per_event', 'stack')}
+   473	        out.append(dict(kic=kic, P=P, ep=ep, dur_h=dur_h, **keep))
+   474	    keys = sorted({k for r in out for k in r})
+   475	    with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as fh:
+   476	        w = csv.DictWriter(fh, fieldnames=keys); w.writeheader(); w.writerows(out)
+   477	    return 0
+   478	if __name__ == '__main__':
+   479	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/stellar_density.py (563 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Stellar density and transit-duration tools for Kepler single-transit work.
+     3	
+     4	Purpose
+     5	-------
+     6	Given a Kepler target's mean stellar density rho (from the DR25 stellar
+     7	table in the NASA Exoplanet Archive), this module answers the duration
+     8	questions that come up when vetting single-transit candidates:
+     9	
+    10	  * How long should a transit last at a given period?      t14_expected()
+    11	  * What period does an observed duration imply?           period_from_duration()
+    12	  * What is the shortest period a single transit can have,
+    13	    given its duration and the data gaps around it?        single_transit_period_range()
+    14	                                                             gap_period_min()
+    15	  * Is an observed duration plausible for its period?      duration_flag()
+    16	
+    17	Physics
+    18	-------
+    19	For a circular orbit the total transit duration T14 (first to fourth
+    20	contact) is set by the period P, the mean stellar density rho, the impact
+    21	parameter b, and the radius ratio k = Rp/R*:
+    22	
+    23	    a/R*  = (G * rho * P^2 / (3*pi))^(1/3)          (Kepler's third law,
+    24	                                                       planet mass neglected)
+    25	    T14   = (P/pi) * arcsin( sqrt((1+k)^2 - b^2)
+    26	                             / ((a/R*) * sin(i)) )
+    27	    sin(i) = sqrt(1 - (b/(a/R*))^2)
+    28	
+    29	This is the exact geometric form (no small-angle approximation).  The
+    30	(1+k) term matters: T14 is first-to-fourth contact, so the chord is set
+    31	by (1+k), not 1.  Note that including (1+k) changes single-transit period
+    32	inversions at the ~10% level for k ~ 0.03: for KIC 10284655 (T14 ~ 15 h,
+    33	depth ~1170 ppm, rho = 1.665 g/cm3) the b=0 period is ~602 d with the
+    34	(1+k) term and ~666 d without it.  Earlier task-7 numbers quoted ~667 d
+    35	because they neglected (1+k); ~602 d is the consistent value.
+    36	
+    37	Units (everywhere, no exceptions)
+    38	---------------------------------
+    39	  P, periods ......... days
+    40	  T14, durations ..... hours
+    41	  rho ................ g/cm3
+    42	  depth .............. dimensionless fraction (0.00117, NOT 1170 ppm;
+    43	                       values >= 1 raise ValueError to catch ppm mistakes)
+    44	  b .................. dimensionless impact parameter
+    45	  times (t_obs, t0) .. days, any consistent epoch (MJD, BKJD, ...)
+    46	
+    47	Assumptions
+    48	-----------
+    49	  * Circular orbit.  An eccentric transit near apastron lasts longer than
+    50	    the circular value at the same period, so a "too long" duration or a
+    51	    true period below the b=0 minimum is possible for eccentric orbits.
+    52	  * rho is the mean stellar density; planet mass is neglected.
+    53	  * T14 is the geometric first-to-fourth-contact duration; limb darkening
+    54	    does not enter its definition (it does affect fitted durations at a
+    55	    small level, ignored here).
+    56	
+    57	Stellar densities
+    58	-----------------
+    59	fetch_dr25_stellar() downloads the DR25 stellar table (keplerstellar rows
+    60	with st_delivname='q1_q17_dr25_stellar') from the NASA Exoplanet Archive
+    61	TAP service to a CSV.  It is the only function that touches the network,
+    62	and only when called; importing this module does no network or file I/O.
+    63	rho_star() / rho_from_row() then read rho from that CSV, preferring the
+    64	tabulated dens column, then mass+radius, then logg+radius.
+    65	
+    66	Usage
+    67	-----
+    68	    python3 -c "import stellar_density as sd; print(sd.fetch_dr25_stellar('dr25_stellar.csv'))"
+    69	    rho, err_plus, err_minus = sd.rho_star(5780885)          # Kepler-7
+    70	    print(sd.t14_expected(4.8855, rho, b=0.0, depth=0.0074584))
+    71	    print(sd.single_transit_period_range(15.0, 1.665, depth=0.00117))
+    72	    print(sd.duration_flag(4.8855, 5.16165, rho, depth=0.0074584))
+    73	
+    74	Pure numpy + standard library.
+    75	"""
+    76	import csv
+    77	import math
+    78	import os
+    79	import tempfile
+    80	import urllib.parse
+    81	import urllib.request
+    82	
+    83	import numpy as np
+    84	
+    85	# Physical constants (cgs where applicable).
+    86	G_CGS = 6.67430e-8          # gravitational constant, cm3 g-1 s-2
+    87	RHO_SUN = 1.408             # mean solar density, g/cm3
+    88	R_SUN_CM = 6.957e10         # solar radius, cm
+    89	SECONDS_PER_DAY = 86400.0
+    90	
+    91	DEFAULT_CSV = "dr25_stellar.csv"
+    92	
+    93	TAP_SYNC_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+    94	
+    95	# Columns fetched from keplerstellar.  NOTE (flag for review): this is
+    96	# Claude's requested list plus logg_err1/logg_err2, added because the
+    97	# logg+radius fallback in rho_from_row() needs a logg uncertainty.
+    98	# Column names verified against the live TAP schema 2026-12-14 (unprefixed).
+    99	DR25_COLUMNS = [
+   100	    "kepid", "teff", "logg", "logg_err1", "logg_err2",
+   101	    "radius", "radius_err1", "radius_err2",
+   102	    "mass", "mass_err1", "mass_err2",
+   103	    "dens", "dens_err1", "dens_err2", "kepmag",
+   104	]
+   105	
+   106	
+   107	# ---------------------------------------------------------------------------
+   108	# Fetching the DR25 stellar table (the only network code in this module)
+   109	# ---------------------------------------------------------------------------
+   110	
+   111	def dr25_stellar_tap_url():
+   112	    """Return the TAP sync URL for the DR25 stellar table (no network)."""
+   113	    query = (
+   114	        "select " + ",".join(DR25_COLUMNS)
+   115	        + " from keplerstellar"
+   116	        + " where st_delivname='q1_q17_dr25_stellar'"
+   117	        + " order by kepid"
+   118	    )
+   119	    return TAP_SYNC_URL + "?" + urllib.parse.urlencode(
+   120	        {"query": query, "format": "csv"})
+   121	
+   122	
+   123	def _validate_and_write_csv(text, out_csv, min_rows=1000):
+   124	    """Validate TAP CSV text and write it atomically to out_csv.
+   125	
+   126	    Raises RuntimeError (with a snippet of the response) if the archive
+   127	    returned an error page / VOTable instead of CSV, or too few rows.
+   128	    Returns the number of data rows written.
+   129	    """
+   130	    lines = text.splitlines()
+   131	    header = lines[0] if lines else ""
+   132	    if "kepid" not in header.split(","):
+   133	        raise RuntimeError(
+   134	            "TAP response does not look like the expected CSV "
+   135	            "(no kepid column in header). First 500 chars:\n" + text[:500])
+   136	    n_rows = sum(1 for line in lines[1:] if line.strip())
+   137	    if n_rows < min_rows:
+   138	        raise RuntimeError(
+   139	            "TAP response has only %d data rows (expected >= %d); "
+   140	            "refusing to write %s. First 500 chars:\n%s"
+   141	            % (n_rows, min_rows, out_csv, text[:500]))
+   142	    out_dir = os.path.dirname(os.path.abspath(out_csv))
+   143	    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".dr25_", suffix=".tmp")
+   144	    try:
+   145	        with os.fdopen(fd, "w", newline="") as f:
+   146	            f.write(text)
+   147	        os.replace(tmp_path, out_csv)
+   148	    except BaseException:
+   149	        if os.path.exists(tmp_path):
+   150	            os.unlink(tmp_path)
+   151	        raise
+   152	    return n_rows
+   153	
+   154	
+   155	def fetch_dr25_stellar(out_csv=DEFAULT_CSV, timeout=300):
+   156	    """Download the DR25 stellar table to out_csv; return the row count.
+   157	
+   158	    TAP query to the NASA Exoplanet Archive for keplerstellar rows with
+   159	    st_delivname='q1_q17_dr25_stellar' (see DR25_COLUMNS), ordered by kepid.
+   160	    The response is validated (kepid header, >= 1000 rows) and written
+   161	    atomically, so a failed fetch never clobbers a good CSV.  Intended to
+   162	    run where the archive is reachable (e.g. GitHub Actions).
+   163	    """
+   164	    url = dr25_stellar_tap_url()
+   165	    with urllib.request.urlopen(url, timeout=timeout) as resp:
+   166	        text = resp.read().decode("utf-8", errors="replace")
+   167	    return _validate_and_write_csv(text, out_csv)
+   168	
+   169	
+   170	# ---------------------------------------------------------------------------
+   171	# Stellar density from a DR25 row / CSV
+   172	# ---------------------------------------------------------------------------
+   173	
+   174	def _as_float(value):
+   175	    """float(value), or nan for blanks / None / unparseable cells.
+   176	
+   177	    The archive CSV has blank cells for missing values; those must fall
+   178	    through to the next density path rather than crash.
+   179	    """
+   180	    if value is None:
+   181	        return float("nan")
+   182	    try:
+   183	        return float(value)
+   184	    except (TypeError, ValueError):
+   185	        return float("nan")
+   186	
+   187	
+   188	def _err_pair(rho, frac_plus_terms, frac_minus_terms):
+   189	    """Asymmetric errors from fractional-error terms added in quadrature.
+   190	
+   191	    Each side is nan if any of its input errors is missing/non-finite.
+   192	    """
+   193	    def combine(terms):
+   194	        if any(not math.isfinite(t) for t in terms):
+   195	            return float("nan")
+   196	        return rho * math.sqrt(sum(t * t for t in terms))
+   197	    return combine(frac_plus_terms), combine(frac_minus_terms)
+   198	
+   199	
+   200	def rho_from_row(row):
+   201	    """Mean stellar density from one DR25 row dict.
+   202	
+   203	    Returns (rho, err_plus, err_minus, source) with rho in g/cm3,
+   204	    err_plus/err_minus positive magnitudes in g/cm3 (nan if unknown), and
+   205	    source in {'dens', 'mass_radius', 'logg_radius'} recording which path
+   206	    was used.  Preference order:
+   207	
+   208	      1. 'dens': tabulated dens, errors dens_err1 / |dens_err2|.
+   209	      2. 'mass_radius': rho = RHO_SUN * M / R^3 (M, R in solar units).
+   210	         Asymmetric quadrature on M and R.  Note DR25 mass and radius
+   211	         errors are correlated (same isochrone fit), so this overestimates
+   212	         the density error; it is a conservative fallback only.
+   213	      3. 'logg_radius': rho = 3 * 10^logg / (4*pi*G*R), R in cm
+   214	         (from g = G*M/R^2 and rho = 3*M/(4*pi*R^3)).  logg errors are in
+   215	         dex, converted to fractional via ln(10) * err.
+   216	
+   217	    Archive convention: err1 is the + error, err2 the - error (negative).
+   218	    Raises ValueError if no path has usable inputs.
+   219	    """
+   220	    dens = _as_float(row.get("dens"))
+   221	    if math.isfinite(dens) and dens > 0:
+   222	        err_plus = _as_float(row.get("dens_err1"))
+   223	        err_minus = abs(_as_float(row.get("dens_err2")))
+   224	        return dens, err_plus, err_minus, "dens"
+   225	
+   226	    mass = _as_float(row.get("mass"))
+   227	    radius = _as_float(row.get("radius"))
+   228	    if math.isfinite(mass) and mass > 0 and math.isfinite(radius) and radius > 0:
+   229	        rho = RHO_SUN * mass / radius ** 3
+   230	        # rho rises with M and falls with R^3, so the + side pairs
+   231	        # mass_err1 with |radius_err2| and vice versa.
+   232	        err_plus, err_minus = _err_pair(
+   233	            rho,
+   234	            [_as_float(row.get("mass_err1")) / mass,
+   235	             3.0 * abs(_as_float(row.get("radius_err2"))) / radius],
+   236	            [abs(_as_float(row.get("mass_err2"))) / mass,
+   237	             3.0 * _as_float(row.get("radius_err1")) / radius])
+   238	        return rho, err_plus, err_minus, "mass_radius"
+   239	
+   240	    logg = _as_float(row.get("logg"))
+   241	    if math.isfinite(logg) and math.isfinite(radius) and radius > 0:
+   242	        rho = 3.0 * 10.0 ** logg / (4.0 * math.pi * G_CGS * radius * R_SUN_CM)
+   243	        ln10 = math.log(10.0)
+   244	        err_plus, err_minus = _err_pair(
+   245	            rho,
+   246	            [ln10 * _as_float(row.get("logg_err1")),
+   247	             abs(_as_float(row.get("radius_err2"))) / radius],
+   248	            [ln10 * abs(_as_float(row.get("logg_err2"))),
+   249	             _as_float(row.get("radius_err1")) / radius])
+   250	        return rho, err_plus, err_minus, "logg_radius"
+   251	
+   252	    raise ValueError(
+   253	        "no usable density inputs in row (need dens, or mass+radius, "
+   254	        "or logg+radius): %r" % (row,))
+   255	
+   256	
+   257	# Parsed-CSV cache: {(abspath, mtime_ns, size): {kepid: row_dict}}.
+   258	_CSV_CACHE = {}
+   259	
+   260	
+   261	def _load_csv(csv_path):
+   262	    st = os.stat(csv_path)
+   263	    key = (os.path.abspath(csv_path), st.st_mtime_ns, st.st_size)
+   264	    if key not in _CSV_CACHE:
+   265	        rows = {}
+   266	        with open(csv_path, newline="") as f:
+   267	            for row in csv.DictReader(f):
+   268	                kepid = _as_float(row.get("kepid"))
+   269	                if math.isfinite(kepid):
+   270	                    rows[int(kepid)] = row
+   271	        _CSV_CACHE.clear()  # only ever keep the latest table
+   272	        _CSV_CACHE[key] = rows
+   273	    return _CSV_CACHE[key]
+   274	
+   275	
+   276	def rho_star(kepid, csv_path=DEFAULT_CSV):
+   277	    """(rho, err_plus, err_minus) in g/cm3 for kepid from a DR25 CSV.
+   278	
+   279	    The CSV is parsed once and cached (keyed by path, mtime, size), so
+   280	    repeated calls are cheap.  Raises KeyError for an unknown kepid and
+   281	    ValueError if the row has no usable density inputs (see rho_from_row;
+   282	    use that directly if you need to know which path was taken).
+   283	    """
+   284	    rows = _load_csv(csv_path)
+   285	    kepid = int(kepid)
+   286	    if kepid not in rows:
+   287	        raise KeyError("kepid %d not in %s" % (kepid, csv_path))
+   288	    rho, err_plus, err_minus, _source = rho_from_row(rows[kepid])
+   289	    return rho, err_plus, err_minus
+   290	
+   291	
+   292	# ---------------------------------------------------------------------------
+   293	# Transit duration <-> period
+   294	# ---------------------------------------------------------------------------
+   295	
+   296	def _validate_depth(depth):
+   297	    """Return k = sqrt(depth), or 0.0 if depth is None.  Raises ValueError."""
+   298	    if depth is None:
+   299	        return 0.0
+   300	    depth = float(depth)
+   301	    if not math.isfinite(depth) or depth < 0.0 or depth >= 1.0:
+   302	        raise ValueError(
+   303	            "depth must be a dimensionless fraction in [0, 1), got %r "
+   304	            "(did you pass ppm? divide by 1e6)" % (depth,))
+   305	    return math.sqrt(depth)
+   306	
+   307	
+   308	def t14_expected(P, rho, b=0.0, depth=None):
+   309	    """Expected total transit duration T14 in hours (circular orbit).
+   310	
+   311	    P in days, rho in g/cm3, b dimensionless, depth a dimensionless
+   312	    fraction (None -> k=0, i.e. neglect the planet radius in the chord).
+   313	    P and b may be scalars or numpy arrays (broadcast against each other;
+   314	    rho may also be an array).  Returns a float for scalar input, an
+   315	    ndarray otherwise.  Returns 0.0 where b >= 1+k (no transit).
+   316	
+   317	    Raises ValueError for P <= 0, rho <= 0, b < 0, non-finite inputs, or
+   318	    depth outside [0, 1).
+   319	    """
+   320	    k = _validate_depth(depth)
+   321	    P_arr = np.asarray(P, dtype=float)
+   322	    rho_arr = np.asarray(rho, dtype=float)
+   323	    b_arr = np.asarray(b, dtype=float)
+   324	    if not (np.all(np.isfinite(P_arr)) and np.all(P_arr > 0)):
+   325	        raise ValueError("P must be positive and finite (days), got %r" % (P,))
+   326	    if not (np.all(np.isfinite(rho_arr)) and np.all(rho_arr > 0)):
+   327	        raise ValueError("rho must be positive and finite (g/cm3), got %r" % (rho,))
+   328	    if not (np.all(np.isfinite(b_arr)) and np.all(b_arr >= 0)):
+   329	        raise ValueError("b must be >= 0 and finite, got %r" % (b,))
+   330	
+   331	    P_b, rho_b, b_b = np.broadcast_arrays(P_arr, rho_arr, b_arr)
+   332	    a_over_r = (G_CGS * rho_b * (P_b * SECONDS_PER_DAY) ** 2
+   333	                / (3.0 * math.pi)) ** (1.0 / 3.0)
+   334	    chord = np.sqrt(np.maximum((1.0 + k) ** 2 - b_b ** 2, 0.0))
+   335	    sin_i = np.sqrt(np.maximum(1.0 - (b_b / a_over_r) ** 2, 0.0))
+   336	    # Guard sin_i = 0 (b >= a/R*, geometrically impossible for a real
+   337	    # transit); the clip then caps the arcsin argument at 1.
+   338	    arg = chord / np.maximum(a_over_r * sin_i, 1e-300)
+   339	    t14_h = (P_b / math.pi) * np.arcsin(np.clip(arg, 0.0, 1.0)) * 24.0
+   340	    t14_h = np.where(b_b >= 1.0 + k, 0.0, t14_h)
+   341	    if t14_h.ndim == 0:
+   342	        return float(t14_h)
+   343	    return t14_h
+   344	
+   345	
+   346	def period_from_duration(T14_h, rho, b=0.0, depth=None):
+   347	    """Period in days whose circular-orbit T14 equals T14_h (hours).
+   348	
+   349	    Numerical inversion of t14_expected() by bisection on log10(P) over
+   350	    1e-3..1e7 d, so it is exactly consistent with t14_expected() including
+   351	    the arcsin, sin(i), and (1+k) terms.  Raises ValueError if T14_h <= 0,
+   352	    rho <= 0, b >= 1+k (no transit at any period), or depth is invalid.
+   353	    """
+   354	    k = _validate_depth(depth)
+   355	    T14_h = float(T14_h)
+   356	    rho = float(rho)
+   357	    b = float(b)
+   358	    if not math.isfinite(T14_h) or T14_h <= 0:
+   359	        raise ValueError("T14_h must be positive and finite, got %r" % (T14_h,))
+   360	    if not math.isfinite(rho) or rho <= 0:
+   361	        raise ValueError("rho must be positive and finite, got %r" % (rho,))
+   362	    if not math.isfinite(b) or b < 0:
+   363	        raise ValueError("b must be >= 0 and finite, got %r" % (b,))
+   364	    if b >= 1.0 + k:
+   365	        raise ValueError(
+   366	            "b=%r >= 1+k=%r: no transit, duration is zero at every period"
+   367	            % (b, 1.0 + k))
+   368	    lo, hi = -3.0, 7.0  # log10(P/days) bracket
+   369	    if t14_expected(10.0 ** lo, rho, b=b, depth=depth) >= T14_h:
+   370	        raise ValueError("T14_h=%r is shorter than any period in bracket" % (T14_h,))
+   371	    if t14_expected(10.0 ** hi, rho, b=b, depth=depth) <= T14_h:
+   372	        raise ValueError("T14_h=%r is longer than any period in bracket" % (T14_h,))
+   373	    for _ in range(200):
+   374	        mid = 0.5 * (lo + hi)
+   375	        if t14_expected(10.0 ** mid, rho, b=b, depth=depth) < T14_h:
+   376	            lo = mid
+   377	        else:
+   378	            hi = mid
+   379	        if hi - lo < 1e-12:
+   380	            break
+   381	    return 10.0 ** (0.5 * (lo + hi))
+   382	
+   383	
+   384	def gap_period_min(t_obs, t0, T14_h, p_search_min=None):
+   385	    """Smallest period the data gaps allow for a single transit, in days.
+   386	
+   387	    t_obs is the array of observed cadence times (days, any epoch), t0 the
+   388	    observed transit centre (same epoch), T14_h the duration in hours.
+   389	    Returns the smallest P >= p_search_min such that every other predicted
+   390	    transit t0 + n*P (integer n != 0) either falls outside the observed
+   391	    baseline [t_obs.min(), t_obs.max()] or hides in a data gap, where
+   392	    "hides" means no observed cadence lies within T14/2 of the predicted
+   393	    centre (the whole transit would be unobserved).
+   394	
+   395	    p_search_min defaults to max(T14_h/24, 0.5) days.  The answer is at
+   396	    most max(t0 - t_min, t_max - t0) + epsilon (at that period every other
+   397	    transit is outside the baseline).
+   398	
+   399	    Method: the set of "seen" centres is the union of [t_i - T14/2,
+   400	    t_i + T14/2] over cadences, merged into coverage blocks and clipped to
+   401	    the baseline.  Each block forbids an interval of P for each harmonic n;
+   402	    the answer is the first gap in the union of forbidden intervals at or
+   403	    above p_search_min.  For Kepler-like cadences and hour-scale T14 the
+   404	    blocks number in the dozens, so this is fast even for ~70k cadences
+   405	    (cost scales as n_blocks * baseline / p_search_min).
+   406	
+   407	    Approximation: a predicted centre within T14/2 of any cadence counts
+   408	    as seen.  In practice a partial/grazing event at a gap edge might
+   409	    still be missed, so this is conservative: the true gap-allowed
+   410	    minimum could be slightly smaller than the value returned.
+   411	    """
+   412	    t_obs = np.asarray(t_obs, dtype=float).ravel()
+   413	    t_obs = np.sort(t_obs[np.isfinite(t_obs)])
+   414	    if t_obs.size == 0:
+   415	        raise ValueError("t_obs is empty")
+   416	    t0 = float(t0)
+   417	    T14_h = float(T14_h)
+   418	    if not math.isfinite(t0):
+   419	        raise ValueError("t0 must be finite, got %r" % (t0,))
+   420	    if not math.isfinite(T14_h) or T14_h <= 0:
+   421	        raise ValueError("T14_h must be positive and finite, got %r" % (T14_h,))
+   422	    if p_search_min is None:
+   423	        p_search_min = max(T14_h / 24.0, 0.5)
+   424	    p_search_min = float(p_search_min)
+   425	    if not math.isfinite(p_search_min) or p_search_min <= 0:
+   426	        raise ValueError("p_search_min must be positive, got %r" % (p_search_min,))
+   427	
+   428	    half = T14_h / 48.0  # half duration, days
+   429	    t_min, t_max = float(t_obs[0]), float(t_obs[-1])
+   430	    p_upper = max(t0 - t_min, t_max - t0)
+   431	    if p_search_min > p_upper:
+   432	        return p_search_min
+   433	
+   434	    # Merge [t_i - half, t_i + half] into coverage blocks, clip to baseline.
+   435	    starts = t_obs - half
+   436	    ends = t_obs + half
+   437	    block_a = [starts[0]]
+   438	    block_b = [ends[0]]
+   439	    for s, e in zip(starts[1:], ends[1:]):
+   440	        if s <= block_b[-1]:
+   441	            if e > block_b[-1]:
+   442	                block_b[-1] = e
+   443	        else:
+   444	            block_a.append(s)
+   445	            block_b.append(e)
+   446	    blocks = [(max(a, t_min), min(b, t_max))
+   447	              for a, b in zip(block_a, block_b) if min(b, t_max) > max(a, t_min)]
+   448	
+   449	    # Forbidden P intervals: t0 + n*P in a block (n >= 1) or t0 - n*P in a
+   450	    # block.  n only matters while the interval can reach p_search_min.
+   451	    n_max = int((t_max - t_min) / p_search_min) + 1
+   452	    n = np.arange(1, n_max + 1, dtype=float)
+   453	    lo_list, hi_list = [], []
+   454	    for a, b in blocks:
+   455	        if b > t0:
+   456	            lo_list.append((a - t0) / n)
+   457	            hi_list.append((b - t0) / n)
+   458	        if a < t0:
+   459	            lo_list.append((t0 - b) / n)
+   460	            hi_list.append((t0 - a) / n)
+   461	    if not lo_list:
+   462	        return p_search_min
+   463	    lo = np.concatenate(lo_list)
+   464	    hi = np.concatenate(hi_list)
+   465	    keep = (hi >= p_search_min) & (lo <= p_upper) & (hi > 0)
+   466	    lo = np.maximum(lo[keep], p_search_min)
+   467	    hi = np.minimum(hi[keep], p_upper)
+   468	    order = np.argsort(lo)
+   469	    lo, hi = lo[order], hi[order]
+   470	
+   471	    # Sweep the merged forbidden union for the first allowed P.
+   472	    eps = 1e-9
+   473	    covered_end = p_search_min
+   474	    started = False
+   475	    for l, h in zip(lo, hi):
+   476	        if not started:
+   477	            if l > p_search_min:
+   478	                return p_search_min
+   479	            started = True
+   480	            covered_end = h
+   481	        elif l > covered_end:
+   482	            # First gap: just past the end of the forbidden union so far.
+   483	            return covered_end * (1.0 + eps) + eps
+   484	        elif h > covered_end:
+   485	            covered_end = h
+   486	    if not started:
+   487	        return p_search_min
+   488	    # Forbidden all the way to p_upper; just past it everything is outside
+   489	    # the baseline.
+   490	    return p_upper * (1.0 + eps) + eps
+   491	
+   492	
+   493	def single_transit_period_range(T14_h, rho, depth=None, t_obs=None, t0=None):
+   494	    """Period constraints for a single observed transit.
+   495	
+   496	    T14_h in hours, rho in g/cm3, depth a dimensionless fraction.
+   497	    Returns a dict:
+   498	      p_b0, p_b05, p_b09 : period in days implied by the duration at
+   499	                           b = 0, 0.5, 0.9 (circular orbit, inverting
+   500	                           t14_expected).  p_b0 is the minimum period for
+   501	                           a circular orbit: higher b means a shorter
+   502	                           chord, so a longer period is needed to stretch
+   503	                           the duration back to T14_h.
+   504	      p_gap_min          : smallest period the data gaps allow (see
+   505	                           gap_period_min), or None if t_obs/t0 not given.
+   506	                           t_obs (cadence times, days) and t0 (transit
+   507	                           centre, same epoch) must be given together.
+   508	
+   509	    Caveat: eccentricity breaks the p_b0 floor.  A transit near apastron
+   510	    is slower and longer than circular, so the true period can be below
+   511	    p_b0.  The duration-implied periods also inherit the rho uncertainty
+   512	    directly: T14 ~ P^(1/3) * rho^(-1/3) at fixed b, so at fixed T14 the
+   513	    implied P is proportional to rho (a 2x denser star means a 2x longer
+   514	    period for the same duration).
+   515	    """
+   516	    if (t_obs is None) != (t0 is None):
+   517	        raise ValueError("t_obs and t0 must be given together (or neither)")
+   518	    result = {
+   519	        "p_b0": period_from_duration(T14_h, rho, b=0.0, depth=depth),
+   520	        "p_b05": period_from_duration(T14_h, rho, b=0.5, depth=depth),
+   521	        "p_b09": period_from_duration(T14_h, rho, b=0.9, depth=depth),
+   522	        "p_gap_min": None,
+   523	    }
+   524	    if t_obs is not None:
+   525	        result["p_gap_min"] = gap_period_min(t_obs, t0, T14_h)
+   526	    return result
+   527	
+   528	
+   529	def duration_flag(P, T14_obs_h, rho, depth=None):
+   530	    """Sanity-check an observed duration against its period and rho.
+   531	
+   532	    Returns (ratio, flag) where ratio = T14_obs_h / t14_expected(P, rho,
+   533	    b=0, depth) and flag is one of:
+   534	      'ok'            0.15 <= ratio <= 1.5
+   535	      'too_long'      ratio > 1.5: longer than even a central transit
+   536	                      allows.  Likely an eclipsing binary on a giant or a
+   537	                      background blend; can also be an eccentric transit
+   538	                      near apastron, or a wrong rho.
+   539	      'very_grazing'  ratio < 0.15: chord much shorter than central, so
+   540	                      b is very close to 1+k (ratio is roughly
+   541	                      sqrt((1+k)^2 - b^2) / (1+k)).
+   542	      'invalid'       non-finite or non-positive P / T14_obs_h / rho, or
+   543	                      depth outside [0, 1).  Returns (nan, 'invalid')
+   544	                      instead of raising, for pipeline use.
+   545	    """
+   546	    try:
+   547	        P = float(P)
+   548	        T14_obs_h = float(T14_obs_h)
+   549	        rho = float(rho)
+   550	        _validate_depth(depth)
+   551	    except (TypeError, ValueError):
+   552	        return float("nan"), "invalid"
+   553	    if not (math.isfinite(P) and P > 0
+   554	            and math.isfinite(T14_obs_h) and T14_obs_h > 0
+   555	            and math.isfinite(rho) and rho > 0):
+   556	        return float("nan"), "invalid"
+   557	    ratio = T14_obs_h / t14_expected(P, rho, b=0.0, depth=depth)
+   558	    if ratio > 1.5:
+   559	        return ratio, "too_long"
+   560	    if ratio < 0.15:
+   561	        return ratio, "very_grazing"
+   562	    return ratio, "ok"
+   563	
+
+
+===== FILE: llm/facts/repo/tools/analysis/tess_check.py (293 lines) =====
+     1	"""TESS cross-check of Kepler candidates (second check after the published-paper search).
+     2	
+     3	For each candidate (kic, period_d, epoch_mjd, duration_h, depth_ppm):
+     4	  1. find its TIC id (MAST TIC, by KIC number, else the nearest TIC star within 3 arcsec of the KIC position)
+     5	     and look it up in the TOI catalog (ExoFOP csv): same TIC, period within 1% or a small-integer ratio;
+     6	  2. read the TESS light curves (SPOC 120 s first, then TESS-SPOC / QLP full-frame curves), flatten them and
+     7	     measure the box depth at the Kepler ephemeris carried forward to TESS times, and at the best phase near
+     8	     it (the Kepler period error grows over ~10 years, so a small phase / period scan is allowed);
+     9	  3. label it:
+    10	       TOI match         a TOI on the same TIC at the same period (or a harmonic)
+    11	       TESS-silent       no TESS curve, fewer than 2 transits covered, or the dip would be under SNR 7 in TESS
+    12	       TESS-consistent   expected SNR >= 7 and TESS shows a dip >= 3 sigma, 1/3 to 3 times the expected depth
+    13	       TESS-contradicts  expected SNR >= 7 and TESS shows no dip (< 3 sigma) at the carried-forward phase,
+    14	                         nor at the best phase in the allowed window
+    15	       TESS-unclear      anything else (a dip that is far too deep or too shallow, or found only away from the
+    16	                         predicted phase); say why in the note column
+    17	CPU only, free MAST / ExoFOP downloads.  Usage:
+    18	  tess_check.py --in candidates.csv --out tess_labels.csv [--shard i/n] [--cache DIR]
+    19	The measuring and labelling functions are pure numpy (tests/py/test_tess_check.py); the network parts
+    20	import lightkurve / astroquery only when used."""
+    21	import argparse, csv, math, os, sys, time
+    22	import numpy as np
+    23	
+    24	KEPLER_SPAN_D = 1460.0
+    25	BTJD0 = 2457000.0
+    26	SNR_MIN = 7.0
+    27	SIG_DET = 3.0
+    28	
+    29	
+    30	def mjd_to_btjd(mjd):
+    31	    return mjd + 2400000.5 - BTJD0
+    32	
+    33	
+    34	def period_sigma(P, dur_h, n_tr):
+    35	    """Rough 1-sigma error of a Kepler TPS period: ~0.2 of a duration per transit timing over the 4-year span."""
+    36	    return 0.2 * (dur_h / 24.0) * P / KEPLER_SPAN_D / math.sqrt(max(n_tr, 1))
+    37	
+    38	
+    39	def box_depth(t, f, P, t0, dur_d):
+    40	    """Depth (fraction, positive = dimming) of a box at (P, t0, dur) and its 1-sigma error; n in-transit points,
+    41	    n distinct transits covered.  f is normalised flux (median ~1)."""
+    42	    ph = ((t - t0) / P + 0.5) % 1.0 - 0.5
+    43	    inn = np.abs(ph * P) < dur_d / 2
+    44	    out = (np.abs(ph * P) > dur_d) & (np.abs(ph * P) < 3 * dur_d + 0.5)
+    45	    if inn.sum() < 3 or out.sum() < 10:
+    46	        return np.nan, np.nan, int(inn.sum()), 0
+    47	    sig = 1.4826 * np.median(np.abs(f[out] - np.median(f[out])))
+    48	    d = np.median(f[out]) - np.mean(f[inn])
+    49	    err = sig / math.sqrt(inn.sum())
+    50	    ntr = len(np.unique(np.round((t[inn] - t0) / P)))
+    51	    return d, err, int(inn.sum()), ntr
+    52	
+    53	
+    54	def expected_snr(t, f, P, dur_d, depth):
+    55	    """SNR the Kepler depth would have in this TESS curve at any phase: depth / sigma * sqrt(points in transit)."""
+    56	    sig = 1.4826 * np.median(np.abs(f - np.median(f)))
+    57	    if not np.isfinite(sig) or sig <= 0:
+    58	        return 0.0, 0
+    59	    n_in = len(t) * dur_d / P
+    60	    span_tr = (t.max() - t.min()) / P if len(t) else 0
+    61	    # transits actually covered at the given period, any phase: count of distinct cycles with data inside a duration
+    62	    return depth / sig * math.sqrt(max(n_in, 0)), span_tr
+    63	
+    64	
+    65	def scan(t, f, P, t0, dur_d, dt_win, dp_win, n_ph=41, n_p=9):
+    66	    """Best box depth significance with t0 in t0 +- dt_win and period in P +- dp_win."""
+    67	    best = (-np.inf, np.nan, np.nan, np.nan, P, t0)
+    68	    for p in (np.linspace(P - dp_win, P + dp_win, n_p) if dp_win > 0 else [P]):
+    69	        for tt in np.linspace(t0 - dt_win, t0 + dt_win, n_ph):
+    70	            d, e, n, ntr = box_depth(t, f, p, tt, dur_d)
+    71	            if np.isfinite(d) and e > 0 and d / e > best[0]:
+    72	                best = (d / e, d, e, ntr, p, tt)
+    73	    return best
+    74	
+    75	
+    76	def label(row):
+    77	    """row: dict with toi_match, have_tess, ntr_cov, snr_exp, sig_pred, depth_pred, sig_best, depth_best,
+    78	    depth_exp, phase_known.  Returns (label, note)."""
+    79	    if row.get('toi_match'):
+    80	        return 'TOI match', row['toi_match']
+    81	    if not row.get('have_tess'):
+    82	        return 'TESS-silent', 'no TESS light curve'
+    83	    if row['ntr_cov'] < 2:
+    84	        return 'TESS-silent', f"{row['ntr_cov']} transit(s) inside TESS data"
+    85	    if not np.isfinite(row['snr_exp']) or row['snr_exp'] < SNR_MIN:
+    86	        return 'TESS-silent', f"expected TESS SNR {row['snr_exp']:.1f} < {SNR_MIN:g}"
+    87	    de = row['depth_exp']
+    88	    for which in ('pred', 'best'):
+    89	        s, d = row[f'sig_{which}'], row[f'depth_{which}']
+    90	        if np.isfinite(s) and s >= SIG_DET:
+    91	            if de / 3 <= d <= 3 * de:
+    92	                if which == 'pred' or not row['phase_known']:
+    93	                    return 'TESS-consistent', f"dip {d*1e6:.0f} ppm at {s:.1f} sigma ({which} phase), expected {de*1e6:.0f}"
+    94	                return 'TESS-unclear', f"dip {d*1e6:.0f} ppm at {s:.1f} sigma only away from the predicted phase"
+    95	            return 'TESS-unclear', f"dip {d*1e6:.0f} ppm at {s:.1f} sigma, expected {de*1e6:.0f}"
+    96	    sp, sb = row['sig_pred'], row['sig_best']
+    97	    if (not np.isfinite(sp) or sp < SIG_DET) and (not np.isfinite(sb) or sb < SIG_DET):
+    98	        return 'TESS-contradicts', (f"expected SNR {row['snr_exp']:.1f}, measured {0 if not np.isfinite(sp) else sp:.1f} sigma "
+    99	                                    f"(best nearby {0 if not np.isfinite(sb) else sb:.1f})")
+   100	    return 'TESS-unclear', 'mixed'
+   101	
+   102	
+   103	def toi_lookup(tois, tic, P):
+   104	    out = []
+   105	    for r in tois.get(tic, []):
+   106	        try:
+   107	            p = float(r['Period (days)'])
+   108	        except (ValueError, KeyError):
+   109	            p = float('nan')
+   110	        tag = f"TOI {r.get('TOI')} {r.get('TFOPWG Disposition') or r.get('TESS Disposition') or ''} P={p:.4f}".strip()
+   111	        if np.isfinite(p) and p > 0:
+   112	            for n in (1, 2, 3, 4, 5, 1 / 2, 1 / 3, 1 / 4, 1 / 5):
+   113	                if abs(P / (p * n) - 1) < 0.01:
+   114	                    return tag + (f' (x{n:.3g})' if n != 1 else ''), out
+   115	        out.append(tag)
+   116	    return '', out
+   117	
+   118	
+   119	# ---------------- network parts (GitHub runner) ----------------
+   120	
+   121	def load_tois(path):
+   122	    import urllib.request
+   123	    if not os.path.exists(path):
+   124	        url = 'https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv'
+   125	        urllib.request.urlretrieve(url, path)
+   126	    tois = {}
+   127	    with open(path, newline='') as fh:
+   128	        for r in csv.DictReader(fh):
+   129	            tois.setdefault(str(r.get('TIC ID', '')).strip(), []).append(r)
+   130	    return tois
+   131	
+   132	
+   133	def kic_to_tic(kic):
+   134	    from astroquery.mast import Catalogs
+   135	    try:
+   136	        t = Catalogs.query_criteria(catalog='Tic', KIC=int(kic))
+   137	        if len(t):
+   138	            r = t[0]
+   139	            return str(r['ID']), _finite(r['contratio']) if 'contratio' in t.colnames else 0.0, _finite(r['Tmag'], np.nan)
+   140	    except Exception as e:  # noqa: BLE001
+   141	        print(f'  TIC by KIC failed: {e}', file=sys.stderr)
+   142	    t = Catalogs.query_object(f'KIC {kic}', radius=3 / 3600, catalog='TIC')
+   143	    if not len(t):
+   144	        return '', 0.0, float('nan')
+   145	    t.sort('dstArcSec')
+   146	    r = t[0]
+   147	    return str(r['ID']), _finite(r['contratio']) if 'contratio' in t.colnames else 0.0, _finite(r['Tmag'], np.nan)
+   148	
+   149	
+   150	def tess_curves(tic, cache):
+   151	    """Normalised, flattened (t, f, author list) from SPOC 120 s, else TESS-SPOC, else QLP."""
+   152	    import lightkurve as lk
+   153	    sr = lk.search_lightcurve(f'TIC {tic}', mission='TESS')
+   154	    if len(sr) == 0:
+   155	        return None
+   156	    authors = [str(a) for a in sr.table['author']]
+   157	    pick = None
+   158	    for want in ('SPOC', 'TESS-SPOC', 'QLP', 'GSFC-ELEANOR-LITE', 'TGLC'):
+   159	        idx = [i for i, a in enumerate(authors) if a == want]
+   160	        if idx:
+   161	            pick = (want, idx)
+   162	            break
+   163	    if pick is None:
+   164	        return None
+   165	    want, idx = pick
+   166	    if want == 'SPOC':
+   167	        idx = [i for i in idx if float(sr.table['exptime'][i]) <= 120] or idx
+   168	    ts, fs = [], []
+   169	    lcs = sr[idx].download_all(download_dir=cache, quality_bitmask='default')
+   170	    for lc in lcs:
+   171	        try:
+   172	            lc = lc.remove_nans().normalize()
+   173	            if 'pdcsap_flux' in lc.colnames:
+   174	                lc = lc.select_flux('pdcsap_flux').remove_nans().normalize()
+   175	            ts.append(np.asarray(lc.time.value, float))
+   176	            fs.append(np.asarray(lc.flux.value, float))
+   177	        except Exception as e:  # noqa: BLE001
+   178	            print(f'  skip a sector: {e}', file=sys.stderr)
+   179	    if not ts:
+   180	        return None
+   181	    return np.concatenate(ts), np.concatenate(fs), want, len(ts)
+   182	
+   183	
+   184	def _finite(x, default=0.0):
+   185	    try:
+   186	        x = float(x)
+   187	    except (TypeError, ValueError):
+   188	        return default
+   189	    return x if np.isfinite(x) else default
+   190	
+   191	
+   192	def clip(f, depth):
+   193	    """Drop single-point outliers: above 1 + 5 sigma, or below 1 - max(8 sigma, 5 x the expected depth)
+   194	    (a real dip of the expected depth stays)."""
+   195	    sig = 1.4826 * np.median(np.abs(f - np.median(f)))
+   196	    lo = 1 - max(8 * sig, 5 * depth)
+   197	    return (f < 1 + 5 * sig) & (f > lo)
+   198	
+   199	
+   200	def flatten(t, f, dur_d):
+   201	    """Running median detrend with a window of max(3 durations, 0.75 d), done per contiguous segment."""
+   202	    from scipy.ndimage import median_filter
+   203	    o = np.argsort(t); t, f = t[o], f[o]
+   204	    out = np.empty_like(f)
+   205	    gaps = np.where(np.diff(t) > 0.5)[0] + 1
+   206	    cad = np.median(np.diff(t)) if len(t) > 1 else 1 / 720
+   207	    w = int(max(3 * dur_d, 0.75) / cad) | 1
+   208	    for a, b in zip(np.r_[0, gaps], np.r_[gaps, len(t)]):
+   209	        seg = f[a:b]
+   210	        out[a:b] = seg / median_filter(seg, size=min(w, (len(seg) // 2) * 2 + 1), mode='nearest')
+   211	    keep = np.isfinite(out)
+   212	    return t[keep], out[keep]
+   213	
+   214	
+   215	def check(c, tois, cache):
+   216	    kic = c['kic']; P = float(c['period_d']); dur_d = float(c['duration_h']) / 24; depth = float(c['depth_ppm']) * 1e-6
+   217	    ntr_k = int(float(c.get('n_tr') or 3))
+   218	    res = dict(kic=kic, period_d=P, depth_ppm=c['depth_ppm'], tic='', tmag='', toi_match='', other_tois='', tess_source='',
+   219	               sectors=0, ntr_cov=0, snr_exp=0.0, depth_exp=depth, sig_pred=np.nan, depth_pred=np.nan,
+   220	               sig_best=np.nan, depth_best=np.nan, phase_known=0, have_tess=0)
+   221	    tic, contra, tmag = kic_to_tic(kic)
+   222	    res.update(tic=tic, tmag='' if not np.isfinite(tmag) else round(tmag, 2))
+   223	    if not tic:
+   224	        res['label'], res['note'] = 'TESS-silent', 'no TIC match'
+   225	        return res
+   226	    m, others = toi_lookup(tois, tic, P)
+   227	    res['toi_match'] = m; res['other_tois'] = '; '.join(others)
+   228	    got = None
+   229	    try:
+   230	        got = tess_curves(tic, cache)
+   231	    except Exception as e:  # noqa: BLE001
+   232	        res['note_fetch'] = f'fetch error {e}'
+   233	    if got is not None:
+   234	        t, f, src, nsec = got
+   235	        t, f = flatten(t, f, dur_d)
+   236	        if src != 'SPOC' and src != 'TESS-SPOC':
+   237	            depth = depth / (1 + max(_finite(contra), 0)); res['depth_exp'] = depth
+   238	        k = clip(f, depth); t, f = t[k], f[k]
+   239	        res.update(have_tess=1, tess_source=src, sectors=nsec)
+   240	        t0 = mjd_to_btjd(float(c['epoch_mjd']))
+   241	        n_cyc = (np.median(t) - t0) / P
+   242	        sp = period_sigma(P, dur_d * 24, ntr_k)
+   243	        drift = abs(n_cyc) * sp
+   244	        res['phase_known'] = int(drift < 0.5 * dur_d)
+   245	        tc = t0 + round(n_cyc) * P
+   246	        snr, _ = expected_snr(t, f, P, dur_d, depth)
+   247	        d, e, n, ntr = box_depth(t, f, P, tc, dur_d)
+   248	        # transits covered at any phase: distinct cycles with data, scaled by duty cycle of the window
+   249	        cyc = np.unique(np.floor((t - t.min()) / P))
+   250	        res['ntr_cov'] = int(ntr) if res['phase_known'] else int(len(cyc))
+   251	        res['snr_exp'] = round(float(snr), 2)
+   252	        if np.isfinite(d) and e > 0:
+   253	            res['sig_pred'], res['depth_pred'] = round(d / e, 2), d
+   254	        dt_win = min(max(3 * drift, dur_d), P / 2)
+   255	        dp_win = 0.0 if res['phase_known'] else 3 * sp
+   256	        b = scan(t, f, P, tc, dur_d, dt_win, dp_win)
+   257	        if np.isfinite(b[0]):
+   258	            res['sig_best'], res['depth_best'] = round(b[0], 2), b[1]
+   259	    res['label'], res['note'] = label(res)
+   260	    return res
+   261	
+   262	
+   263	COLS = ['kic', 'period_d', 'depth_ppm', 'label', 'note', 'tic', 'tmag', 'toi_match', 'other_tois', 'tess_source', 'sectors',
+   264	        'ntr_cov', 'snr_exp', 'depth_exp', 'sig_pred', 'depth_pred', 'sig_best', 'depth_best', 'phase_known']
+   265	
+   266	
+   267	def main():
+   268	    ap = argparse.ArgumentParser()
+   269	    ap.add_argument('--in', dest='inp', required=True); ap.add_argument('--out', required=True)
+   270	    ap.add_argument('--shard', default='0/1'); ap.add_argument('--cache', default='tess_cache')
+   271	    ap.add_argument('--tois', default='tois.csv')
+   272	    a = ap.parse_args()
+   273	    i, n = map(int, a.shard.split('/'))
+   274	    rows = [r for k, r in enumerate(csv.DictReader(open(a.inp, newline=''))) if k % n == i]
+   275	    tois = load_tois(a.tois)
+   276	    os.makedirs(a.cache, exist_ok=True)
+   277	    with open(a.out, 'w', newline='') as fh:
+   278	        w = csv.DictWriter(fh, fieldnames=COLS, extrasaction='ignore'); w.writeheader()
+   279	        for c in rows:
+   280	            t1 = time.time()
+   281	            try:
+   282	                r = check(c, tois, a.cache)
+   283	            except Exception as e:  # noqa: BLE001
+   284	                r = dict(kic=c['kic'], period_d=c['period_d'], depth_ppm=c['depth_ppm'], label='TESS-unclear', note=f'error {e}')
+   285	            for k in ('depth_exp', 'depth_pred', 'depth_best'):
+   286	                if isinstance(r.get(k), float) and np.isfinite(r[k]):
+   287	                    r[k] = round(r[k] * 1e6, 1)
+   288	            w.writerow(r); fh.flush()
+   289	            print(f"{c['kic']} P={float(c['period_d']):.4f} -> {r['label']}: {r.get('note','')} ({time.time()-t1:.0f} s)", flush=True)
+   290	
+   291	
+   292	if __name__ == '__main__':
+   293	    main()

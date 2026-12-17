@@ -1,0 +1,649 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_23.txt (3 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/wt_detrend.c  (branch origin/followup-ports)
+     3	tools/wt_detrend_cuda.cu  (branch origin/followup-ports)
+
+
+===== FILE: llm/facts/repo/tools/wt_detrend.c (247 lines) =====
+     1	/* wt_detrend.c - Command-line sliding time-window detrender (C99 + OpenMP).
+     2	 *
+     3	 * Uses wt_slide.c, ported from wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke).
+     4	 */
+     5	#define _POSIX_C_SOURCE 200809L
+     6	#include "../src/wt_slide.h"
+     7	
+     8	#include <ctype.h>
+     9	#include <math.h>
+    10	#include <stdio.h>
+    11	#include <stdlib.h>
+    12	#include <string.h>
+    13	#include <time.h>
+    14	
+    15	#ifdef _OPENMP
+    16	#include <omp.h>
+    17	#endif
+    18	
+    19	static void usage(const char *prog) {
+    20	  fprintf(stderr,
+    21	          "Usage: %s [options] <input.csv>\n"
+    22	          "\n"
+    23	          "Input format: CSV with columns time,flux[,mask] (optional header line).\n"
+    24	          "  mask column: 1 = usable, 0 = masked (default: 1 if omitted).\n"
+    25	          "  Use '-' as input filename to read from stdin.\n"
+    26	          "Output format: CSV with header time,flux,trend,flat (flat = flux / trend).\n"
+    27	          "\n"
+    28	          "Options:\n"
+    29	          "  --method <name|code>     biweight (1), andrewsinewave (2), welsch (3),\n"
+    30	          "                           median (5), mean (6), hampelfilt (9), huber_psi (10)\n"
+    31	          "                           [default: biweight]\n"
+    32	          "  --window <float>         Window length in time units [default: 0.5]\n"
+    33	          "  --edge-cutoff <float>    Edge cutoff in time units [default: 0.0]\n"
+    34	          "  --break-tolerance <f>    Gap split threshold (<0: window/2, 0: inf) [default: -1]\n"
+    35	          "  --cval <float>           Tuning parameter (<=0: method default) [default: 0]\n"
+    36	          "  --threads <int>          OpenMP thread count (0: default) [default: 0]\n"
+    37	          "  --output <path>          Output CSV path [default: stdout]\n"
+    38	          "  --bench <N>              Benchmark N repeats and print points/sec to stderr\n"
+    39	          "  -h, --help               Show this help message\n",
+    40	          prog);
+    41	}
+    42	
+    43	static int parse_method(const char *s) {
+    44	  if (strcmp(s, "biweight") == 0 || strcmp(s, "1") == 0) return WT_METHOD_BIWEIGHT;
+    45	  if (strcmp(s, "andrewsinewave") == 0 || strcmp(s, "2") == 0) return WT_METHOD_ANDREWSINEWAVE;
+    46	  if (strcmp(s, "welsch") == 0 || strcmp(s, "3") == 0) return WT_METHOD_WELSCH;
+    47	  if (strcmp(s, "median") == 0 || strcmp(s, "5") == 0) return WT_METHOD_MEDIAN;
+    48	  if (strcmp(s, "mean") == 0 || strcmp(s, "6") == 0) return WT_METHOD_MEAN;
+    49	  if (strcmp(s, "hampelfilt") == 0 || strcmp(s, "9") == 0) return WT_METHOD_HAMPELFILT;
+    50	  if (strcmp(s, "huber_psi") == 0 || strcmp(s, "10") == 0) return WT_METHOD_HUBER_PSI;
+    51	  return -1;
+    52	}
+    53	
+    54	static double wall_seconds(void) {
+    55	  struct timespec ts;
+    56	  clock_gettime(CLOCK_MONOTONIC, &ts);
+    57	  return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+    58	}
+    59	
+    60	static int read_csv(FILE *fp, double **time_out, double **flux_out,
+    61	                    unsigned char **mask_out, size_t *n_out) {
+    62	  size_t cap = 4096, n = 0;
+    63	  double *t = (double *)malloc(cap * sizeof(double));
+    64	  double *f = (double *)malloc(cap * sizeof(double));
+    65	  unsigned char *m = (unsigned char *)malloc(cap * sizeof(unsigned char));
+    66	  if (!t || !f || !m) {
+    67	    free(t); free(f); free(m);
+    68	    return -1;
+    69	  }
+    70	
+    71	  char line[1024];
+    72	  int first_line = 1;
+    73	  while (fgets(line, sizeof(line), fp)) {
+    74	    char *p = line;
+    75	    while (*p && isspace((unsigned char)*p)) p++;
+    76	    if (*p == '\0' || *p == '#') continue;
+    77	
+    78	    char *end1 = NULL;
+    79	    double tv = strtod(p, &end1);
+    80	    if (end1 == p) {
+    81	      if (first_line) { first_line = 0; continue; } /* skip header */
+    82	      free(t); free(f); free(m);
+    83	      return -1;
+    84	    }
+    85	    first_line = 0;
+    86	    while (*end1 && (*end1 == ',' || isspace((unsigned char)*end1))) end1++;
+    87	    char *end2 = NULL;
+    88	    double fv = strtod(end1, &end2);
+    89	    if (end2 == end1) {
+    90	      free(t); free(f); free(m);
+    91	      return -1;
+    92	    }
+    93	    unsigned char mv = 1;
+    94	    while (*end2 && (*end2 == ',' || isspace((unsigned char)*end2))) end2++;
+    95	    if (*end2 != '\0') {
+    96	      char *end3 = NULL;
+    97	      double md = strtod(end2, &end3);
+    98	      if (end3 != end2) mv = (md != 0.0) ? 1 : 0;
+    99	    }
+   100	
+   101	    if (n == cap) {
+   102	      cap *= 2;
+   103	      double *nt = (double *)realloc(t, cap * sizeof(double));
+   104	      double *nf = (double *)realloc(f, cap * sizeof(double));
+   105	      unsigned char *nm = (unsigned char *)realloc(m, cap * sizeof(unsigned char));
+   106	      if (!nt || !nf || !nm) {
+   107	        free(nt ? nt : t); free(nf ? nf : f); free(nm ? nm : m);
+   108	        return -1;
+   109	      }
+   110	      t = nt; f = nf; m = nm;
+   111	    }
+   112	    t[n] = tv;
+   113	    f[n] = fv;
+   114	    m[n] = mv;
+   115	    n++;
+   116	  }
+   117	
+   118	  *time_out = t;
+   119	  *flux_out = f;
+   120	  *mask_out = m;
+   121	  *n_out = n;
+   122	  return 0;
+   123	}
+   124	
+   125	int main(int argc, char **argv) {
+   126	  int method = WT_METHOD_BIWEIGHT;
+   127	  double window = 0.5;
+   128	  double edge_cutoff = 0.0;
+   129	  double break_tolerance = -1.0;
+   130	  double cval = 0.0;
+   131	  int threads = 0;
+   132	  int bench = 0;
+   133	  const char *in_path = NULL;
+   134	  const char *out_path = NULL;
+   135	
+   136	  for (int i = 1; i < argc; i++) {
+   137	    if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+   138	      usage(argv[0]);
+   139	      return 0;
+   140	    } else if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
+   141	      method = parse_method(argv[++i]);
+   142	      if (method < 0) {
+   143	        fprintf(stderr, "Unknown method: %s\n", argv[i]);
+   144	        return 1;
+   145	      }
+   146	    } else if (strcmp(argv[i], "--window") == 0 && i + 1 < argc) {
+   147	      window = strtod(argv[++i], NULL);
+   148	    } else if (strcmp(argv[i], "--edge-cutoff") == 0 && i + 1 < argc) {
+   149	      edge_cutoff = strtod(argv[++i], NULL);
+   150	    } else if (strcmp(argv[i], "--break-tolerance") == 0 && i + 1 < argc) {
+   151	      break_tolerance = strtod(argv[++i], NULL);
+   152	    } else if (strcmp(argv[i], "--cval") == 0 && i + 1 < argc) {
+   153	      cval = strtod(argv[++i], NULL);
+   154	    } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+   155	      threads = atoi(argv[++i]);
+   156	    } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+   157	      out_path = argv[++i];
+   158	    } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
+   159	      bench = atoi(argv[++i]);
+   160	    } else if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
+   161	      in_path = argv[i];
+   162	    } else {
+   163	      fprintf(stderr, "Unknown option: %s\n", argv[i]);
+   164	      usage(argv[0]);
+   165	      return 1;
+   166	    }
+   167	  }
+   168	
+   169	  if (!in_path) {
+   170	    usage(argv[0]);
+   171	    return 1;
+   172	  }
+   173	
+   174	#ifdef _OPENMP
+   175	  if (threads > 0) omp_set_num_threads(threads);
+   176	#else
+   177	  (void)threads;
+   178	#endif
+   179	
+   180	  FILE *in_fp = (strcmp(in_path, "-") == 0) ? stdin : fopen(in_path, "r");
+   181	  if (!in_fp) {
+   182	    perror(in_path);
+   183	    return 1;
+   184	  }
+   185	
+   186	  double *t = NULL, *f = NULL;
+   187	  unsigned char *m = NULL;
+   188	  size_t n = 0;
+   189	  if (read_csv(in_fp, &t, &f, &m, &n) != 0 || n == 0) {
+   190	    fprintf(stderr, "Failed to read input CSV: %s\n", in_path);
+   191	    if (in_fp != stdin) fclose(in_fp);
+   192	    free(t); free(f); free(m);
+   193	    return 1;
+   194	  }
+   195	  if (in_fp != stdin) fclose(in_fp);
+   196	
+   197	  double *trend = (double *)malloc(n * sizeof(double));
+   198	  if (!trend) {
+   199	    fprintf(stderr, "Out of memory\n");
+   200	    free(t); free(f); free(m);
+   201	    return 1;
+   202	  }
+   203	
+   204	  int rc = wt_flatten(t, f, m, n, window, edge_cutoff, break_tolerance, cval, method, trend);
+   205	  if (rc != WT_OK) {
+   206	    fprintf(stderr, "wt_flatten failed with code %d\n", rc);
+   207	    free(trend); free(t); free(f); free(m);
+   208	    return 1;
+   209	  }
+   210	
+   211	  if (bench > 0) {
+   212	    double t0 = wall_seconds();
+   213	    for (int r = 0; r < bench; r++) {
+   214	      rc = wt_flatten(t, f, m, n, window, edge_cutoff, break_tolerance, cval, method, trend);
+   215	      if (rc != WT_OK) {
+   216	        fprintf(stderr, "wt_flatten failed during bench with code %d\n", rc);
+   217	        free(trend); free(t); free(f); free(m);
+   218	        return 1;
+   219	      }
+   220	    }
+   221	    double dt = wall_seconds() - t0;
+   222	    double pts_per_sec = ((double)n * (double)bench) / (dt > 0.0 ? dt : 1e-12);
+   223	    fprintf(stderr, "bench: %d repeats x %zu points in %.4f s (%.3e points/s)\n",
+   224	            bench, n, dt, pts_per_sec);
+   225	  }
+   226	
+   227	  if (bench <= 0 || out_path != NULL) {
+   228	    FILE *out_fp = out_path ? fopen(out_path, "w") : stdout;
+   229	    if (!out_fp) {
+   230	      perror(out_path);
+   231	      free(trend); free(t); free(f); free(m);
+   232	      return 1;
+   233	    }
+   234	    fprintf(out_fp, "time,flux,trend,flat\n");
+   235	    for (size_t i = 0; i < n; i++) {
+   236	      double flat = f[i] / trend[i];
+   237	      fprintf(out_fp, "%.17g,%.17g,%.17g,%.17g\n", t[i], f[i], trend[i], flat);
+   238	    }
+   239	    if (out_fp != stdout) fclose(out_fp);
+   240	  }
+   241	
+   242	  free(trend);
+   243	  free(t);
+   244	  free(f);
+   245	  free(m);
+   246	  return 0;
+   247	}
+
+
+===== FILE: llm/facts/repo/tools/wt_detrend_cuda.cu (378 lines) =====
+     1	/* wt_detrend_cuda.cu - Command-line CUDA batch sliding time-window detrender (FP64).
+     2	 *
+     3	 * Uses wt_slide_cuda.cu, ported from wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke).
+     4	 */
+     5	#define _POSIX_C_SOURCE 200809L
+     6	#include "../src/wt_slide_cuda.h"
+     7	
+     8	#include <ctype.h>
+     9	#include <math.h>
+    10	#include <stdio.h>
+    11	#include <stdlib.h>
+    12	#include <string.h>
+    13	#include <time.h>
+    14	
+    15	static void usage(const char *prog) {
+    16	  fprintf(stderr,
+    17	          "Usage: %s [options] <input1.csv> [input2.csv ...]\n"
+    18	          "\n"
+    19	          "Input formats:\n"
+    20	          "  1) One or more per-star CSV files with columns: time,flux[,mask]\n"
+    21	          "  2) A single multi-star CSV file with --multi-star and columns: star,time,flux[,mask]\n"
+    22	          "     (rows grouped contiguously by star ID).\n"
+    23	          "  mask column: 1 = usable, 0 = masked (default: 1 if omitted).\n"
+    24	          "Output format:\n"
+    25	          "  Single star (1 file, no --multi-star): time,flux,trend,flat\n"
+    26	          "  Multiple stars:                        star,time,flux,trend,flat\n"
+    27	          "\n"
+    28	          "Options:\n"
+    29	          "  --method <name|code>     biweight (1), andrewsinewave (2), welsch (3),\n"
+    30	          "                           median (5), mean (6), hampelfilt (9), huber_psi (10)\n"
+    31	          "                           [default: biweight]\n"
+    32	          "  --window <float>         Window length in time units [default: 0.5]\n"
+    33	          "  --edge-cutoff <float>    Edge cutoff in time units [default: 0.0]\n"
+    34	          "  --break-tolerance <f>    Gap split threshold (<0: window/2, 0: inf) [default: -1]\n"
+    35	          "  --cval <float>           Tuning parameter (<=0: method default) [default: 0]\n"
+    36	          "  --multi-star             Input is a single CSV with columns star,time,flux[,mask]\n"
+    37	          "  --output <path>          Output CSV path [default: stdout]\n"
+    38	          "  --bench <N>              Benchmark N repeats and print points/sec to stderr\n"
+    39	          "  -h, --help               Show this help message\n",
+    40	          prog);
+    41	}
+    42	
+    43	static int parse_method(const char *s) {
+    44	  if (strcmp(s, "biweight") == 0 || strcmp(s, "1") == 0) return WT_METHOD_BIWEIGHT;
+    45	  if (strcmp(s, "andrewsinewave") == 0 || strcmp(s, "2") == 0) return WT_METHOD_ANDREWSINEWAVE;
+    46	  if (strcmp(s, "welsch") == 0 || strcmp(s, "3") == 0) return WT_METHOD_WELSCH;
+    47	  if (strcmp(s, "median") == 0 || strcmp(s, "5") == 0) return WT_METHOD_MEDIAN;
+    48	  if (strcmp(s, "mean") == 0 || strcmp(s, "6") == 0) return WT_METHOD_MEAN;
+    49	  if (strcmp(s, "hampelfilt") == 0 || strcmp(s, "9") == 0) return WT_METHOD_HAMPELFILT;
+    50	  if (strcmp(s, "huber_psi") == 0 || strcmp(s, "10") == 0) return WT_METHOD_HUBER_PSI;
+    51	  return -1;
+    52	}
+    53	
+    54	static double wall_seconds(void) {
+    55	  struct timespec ts;
+    56	  clock_gettime(CLOCK_MONOTONIC, &ts);
+    57	  return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+    58	}
+    59	
+    60	typedef struct {
+    61	  double *time;
+    62	  double *flux;
+    63	  unsigned char *mask;
+    64	  size_t n;
+    65	  size_t cap;
+    66	  size_t *offset;
+    67	  long *star_id;
+    68	  size_t nstar;
+    69	  size_t star_cap;
+    70	} batch_buf;
+    71	
+    72	static int batch_push_point(batch_buf *b, double tv, double fv, unsigned char mv) {
+    73	  if (b->n == b->cap) {
+    74	    size_t ncap = b->cap ? b->cap * 2 : 4096;
+    75	    double *nt = (double *)realloc(b->time, ncap * sizeof(double));
+    76	    double *nf = (double *)realloc(b->flux, ncap * sizeof(double));
+    77	    unsigned char *nm = (unsigned char *)realloc(b->mask, ncap * sizeof(unsigned char));
+    78	    if (!nt || !nf || !nm) {
+    79	      if (nt) b->time = nt;
+    80	      if (nf) b->flux = nf;
+    81	      if (nm) b->mask = nm;
+    82	      return -1;
+    83	    }
+    84	    b->time = nt;
+    85	    b->flux = nf;
+    86	    b->mask = nm;
+    87	    b->cap = ncap;
+    88	  }
+    89	  b->time[b->n] = tv;
+    90	  b->flux[b->n] = fv;
+    91	  b->mask[b->n] = mv;
+    92	  b->n++;
+    93	  return 0;
+    94	}
+    95	
+    96	static int batch_push_star(batch_buf *b, long sid, size_t start_off) {
+    97	  if (b->nstar + 2 > b->star_cap) {
+    98	    size_t ncap = b->star_cap ? b->star_cap * 2 : 64;
+    99	    size_t *no = (size_t *)realloc(b->offset, ncap * sizeof(size_t));
+   100	    long *ni = (long *)realloc(b->star_id, ncap * sizeof(long));
+   101	    if (!no || !ni) {
+   102	      if (no) b->offset = no;
+   103	      if (ni) b->star_id = ni;
+   104	      return -1;
+   105	    }
+   106	    b->offset = no;
+   107	    b->star_id = ni;
+   108	    b->star_cap = ncap;
+   109	  }
+   110	  b->offset[b->nstar] = start_off;
+   111	  b->star_id[b->nstar] = sid;
+   112	  b->nstar++;
+   113	  b->offset[b->nstar] = b->n;
+   114	  return 0;
+   115	}
+   116	
+   117	static void batch_free(batch_buf *b) {
+   118	  free(b->time);
+   119	  free(b->flux);
+   120	  free(b->mask);
+   121	  free(b->offset);
+   122	  free(b->star_id);
+   123	  memset(b, 0, sizeof(*b));
+   124	}
+   125	
+   126	static int append_star_csv(FILE *fp, batch_buf *b, long sid) {
+   127	  size_t start_off = b->n;
+   128	  char line[1024];
+   129	  int first_line = 1;
+   130	  while (fgets(line, sizeof(line), fp)) {
+   131	    char *p = line;
+   132	    while (*p && isspace((unsigned char)*p)) p++;
+   133	    if (*p == '\0' || *p == '#') continue;
+   134	
+   135	    char *end1 = NULL;
+   136	    double tv = strtod(p, &end1);
+   137	    if (end1 == p) {
+   138	      if (first_line) { first_line = 0; continue; }
+   139	      return -1;
+   140	    }
+   141	    first_line = 0;
+   142	    while (*end1 && (*end1 == ',' || isspace((unsigned char)*end1))) end1++;
+   143	    char *end2 = NULL;
+   144	    double fv = strtod(end1, &end2);
+   145	    if (end2 == end1) return -1;
+   146	
+   147	    unsigned char mv = 1;
+   148	    while (*end2 && (*end2 == ',' || isspace((unsigned char)*end2))) end2++;
+   149	    if (*end2 != '\0') {
+   150	      char *end3 = NULL;
+   151	      double md = strtod(end2, &end3);
+   152	      if (end3 != end2) mv = (md != 0.0) ? 1 : 0;
+   153	    }
+   154	    if (batch_push_point(b, tv, fv, mv) != 0) return -1;
+   155	  }
+   156	  return batch_push_star(b, sid, start_off);
+   157	}
+   158	
+   159	static int read_multistar_csv(FILE *fp, batch_buf *b) {
+   160	  char line[1024];
+   161	  int first_line = 1;
+   162	  int have_star = 0;
+   163	  long cur_sid = 0;
+   164	  size_t cur_start = 0;
+   165	
+   166	  while (fgets(line, sizeof(line), fp)) {
+   167	    char *p = line;
+   168	    while (*p && isspace((unsigned char)*p)) p++;
+   169	    if (*p == '\0' || *p == '#') continue;
+   170	
+   171	    char *end0 = NULL;
+   172	    long sid = strtol(p, &end0, 10);
+   173	    if (end0 == p) {
+   174	      if (first_line) { first_line = 0; continue; }
+   175	      return -1;
+   176	    }
+   177	    first_line = 0;
+   178	    while (*end0 && (*end0 == ',' || isspace((unsigned char)*end0))) end0++;
+   179	    char *end1 = NULL;
+   180	    double tv = strtod(end0, &end1);
+   181	    if (end1 == end0) return -1;
+   182	    while (*end1 && (*end1 == ',' || isspace((unsigned char)*end1))) end1++;
+   183	    char *end2 = NULL;
+   184	    double fv = strtod(end1, &end2);
+   185	    if (end2 == end1) return -1;
+   186	
+   187	    unsigned char mv = 1;
+   188	    while (*end2 && (*end2 == ',' || isspace((unsigned char)*end2))) end2++;
+   189	    if (*end2 != '\0') {
+   190	      char *end3 = NULL;
+   191	      double md = strtod(end2, &end3);
+   192	      if (end3 != end2) mv = (md != 0.0) ? 1 : 0;
+   193	    }
+   194	
+   195	    if (!have_star) {
+   196	      cur_sid = sid;
+   197	      cur_start = b->n;
+   198	      have_star = 1;
+   199	    } else if (sid != cur_sid) {
+   200	      if (batch_push_star(b, cur_sid, cur_start) != 0) return -1;
+   201	      cur_sid = sid;
+   202	      cur_start = b->n;
+   203	    }
+   204	    if (batch_push_point(b, tv, fv, mv) != 0) return -1;
+   205	  }
+   206	  if (have_star) {
+   207	    if (batch_push_star(b, cur_sid, cur_start) != 0) return -1;
+   208	  }
+   209	  return 0;
+   210	}
+   211	
+   212	int main(int argc, char **argv) {
+   213	  int method = WT_METHOD_BIWEIGHT;
+   214	  double window = 0.5;
+   215	  double edge_cutoff = 0.0;
+   216	  double break_tolerance = -1.0;
+   217	  double cval = 0.0;
+   218	  int multi_star = 0;
+   219	  int bench = 0;
+   220	  const char *out_path = NULL;
+   221	
+   222	  const char **in_paths = (const char **)malloc((size_t)argc * sizeof(char *));
+   223	  if (!in_paths) return 1;
+   224	  int n_files = 0;
+   225	
+   226	  for (int i = 1; i < argc; i++) {
+   227	    if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+   228	      usage(argv[0]);
+   229	      free(in_paths);
+   230	      return 0;
+   231	    } else if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
+   232	      method = parse_method(argv[++i]);
+   233	      if (method < 0) {
+   234	        fprintf(stderr, "Unknown method: %s\n", argv[i]);
+   235	        free(in_paths);
+   236	        return 1;
+   237	      }
+   238	    } else if (strcmp(argv[i], "--window") == 0 && i + 1 < argc) {
+   239	      window = strtod(argv[++i], NULL);
+   240	    } else if (strcmp(argv[i], "--edge-cutoff") == 0 && i + 1 < argc) {
+   241	      edge_cutoff = strtod(argv[++i], NULL);
+   242	    } else if (strcmp(argv[i], "--break-tolerance") == 0 && i + 1 < argc) {
+   243	      break_tolerance = strtod(argv[++i], NULL);
+   244	    } else if (strcmp(argv[i], "--cval") == 0 && i + 1 < argc) {
+   245	      cval = strtod(argv[++i], NULL);
+   246	    } else if (strcmp(argv[i], "--multi-star") == 0) {
+   247	      multi_star = 1;
+   248	    } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+   249	      out_path = argv[++i];
+   250	    } else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) {
+   251	      bench = atoi(argv[++i]);
+   252	    } else if (argv[i][0] != '-') {
+   253	      in_paths[n_files++] = argv[i];
+   254	    } else {
+   255	      fprintf(stderr, "Unknown option: %s\n", argv[i]);
+   256	      usage(argv[0]);
+   257	      free(in_paths);
+   258	      return 1;
+   259	    }
+   260	  }
+   261	
+   262	  if (n_files == 0) {
+   263	    usage(argv[0]);
+   264	    free(in_paths);
+   265	    return 1;
+   266	  }
+   267	
+   268	  batch_buf b;
+   269	  memset(&b, 0, sizeof(b));
+   270	
+   271	  if (multi_star) {
+   272	    FILE *fp = fopen(in_paths[0], "r");
+   273	    if (!fp) {
+   274	      perror(in_paths[0]);
+   275	      free(in_paths);
+   276	      return 1;
+   277	    }
+   278	    int r = read_multistar_csv(fp, &b);
+   279	    fclose(fp);
+   280	    if (r != 0 || b.nstar == 0 || b.n == 0) {
+   281	      fprintf(stderr, "Failed to read multi-star CSV: %s\n", in_paths[0]);
+   282	      batch_free(&b);
+   283	      free(in_paths);
+   284	      return 1;
+   285	    }
+   286	  } else {
+   287	    for (int f = 0; f < n_files; f++) {
+   288	      FILE *fp = fopen(in_paths[f], "r");
+   289	      if (!fp) {
+   290	        perror(in_paths[f]);
+   291	        batch_free(&b);
+   292	        free(in_paths);
+   293	        return 1;
+   294	      }
+   295	      int r = append_star_csv(fp, &b, (long)f);
+   296	      fclose(fp);
+   297	      if (r != 0) {
+   298	        fprintf(stderr, "Failed to read CSV: %s\n", in_paths[f]);
+   299	        batch_free(&b);
+   300	        free(in_paths);
+   301	        return 1;
+   302	      }
+   303	    }
+   304	    if (b.nstar == 0 || b.n == 0) {
+   305	      fprintf(stderr, "No data loaded.\n");
+   306	      batch_free(&b);
+   307	      free(in_paths);
+   308	      return 1;
+   309	    }
+   310	  }
+   311	  free(in_paths);
+   312	
+   313	  double *trend = (double *)malloc(b.n * sizeof(double));
+   314	  if (!trend) {
+   315	    fprintf(stderr, "Out of memory\n");
+   316	    batch_free(&b);
+   317	    return 1;
+   318	  }
+   319	
+   320	  int rc = wt_flatten_batch_cuda(b.time, b.flux, b.mask, b.nstar, b.offset,
+   321	                                 window, edge_cutoff, break_tolerance, cval, method, trend);
+   322	  if (rc != WT_OK) {
+   323	    fprintf(stderr, "wt_flatten_batch_cuda failed with code %d\n", rc);
+   324	    free(trend);
+   325	    batch_free(&b);
+   326	    return 1;
+   327	  }
+   328	
+   329	  if (bench > 0) {
+   330	    double t0 = wall_seconds();
+   331	    for (int r = 0; r < bench; r++) {
+   332	      rc = wt_flatten_batch_cuda(b.time, b.flux, b.mask, b.nstar, b.offset,
+   333	                                 window, edge_cutoff, break_tolerance, cval, method, trend);
+   334	      if (rc != WT_OK) {
+   335	        fprintf(stderr, "wt_flatten_batch_cuda failed during bench with code %d\n", rc);
+   336	        free(trend);
+   337	        batch_free(&b);
+   338	        return 1;
+   339	      }
+   340	    }
+   341	    double dt = wall_seconds() - t0;
+   342	    double pts_per_sec = ((double)b.n * (double)bench) / (dt > 0.0 ? dt : 1e-12);
+   343	    fprintf(stderr, "cuda bench: %d repeats x %zu stars (%zu points) in %.4f s (%.3e points/s)\n",
+   344	            bench, b.nstar, b.n, dt, pts_per_sec);
+   345	  }
+   346	
+   347	  if (bench <= 0 || out_path != NULL) {
+   348	    FILE *out_fp = out_path ? fopen(out_path, "w") : stdout;
+   349	    if (!out_fp) {
+   350	      perror(out_path);
+   351	      free(trend);
+   352	      batch_free(&b);
+   353	      return 1;
+   354	    }
+   355	    int write_star_col = (multi_star || b.nstar > 1);
+   356	    if (write_star_col) fprintf(out_fp, "star,time,flux,trend,flat\n");
+   357	    else fprintf(out_fp, "time,flux,trend,flat\n");
+   358	
+   359	    for (size_t s = 0; s < b.nstar; s++) {
+   360	      size_t a = b.offset[s], e = b.offset[s + 1];
+   361	      for (size_t i = a; i < e; i++) {
+   362	        double flat = b.flux[i] / trend[i];
+   363	        if (write_star_col) {
+   364	          fprintf(out_fp, "%ld,%.17g,%.17g,%.17g,%.17g\n",
+   365	                  b.star_id[s], b.time[i], b.flux[i], trend[i], flat);
+   366	        } else {
+   367	          fprintf(out_fp, "%.17g,%.17g,%.17g,%.17g\n",
+   368	                  b.time[i], b.flux[i], trend[i], flat);
+   369	        }
+   370	      }
+   371	    }
+   372	    if (out_fp != stdout) fclose(out_fp);
+   373	  }
+   374	
+   375	  free(trend);
+   376	  batch_free(&b);
+   377	  return 0;
+   378	}

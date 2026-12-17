@@ -1,0 +1,1336 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_18.txt (14 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/bench_gpu.cu  (branch origin/vet-v24)
+     3	tools/cuda_smoke.cu  (branch origin/vet-v24)
+     4	tools/export_tps.py  (branch origin/vet-v24)
+     5	tools/fold_gpu_check.cu  (branch origin/vet-v24)
+     6	tools/fold_real.c  (branch origin/vet-v24)
+     7	tools/fold_star.cu  (branch origin/vet-v24)
+     8	tools/followup/gpu_bench.sh  (branch origin/followup-ports)
+     9	tools/followup/gpu_bench_wt.sh  (branch origin/followup-ports)
+    10	tools/followup/tls_bench.py  (branch origin/followup-ports)
+    11	tools/followup/wt_batch_bench.py  (branch origin/followup-ports)
+    12	tools/gaia/gaia_fetch.py  (branch origin/claude/project-thread-oigg8e)
+    13	tools/gaia/gaia_probe.py  (branch origin/claude/project-thread-oigg8e)
+    14	tools/gaia/gaia_wobble.py  (branch origin/claude/project-thread-oigg8e)
+
+
+===== FILE: llm/facts/repo/tools/bench_gpu.cu (97 lines) =====
+     1	/* GPU fold benchmark + equivalence check against the CPU reference kfold.
+     2	 * Usage: bench_gpu <prefix> <n_long_cadences> [durations...]   (default: all 14 DR25 durations)
+     3	 * Reads <prefix>.corr.f32 / .norm2.f32 (x3 super-resolution). For each duration: DR25 period grid,
+     4	 * CPU kfold (all cores) vs GPU, every output compared; prints periods/s and the cost per star. */
+     5	#include "../src/kfold.h"
+     6	#include "../src/kfold_cuda.h"
+     7	#include <cuda_runtime.h>
+     8	#include <math.h>
+     9	#include <omp.h>
+    10	#include <stdio.h>
+    11	#include <stdlib.h>
+    12	#include <string.h>
+    13	#define CAD_MIN 29.4243814
+    14	#define SR 3
+    15	static float *readf(const char *p, int32_t *n) {
+    16	    FILE *f = fopen(p, "rb"); if (!f) { perror(p); exit(1); }
+    17	    fseek(f, 0, SEEK_END); long b = ftell(f); rewind(f);
+    18	    float *x = (float *)malloc(b); *n = (int32_t)(b / 4);
+    19	    if (fread(x, 4, *n, f) != (size_t)*n) exit(1); fclose(f); return x;
+    20	}
+    21	static double *grid(double dur_h, int32_t n_lc, int32_t n_sr, double *step, int32_t *np) {
+    22	    const double rho = 0.95, cph = 60.0 / CAD_MIN, cpd = cph * 24.0, dur_cad = dur_h * cph * SR;
+    23	    double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * SR;
+    24	    double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * SR;
+    25	    double maxSep = 4.0 * (1.0 - rho) * dur_cad; *step = fmin((1.0 - rho) * dur_cad, 1.0);
+    26	    int32_t cap = 1 << 21, k = 0; double *p = (double *)malloc(cap * sizeof(double));
+    27	    for (double P = minP; P <= maxP && k < cap;) {
+    28	        p[k++] = P; double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
+    29	        if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+    30	    }
+    31	    *np = k; return p;
+    32	}
+    33	int main(int argc, char **argv) {
+    34	    if (argc < 3) { fprintf(stderr, "usage: %s prefix n_lc [dur_h...]\n", argv[0]); return 2; }
+    35	    char pc[512], pn[512]; snprintf(pc, 512, "%s.corr.f32", argv[1]); snprintf(pn, 512, "%s.norm2.f32", argv[1]);
+    36	    int32_t n, n2, n_lc = atoi(argv[2]); float *c = readf(pc, &n), *w = readf(pn, &n2);
+    37	    const int64_t ses_cap = (int64_t)n + 2; int32_t *ses_idx = (int32_t *)malloc(ses_cap * 4); float *ses_val = (float *)malloc(ses_cap * 4);
+    38	    if (n != n2) return 2;
+    39	    double all[14] = {1.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 6.0, 7.5, 9.0, 10.5, 12.0, 12.5, 15.0};
+    40	    int nd = argc > 3 ? argc - 3 : 14; double durs[64];
+    41	    if (nd > 64) { fprintf(stderr, "at most 64 durations\n"); return 2; }
+    42	    for (int i = 0; i < nd; i++) durs[i] = argc > 3 ? atof(argv[3 + i]) : all[i];
+    43	    cudaDeviceProp prop; cudaGetDeviceProperties(&prop, 0);
+    44	    printf("GPU %s, %d SMs | CPU threads %d | %d samples\n", prop.name, prop.multiProcessorCount, omp_get_max_threads(), n);
+    45	    { kf_q P = kf_to_q(1000.0); float m; kf_q l; kfg_fold_periods(c, w, n, &P, 1, KF_ONE, 3, &m, &l, 0, 0, 0, 0, 0, 0, 0); } /* warm-up */
+    46	    double tot_gpu = 0, tot_cpu = 0; long long tot_p = 0; int bad = 0;
+    47	    printf("%-6s %9s %10s %10s %11s %12s %9s %6s\n", "dur_h", "periods", "cpu_s", "gpu_ms", "speedup", "max_rel_dMES", "lag_diff", "hist");
+    48	    for (int di = 0; di < nd; di++) {
+    49	        double step; int32_t np; double *per = grid(durs[di], n_lc, n, &step, &np);
+    50	        kf_q *pq = (kf_q *)malloc(np * 8); for (int i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
+    51	        float *a[8]; kf_q *l[4]; double ha[300], hb[300]; kf_hist_spec hs = {-10, 20, 0.1, 300};
+    52	        for (int i = 0; i < 8; i++) a[i] = (float *)malloc(np * 4); for (int i = 0; i < 4; i++) l[i] = (kf_q *)malloc(np * 8);
+    53	        const int gpu_only = getenv("GPU_ONLY") && atoi(getenv("GPU_ONLY"));
+    54	        double t0 = omp_get_wtime();
+    55	        if (!gpu_only && kf_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[0], l[0], a[1], l[1], a[2], a[3], &hs, ha)) { printf("CPU reference error\n"); return 1; }
+    56	        double tc = omp_get_wtime() - t0, gms = 0;
+    57	        if (kfg_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[4], l[2], a[5], l[3], a[6], a[7], &hs, hb, &gms)) { printf("GPU error\n"); return 1; }
+    58	        double dm = 0, dh = 0; int ld = 0, ld_bad = 0, cnt_bad = 0;
+    59	        const char *fname[4] = {"max_mes", "min_mes", "mean_mes_est", "valid_frac"}; double wv[4] = {0}; int wi[4] = {-1, -1, -1, -1};
+    60	        for (int i = 0; i < np && !gpu_only; i++) {
+    61	            /* valid fraction compared as integer phase counts; one phase may differ (float can round
+    62	               an |MES| ~ 1e-8 phase to exactly 0, which the CPU's NASA rule then drops) */
+    63	            const double nph = (double)kf_num_phases(pq[i], kf_to_q(step));
+    64	            const double dcount = fabs(llround((double)a[7][i] * nph) - llround((double)a[3][i] * nph));
+    65	            double r[4] = {fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i])),
+    66	                           fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i])),
+    67	                           nph > 0 ? fmax(0.0, dcount - 1.0) / nph : fabs(a[7][i] - a[3][i])};
+    68	            if (dcount > 1) cnt_bad++;          /* more than one phase validity difference: a failure in itself */
+    69	            for (int f = 0; f < 4; f++) if (r[f] > wv[f] || r[f] != r[f]) { wv[f] = r[f] == r[f] ? r[f] : 1e30; wi[f] = i; }
+    70	            /* a different best/worst phase is allowed only for a near-tie: same MES within float rounding */
+    71	            /* a different lag passes only when the CPU's MES at the GPU's lag ties the CPU extremum */
+    72	            for (int e = 0; e < 2; e++) {
+    73	                kf_q gl = l[2 + e][i], cl = l[e][i];
+    74	                if (gl == cl) continue;
+    75	                ld++;
+    76	                double m = 0; kf_find_ses(c, w, n, pq[i], gl, ses_idx, ses_val, ses_cap, &m);
+    77	                if (gl < 0 || fabs(m - a[e][i]) > 1e-5 * fmax(1.0, fabs(a[e][i]))) ld_bad++;
+    78	            }
+    79	        }
+    80	        for (int f = 0; f < 4; f++) {
+    81	            dm = fmax(dm, wv[f]);
+    82	            if (wv[f] > 1e-5 && wi[f] >= 0) { int i = wi[f]; float *cv = f == 0 ? a[0] : f == 1 ? a[1] : f == 2 ? a[2] : a[3], *gv = f == 0 ? a[4] : f == 1 ? a[5] : f == 2 ? a[6] : a[7];
+    83	                printf("    worst %-12s P=%.6f cad  cpu %.9g  gpu %.9g  (lags cpu %.4f/%.4f gpu %.4f/%.4f, valid cpu %.6f gpu %.6f)\n", fname[f], per[i], cv[i], gv[i],
+    84	                       kf_from_q(l[0][i]), kf_from_q(l[1][i]), kf_from_q(l[2][i]), kf_from_q(l[3][i]), a[3][i], a[7][i]); }
+    85	        }
+    86	        for (int b = 0; b < 300 && !gpu_only; b++) dh = fmax(dh, fabs(ha[b] - hb[b]));
+    87	        printf("%-6.1f %9d %10.2f %10.1f %10.0fx %12.2e %5d/%-3d %6.0e\n", durs[di], np, tc, gms, tc / (gms / 1e3), dm, ld, ld_bad, dh);
+    88	        if (ld_bad || cnt_bad || dm > 1e-4 || dh > 1e-4) bad++;
+    89	        tot_gpu += gms / 1e3; tot_cpu += tc; tot_p += np;
+    90	        free(per); free(pq); for (int i = 0; i < 8; i++) free(a[i]); for (int i = 0; i < 4; i++) free(l[i]);
+    91	    }
+    92	    printf("TOTAL %lld periods: CPU %.1f s, GPU %.3f s (kernel) -> %.0f stars/hour/GPU for the full 14-duration fold\n",
+    93	           tot_p, tot_cpu, tot_gpu, 3600.0 / tot_gpu);
+    94	    printf("GPU EQUIVALENCE: %s\n", getenv("GPU_ONLY") && atoi(getenv("GPU_ONLY")) ? "not checked (GPU_ONLY)" : bad ? "FAIL" : "PASS");
+    95	    if (getenv("GPU_ONLY") && atoi(getenv("GPU_ONLY"))) return 3;   /* timing only: never a passing check */
+    96	    return bad != 0;
+    97	}
+
+
+===== FILE: llm/facts/repo/tools/cuda_smoke.cu (13 lines) =====
+     1	// CUDA smoke test for a rented pod: allocate, run a kernel, copy back, check. Exit 0 when CUDA works.
+     2	#include <cstdio>
+     3	__global__ void k(float *a, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < n) a[i] = 2.0f * i; }
+     4	int main() {
+     5	  const int n = 1 << 20; float *d = nullptr, *h = new float[n];
+     6	  cudaError_t e = cudaMalloc(&d, n * sizeof(float));
+     7	  if (e == cudaSuccess) { k<<<(n + 255) / 256, 256>>>(d, n); e = cudaGetLastError(); }
+     8	  if (e == cudaSuccess) e = cudaMemcpy(h, d, n * sizeof(float), cudaMemcpyDeviceToHost);
+     9	  int bad = 0; if (e == cudaSuccess) for (int i = 0; i < n; i++) bad += h[i] != 2.0f * i;
+    10	  cudaDeviceProp p; cudaGetDeviceProperties(&p, 0);
+    11	  printf("cuda smoke: %s on %s, %d wrong values\n", cudaGetErrorString(e), p.name, bad);
+    12	  return e != cudaSuccess || bad;
+    13	}
+
+
+===== FILE: llm/facts/repo/tools/export_tps.py (201 lines) =====
+     1	"""Kepler long-cadence FITS -> flat table for building a NASA tpsInputStruct (gate 3b).
+     2	Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, quarter, quality.
+     3	Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
+     4	Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
+     5	KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search); refused
+     6	together with KR_INJECT / KR_INJECT_RANDOM=1 (see below). KR_SCRAMBLE=1: season-preserving year scramble
+     7	(tools/season_scramble.py), the second DR25-style false-alarm run; refused with KR_INVERT or injection. Injection depth for a target MES: tools/inj_depth.py."""
+     8	import glob, os, sys, numpy as np
+     9	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    10	from inj_depth import (target_depth_ppm, search_valid, transit_shape, check_params, parse_range,  # noqa: E402
+    11	                       ANOMALY_BITS)
+    12	from astropy.io import fits
+    13	
+    14	
+    15	def clip_single(flux, cadgap, K):
+    16	    """KR_CLIP_SINGLE: cadences that deviate from their neighbourhood by more than K robust sigma while
+    17	    BOTH neighbours do not (> 2 sigma): one-cadence spikes and dips (cosmic rays, pointing jitter, some
+    18	    quality-flagged points) that NASA's outlier step lets through and that dominate the false single
+    19	    events. A real transit lasts >= 2 cadences (>= ~1 h); only sub-hour single-cadence transits would be
+    20	    lost. Returns the boolean mask of cadences to gap (flux itself is not changed)."""
+    21	    bad = np.zeros(flux.size, bool)
+    22	    ok = np.flatnonzero(np.isfinite(flux) & ~cadgap)
+    23	    x = flux[ok]
+    24	    if x.size > 20:
+    25	        from numpy.lib.stride_tricks import sliding_window_view as swv
+    26	        win = swv(np.pad(x, 4, mode='edge'), 9)
+    27	        med = np.median(np.delete(win, 4, axis=1), axis=1)   # 8 neighbours, centre excluded
+    28	        res = x - med                                          # residual from the local median
+    29	        # robust sigma of the residuals over a ~2-day running window (8 neighbours alone are too few)
+    30	        w = 97
+    31	        sg = 1.4826 * np.median(swv(np.pad(np.abs(res), w // 2, mode='edge'), w), axis=1)
+    32	        sg = np.where(sg > 0, sg, np.inf)
+    33	        dev = np.abs(res) / sg
+    34	        left = np.r_[np.inf, dev[:-1]]; right = np.r_[dev[1:], np.inf]
+    35	        bad[ok[(dev > K) & (left < 2) & (right < 2)]] = True
+    36	    return bad
+    37	
+    38	
+    39	d, out = sys.argv[1], sys.argv[2]
+    40	c_start, c_end = int(sys.argv[3]), int(sys.argv[4])
+    41	kic = int(sys.argv[5]) if len(sys.argv) > 5 else None
+    42	n = c_end - c_start + 1
+    43	mid = np.full(n, np.nan); flux = np.full(n, np.nan); sig = np.full(n, np.nan)
+    44	qtr = np.full(n, -1); qual = np.zeros(n, np.int64); present = np.zeros(n, bool)
+    45	for f in sorted(glob.glob(f'{d}/*_llc.fits')):
+    46	    h = fits.open(f); t = h[1].data; q = h[0].header['QUARTER']
+    47	    assert kic is None or int(h[0].header['KEPLERID']) == kic, f'{f}: KEPLERID {h[0].header["KEPLERID"]} is not {kic}'
+    48	    cad = t['CADENCENO'].astype(np.int64); k = cad - c_start; m = (k >= 0) & (k < n)
+    49	    k = k[m]
+    50	    assert not present[k].any() and not (qtr[k] >= 0).any(), f'{f}: cadences already filled by another file'
+    51	    tt = t['TIME'][m]; okt_ = np.isfinite(tt)
+    52	    mid[k[okt_]] = tt[okt_]; flux[k] = t['PDCSAP_FLUX'][m]; sig[k] = t['PDCSAP_FLUX_ERR'][m]
+    53	    qtr[k] = q; qual[k] = t['SAP_QUALITY'][m]; present[k[okt_]] = True   # no valid TIME -> cadence gap
+    54	idx = np.arange(n); okt = np.isfinite(mid)
+    55	# fill missing timestamps: interpolate inside, extrapolate at the long-cadence spacing outside
+    56	step = 29.4243814 / 1440
+    57	fill = np.interp(idx, idx[okt], mid[okt])
+    58	lo, hi = idx[okt][0], idx[okt][-1]
+    59	fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
+    60	fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
+    61	mid = fill
+    62	# KR_SCRAMBLE=1: season-preserving year scramble for false-alarm runs (tools/season_scramble.py). Slots keep
+    63	# their own timestamps and quarter labels; only the data move. Refused with KR_INVERT=1 or any injection:
+    64	# each false-alarm run is one transformation of the real data.
+    65	if os.environ.get('KR_SCRAMBLE') == '1':
+    66	    if (os.environ.get('KR_INVERT') == '1' or os.environ.get('KR_INJECT')
+    67	            or os.environ.get('KR_INJECT_RANDOM') == '1'):
+    68	        sys.exit('export_tps.py: KR_SCRAMBLE=1 cannot be combined with KR_INVERT=1 or KR_INJECT / KR_INJECT_RANDOM=1')
+    69	    from season_scramble import scramble_cols
+    70	    _sc = scramble_cols(qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present},
+    71	                        {'flux': np.nan, 'sig': np.nan, 'qual': 0, 'present': False})
+    72	    flux, sig, qual, present = _sc['flux'], _sc['sig'], _sc['qual'], _sc['present']
+    73	    # a slot whose source quarter has no data at all becomes an inter-quarter gap (quarter -1), as for a
+    74	    # quarter the star was never observed in, so stitching never sees a quarter without valid cadences
+    75	    for _q in range(1, 17):
+    76	        _slot = qtr == _q
+    77	        if _slot.any() and not present[_slot].any():
+    78	            qtr[_slot] = -1
+    79	    print('season scramble: Q1-Q16 data moved by year (1<->4, 2<->3), seasons kept')
+    80	half = 29.4243814 / 1440 / 2
+    81	bkjd2mjd = 2454833.0 - 2400000.5
+    82	cadgap = ~present
+    83	# Cadences in no file keep quarter -1: NASA's stitching treats quarters < 0 as inter-quarter gaps
+    84	# (it relabels intra-quarter gaps itself, get_segments_and_gap_fill_info.m).
+    85	qf = qtr.copy()
+    86	# KR_INJECT="P_days,t0_mjd,depth_ppm,dur_h[;...]": injection tests (stretch goal 4). Each signal is a
+    87	# trapezoid transit (ingress/egress 10% of the duration each) multiplied into the valid flux before
+    88	# anything else (clipping, gap fill), so the search sees it exactly as it would a real one. Planet
+    89	# recovery = the search reporting a detection at that period/epoch.
+    90	import os as _os
+    91	_specs = list(filter(None, (_os.environ.get('KR_INJECT') or '').split(';')))
+    92	# Injection and KR_INVERT=1 are refused together: inverting after injecting turns the injected dip into a
+    93	# brightening, and injecting into an inverted light curve tests nothing the false-alarm run needs.
+    94	# Injected and inverted copies of the same stars are separate runs.
+    95	if _os.environ.get('KR_INVERT') == '1' and (_specs or _os.environ.get('KR_INJECT_RANDOM') == '1'):
+    96	    sys.exit('export_tps.py: KR_INJECT / KR_INJECT_RANDOM=1 cannot be combined with KR_INVERT=1 '
+    97	             '(the injected dip would be inverted); run injected and inverted copies separately')
+    98	# KR_INJECT_RANDOM=1: one random signal per star, seeded by the KIC (reproducible): period log-uniform in
+    99	# [KR_INJ_PMIN, KR_INJ_PMAX] days (default 0.2-1.0), depth log-uniform 100-3000 ppm, duration = a
+   100	# circular-orbit Sun-like duration (13 h x (P/365 d)^(1/3)) times U(0.3, 1) (random impact parameter),
+   101	# epoch uniform in one period from the start.
+   102	if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
+   103	    _r = np.random.default_rng(kic)
+   104	    _pmin = float(_os.environ.get('KR_INJ_PMIN', '0.2')); _pmax = float(_os.environ.get('KR_INJ_PMAX', '1.0'))
+   105	    try:   # validation only: the draws below are unchanged
+   106	        parse_range(f'{_pmin!r},{_pmax!r}', 'KR_INJ_PMIN,KR_INJ_PMAX')
+   107	        _mesr = _os.environ.get('KR_INJ_MES')
+   108	        _mesrange = parse_range(_mesr, 'KR_INJ_MES') if _mesr else None
+   109	    except ValueError as e:
+   110	        sys.exit(f'export_tps.py: {e}')
+   111	    _P = float(np.exp(_r.uniform(np.log(_pmin), np.log(_pmax))))
+   112	    _dh = float(13.0 * (_P / 365.25) ** (1 / 3) * _r.uniform(0.3, 1.0))
+   113	    _dep = float(np.exp(_r.uniform(np.log(100), np.log(3000))))
+   114	    _t0 = float(np.nanmin(mid) + bkjd2mjd + _r.uniform(0, _P))
+   115	    if _mesrange:   # KR_INJ_MES="lo,hi": depth set for a target MES drawn uniform in [lo, hi] (host-stage tests)
+   116	        _lo, _hi = _mesrange
+   117	        _mes = float(_r.uniform(_lo, _hi))
+   118	        # The depth comes from the very numbers written to the spec and injected (rounded as serialised),
+   119	        # on the cadences the search sees (inj_depth.search_valid), for the trapezoid actually injected.
+   120	        _P, _t0, _dh = float(f'{_P:.6f}'), float(f'{_t0:.6f}'), float(f'{_dh:.4f}')
+   121	        _valid = search_valid(present, flux, mid, sig, qual)
+   122	        _Kc = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+   123	        if _Kc > 0:   # cadences the clipping below would remove from this (still noise-only) flux
+   124	            _valid &= ~clip_single(flux, cadgap, _Kc)
+   125	        try:
+   126	            _dep = target_depth_ppm(flux, qtr, mid + bkjd2mjd, _P, _t0, _dh, _mes, valid=_valid)
+   127	        except ValueError as e:
+   128	            sys.exit(f'export_tps.py: KR_INJ_MES for KIC {kic}: {e}')
+   129	        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.6f},{_dh:.4f},{_mes:.3f}')
+   130	    else:
+   131	        _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f}')
+   132	# every spec is checked before anything is written or any flux is touched
+   133	for _spec in _specs:
+   134	    try:
+   135	        _v = [float(x) for x in _spec.split(',')]
+   136	        if len(_v) < 4:
+   137	            raise ValueError(f'needs P,t0,depth,dur, got {_spec!r}')
+   138	        check_params(_v[0], _v[1], _v[3])
+   139	        if not (np.isfinite(_v[2]) and 0 < _v[2] < 1e6):
+   140	            raise ValueError(f'depth must be finite and between 0 and 1e6 ppm (a dip), got {_v[2]!r}')
+   141	    except ValueError as e:
+   142	        sys.exit(f'export_tps.py: bad injection spec {_spec!r}: {e}')
+   143	if _specs:
+   144	    with open(out + '.inject', 'w') as _f:
+   145	        _f.write(''.join(f'inj {kic} ' + s_.replace(',', ' ') + '\n' for s_ in _specs))
+   146	_injsig = []
+   147	for _spec in _specs:
+   148	    _P, _t0, _dep, _dh = (float(x) for x in _spec.split(',')[:4])
+   149	    _shape = transit_shape(mid + bkjd2mjd, _P, _t0, _dh)   # trapezoid, ingress/egress 10% each
+   150	    _injsig.append(-_dep * 1e-6 * _shape)
+   151	    _ok = np.isfinite(flux)
+   152	    flux[_ok] = flux[_ok] * (1.0 - _dep * 1e-6 * _shape[_ok])
+   153	    print(f'injected P={_P} d t0={_t0} depth={_dep} ppm dur={_dh} h: {int((_shape > 0).sum())} cadences')
+   154	# KR_CLIP_SINGLE=K (e.g. 6): improvement over DR25 for single-event work (clip_single above). Applied after
+   155	# any injection, as to a real transit. Off by default.
+   156	_K = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+   157	if _K > 0:
+   158	    _bad = clip_single(flux, cadgap, _K)
+   159	    flux[_bad] = np.nan
+   160	    print(f'clipped {int(_bad.sum())} single-cadence outliers (> {_K:g} sigma)')
+   161	tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
+   162	# Injection runs: each injected signal as a fraction of the flux (what quarter stitching's flux / median - 1
+   163	# carries), 0 on the cadences the search does not see as data, one float64 file per inj line:
+   164	# OUT.inject.sig<j>.f64. kr_search (KR_INJ_FILE=OUT.inject) whitens it with the star's own noise.
+   165	for _j, _sg in enumerate(_injsig):
+   166	    _sg = np.where(tgtgap | ((qual & ANOMALY_BITS) != 0), 0.0, _sg)
+   167	    _sg.astype('<f8').tofile(f'{out}.inject.sig{_j}.f64')
+   168	# KR_INVERT=1: inverted light curve (as DR25's false-alarm runs). Real transits become brightenings and
+   169	# drop out; what the search then finds is false alarms, or genuine brightenings (self-lensing binaries: a
+   170	# white dwarf magnifying its companion once per orbit).
+   171	# The reflection point is the median NASA itself takes: quarter stitching (median_correct_time_series.m)
+   172	# subtracts and divides by the median of each data segment. A segment is a quarter's cadences from its
+   173	# first to its last valid one (gaps touching an inter-quarter gap become part of it,
+   174	# get_segments_and_gap_fill_info.m); gaps inside a segment have been filled by linear interpolation
+   175	# between valid cadences (fill_optional_field_values.m) when the median is taken. Linear interpolation
+   176	# commutes with the reflection, so reflecting the valid cadences about that median m gives a segment
+   177	# whose NASA median is again m: NASA's normalized inverted series is then exactly the negative of the
+   178	# normal one, with the same scale. Gaps, uncertainties and quality flags are unchanged.
+   179	# Not mirrored: TPS fills positive whitened outliers only, so after inversion ordinary dips (now upward)
+   180	# are trimmed and brightenings are not. That is NASA's DR25 inverted-run behaviour too, so the false-alarm
+   181	# rate of this run compares with NASA's published inverted TCEs, not with the normal run's.
+   182	import os
+   183	INVERT = os.environ.get('KR_INVERT') == '1'
+   184	if INVERT:
+   185	    for q in np.unique(qtr[qtr >= 0]):
+   186	        cad = np.flatnonzero(qtr == q)
+   187	        good = cad[~tgtgap[cad]]
+   188	        if good.size == 0:
+   189	            continue
+   190	        seg = np.arange(good.min(), good.max() + 1)
+   191	        vals = np.interp(seg, good, flux[good])          # NASA's linear fill of intra-segment gaps
+   192	        med = np.median(vals)
+   193	        flux[good] = 2 * med - flux[good]
+   194	flux[tgtgap] = 0; sig[tgtgap] = 0
+   195	tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid + half + bkjd2mjd,
+   196	                       flux, sig, tgtgap, cadgap, qf, qual])
+   197	# inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
+   198	ffmt = '%.17g' if INVERT else '%.6f'
+   199	np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
+   200	assert okt.sum() >= 2, 'need at least two valid timestamps'
+   201	print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')
+
+
+===== FILE: llm/facts/repo/tools/fold_gpu_check.cu (117 lines) =====
+     1	/* fold_gpu_check: the GPU fold (the search's lean path and the diagnostic path) against the CPU
+     2	 * reference kf_fold_periods on synthetic single-event statistics with zero-weight runs and an
+     3	 * injected transit train. Passes (exit 0) when, for every trial period, the two GPU paths agree
+     4	 * bit for bit on max/min MES and lags, and the GPU's best MES agrees with the CPU's to 2e-5
+     5	 * (relative, at least 2e-5 absolute) at a lag whose CPU MES is within that tolerance of the CPU
+     6	 * maximum (a near-tie may resolve differently in float32). Run on every pod before it searches. */
+     7	#include "../src/kfold.h"
+     8	#include "../src/kfold_cuda.h"
+     9	#include <math.h>
+    10	#include <stdint.h>
+    11	#include <stdio.h>
+    12	#include <stdlib.h>
+    13	#include <string.h>
+    14	
+    15	static uint64_t st = 0x9E3779B97F4A7C15ull;
+    16	static double urand(void) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (double)(st >> 11) / 9007199254740992.0; }
+    17	static double grand(void) { double u = urand() + 1e-300, v = urand(); return sqrt(-2 * log(u)) * cos(6.283185307179586 * v); }
+    18	
+    19	int main(void) {
+    20	  const int32_t n = 60000;
+    21	  float *c = (float *)malloc(n * 4), *w = (float *)malloc(n * 4);
+    22	  for (int32_t i = 0; i < n; i++) { w[i] = (float)(1.0 + 0.2 * urand()); c[i] = (float)(grand() * sqrt(w[i])); }
+    23	  for (int r = 0; r < 40; r++) {                       /* zero-weight runs, as de-emphasis and masks */
+    24	    int32_t a = (int32_t)(urand() * n), len = 3 + (int32_t)(urand() * 200);
+    25	    for (int32_t i = a; i < a + len && i < n; i++) { c[i] = 0; w[i] = 0; }
+    26	  }
+    27	  for (double t = 517.3; t < n; t += 1234.567)          /* a transit train, MES about 15 */
+    28	    for (int d = -1; d <= 1; d++) { int32_t i = (int32_t)lround(t) + d; if (i >= 0 && i < n && w[i] > 0) c[i] += 0.9f * w[i]; }
+    29	  int32_t np = 0; kf_q *pq = (kf_q *)malloc(4000 * sizeof(kf_q)); double *pd = (double *)malloc(4000 * sizeof(double));
+    30	  for (double P = 100.0; P < 20000.0 && np < 4000; P *= 1.002) { pd[np] = P; pq[np++] = kf_to_q(P); }
+    31	  const kf_q step = kf_to_q(1.0);
+    32	  float *mx = (float *)malloc(np * 4), *mn = (float *)malloc(np * 4), *mx2 = (float *)malloc(np * 4), *mn2 = (float *)malloc(np * 4);
+    33	  float *mx3 = (float *)malloc(np * 4), *mn3 = (float *)malloc(np * 4), *me3 = (float *)malloc(np * 4), *vf3 = (float *)malloc(np * 4);
+    34	  kf_q *lx = (kf_q *)malloc(np * 8), *lx2 = (kf_q *)malloc(np * 8), *lx3 = (kf_q *)malloc(np * 8), *ln3 = (kf_q *)malloc(np * 8);
+    35	  if (kf_fold_periods(c, w, n, pq, np, step, 3, mx, lx, mn, NULL, NULL, NULL, NULL, NULL)) { puts("cpu fold failed"); return 2; }
+    36	  double ms2 = 0, ms3 = 0;
+    37	  if (kfg_fold_periods(c, w, n, pq, np, step, 3, mx2, lx2, mn2, NULL, NULL, NULL, NULL, NULL, &ms2)) { puts("gpu lean fold failed"); return 2; }
+    38	  if (kfg_fold_periods(c, w, n, pq, np, step, 3, mx3, lx3, mn3, ln3, me3, vf3, NULL, NULL, &ms3)) { puts("gpu diag fold failed"); return 2; }
+    39	  int bad_paths = 0, bad = 0, ties = 0; int32_t best = 0; double maxrel = 0;
+    40	  int32_t *idx = (int32_t *)malloc((n + 2) * 4); float *ses = (float *)malloc((n + 2) * 4);
+    41	  for (int32_t p = 0; p < np; p++) {
+    42	    if (mx2[p] != mx3[p] || lx2[p] != lx3[p] || mn2[p] != mn3[p]) bad_paths++;
+    43	    double tol = 2e-5 * fmax(1.0, fabs(mx[p])), rel = fabs((double)mx2[p] - mx[p]) / fmax(1.0, fabs(mx[p]));
+    44	    if (rel > maxrel) maxrel = rel;
+    45	    if (fabs((double)mx2[p] - mx[p]) > tol) { bad++; continue; }
+    46	    if (lx2[p] != lx[p]) {                       /* near-tie? CPU MES at the GPU's lag must be the max too */
+    47	      double m = 0; kf_find_ses(c, w, n, pq[p], lx2[p], idx, ses, n + 2, &m);
+    48	      if (fabs(m - mx[p]) > tol) bad++; else ties++;
+    49	    }
+    50	    if (mx[p] > mx[best]) best = p;
+    51	  }
+    52	  /* exact ties: all-zero correlation makes every phase MES 0, so both extrema must sit at lag 0
+    53	     (smallest lag, as the CPU's phase order); a single injected event gives a unique maximum */
+    54	  int bad_ties = 0;
+    55	  {
+    56	    float *z = (float *)calloc(n, 4);
+    57	    if (kf_fold_periods(z, w, n, pq, np, step, 3, mx, lx, mn, NULL, NULL, NULL, NULL, NULL)
+    58	        || kfg_fold_periods(z, w, n, pq, np, step, 3, mx2, lx2, mn2, lx3, NULL, NULL, NULL, NULL, &ms2)) { puts("tie fold failed"); return 2; }
+    59	    for (int32_t p = 0; p < np; p++) if (lx2[p] != lx[p] || lx2[p] != 0 || lx3[p] != 0) bad_ties++;
+    60	    for (int32_t i = 0; i < n; i++) z[i] = 0; z[777] = 50.0f * w[777] + 1.0f; if (w[777] == 0) w[777] = 1.0f;
+    61	    if (kf_fold_periods(z, w, n, pq, np, step, 3, mx, lx, mn, NULL, NULL, NULL, NULL, NULL)
+    62	        || kfg_fold_periods(z, w, n, pq, np, step, 3, mx2, lx2, mn2, NULL, NULL, NULL, NULL, NULL, &ms2)) { puts("tie fold failed"); return 2; }
+    63	    for (int32_t p = 0; p < np; p++) if (lx2[p] != lx[p]) bad_ties++;
+    64	    free(z);
+    65	  }
+    66	  printf("fold gpu check: exact-tie and unique-extremum lags differing from the CPU: %d\n", bad_ties);
+    67	  if (bad_ties) return 1;
+    68	  /* the certified screening fold (KR_FOLD_SCREEN, default): its extrema and lags must equal the CPU
+    69	     reference's bit for bit (strict, as the GPT-6.3 review asked), on the random data and on the
+    70	     exact-tie / unique-extremum fixtures; KR_SCREEN_* tuning variants are checked the same way */
+    71	  {
+    72	    double ms4 = 0; int bad4 = 0;
+    73	    float *mx4 = (float *)malloc(np * 4), *mn4 = (float *)malloc(np * 4);
+    74	    kf_q *lx4 = (kf_q *)malloc(np * 8), *ln4 = (kf_q *)malloc(np * 8), *lnc = (kf_q *)malloc(np * 8);
+    75	    float *zz = (float *)calloc(n, 4), *ww = (float *)malloc(n * 4);
+    76	    for (int fx = 0; fx < 3; fx++) {
+    77	      const float *cc = c, *wv = w;
+    78	      if (fx >= 1) { memcpy(ww, w, n * 4); for (int32_t i = 0; i < n; i++) zz[i] = 0; if (fx == 2) { zz[777] = 50.0f; ww[777] = 1.0f; } cc = zz; wv = ww; }
+    79	      if (kf_fold_periods(cc, wv, n, pq, np, step, 3, mx, lx, mn, lnc, NULL, NULL, NULL, NULL)) { puts("cpu fold failed"); return 2; }
+    80	      if (kfg_fold_periods_screen(cc, wv, n, pq, np, step, 3, mx4, lx4, mn4, ln4, NULL, NULL, NULL, NULL, &ms4)) { puts("screen fold failed"); return 2; }
+    81	      for (int32_t p = 0; p < np; p++)
+    82	        if (memcmp(&mx4[p], &mx[p], 4) || memcmp(&mn4[p], &mn[p], 4) || lx4[p] != lx[p] || ln4[p] != lnc[p]) {
+    83	          if (bad4 < 5) fprintf(stderr, "screen mismatch fixture %d p %d: max %a/%a min %a/%a lags %lld/%lld %lld/%lld\n", fx, p,
+    84	                                (double)mx[p], (double)mx4[p], (double)mn[p], (double)mn4[p], (long long)lx[p], (long long)lx4[p],
+    85	                                (long long)lnc[p], (long long)ln4[p]);
+    86	          bad4++;
+    87	        }
+    88	    }
+    89	    printf("fold gpu check: screening fold vs CPU, bitwise (3 fixtures): %d periods differ, %.1f ms\n", bad4, ms4);
+    90	    if (bad4 && !(getenv("KR_FOLD_SCREEN") && !atoi(getenv("KR_FOLD_SCREEN")))) return 1;   /* a gate whenever the search uses it (default) */
+    91	  }
+    92	  /* ultra-short periods (more than 4096 transits per phase): the screen hands them to the exact GPU fold;
+    93	     its best MES must agree with the CPU's to the same tolerance as above */
+    94	  {
+    95	    int32_t ns = 0; kf_q *ps = (kf_q *)malloc(400 * sizeof(kf_q));
+    96	    for (double P = 8.0; P < 20.0 && ns < 400; P *= 1.003) ps[ns++] = kf_to_q(P);
+    97	    float *a1 = (float *)malloc(ns * 4), *a2 = (float *)malloc(ns * 4), *b1 = (float *)malloc(ns * 4), *b2 = (float *)malloc(ns * 4);
+    98	    kf_q *l1 = (kf_q *)malloc(ns * 8), *l2 = (kf_q *)malloc(ns * 8), *k2 = (kf_q *)malloc(ns * 8);
+    99	    double ms5 = 0; int bad5 = 0;
+   100	    if (kf_fold_periods(c, w, n, ps, ns, step, 3, a1, l1, b1, NULL, NULL, NULL, NULL, NULL)) { puts("cpu fold failed (short periods)"); return 2; }
+   101	    if (kfg_fold_periods_screen(c, w, n, ps, ns, step, 3, a2, l2, b2, k2, NULL, NULL, NULL, NULL, &ms5)) { puts("screen fold failed (short periods)"); return 2; }
+   102	    for (int32_t p = 0; p < ns; p++) {
+   103	      double tol = 2e-5 * fmax(1.0, fabs(a1[p]));
+   104	      if (fabs((double)a2[p] - a1[p]) > tol || fabs((double)b2[p] - b1[p]) > 2e-5 * fmax(1.0, fabs(b1[p]))) { bad5++; continue; }
+   105	      if (l2[p] != l1[p]) {                    /* near-tie? the CPU's MES at the GPU's lag must be the max too */
+   106	        double m = 0; kf_find_ses(c, w, n, ps[p], l2[p], idx, ses, n + 2, &m);
+   107	        if (fabs(m - a1[p]) > tol) bad5++;
+   108	      }
+   109	    }
+   110	    printf("fold gpu check: short periods (8-20 samples, up to %d transits): %d of %d beyond tolerance, %.1f ms\n", (int)(n / 8), bad5, ns, ms5);
+   111	    if (bad5) return 1;
+   112	  }
+   113	  printf("fold gpu check: %d periods; lean vs diagnostic GPU paths differ at %d; GPU vs CPU beyond tolerance at %d"
+   114	         " (near-ties resolved differently: %d; max relative MES difference %.2g); best P %.3f samples MES %.3f;"
+   115	         " kernels %.1f / %.1f ms\n", np, bad_paths, bad, ties, maxrel, pd[best], mx[best], ms2, ms3);
+   116	  return bad_paths || bad;
+   117	}
+
+
+===== FILE: llm/facts/repo/tools/fold_real.c (108 lines) =====
+     1	/* Gate 3a: run NASA's fold kernel and kfold on one real star's SES inputs and compare.
+     2	 * Usage: fold_real <prefix> <duration_h> <n_long_cadences>   reads <prefix>.corr.f32/.norm2.f32
+     3	 * (super-resolution x3, float32). Prints agreement and the strongest periods. */
+     4	#include "../src/kfold.h"
+     5	#include "../ref/nasa_ref.h"
+     6	#include <math.h>
+     7	#include <stdio.h>
+     8	#include <stdlib.h>
+     9	#include <string.h>
+    10	#include <omp.h>
+    11	
+    12	#define CAD_MIN 29.4243814
+    13	#define SR 3
+    14	
+    15	static float *readf(const char *p, int32_t *n)
+    16	{
+    17	    FILE *f = fopen(p, "rb"); if (!f) { perror(p); exit(1); }
+    18	    fseek(f, 0, SEEK_END); long b = ftell(f); rewind(f);
+    19	    float *x = malloc(b); *n = (int32_t)(b / 4);
+    20	    if (fread(x, 4, *n, f) != (size_t)*n) { fprintf(stderr, "short read %s\n", p); exit(1); }
+    21	    fclose(f); return x;
+    22	}
+    23	
+    24	/* compute_search_periods.m (DR25 parameters), same order as tests/c/synth.h, real n */
+    25	static double *grid(double dur_h, int32_t n_lc, int32_t n_sr, double *step, int32_t *np)
+    26	{
+    27	    const double rho = 0.95, cph = 60.0 / CAD_MIN, cpd = cph * 24.0;
+    28	    double dur_cad = dur_h * cph * SR;
+    29	    double minP_days = fmax((dur_h / 24.0) / 0.16, 0.5);
+    30	    double maxP_days_param = pow((dur_h / 24.0) / 0.01696, 3);
+    31	    double maxP_days_data = (ceil(n_lc / (3.0 - 1.0)) - 1.0) / cpd;
+    32	    double minP = minP_days * cpd * SR, maxP = fmin(maxP_days_param, maxP_days_data) * cpd * SR;
+    33	    double maxSep = 4.0 * (1.0 - rho) * dur_cad;
+    34	    *step = fmin((1.0 - rho) * dur_cad, 1.0);
+    35	    int32_t cap = 1 << 21; double *p = malloc(cap * sizeof(double)); int32_t k = 0;
+    36	    for (double P = minP; P <= maxP && k < cap;) {
+    37	        p[k++] = P;
+    38	        double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
+    39	        if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+    40	    }
+    41	    *np = k; return p;
+    42	}
+    43	
+    44	static double wall(void) { return omp_get_wtime(); }
+    45	
+    46	int main(int argc, char **argv)
+    47	{
+    48	    if (argc < 4) { fprintf(stderr, "usage: %s prefix dur_h n_lc\n", argv[0]); return 2; }
+    49	    char pc[512], pn[512]; snprintf(pc, sizeof pc, "%s.corr.f32", argv[1]); snprintf(pn, sizeof pn, "%s.norm2.f32", argv[1]);
+    50	    double dur_h = atof(argv[2]); int32_t n_lc = atoi(argv[3]), n, n2;
+    51	    float *cf = readf(pc, &n), *nf = readf(pn, &n2);
+    52	    if (n != n2 || n != n_lc * SR) { fprintf(stderr, "size mismatch %d %d %d\n", n, n2, n_lc * SR); return 2; }
+    53	    if (kf_check_inputs(cf, nf, n)) { fprintf(stderr, "invalid input at %lld\n", (long long)kf_check_inputs(cf, nf, n) - 1); return 2; }
+    54	    double *cd = malloc(n * 8), *nd = malloc(n * 8);
+    55	    for (int32_t i = 0; i < n; i++) { cd[i] = cf[i]; nd[i] = nf[i]; }
+    56	
+    57	    double step; int32_t np; double *per = grid(dur_h, n_lc, n, &step, &np);
+    58	    kf_q *perq = malloc(np * sizeof(kf_q)); for (int32_t i = 0; i < np; i++) perq[i] = kf_to_q(per[i]);
+    59	    double *mx = calloc(np, 8), *mn = calloc(np, 8), *lx = calloc(np, 8), *ln = calloc(np, 8), *me = calloc(np, 8), *vf = calloc(np, 8), *h = calloc(300, 8);
+    60	    double t0 = wall();
+    61	    nasa_fold_all(cd, nd, n, per, np, step, 3, -10, 20, 0.1, 300, NULL, mx, mn, lx, ln, NULL, NULL, NULL, NULL, NULL, me, vf, h);
+    62	    double t_nasa = wall() - t0;
+    63	    float *kmx = calloc(np, 4), *kmn = calloc(np, 4), *kme = calloc(np, 4), *kvf = calloc(np, 4);
+    64	    kf_q *klx = calloc(np, 8), *kln = calloc(np, 8); double *kh = calloc(300, 8);
+    65	    kf_hist_spec hs = {-10, 20, 0.1, 300};
+    66	    t0 = wall();
+    67	    int rc = kf_fold_periods(cf, nf, n, perq, np, kf_to_q(step), 3, kmx, klx, kmn, kln, kme, kvf, &hs, kh);
+    68	    double t_kf = wall() - t0;
+    69	    if (rc) { fprintf(stderr, "kf_fold_periods failed\n"); return 1; }
+    70	
+    71	    /* agreement */
+    72	    double dmes = 0, dme = 0, dvf = 0, dh = 0; int lag_diff = 0, lag_diff_bad = 0, nasa_drift = 0;
+    73	    for (int32_t i = 0; i < np; i++) {
+    74	        int64_t nph = kf_num_phases(perq[i], kf_to_q(step)), nc = 0;
+    75	        for (double L = 0; L < per[i]; L += step) nc++;
+    76	        int drift = nc != nph; nasa_drift += drift;
+    77	        double d1 = fabs(kmx[i] - mx[i]) / fmax(1.0, fabs(mx[i])); if (d1 > dmes) dmes = d1;
+    78	        double d2 = fabs(kmn[i] - mn[i]) / fmax(1.0, fabs(mn[i])); if (d2 > dmes) dmes = d2;
+    79	        if (fabs(kf_from_q(klx[i]) - lx[i]) > 1e-6) { lag_diff++; if (d1 > 1e-5 && !drift) lag_diff_bad++; }
+    80	        if (!drift) {
+    81	            if (me[i]) { double r = fabs(kme[i] - me[i]) / me[i]; if (r > dme) dme = r; }
+    82	            if (fabs(kvf[i] - vf[i]) > dvf) dvf = fabs(kvf[i] - vf[i]);
+    83	        }
+    84	    }
+    85	    for (int b = 0; b < 300; b++) if (fabs(kh[b] - h[b]) > dh) dh = fabs(kh[b] - h[b]);
+    86	    double cpd = 24.0 * 60.0 / CAD_MIN * SR;
+    87	    printf("dur %.1f h: %d periods (%.2f-%.1f d), step %.4f sr-cad | NASA %.2fs (1 thread) kfold %.2fs (%d threads)\n",
+    88	           dur_h, np, per[0] / cpd, per[np - 1] / cpd, step, t_nasa, t_kf, omp_get_max_threads());
+    89	    printf("  max rel |dMES| %.2e | best-lag differences %d (unexplained %d) | NASA phase-count drift on %d periods\n",
+    90	           dmes, lag_diff, lag_diff_bad, nasa_drift);
+    91	    printf("  mean-MES rel %.2e | valid-frac %.2e | histogram %.2e\n", dme, dvf, dh);
+    92	    /* top 5 periods by max MES (kfold), local maxima only */
+    93	    printf("  strongest periods (kfold | NASA):\n");
+    94	    int used[5] = {0}; int32_t top[5];
+    95	    for (int t = 0; t < 5; t++) {
+    96	        int32_t bi = -1;
+    97	        for (int32_t i = 0; i < np; i++) {
+    98	            int near = 0; for (int u = 0; u < t; u++) if (fabs(per[i] - per[top[u]]) < 0.02 * per[top[u]]) near = 1;
+    99	            if (!near && (bi < 0 || kmx[i] > kmx[bi])) bi = i;
+   100	        }
+   101	        top[t] = bi; (void)used;
+   102	        printf("    P = %.6f d  epoch(sr) %.3f  MES %.2f | P %.6f lag %.3f MES %.2f\n", per[bi] / cpd, kf_from_q(klx[bi]), kmx[bi],
+   103	               per[bi] / cpd, lx[bi], mx[bi]);
+   104	    }
+   105	    int ok = lag_diff_bad == 0 && dmes < 1e-4 && dme < 1e-4 && dvf < 1e-6 && dh < 1e-6;
+   106	    printf("  GATE 3a %s\n", ok ? "PASS" : "FAIL");
+   107	    return !ok;
+   108	}
+
+
+===== FILE: llm/facts/repo/tools/fold_star.cu (130 lines) =====
+     1	/* fold_star: GPU fold of one star's TPS folding inputs (written by tests/octave/pilot/prefold_dump.m)
+     2	 * over the DR25 period grid for every trial duration; prints, per duration, the strongest MES and
+     3	 * its period / epoch (NASA's first-pass fold, no vetoes), plus the number of trial periods whose
+     4	 * max MES reaches the 7.1 threshold.
+     5	 * Usage: fold_star <dump dir> [threshold]      Build with -DFOLD_CPU to use the CPU kfold instead.
+     6	 * Output lines:  fold <kic> <dur_h> <mes> <period_d> <epoch_mjd> <min_mes> <n_periods> <n_above> <rmscdpp> <gpu_ms>
+     7	 *               peak <kic> <dur_h> <rank> <mes> <period_d> <epoch_mjd>   (5 strongest local maxima)
+     8	 *               best <kic> <dur_h> <mes> <period_d> <epoch_mjd> */
+     9	#include "../src/kfold.h"
+    10	#ifndef FOLD_CPU
+    11	#include "../src/kfold_cuda.h"
+    12	#endif
+    13	#include <math.h>
+    14	#include <stdio.h>
+    15	#include <stdlib.h>
+    16	#include <string.h>
+    17	
+    18	/* compute_search_periods.m with DR25 parameters (as tools/bench_gpu.cu; validated in gate 3a) */
+    19	static double *grid(double dur_h, double cph, int32_t sr, double rho, int32_t n_lc, int32_t n_sr,
+    20	                    double *step, int32_t *np) {
+    21	  const double cpd = cph * 24.0, dur_cad = dur_h * cph * sr;
+    22	  double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * sr;
+    23	  double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr;
+    24	  double maxSep = 4.0 * (1.0 - rho) * dur_cad;
+    25	  *step = fmin((1.0 - rho) * dur_cad, 1.0);
+    26	  int32_t cap = 1 << 21, k = 0;
+    27	  double *p = (double *)malloc(cap * sizeof(double));
+    28	  for (double P = minP; P <= maxP && k < cap;) {
+    29	    p[k++] = P;
+    30	    double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
+    31	    if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+    32	  }
+    33	  *np = k;
+    34	  return p;
+    35	}
+    36	
+    37	static float *readf(const char *path, int32_t want) {
+    38	  FILE *f = fopen(path, "rb");
+    39	  if (!f) { perror(path); exit(2); }
+    40	  float *x = (float *)malloc((size_t)want * sizeof(float));
+    41	  if (fread(x, sizeof(float), want, f) != (size_t)want) { fprintf(stderr, "short read %s\n", path); exit(2); }
+    42	  fclose(f);
+    43	  return x;
+    44	}
+    45	
+    46	int main(int argc, char **argv) {
+    47	  if (argc < 2) { fprintf(stderr, "usage: %s dumpdir [threshold]\n", argv[0]); return 2; }
+    48	  const char *dir = argv[1];
+    49	  double thr = argc > 2 ? atof(argv[2]) : 7.1;
+    50	  char path[1024], key[64], tag[16];
+    51	  snprintf(path, sizeof path, "%s/meta.txt", dir);
+    52	  FILE *m = fopen(path, "r");
+    53	  if (!m) { perror(path); return 2; }
+    54	  long kic = 0; int32_t ncad = 0, sr = 3, minses = 3; double cph = 0, cpd = 0, t0 = 0, rho = 0.95;
+    55	  int nd = 0; char tags[64][16]; double durs[64], cdpp[64];
+    56	  char line[512];
+    57	  while (fgets(line, sizeof line, m)) {
+    58	    if (sscanf(line, "%63s", key) != 1) continue;
+    59	    if (!strcmp(key, "kic")) sscanf(line, "%*s %ld", &kic);
+    60	    else if (!strcmp(key, "ncad")) sscanf(line, "%*s %d", &ncad);
+    61	    else if (!strcmp(key, "sr")) sscanf(line, "%*s %d", &sr);
+    62	    else if (!strcmp(key, "cph")) sscanf(line, "%*s %lf", &cph);
+    63	    else if (!strcmp(key, "cpd")) sscanf(line, "%*s %lf", &cpd);
+    64	    else if (!strcmp(key, "t0mjd")) sscanf(line, "%*s %lf", &t0);
+    65	    else if (!strcmp(key, "minses")) sscanf(line, "%*s %d", &minses);
+    66	    else if (!strcmp(key, "rho")) sscanf(line, "%*s %lf", &rho);
+    67	    else if (!strcmp(key, "dur") && nd < 64) {
+    68	      cdpp[nd] = NAN;
+    69	      if (sscanf(line, "%*s %15s %lf rmscdpp %lf", tag, &durs[nd], &cdpp[nd]) >= 2) {
+    70	        strcpy(tags[nd], tag); nd++;
+    71	      }
+    72	    }
+    73	  }
+    74	  fclose(m);
+    75	  if (!ncad || !cph || !nd) { fprintf(stderr, "%s: incomplete meta\n", dir); return 2; }
+    76	  int32_t n = ncad * sr;
+    77	  double best_mes = -1, best_p = 0, best_e = 0, best_d = 0;
+    78	  for (int k = 0; k < nd; k++) {
+    79	    snprintf(path, sizeof path, "%s/%s_corr.f32", dir, tags[k]);
+    80	    float *c = readf(path, n);
+    81	    snprintf(path, sizeof path, "%s/%s_norm.f32", dir, tags[k]);
+    82	    float *w = readf(path, n);
+    83	    int64_t bad = kf_check_inputs(c, w, n);
+    84	    if (bad) { fprintf(stderr, "%ld %s: invalid fold input at %lld\n", kic, tags[k], (long long)bad - 1); return 1; }
+    85	    double step; int32_t np;
+    86	    double *per = grid(durs[k], cph, sr, rho, ncad, n, &step, &np);
+    87	    kf_q *pq = (kf_q *)malloc((size_t)np * sizeof(kf_q));
+    88	    for (int32_t i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
+    89	    float *mx = (float *)malloc((size_t)np * 4), *mn = (float *)malloc((size_t)np * 4);
+    90	    float *me = (float *)malloc((size_t)np * 4), *vf = (float *)malloc((size_t)np * 4);
+    91	    kf_q *lx = (kf_q *)malloc((size_t)np * 8), *ln = (kf_q *)malloc((size_t)np * 8);
+    92	    double ms = 0;
+    93	#ifdef FOLD_CPU
+    94	    int rc = kf_fold_periods(c, w, n, pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL);
+    95	#else
+    96	    int rc = kfg_fold_periods(c, w, n, pq, np, kf_to_q(step), minses, mx, lx, mn, ln, me, vf, NULL, NULL, &ms);
+    97	#endif
+    98	    if (rc) { fprintf(stderr, "%ld %s: fold failed\n", kic, tags[k]); return 1; }
+    99	    int32_t bi = 0, nab = 0; float minm = 0;
+   100	    for (int32_t i = 0; i < np; i++) {
+   101	      if (mx[i] > mx[bi]) bi = i;
+   102	      if (mx[i] >= thr) nab++;
+   103	      if (mn[i] < minm) minm = mn[i];
+   104	    }
+   105	    double pd = per[bi] / (sr * cpd), ep = t0 + (kf_from_q(lx[bi]) / sr) / cpd;
+   106	    printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, durs[k], mx[bi], pd, ep, minm, np, nab,
+   107	           cdpp[k], ms);
+   108	    /* strongest local maxima of MES(period), at least 0.5 % apart in period: lets later analysis see
+   109	       a known signal that is not the overall maximum (multi-planet systems, harmonics) */
+   110	    enum { K = 5 };
+   111	    int32_t pk[K]; int npk = 0;
+   112	    for (int r = 0; r < K; r++) {
+   113	      int32_t b = -1;
+   114	      for (int32_t i = 0; i < np; i++) {
+   115	        if (mx[i] <= 0 || (i > 0 && mx[i - 1] > mx[i]) || (i + 1 < np && mx[i + 1] > mx[i])) continue;
+   116	        int near = 0;
+   117	        for (int q = 0; q < npk && !near; q++) near = fabs(per[i] / per[pk[q]] - 1.0) < 0.005;
+   118	        if (!near && (b < 0 || mx[i] > mx[b])) b = i;
+   119	      }
+   120	      if (b < 0) break;
+   121	      pk[npk++] = b;
+   122	      printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, durs[k], r + 1, mx[b], per[b] / (sr * cpd),
+   123	             t0 + (kf_from_q(lx[b]) / sr) / cpd);
+   124	    }
+   125	    if (mx[bi] > best_mes) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = durs[k]; }
+   126	    free(c); free(w); free(per); free(pq); free(mx); free(mn); free(me); free(vf); free(lx); free(ln);
+   127	  }
+   128	  printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
+   129	  return 0;
+   130	}
+
+
+===== FILE: llm/facts/repo/tools/followup/gpu_bench.sh (19 lines) =====
+     1	#!/bin/bash
+     2	# GPU profiling on a rented machine (run by scripts/vast_gpu_test.sh via TEST_SCRIPT). Every step has a time limit,
+     3	# so one hung step cannot eat the machine's whole budget. Prints everything.
+     4	set -x
+     5	export DEBIAN_FRONTEND=noninteractive PATH=/usr/local/cuda/bin:$PATH
+     6	apt-get update -q >/dev/null && apt-get install -yq python3-venv python3-dev git make >/dev/null
+     7	nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; nproc
+     8	python3 -m venv /opt/v && /opt/v/bin/pip install -q setuptools transitleastsquares==2.3.0 "numba-cuda[cu12]" wotan==2.1.2 batman-package
+     9	echo "=== step 1: build the wotan port (C + CUDA)"
+    10	timeout 300 make -f Makefile.wt lib tool cuda cudalib PYTHON=/opt/v/bin/python; echo "build exit $?"
+    11	echo "=== step 2: CUDA vs C vs wotan, batch speed"
+    12	timeout 600 /opt/v/bin/python tools/followup/wt_batch_bench.py 200; echo "batch200 exit $?"
+    13	timeout 900 /opt/v/bin/python tools/followup/wt_batch_bench.py 2000; echo "batch2000 exit $?"
+    14	echo "=== step 3: golden test incl. CUDA tool"
+    15	timeout 900 /opt/v/bin/python tests/golden/wt_golden.py; echo "wt_golden exit $?"
+    16	echo "=== step 4: TLS 2.3 events-gpu on the GPU"
+    17	/opt/v/bin/python -c 'from transitleastsquares import gpu; print("tls gpu available:", gpu.available())'
+    18	timeout 1500 /opt/v/bin/python tools/followup/tls_bench.py --out /root/gpu4y.csv --stars 4 --years 4 --threads "$(nproc)" --backends events-gpu; echo "tls exit $?"
+    19	cat /root/gpu4y.csv
+
+
+===== FILE: llm/facts/repo/tools/followup/gpu_bench_wt.sh (10 lines) =====
+     1	#!/bin/bash
+     2	# Speed of the wotan CUDA port only (steps 1-2 of gpu_bench.sh).
+     3	set -x
+     4	export DEBIAN_FRONTEND=noninteractive PATH=/usr/local/cuda/bin:$PATH
+     5	apt-get update -q >/dev/null && apt-get install -yq python3-venv python3-dev make >/dev/null
+     6	nvidia-smi --query-gpu=name --format=csv,noheader; nproc
+     7	python3 -m venv /opt/v && /opt/v/bin/pip install -q wotan==2.1.2
+     8	timeout 300 make -f Makefile.wt lib cudalib; echo "build exit $?"
+     9	timeout 600 /opt/v/bin/python tools/followup/wt_batch_bench.py 200; echo "batch200 exit $?"
+    10	timeout 900 /opt/v/bin/python tools/followup/wt_batch_bench.py 2000; echo "batch2000 exit $?"
+
+
+===== FILE: llm/facts/repo/tools/followup/tls_bench.py (81 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Profile transitleastsquares 2.3 backends (numba, fused-pl default, c, events, events-gpu) and wotan
+     3	on synthetic Kepler-like light curves with planted limb-darkened transits.
+     4	
+     5	Writes one CSV row per (backend, star): wall time, best period, SDE, depth, and whether the planted
+     6	period was recovered (within 0.1 %, or a 1/2 or 2x alias). Synthetic data only; no real targets.
+     7	Usage: tls_bench.py --out res.csv --stars 4 --years 4 --backends numba,fused-pl,c,events,events-gpu
+     8	"""
+     9	import argparse, csv, os, sys, time
+    10	import numpy as np
+    11	
+    12	
+    13	def synth(rng, years, cadence_min, period, rp_rs, a_rs=None, spot_amp=0.01, noise=1e-4):
+    14	    import batman
+    15	    t = np.arange(0.0, 365.25 * years, cadence_min / 1440.0)
+    16	    for g0 in rng.uniform(0, t[-1], 6):            # Kepler-like gaps (downlinks, safe modes)
+    17	        t = t[(t < g0) | (t > g0 + rng.uniform(0.5, 4))]
+    18	    p = batman.TransitParams()
+    19	    p.t0 = rng.uniform(0, period); p.per = period; p.rp = rp_rs
+    20	    p.a = a_rs or (period / 365.25) ** (2 / 3) * 215.0; p.inc = 89.7; p.ecc = 0.0; p.w = 90.0
+    21	    p.u = [0.4, 0.25]; p.limb_dark = "quadratic"
+    22	    m = batman.TransitModel(p, t, supersample_factor=5, exp_time=cadence_min / 1440.0)
+    23	    prot = rng.uniform(5, 25)
+    24	    var = 1 + spot_amp * np.sin(2 * np.pi * t / prot) + 0.3 * spot_amp * np.sin(4 * np.pi * t / prot + 1)
+    25	    y = m.light_curve(p) * var + rng.normal(0, noise, t.size)
+    26	    return t, y, p.t0
+    27	
+    28	
+    29	def recovered(found, true):
+    30	    return any(abs(found / (true * k) - 1) < 1e-3 for k in (0.5, 1, 2))
+    31	
+    32	
+    33	def main():
+    34	    ap = argparse.ArgumentParser()
+    35	    ap.add_argument("--out", required=True)
+    36	    ap.add_argument("--stars", type=int, default=4)
+    37	    ap.add_argument("--years", type=float, default=4)
+    38	    ap.add_argument("--cadence", type=float, default=29.4)
+    39	    ap.add_argument("--backends", default="numba,fused-pl,c,events,events-gpu")
+    40	    ap.add_argument("--threads", type=int, default=os.cpu_count())
+    41	    ap.add_argument("--seed", type=int, default=1)
+    42	    a = ap.parse_args()
+    43	    if not hasattr(np, "row_stack"):   # numba-cuda 0.30.4 (used by TLS events-gpu) registers numpy.row_stack, removed in numpy 2.5 (numba-cuda #907)
+    44	        np.row_stack = np.vstack
+    45	    import wotan, transitleastsquares as tls
+    46	    rng = np.random.default_rng(a.seed)
+    47	    rows = []
+    48	    stars = []
+    49	    for i in range(a.stars):
+    50	        period = rng.uniform(3, 60)
+    51	        rp = rng.uniform(0.012, 0.03)              # ~1.3-3.3 Earth radii on a Sun: low to moderate SNR
+    52	        t, y, t0 = synth(rng, a.years, a.cadence, period, rp)
+    53	        t0w = time.perf_counter()
+    54	        flat, trend = wotan.flatten(t, y, method="biweight", window_length=0.75, return_trend=True)
+    55	        tw = time.perf_counter() - t0w
+    56	        ok = np.isfinite(flat)
+    57	        stars.append((i, period, rp, t[ok], flat[ok]))
+    58	        rows.append(dict(backend="wotan-biweight", star=i, n=t.size, seconds=round(tw, 3)))
+    59	        print(f"star {i}: n={t.size} P={period:.4f} rp={rp:.4f} wotan {tw:.2f}s", flush=True)
+    60	    for be in a.backends.split(","):
+    61	        for (i, period, rp, t, f) in stars:
+    62	            try:
+    63	                model = tls.transitleastsquares(t, f)
+    64	                t0 = time.perf_counter()
+    65	                r = model.power(backend=be, use_threads=a.threads, show_progress_bar=False, verbose=False)
+    66	                dt = time.perf_counter() - t0
+    67	                rows.append(dict(backend=be, star=i, n=t.size, seconds=round(dt, 3), true_period=round(period, 6),
+    68	                                 period=round(float(r.period), 6), sde=round(float(r.SDE), 3),
+    69	                                 depth=round(float(r.depth), 7), duration=round(float(r.duration), 5),
+    70	                                 recovered=int(recovered(float(r.period), period))))
+    71	            except Exception as e:  # report and carry on with the next backend
+    72	                dt = time.perf_counter() - t0 if "t0" in dir() else 0
+    73	                rows.append(dict(backend=be, star=i, n=t.size, seconds=-1, error=repr(e)[:200]))
+    74	            print(rows[-1], flush=True)
+    75	    keys = ["backend", "star", "n", "seconds", "true_period", "period", "sde", "depth", "duration", "recovered", "error"]
+    76	    with open(a.out, "w", newline="") as fh:
+    77	        w = csv.DictWriter(fh, fieldnames=keys); w.writeheader(); w.writerows(rows)
+    78	
+    79	
+    80	if __name__ == "__main__":
+    81	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/followup/wt_batch_bench.py (38 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Batch speed: wotan (numba, one star at a time) vs the C port (wt_flatten_batch, OpenMP over stars) vs the
+     3	CUDA port (tools/wt_detrend_cuda --multi-star --bench) on NSTAR synthetic 4-year Kepler light curves.
+     4	Also checks CUDA output against C. Usage: wt_batch_bench.py [NSTAR]"""
+     5	import ctypes, os, subprocess, sys, time
+     6	import numpy as np, wotan
+     7	N = int(sys.argv[1]) if len(sys.argv) > 1 else 500
+     8	rng = np.random.default_rng(7)
+     9	ts, fs = [], []
+    10	for i in range(N):
+    11	    t = np.arange(0, 1461, 29.4 / 1440); t = t[(t < 300) | (t > 302)]
+    12	    f = 1 + 0.01 * np.sin(t / rng.uniform(3, 20)) + rng.normal(0, 2e-4, t.size)
+    13	    ts.append(t); fs.append(f)
+    14	off = np.zeros(N + 1, dtype=np.uintp); off[1:] = np.cumsum([t.size for t in ts])
+    15	T = np.concatenate(ts); F = np.concatenate(fs); npts = T.size
+    16	wotan.flatten(ts[0], fs[0], window_length=0.75)
+    17	t0 = time.perf_counter(); W = [wotan.flatten(t, f, window_length=0.75, return_trend=True)[1] for t, f in zip(ts, fs)]
+    18	tw = time.perf_counter() - t0
+    19	lib = ctypes.CDLL(os.path.abspath("libwt_slide.so")); P = ctypes.POINTER(ctypes.c_double)
+    20	tr = np.empty_like(F)
+    21	t0 = time.perf_counter()
+    22	r = lib.wt_flatten_batch(T.ctypes.data_as(P), F.ctypes.data_as(P), None, ctypes.c_size_t(N), off.ctypes.data_as(ctypes.c_void_p),
+    23	                         ctypes.c_double(0.75), ctypes.c_double(0.0), ctypes.c_double(-1.0), ctypes.c_double(-1.0), ctypes.c_int(1), tr.ctypes.data_as(P))
+    24	tc = time.perf_counter() - t0
+    25	assert r == 0, r
+    26	dW = max(np.nanmax(np.abs(tr[off[i]:off[i + 1]] / W[i] - 1)) for i in range(N))
+    27	print(f"{N} stars, {npts} points: wotan {tw:.2f}s ({npts/tw/1e6:.2f} Mpt/s); C batch {os.cpu_count()} threads {tc:.2f}s "
+    28	      f"({npts/tc/1e6:.2f} Mpt/s, {tw/tc:.1f}x); C vs wotan max rel {dW:.1e}", flush=True)
+    29	if os.path.exists("libwt_slide_cuda.so"):   # CUDA port through ctypes (no CSV round trip)
+    30	    cu = ctypes.CDLL(os.path.abspath("libwt_slide_cuda.so")); g = np.empty_like(F)
+    31	    def run():
+    32	        return cu.wt_flatten_batch_cuda(T.ctypes.data_as(P), F.ctypes.data_as(P), None, ctypes.c_size_t(N),
+    33	                   off.ctypes.data_as(ctypes.c_void_p), ctypes.c_double(0.75), ctypes.c_double(0.0),
+    34	                   ctypes.c_double(-1.0), ctypes.c_double(-1.0), ctypes.c_int(1), g.ctypes.data_as(P))
+    35	    r = run(); assert r == 0, r                       # warm-up (context creation)
+    36	    t0 = time.perf_counter(); r = run(); tg = time.perf_counter() - t0; assert r == 0, r
+    37	    d = np.nanmax(np.abs(g / tr - 1))
+    38	    print(f"CUDA batch {tg:.2f}s ({npts/tg/1e6:.2f} Mpt/s, {tw/tg:.1f}x wotan, {tc/tg:.1f}x C); CUDA vs C max rel {d:.1e}", flush=True)
+
+
+===== FILE: llm/facts/repo/tools/gaia/gaia_fetch.py (186 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Gaia wobble pilot, step 1: fetch Gaia DR3 and DR4 astrometry, binarity and RV rows for a KIC list.
+     3	
+     4	Runs on a free GitHub runner (the cloud sessions cannot reach the Gaia or NASA archives).
+     5	Input: data/lists/gaia_pilot_targets.csv (kic, group, period_d, note).
+     6	Output (all in $OUT): kic_coords.csv, dr3_cone4.csv (every DR3 source within 4" of each KIC position),
+     7	dr3_nss_*.csv, dr4_* tables for the matched sources, dr4_columns.csv (column descriptions), log lines.
+     8	Analysis is done separately (tools/gaia/gaia_wobble.py) so the archive is queried once.
+     9	"""
+    10	import csv, io, os, sys, time, urllib.parse, urllib.request
+    11	
+    12	import numpy as np
+    13	import pandas as pd
+    14	from astropy.table import Table
+    15	
+    16	OUT = os.environ.get('OUT', '/tmp/out')
+    17	TARGETS = sys.argv[1] if len(sys.argv) > 1 else 'data/lists/gaia_pilot_targets.csv'
+    18	EXO = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync?'
+    19	os.makedirs(OUT, exist_ok=True)
+    20	
+    21	
+    22	def log(*a):
+    23	    print(*a, flush=True)
+    24	
+    25	
+    26	def exo(adql):
+    27	    url = EXO + urllib.parse.urlencode({'query': adql, 'format': 'csv'})
+    28	    for i in range(4):
+    29	        try:
+    30	            return urllib.request.urlopen(url, timeout=600).read().decode()
+    31	        except Exception as e:  # network hiccups: retry with backoff
+    32	            log('exoplanet archive retry', i, e)
+    33	            time.sleep(10 * (i + 1))
+    34	    raise RuntimeError('exoplanet archive failed')
+    35	
+    36	
+    37	ESA = 'https://gea.esac.esa.int/tap-server/tap/sync'
+    38	# The archive's table-upload route was failing (HTTP 408/500) on 2026-12-17, while plain queries answered in ~1.5 s,
+    39	# so everything here is plain queries: one cone per star, then "source_id in (...)" lists.
+    40	
+    41	
+    42	def gaia(adql, tries=4):
+    43	    """Plain synchronous ADQL query (POST, form-encoded; no table upload). Returns an astropy Table or None."""
+    44	    data = urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'votable', 'QUERY': adql}).encode()
+    45	    for i in range(tries):
+    46	        try:
+    47	            raw = urllib.request.urlopen(urllib.request.Request(ESA, data=data), timeout=300).read()
+    48	            return Table.read(io.BytesIO(raw), format='votable')
+    49	        except Exception as e:
+    50	            log(f'gaia try {i}: {type(e).__name__}: {str(e)[:300]} | {adql[:120]}')
+    51	            time.sleep(5 * (i + 1) ** 2)
+    52	    return None
+    53	
+    54	
+    55	def save(t, name):
+    56	    """Write an astropy Table (or None) to OUT/name as CSV; None/empty still leaves a marker line in the log."""
+    57	    if t is None:
+    58	        log('save: nothing for', name)
+    59	        return
+    60	    path = os.path.join(OUT, name)
+    61	    if hasattr(t, 'to_csv'):
+    62	        t.to_csv(path, index=False)
+    63	    else:
+    64	        t.write(path, format='csv', overwrite=True)
+    65	    log('saved', name, len(t), 'rows')
+    66	
+    67	
+    68	def by_ids(tmpl, ids, chunk=400):
+    69	    """Run tmpl.format(ids='1,2,3') over chunks of ids and stack the results."""
+    70	    parts, failed = [], 0
+    71	    for lo in range(0, len(ids), chunk):
+    72	        r = gaia(tmpl.format(ids=','.join(str(int(x)) for x in ids[lo:lo + chunk])))
+    73	        if r is None:
+    74	            failed += 1
+    75	            log('chunk failed', lo)
+    76	        elif len(r):
+    77	            parts.append(r.to_pandas())
+    78	    if parts:
+    79	        return pd.concat(parts, ignore_index=True)  # pandas: chunks may disagree on masked dtypes
+    80	    return None if failed else pd.DataFrame()
+    81	
+    82	
+    83	# 1. KIC positions and magnitudes (DR25 stellar table)
+    84	tg = list(csv.DictReader(open(TARGETS)))
+    85	kics = sorted({int(r['kic']) for r in tg})
+    86	log('targets', len(tg), 'stars', len(kics))
+    87	txt = exo("select kepid, ra, dec, kepmag, teff, logg, radius, mass from keplerstellar "
+    88	          "where st_delivname='q1_q17_dr25_stellar'")
+    89	st = {int(r['kepid']): r for r in csv.DictReader(io.StringIO(txt))}
+    90	rows = [(k, float(st[k]['ra']), float(st[k]['dec']), float(st[k]['kepmag'] or 'nan')) for k in kics if k in st]
+    91	log('with DR25 coordinates', len(rows), 'missing', len(kics) - len(rows))
+    92	with open(os.path.join(OUT, 'kic_coords.csv'), 'w') as f:
+    93	    w = csv.writer(f)
+    94	    w.writerow(['kic', 'ra', 'dec', 'kepmag', 'teff', 'logg', 'radius', 'mass'])
+    95	    for k in kics:
+    96	        if k in st:
+    97	            r = st[k]
+    98	            w.writerow([k, r['ra'], r['dec'], r['kepmag'], r['teff'], r['logg'], r['radius'], r['mass']])
+    99	
+   100	# 2. DR3 cone, 4 arcsec (one Kepler pixel) around each KIC position
+   101	DR3COLS = ('source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, parallax_over_error, pmra, pmdec, ruwe, '
+   102	           'astrometric_excess_noise, astrometric_excess_noise_sig, astrometric_params_solved, '
+   103	           'visibility_periods_used, ipd_frac_multi_peak, ipd_gof_harmonic_amplitude, ipd_frac_odd_win, '
+   104	           'duplicated_source, non_single_star, radial_velocity, radial_velocity_error, rv_nb_transits, '
+   105	           'rv_chisq_pvalue, rv_renormalised_gof, rv_amplitude_robust, rv_expected_sig_to_noise, grvs_mag, '
+   106	           'rv_template_teff, phot_bp_rp_excess_factor, phot_variable_flag')
+   107	from concurrent.futures import ThreadPoolExecutor
+   108	
+   109	
+   110	def cone1(row):
+   111	    k, ra, dec, kp = row
+   112	    q = (f"select {k} as kic, {kp if np.isfinite(kp) else 'NULL'} as kepmag, {DR3COLS}, "
+   113	         f"DISTANCE(POINT({ra}, {dec}), POINT(ra, dec))*3600 as sep from gaiadr3.gaia_source "
+   114	         f"where 1=CONTAINS(POINT(ra, dec), CIRCLE({ra}, {dec}, {4.0 / 3600}))")
+   115	    return gaia(q)
+   116	
+   117	
+   118	t0 = time.time()
+   119	with ThreadPoolExecutor(int(os.environ.get('THREADS', '10'))) as ex:
+   120	    res = list(ex.map(cone1, rows))
+   121	bad = [r[0] for r, t in zip(rows, res) if t is None]
+   122	log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
+   123	frames = [t.to_pandas() for t in res if t is not None and len(t)]
+   124	if not frames:
+   125	    sys.exit('no DR3 cone')
+   126	cone = pd.concat(frames, ignore_index=True)
+   127	cone.to_csv(os.path.join(OUT, 'dr3_cone4.csv'), index=False)
+   128	log('saved dr3_cone4.csv', len(cone), 'rows')
+   129	
+   130	# best match per KIC: closest source with |G - Kp| < 2 (fallback: closest); kept here only to choose the
+   131	# ids passed to the NSS and DR4 queries. The analysis script re-derives the match with the same rule.
+   132	G = pd.to_numeric(cone.phot_g_mean_mag, errors='coerce')
+   133	dm = (G - pd.to_numeric(cone.kepmag, errors='coerce')).abs()
+   134	cone['score'] = pd.to_numeric(cone.sep, errors='coerce') + np.where(dm < 2, 0.0, 10.0)
+   135	best = cone.sort_values('score').groupby('kic').head(1)
+   136	all3 = sorted({int(x) for x in cone.source_id})
+   137	log('matched', len(best), 'of', len(rows), '; DR3 ids in cones', len(all3))
+   138	
+   139	# 3. DR3 non-single-star tables
+   140	for tbl in ('nss_two_body_orbit', 'nss_acceleration_astro', 'nss_non_linear_spectro', 'nss_vim_fl'):
+   141	    save(by_ids(f"select * from gaiadr3.{tbl} where source_id in ({{ids}})", all3), f'dr3_{tbl}.csv')
+   142	# DR3 variability (eclipsing binary / planetary transit classification)
+   143	save(by_ids("select * from gaiadr3.vari_classifier_result where source_id in ({ids})", all3),
+   144	     'dr3_vari_classifier_result.csv')
+   145	
+   146	# 4. DR4: column descriptions first (a new release; the analysis reads names from here)
+   147	dr4_tables = ['dr3_neighbourhood', 'gaia_source', 'nss_two_body_orbit', 'nss_acceleration_astro',
+   148	              'nss_non_linear_spectro', 'nss_multiplicity', 'nss_masses', 'nss_multiple_orbits',
+   149	              'gaia_exoplanet_candidates', 'vari_rad_vel_statistics', 'rvs_two_body_orbit',
+   150	              'rv_combined_orbital_solutions', 'rv_constrained_single_systems', 'vari_eclipsing_binary',
+   151	              'vari_planetary_transit', 'nss_resolved_pair', 'optical_pair', 'resolved_pair_orbit',
+   152	              'all_source_flags', 'all_source_astrometry', 'astrometric_satellite_detections']
+   153	inlist = ', '.join(f"'gaiadr4.{t}'" for t in dr4_tables)
+   154	coldesc = gaia(f"select table_name, column_name, datatype, unit, description from tap_schema.columns "
+   155	               f"where table_name in ({inlist})")
+   156	save(coldesc, 'dr4_columns.csv')
+   157	tdesc = gaia("select table_name, description from tap_schema.tables where schema_name = 'gaiadr4'")
+   158	save(tdesc, 'dr4_tables.csv')
+   159	cn = {}
+   160	if coldesc is not None:
+   161	    for r in coldesc:
+   162	        cn.setdefault(str(r['table_name']).split('.')[-1], []).append(str(r['column_name']))
+   163	nb = cn.get('dr3_neighbourhood', [])
+   164	c3 = next((c for c in nb if 'dr3' in c.lower() and 'source_id' in c.lower()), None)
+   165	c4 = next((c for c in nb if 'dr4' in c.lower() and 'source_id' in c.lower()), None)
+   166	log('dr3_neighbourhood columns', nb, '->', c3, c4)
+   167	ids4 = []
+   168	if c3 and c4:
+   169	    nbt = by_ids(f"select * from gaiadr4.dr3_neighbourhood where {c3} in ({{ids}})", all3)
+   170	    save(nbt, 'dr4_dr3_neighbourhood.csv')
+   171	    if nbt is not None and len(nbt):
+   172	        ids4 = sorted({int(x) for x in nbt[c4]})
+   173	if not ids4:
+   174	    log('no DR3->DR4 neighbourhood ids; DR4 tables skipped')
+   175	log('DR4 ids', len(ids4))
+   176	if ids4:
+   177	    save(by_ids("select * from gaiadr4.gaia_source where source_id in ({ids})", ids4, 200), 'dr4_gaia_source.csv')
+   178	    for tbl in dr4_tables[2:]:
+   179	        if tbl in ('all_source_astrometry',):
+   180	            continue  # epoch-level table: leads only, below
+   181	        cols4 = cn.get(tbl, [])
+   182	        if cols4 and 'source_id' not in cols4:
+   183	            log('skip', tbl, '(no source_id column):', cols4[:12])
+   184	            continue
+   185	        save(by_ids(f"select * from gaiadr4.{tbl} where source_id in ({{ids}})", ids4), f'dr4_{tbl}.csv')
+   186	log('done')
+
+
+===== FILE: llm/facts/repo/tools/gaia/gaia_probe.py (42 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Which Gaia TAP routes work right now? Small tests: ESA plain query, ESA upload (astroquery and raw sync),
+     3	VizieR TAP upload (I/355 DR3), GAVO. Prints timings and errors."""
+     4	import io, os, time, urllib.parse, urllib.request
+     5	from astropy.table import Table
+     6	OUT = os.environ.get('OUT', '/tmp/out')
+     7	t = Table(rows=[(7287677, 298.0, 42.85), (11259686, 298.26895, 48.91674)], names=('kic', 'ra', 'dec'))
+     8	t.write('/tmp/t.xml', format='votable', overwrite=True)
+     9	
+    10	def run(name, f):
+    11	    t0 = time.time()
+    12	    try:
+    13	        r = f(); print(f'== {name}: OK {time.time()-t0:.1f}s\n{str(r)[:800]}')
+    14	    except Exception as e:
+    15	        print(f'== {name}: FAIL {time.time()-t0:.1f}s {type(e).__name__}: {str(e)[:600]}')
+    16	
+    17	def sync(base, q, upload=False):
+    18	    data = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': q}
+    19	    if not upload:
+    20	        return urllib.request.urlopen(base + '/sync?' + urllib.parse.urlencode(data), timeout=180).read().decode()
+    21	    import requests
+    22	    data['UPLOAD'] = 't1,param:t1'
+    23	    r = requests.post(base + '/sync', data=data, files={'t1': open('/tmp/t.xml', 'rb')}, timeout=180)
+    24	    r.raise_for_status(); return r.text
+    25	
+    26	ESA = 'https://gea.esac.esa.int/tap-server/tap'
+    27	run('ESA plain sync', lambda: sync(ESA, 'select top 2 source_id, ruwe from gaiadr3.gaia_source'))
+    28	run('ESA DR4 plain', lambda: sync(ESA, 'select top 2 source_id, ruwe from gaiadr4.gaia_source'))
+    29	run('ESA cone (no upload)', lambda: sync(ESA, "select source_id, ruwe from gaiadr3.gaia_source where 1=CONTAINS(POINT(ra,dec),CIRCLE(298.26895,48.91674,0.002))"))
+    30	q = ("select t.kic, g.source_id, g.ruwe from tap_upload.t1 as t join gaiadr3.gaia_source as g "
+    31	     "on 1=CONTAINS(POINT(g.ra,g.dec),CIRCLE(t.ra,t.dec,0.003))")
+    32	run('ESA raw sync upload', lambda: sync(ESA, q, True))
+    33	def aq():
+    34	    from astroquery.gaia import Gaia
+    35	    return Gaia.launch_job_async(q, upload_resource='/tmp/t.xml', upload_table_name='t1', verbose=False).get_results()
+    36	run('ESA astroquery async upload', aq)
+    37	VZ = 'https://tapvizier.cds.unistra.fr/TAPVizieR/tap'
+    38	qv = ('select t.kic, g.Source, g.RUWE, g.IPDfmp, g.NSS, g.RVamp from tap_upload.t1 as t join "I/355/gaiadr3" as g '
+    39	      'on 1=CONTAINS(POINT(\'ICRS\', g.RA_ICRS, g.DE_ICRS), CIRCLE(\'ICRS\', t.ra, t.dec, 0.003))')
+    40	run('VizieR sync upload', lambda: sync(VZ, qv, True))
+    41	GAVO = 'https://dc.zah.uni-heidelberg.de/tap'
+    42	run('GAVO plain', lambda: sync(GAVO, 'select top 2 * from gaia.dr3lite'))
+
+
+===== FILE: llm/facts/repo/tools/gaia/gaia_wobble.py (226 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Gaia wobble pilot, step 2: score each target star from the rows gaia_fetch.py collected.
+     3	
+     4	Usage: gaia_wobble.py <fetch output dir> [targets.csv] [--glow glow.csv] --out <dir>
+     5	
+     6	What Gaia can and cannot say here:
+     7	- A transiting Earth or Neptune moves its star by nano- to micro-arcseconds: far below Gaia. So Gaia astrometry
+     8	  cannot confirm any of our transit candidates directly.
+     9	- What it can see is an unresolved companion star (RUWE, excess noise, image-shape flags, NSS orbits). For a
+    10	  transit candidate that means extra light (the planet is bigger than measured) or a possible blended eclipsing
+    11	  binary: a risk flag, not a verdict.
+    12	- The glow (phase-curve) signals imply 20-80 Jupiter-mass companions on orbits under a few days. Their wobble
+    13	  is micro-arcseconds too, but their radial-velocity swing is km/s, which Gaia's RV scatter can test for stars
+    14	  bright enough to have RV time series. The beaming amplitude gives K directly: A_beam = 4 alpha K / c.
+    15	Flags are compared with KOI confirmed hosts, KOI false-positive hosts and Kirk eclipsing binaries.
+    16	"""
+    17	import argparse, json, math, os
+    18	
+    19	import numpy as np
+    20	import pandas as pd
+    21	
+    22	C_KMS = 299792.458
+    23	
+    24	
+    25	def rd(d, name):
+    26	    for n in (name, name + '.gz'):
+    27	        p = os.path.join(d, n)
+    28	        if os.path.exists(p):
+    29	            try:
+    30	                return pd.read_csv(p, low_memory=False)
+    31	            except pd.errors.EmptyDataError:
+    32	                return pd.DataFrame()
+    33	    return None
+    34	
+    35	
+    36	def num(s):
+    37	    return pd.to_numeric(s, errors='coerce')
+    38	
+    39	
+    40	def best_match(cone):
+    41	    """Closest DR3 source with |G - Kp| < 2 (else closest); neighbour counts within 4"."""
+    42	    c = cone.copy()
+    43	    c['G'] = num(c.phot_g_mean_mag)
+    44	    c['dm'] = (c.G - num(c.kepmag)).abs()
+    45	    c['score'] = num(c.sep) + np.where(c.dm < 2, 0.0, 10.0)
+    46	    c = c.sort_values(['kic', 'score'])
+    47	    b = c.groupby('kic').head(1).set_index('kic')
+    48	    out = []
+    49	    for k, grp in c.groupby('kic'):
+    50	        g0 = b.loc[k, 'G']
+    51	        o = grp[grp.source_id != b.loc[k, 'source_id']]
+    52	        dG = o.G - g0
+    53	        out.append((k, len(o), int(((dG < 3) & (num(o.sep) < 2)).sum()), int(((dG < 5) & (num(o.sep) < 4)).sum()),
+    54	                    float(dG.min()) if len(o) else np.nan,
+    55	                    float(num(o.sep)[dG == dG.min()].iloc[0]) if len(o) and np.isfinite(dG.min()) else np.nan))
+    56	    nb = pd.DataFrame(out, columns=['kic', 'n_nb4', 'n_nb2_dG3', 'n_nb4_dG5', 'nb_dG_min', 'nb_sep_at_dGmin'])
+    57	    return b.reset_index(), nb
+    58	
+    59	
+    60	def rv_epoch_sigma(err, n):
+    61	    """Per-transit RV scatter from DR3 radial_velocity_error (Katz et al. 2023, eq. for bright stars):
+    62	    err^2 = (pi / 2N) sigma^2 + 0.11^2 km/s."""
+    63	    e2 = np.maximum(err ** 2 - 0.11 ** 2, 1e-6)
+    64	    return np.sqrt(e2 * 2 * n / math.pi)
+    65	
+    66	
+    67	def main():
+    68	    ap = argparse.ArgumentParser()
+    69	    ap.add_argument('fetch')
+    70	    ap.add_argument('targets', nargs='?', default='data/lists/gaia_pilot_targets.csv')
+    71	    ap.add_argument('--glow', default=None, help='glow passes csv (kic, period_d, A_beam_ppm, teff, ...)')
+    72	    ap.add_argument('--out', required=True)
+    73	    a = ap.parse_args()
+    74	    os.makedirs(a.out, exist_ok=True)
+    75	    F = a.fetch
+    76	    tg = pd.read_csv(a.targets)
+    77	    cone = rd(F, 'dr3_cone4.csv')
+    78	    b, nb = best_match(cone)
+    79	    b = b.merge(nb, on='kic', how='left')
+    80	    b = b[(num(b.sep) < 2.0)]  # a match further than 2" is not trusted as the same star
+    81	    for c in ('ruwe', 'astrometric_excess_noise_sig', 'ipd_frac_multi_peak', 'ipd_gof_harmonic_amplitude',
+    82	              'non_single_star', 'rv_chisq_pvalue', 'rv_renormalised_gof', 'rv_nb_transits', 'rv_amplitude_robust',
+    83	              'radial_velocity_error', 'grvs_mag', 'parallax_over_error', 'bp_rp', 'duplicated_source'):
+    84	        b[c] = num(b[c]) if c in b else np.nan
+    85	    b['f_ruwe'] = b.ruwe > 1.4
+    86	    b['f_aen'] = b.astrometric_excess_noise_sig > 2
+    87	    b['f_ipd'] = (b.ipd_frac_multi_peak > 2) | ((b.ipd_gof_harmonic_amplitude > 0.1) & b.f_ruwe)
+    88	    b['f_nss3'] = b.non_single_star > 0
+    89	    b['rv_ts'] = b.rv_nb_transits >= 10
+    90	    b['f_rvvar'] = b.rv_ts & (b.rv_chisq_pvalue < 0.01) & (b.rv_renormalised_gof > 4)
+    91	    b['f_nb'] = b.n_nb2_dG3 > 0
+    92	
+    93	    # DR3 NSS solutions (any table) for the matched source
+    94	    nss = []
+    95	    for t in ('nss_two_body_orbit', 'nss_acceleration_astro', 'nss_non_linear_spectro', 'nss_vim_fl'):
+    96	        d = rd(F, f'dr3_{t}.csv')
+    97	        if d is not None and len(d):
+    98	            d = d[['source_id'] + [c for c in ('solution_type', 'period', 'significance', 'eccentricity') if c in d]]
+    99	            d['table'] = t
+   100	            nss.append(d)
+   101	    nss = pd.concat(nss) if nss else pd.DataFrame(columns=['source_id', 'solution_type', 'period', 'table'])
+   102	    nss_s = nss.groupby('source_id').apply(
+   103	        lambda g: '; '.join(f"{r.solution_type}" + (f" P={r.period:.1f}d" if 'period' in g and pd.notna(r.period) else '')
+   104	                            for r in g.itertuples()), include_groups=False).rename('dr3_nss')
+   105	    b = b.merge(nss_s, left_on='source_id', right_index=True, how='left')
+   106	    vc = rd(F, 'dr3_vari_classifier_result.csv')
+   107	    if vc is not None and len(vc) and 'best_class_name' in vc:
+   108	        b = b.merge(vc[['source_id', 'best_class_name']].rename(columns={'best_class_name': 'dr3_vari_class'}),
+   109	                    on='source_id', how='left')
+   110	
+   111	    # DR4: neighbourhood -> DR4 source, then whatever columns exist
+   112	    d4 = rd(F, 'dr4_gaia_source.csv')
+   113	    nbh = rd(F, 'dr4_dr3_neighbourhood.csv')
+   114	    dr4_cols = []
+   115	    if d4 is not None and len(d4) and nbh is not None and len(nbh):
+   116	        c3 = next(c for c in nbh if 'dr3' in c.lower() and 'source_id' in c.lower())
+   117	        c4 = next(c for c in nbh if 'dr4' in c.lower() and 'source_id' in c.lower())
+   118	        m = nbh[[c3, c4] + [c for c in nbh if 'distance' in c.lower() or 'magnitude_difference' in c.lower()]]
+   119	        m = m.rename(columns={c3: 'source_id', c4: 'dr4_source_id'})
+   120	        m = m[m.source_id.isin(b.source_id)]
+   121	        if 'angular_distance' in m:
+   122	            m = m.sort_values('angular_distance')
+   123	        m = m.groupby('source_id').head(1)
+   124	        b = b.merge(m[['source_id', 'dr4_source_id']], on='source_id', how='left')
+   125	        keep = [c for c in ('ruwe', 'astrometric_excess_noise_sig', 'ipd_frac_multi_peak', 'ipd_gof_harmonic_amplitude',
+   126	                            'non_single_star', 'phot_g_mean_mag', 'rv_nb_transits', 'rv_chisq_pvalue',
+   127	                            'rv_renormalised_gof', 'rv_amplitude_robust', 'radial_velocity_error') if c in d4]
+   128	        dr4_cols = keep
+   129	        d4s = d4[['source_id'] + keep].rename(columns={c: 'dr4_' + c for c in keep}).rename(
+   130	            columns={'source_id': 'dr4_source_id'})
+   131	        b = b.merge(d4s, on='dr4_source_id', how='left')
+   132	        if 'dr4_ruwe' in b:
+   133	            b['dr4_ruwe'] = num(b.dr4_ruwe)
+   134	            b['f_ruwe4'] = b.dr4_ruwe > 1.4
+   135	        dl = []
+   136	        for t in ('nss_two_body_orbit', 'nss_acceleration_astro', 'nss_non_linear_spectro', 'nss_multiplicity',
+   137	                  'nss_masses', 'nss_multiple_orbits', 'gaia_exoplanet_candidates', 'rvs_two_body_orbit',
+   138	                  'rv_combined_orbital_solutions', 'vari_eclipsing_binary', 'vari_planetary_transit',
+   139	                  'nss_resolved_pair', 'astrometric_satellite_detections'):
+   140	            d = rd(F, f'dr4_{t}.csv')
+   141	            if d is None or not len(d) or 'source_id' not in d:
+   142	                continue
+   143	            for r in d.itertuples():
+   144	                bits = [t]
+   145	                for c in ('solution_type', 'period', 'significance', 'eccentricity', 'semi_amplitude_primary',
+   146	                          'mass_function', 'm2', 'mass_ratio', 'planet_mass', 'm2_lower', 'm2_upper'):
+   147	                    if c in d and pd.notna(getattr(r, c, np.nan)):
+   148	                        v = getattr(r, c)
+   149	                        bits.append(f"{c}={v:.4g}" if isinstance(v, (float, int, np.floating)) else f"{c}={v}")
+   150	                dl.append((r.source_id, ' '.join(bits)))
+   151	        if dl:
+   152	            dd = pd.DataFrame(dl, columns=['dr4_source_id', 'x']).groupby('dr4_source_id').x.apply(
+   153	                lambda s: ' | '.join(s)).rename('dr4_nss')
+   154	            b = b.merge(dd, left_on='dr4_source_id', right_index=True, how='left')
+   155	        rvs = rd(F, 'dr4_vari_rad_vel_statistics.csv')
+   156	        if rvs is not None and len(rvs) and 'source_id' in rvs:
+   157	            rvs = rvs.rename(columns={c: 'dr4rv_' + c for c in rvs if c != 'source_id'}).rename(
+   158	                columns={'source_id': 'dr4_source_id'})
+   159	            b = b.merge(rvs, on='dr4_source_id', how='left')
+   160	    b['f_nss4'] = b['dr4_nss'].notna() if 'dr4_nss' in b else False
+   161	    b['f_any'] = b[[c for c in ('f_ruwe', 'f_ruwe4', 'f_ipd', 'f_nss3', 'f_nss4', 'f_rvvar') if c in b]].any(axis=1)
+   162	
+   163	    # per-group rates (calibration)
+   164	    t = tg.merge(b, on='kic', how='left')
+   165	    t['matched'] = t.source_id.notna()
+   166	    flags = [c for c in ('f_ruwe', 'f_ruwe4', 'f_aen', 'f_ipd', 'f_nss3', 'f_nss4', 'f_rvvar', 'f_nb', 'f_any') if c in t]
+   167	    rate = []
+   168	    for g, d in t.groupby('group'):
+   169	        m = d[d.matched]
+   170	        row = {'group': g, 'n': len(d), 'matched': len(m), 'G_median': round(float(num(m.phot_g_mean_mag).median()), 2),
+   171	               'rv_timeseries': int(m.rv_ts.sum())}
+   172	        for f in flags:
+   173	            k = int(m[f].fillna(False).astype(bool).sum())
+   174	            row[f] = f"{k} ({100 * k / max(len(m), 1):.1f}%)"
+   175	        rate.append(row)
+   176	    rate = pd.DataFrame(rate)
+   177	    rate.to_csv(os.path.join(a.out, 'group_rates.csv'), index=False)
+   178	    # magnitude-matched RUWE rate: confirmed vs FP vs EB in G bins (RUWE detectability depends on G)
+   179	    bins = [0, 12, 13, 14, 15, 16, 21]
+   180	    t['Gbin'] = pd.cut(num(t.phot_g_mean_mag), bins)
+   181	    mag = t[t.matched].groupby(['group', 'Gbin'], observed=True).f_ruwe.agg(['size', 'mean']).reset_index()
+   182	    mag.to_csv(os.path.join(a.out, 'ruwe_rate_by_G.csv'), index=False)
+   183	
+   184	    cols = ['kic', 'group', 'period_d', 'note', 'source_id', 'sep', 'phot_g_mean_mag', 'kepmag', 'bp_rp', 'ruwe',
+   185	            'astrometric_excess_noise_sig', 'ipd_frac_multi_peak', 'ipd_gof_harmonic_amplitude', 'non_single_star',
+   186	            'n_nb4', 'n_nb2_dG3', 'nb_dG_min', 'nb_sep_at_dGmin', 'grvs_mag', 'rv_nb_transits', 'rv_chisq_pvalue',
+   187	            'rv_renormalised_gof', 'rv_amplitude_robust', 'radial_velocity_error', 'dr3_nss', 'dr3_vari_class',
+   188	            'dr4_source_id'] + ['dr4_' + c for c in dr4_cols] + ['dr4_nss'] + flags
+   189	    cols = [c for c in cols if c in t]
+   190	    t[cols].to_csv(os.path.join(a.out, 'per_star.csv'), index=False)
+   191	    ours = t[~t.group.str.startswith('cal_')]
+   192	    ours[cols].to_csv(os.path.join(a.out, 'ours.csv'), index=False)
+   193	
+   194	    # glow RV test: K from the beaming amplitude, compared with Gaia's RV scatter
+   195	    if a.glow:
+   196	        gl = pd.read_csv(a.glow)
+   197	        gl = gl.merge(b, on='kic', how='inner', suffixes=('', '_g'))
+   198	
+   199	        alpha = 1.0  # Kepler-band beaming factor ~0.8-1.2 for 4000-6500 K; +-20% on K
+   200	        gl['K_beam_kms'] = num(gl.A_beam_ppm).abs() * 1e-6 * C_KMS / (4 * alpha)
+   201	        n = num(gl.rv_nb_transits)
+   202	        sig = rv_epoch_sigma(num(gl.radial_velocity_error), n)
+   203	        gl['rv_sigma_epoch_kms'] = sig
+   204	        # expected chi2 excess of a sinusoid of amplitude K sampled N times with per-epoch error sigma
+   205	        gl['chi2_expected_excess'] = n * gl.K_beam_kms ** 2 / (2 * sig ** 2)
+   206	        pv = num(gl.rv_chisq_pvalue)
+   207	        amp = num(gl.rv_amplitude_robust)
+   208	        # rv_chisq_pvalue only exists for bright stars (grvs_mag <= 12) with >= 10 transits
+   209	        has = (n >= 10) & pv.notna()
+   210	        varies = has & (pv < 0.01)
+   211	        flat_enough = has & (pv >= 0.01) & (gl.chi2_expected_excess > 30) & ~(amp >= 2 * gl.K_beam_kms)
+   212	        gl['rv_test'] = np.where(~has, 'no RV series',
+   213	                         np.where(varies, np.where(num(gl.rv_renormalised_gof) > 4, 'RV varies (consistent)',
+   214	                                                   'RV varies weakly'),
+   215	                         np.where(flat_enough, 'companion ruled out by flat RV', 'too weak to test')))
+   216	        gcols = ['kic', 'period_d', 'known', 'quiet', 'A_beam_ppm', 'm_beam_mj', 'm_ellip_mj', 'kepmag', 'grvs_mag',
+   217	                 'rv_nb_transits', 'radial_velocity_error', 'rv_sigma_epoch_kms', 'rv_amplitude_robust',
+   218	                 'rv_chisq_pvalue', 'rv_renormalised_gof', 'K_beam_kms', 'chi2_expected_excess', 'rv_test', 'ruwe']
+   219	        gl[[c for c in gcols if c in gl]].to_csv(os.path.join(a.out, 'glow_rv_test.csv'), index=False)
+   220	        print(gl.rv_test.value_counts().to_string())
+   221	    print(rate.to_string())
+   222	    json.dump({'dr4_cols_used': dr4_cols}, open(os.path.join(a.out, 'meta.json'), 'w'))
+   223	
+   224	
+   225	if __name__ == '__main__':
+   226	    main()

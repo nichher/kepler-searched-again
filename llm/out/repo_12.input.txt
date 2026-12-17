@@ -1,0 +1,2295 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_12.txt (13 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/analysis/microlens_search.py  (branch origin/claude/project-thread-172yoj)
+     3	tools/analysis/microlens_summary.py  (branch origin/claude/project-thread-172yoj)
+     4	tools/analysis/odd_batch.py  (branch origin/claude/project-thread-hy3y6t)
+     5	tools/analysis/odd_comet_shortlist.py  (branch origin/claude/project-thread-hy3y6t)
+     6	tools/analysis/odd_comet_summary.py  (branch origin/claude/project-thread-hy3y6t)
+     7	tools/analysis/odd_comet_vet.py  (branch origin/claude/project-thread-hy3y6t)
+     8	tools/analysis/odd_fap.py  (branch origin/claude/project-thread-hy3y6t)
+     9	tools/analysis/odd_fap_table.py  (branch origin/claude/project-thread-hy3y6t)
+    10	tools/analysis/odd_inj2_table.py  (branch origin/claude/project-thread-hy3y6t)
+    11	tools/analysis/odd_pilot.py  (branch origin/claude/project-thread-hy3y6t)
+    12	tools/analysis/odd_transits.py  (branch origin/claude/project-thread-hy3y6t)
+    13	tools/analysis/ogle_pilot.py  (branch origin/claude/project-thread-172yoj)
+
+
+===== FILE: llm/facts/repo/tools/analysis/microlens_search.py (482 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Microlensing pilot (stretch goal): single, symmetric brightenings in Kepler long-cadence light curves.
+     3	
+     4	A foreground star or planet passing in front of a Kepler target magnifies it for hours to weeks. The light
+     5	curve is the point-source point-lens (PSPL) shape A(u) = (u^2 + 2) / (u sqrt(u^2 + 4)),
+     6	u(t) = sqrt(u0^2 + ((t - t0) / tE)^2): one symmetric bump, the same in every band, that never repeats.
+     7	NASA's pipeline only looks for dips, so it never searched for these.
+     8	
+     9	Search (per star, per quarter, on a regular cadence grid; gaps and flagged cadences have zero weight):
+    10	  1. Cleaning as in the weirdness search (weird_features.py): spacecraft-flagged cadences (HARD mask), NaN
+    11	     flux, 0.5 d either side of every gap longer than 0.5 d (thermal settling), lone single-cadence
+    12	     outliers; each quarter divided by its median.
+    13	  2. Template bank: 3 shapes (u0 = 0.1, 0.4, 1.0: peaky to broad) x 8 widths (full width at half maximum
+    14	     2 h to 10.7 d), each averaged over the 29.4-minute exposure.
+    15	  3. Matched filter with a local baseline: at every cadence, a weighted least-squares fit of
+    16	     flux - 1 = a + b x + d x^2 + c T(x) over |x| <= H (H = 2.5 FWHM + 0.25 d), x = t - t_centre (the
+    17	     quadratic baseline soaks up stellar variability slower than the bump). The bump size c and its
+    18	     error come from the 4x4 normal equations, all sums by FFT correlation. z = c / sigma_c with
+    19	     the quarter's white-noise level (point-to-point scatter).
+    20	  4. Red noise: z is divided by the robust spread (1.4826 MAD) of z over the whole star for that template
+    21	     (as NASA's SES normalisation does for dips). This is z_norm; noisy stars do not flood the list.
+    22	  5. Events: local maxima of z_norm >= --min-z per template, merged across templates when closer than
+    23	     their widths; the best template names the event. The same search on -flux gives the star's dip side
+    24	     (a built-in control: noise makes dips and bumps alike; transits and eclipses add dips only).
+    25	Vetting of the --n-vet strongest brightenings (ml_like requires all):
+    26	  - unique: no other brightening of similar width (within x2) above --repeat-frac of its z_norm (a repeat
+    27	    is a flare star, a pulsator or a self-lensing binary, which slb_shape.py already handles);
+    28	  - symmetric: a free PSPL fit and an asymmetric fit (separate tE before and after the peak); the
+    29	    asymmetric one must not be much better (delta chi2 below --max-dchi2-asym or tE ratio within
+    30	    [1/--max-asym, --max-asym]) -- flares rise in minutes and decay over hours;
+    31	  - SAP agrees: the bump in simple-aperture flux is 0.5-2x its PDC size (PDC artefacts are not in SAP;
+    32	    a real brightening of the star is in both);
+    33	  - not at a data edge: peak more than 1 d from the nearest gap of > 0.5 d;
+    34	  - covered: at least 60% of the cadences within the half-maximum width are good.
+    35	A brightening on many stars at the same time (shared systematics) is removed across stars by
+    36	microlens_summary.py, not here.
+    37	Injection (--inject N): N copies of the star, each with one PSPL event of random time, width, shape and
+    38	peak size multiplied into PDC and SAP flux, searched the same way; recovered when an ml_like event lies
+    39	within max(FWHM/2, 0.1 d) of the injected peak (and, separately, when any event >= --min-z does).
+    40	
+    41	Input: CACHE/<kic>.npz from weird_fetch.py. Output: one JSON object per star (real search, dip side, the
+    42	injections) from search_star(); microlens_batch.py writes them to OUT/results.jsonl.
+    43	Only numpy and scipy.
+    44	"""
+    45	import math, os, sys
+    46	
+    47	import numpy as np
+    48	from scipy.optimize import least_squares
+    49	
+    50	CAD = 29.4243814 / 1440            # long cadence, days
+    51	HARD = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536
+    52	SHAPES = (0.1, 0.4, 1.0)
+    53	FWHMS = (2 / 24, 4 / 24, 8 / 24, 16 / 24, 1.33, 2.67, 5.33, 10.67)   # days
+    54	H_FWHM = 2.5                        # window half-width H = H_FWHM x FWHM + 0.25 d
+    55	NSUB = 11                           # sub-samples per exposure when averaging a template
+    56	
+    57	
+    58	def pspl_A(u):
+    59	    u = np.asarray(u, float)
+    60	    return (u * u + 2) / (u * np.sqrt(u * u + 4))
+    61	
+    62	
+    63	def _shape(x, tE, u0):
+    64	    """Template normalised to peak 1 at x = 0 (point in time, not exposure-averaged)."""
+    65	    return (pspl_A(np.sqrt(u0 * u0 + (x / tE) ** 2)) - 1) / (pspl_A(u0) - 1)
+    66	
+    67	
+    68	def _half_width_unit(u0):
+    69	    """x / tE where the PSPL bump falls to half its peak."""
+    70	    lo, hi = 0.0, 50.0
+    71	    for _ in range(80):
+    72	        m = 0.5 * (lo + hi)
+    73	        if _shape(m, 1.0, u0) > 0.5:
+    74	            lo = m
+    75	        else:
+    76	            hi = m
+    77	    return 0.5 * (lo + hi)
+    78	
+    79	
+    80	def make_bank():
+    81	    bank = []
+    82	    for u0 in SHAPES:
+    83	        w = 2 * _half_width_unit(u0)
+    84	        for fw in FWHMS:
+    85	            tE = fw / w
+    86	            H = min(H_FWHM * fw + 0.25, 30.0)
+    87	            K = int(math.ceil(H / CAD))
+    88	            k = np.arange(-K, K + 1)
+    89	            sub = (np.arange(NSUB) + 0.5) / NSUB - 0.5
+    90	            xs = (k[:, None] + sub[None, :]) * CAD
+    91	            T = _shape(xs, tE, u0).mean(axis=1)            # averaged over the exposure
+    92	            core = np.abs(k * CAD) <= fw / 2
+    93	            bank.append(dict(u0=u0, tE=tE, fwhm=fw, H=H, k=k, x=k * CAD, T=T / T.max(), core=core))
+    94	    return bank
+    95	
+    96	
+    97	BANK = make_bank()
+    98	
+    99	
+   100	def clean(t, f, q, qu):
+   101	    """Cleaned, per-quarter-normalised light curve (as weird_features.py). Returns t, y (= flux/median - 1),
+   102	    quarter, good mask, edge distance (days to the nearest long gap or end)."""
+   103	    ok = np.isfinite(t) & np.isfinite(f) & ((q & HARD) == 0)
+   104	    y = np.full(t.size, np.nan)
+   105	    for k in np.unique(qu):
+   106	        m = ok & (qu == k)
+   107	        if m.sum() > 50:
+   108	            med = np.median(f[m])
+   109	            if med > 0:
+   110	                y[m] = f[m] / med - 1
+   111	    ok &= np.isfinite(y)
+   112	    # distance to the nearest gap > 0.5 d (or end of data), from the good cadences
+   113	    tg = t[ok]
+   114	    edge = np.full(t.size, 0.0)
+   115	    if tg.size > 10:
+   116	        gaps = np.where(np.diff(tg) > 0.5)[0]
+   117	        starts = np.concatenate([[tg[0]], tg[gaps + 1]])
+   118	        ends = np.concatenate([tg[gaps], [tg[-1]]])
+   119	        bnd = np.sort(np.concatenate([starts, ends]))
+   120	        i = np.clip(np.searchsorted(bnd, t), 1, bnd.size - 1)
+   121	        edge = np.minimum(np.abs(t - bnd[i - 1]), np.abs(t - bnd[i]))
+   122	        ok &= edge > 0.5
+   123	    # lone outliers: > 6 noise units from both neighbours' median when the neighbours are normal
+   124	    idx = np.where(ok)[0]
+   125	    if idx.size > 20:
+   126	        yy = y[idx]
+   127	        nb = 0.5 * (np.r_[yy[0], yy[:-2], yy[-1]] + np.r_[yy[0], yy[2:], yy[-1]])
+   128	        d = np.diff(yy)
+   129	        s = 1.4826 * np.median(np.abs(d - np.median(d))) / math.sqrt(2) + 1e-12
+   130	        lone = np.abs(yy - nb) > 6 * s
+   131	        lone[[0, -1]] = False
+   132	        ok[idx[lone]] = False
+   133	    return y, ok, edge
+   134	
+   135	
+   136	def _grid(t, y, ok, qu):
+   137	    """Per quarter: regular cadence grid (index, y, weight). Yields (quarter, times, y, w, sigma)."""
+   138	    for k in np.unique(qu[ok]):
+   139	        m = ok & (qu == k)
+   140	        tt = t[m]
+   141	        if tt.size < 100:
+   142	            continue
+   143	        t0 = tt.min()
+   144	        i = np.rint((tt - t0) / CAD).astype(int)
+   145	        n = i.max() + 1
+   146	        Y = np.zeros(n); W = np.zeros(n)
+   147	        Y[i] = y[m]; W[i] = 1.0
+   148	        d = np.diff(y[m])
+   149	        sig = 1.4826 * np.median(np.abs(d - np.median(d))) / math.sqrt(2)
+   150	        if not np.isfinite(sig) or sig <= 0:
+   151	            continue
+   152	        yield k, t0 + np.arange(n) * CAD, Y, W, sig
+   153	
+   154	
+   155	_KF = {}
+   156	
+   157	
+   158	def _kernel_fft(j, L):
+   159	    """Conjugate rfft of the template's kernels placed circularly (index k -> k mod L), cached.
+   160	    Rows: 1, xs, xs^2, xs^3, xs^4, T, xs T, xs^2 T, T^2, core, left, right (xs = x / H)."""
+   161	    key = (j, L)
+   162	    if key not in _KF:
+   163	        tm = BANK[j]
+   164	        x, T = tm['x'], tm['T']
+   165	        xs = x / tm['H']
+   166	        rows = [np.ones_like(x), xs, xs ** 2, xs ** 3, xs ** 4, T, xs * T, xs * xs * T, T * T,
+   167	                tm['core'].astype(float), (x < 0).astype(float), (x > 0).astype(float)]
+   168	        g = np.zeros((len(rows), L))
+   169	        idx = tm['k'] % L
+   170	        for r, row in enumerate(rows):
+   171	            g[r, idx] = row
+   172	        _KF[key] = np.conj(np.fft.rfft(g, axis=1))
+   173	        if len(_KF) > 4 * len(BANK):
+   174	            _KF.pop(next(iter(_KF)))
+   175	    return _KF[key]
+   176	
+   177	
+   178	def filter_quarter(Y, W, sig, j):
+   179	    """Bump size c and its white-noise z at every grid point of one quarter, for template j. Local baseline:
+   180	    a quadratic in x fitted together with the bump over |x| <= H. All window sums are circular FFT
+   181	    correlations (the padding L >= n + K keeps them from wrapping)."""
+   182	    tm = BANK[j]
+   183	    n, K = Y.size, tm['k'][-1]
+   184	    L = 8192 if n + K <= 8192 else _next_fast(n + K)
+   185	    kf = _kernel_fft(j, L)
+   186	    FW = np.fft.rfft(W, L); FWY = np.fft.rfft(W * Y, L)
+   187	    sw = np.fft.irfft(FW[None, :] * kf, L, axis=1)[:, :n]          # 12 sums over W
+   188	    sy = np.fft.irfft(FWY[None, :] * kf[[0, 1, 2, 5]], L, axis=1)[:, :n]   # 1, xs, xs^2, T over W*Y
+   189	    S0, S1, S2, S3, S4, ST, S1T, S2T, STT, ncore, left, right = sw
+   190	    M = np.empty((n, 4, 4))
+   191	    M[:, 0, 0] = S0; M[:, 0, 1] = M[:, 1, 0] = S1; M[:, 0, 2] = M[:, 2, 0] = M[:, 1, 1] = S2
+   192	    M[:, 1, 2] = M[:, 2, 1] = S3; M[:, 2, 2] = S4
+   193	    M[:, 0, 3] = M[:, 3, 0] = ST; M[:, 1, 3] = M[:, 3, 1] = S1T; M[:, 2, 3] = M[:, 3, 2] = S2T
+   194	    M[:, 3, 3] = STT
+   195	    v = sy.T
+   196	    half = K
+   197	    good = ((ncore >= max(1.0, 0.6 * tm['core'].sum()) - 1e-6) & (left >= 0.3 * half - 1e-6)
+   198	            & (right >= 0.3 * half - 1e-6) & (W > 0))
+   199	    c = np.full(n, np.nan); err = np.full(n, np.nan)
+   200	    gi = np.where(good)[0]
+   201	    if gi.size:
+   202	        Mg = M[gi]
+   203	        d = np.sqrt(np.clip(np.einsum('nii->ni', Mg), 1e-300, None))
+   204	        Mn = Mg / (d[:, :, None] * d[:, None, :])               # unit diagonal: det is a conditioning measure
+   205	        okd = np.linalg.det(Mn) > 1e-9
+   206	        gi, Mn, d = gi[okd], Mn[okd], d[okd]
+   207	        if gi.size:
+   208	            Mi = np.linalg.inv(Mn) / (d[:, :, None] * d[:, None, :])
+   209	            cc = np.einsum('nj,nj->n', Mi[:, 3, :], v[gi])
+   210	            var = Mi[:, 3, 3]
+   211	            pos = var > 0
+   212	            c[gi[pos]] = cc[pos]
+   213	            err[gi[pos]] = sig * np.sqrt(var[pos])
+   214	    return c, c / err
+   215	
+   216	
+   217	def _next_fast(n):
+   218	    from scipy.fft import next_fast_len
+   219	    return next_fast_len(n)
+   220	
+   221	
+   222	def _peaks(z, tgrid, sep):
+   223	    """Local maxima of z (finite), greedy, at least sep apart. Returns indices."""
+   224	    fin = np.where(np.isfinite(z))[0]
+   225	    if fin.size == 0:
+   226	        return []
+   227	    order = fin[np.argsort(-z[fin])]
+   228	    taken = []
+   229	    for i in order:
+   230	        if all(abs(tgrid[i] - tgrid[j]) >= sep for j in taken):
+   231	            taken.append(i)
+   232	        if len(taken) >= 40:
+   233	            break
+   234	    return taken
+   235	
+   236	
+   237	def run_filter(t, y, ok, qu, sign=+1, min_z=5.0):
+   238	    """Matched-filter search. Returns (events, per-template noise scale). Event: dict(t0, z, znorm, amp,
+   239	    fwhm, u0, tE, tmpl). sign=-1 searches dips (flux flipped)."""
+   240	    per = []   # per template: list of (tgrid, c, z) over quarters
+   241	    for _ in BANK:
+   242	        per.append([])
+   243	    for k, tg, Y, W, sig in _grid(t, sign * y, ok, qu):
+   244	        for j, tm in enumerate(BANK):
+   245	            c, z = filter_quarter(Y, W, sig, j)
+   246	            per[j].append((tg, c, z))
+   247	    events, scales = [], []
+   248	    for j, tm in enumerate(BANK):
+   249	        if not per[j]:
+   250	            scales.append(np.nan); continue
+   251	        tg = np.concatenate([p[0] for p in per[j]]); c = np.concatenate([p[1] for p in per[j]])
+   252	        z = np.concatenate([p[2] for p in per[j]])
+   253	        fin = np.isfinite(z)
+   254	        if fin.sum() < 50:
+   255	            scales.append(np.nan); continue
+   256	        med = np.median(z[fin]); s = 1.4826 * np.median(np.abs(z[fin] - med))
+   257	        scales.append(s)
+   258	        zn = (z - med) / s
+   259	        zn[~fin] = np.nan
+   260	        cand = np.where(zn >= min_z)[0]
+   261	        if cand.size == 0:
+   262	            continue
+   263	        zc = np.full_like(zn, np.nan); zc[cand] = zn[cand]
+   264	        for i in _peaks(zc, tg, max(tm['fwhm'], 2 * CAD)):
+   265	            events.append(dict(t0=float(tg[i]), znorm=float(zn[i]), z=float(z[i]), amp=float(c[i]),
+   266	                               fwhm=tm['fwhm'], u0=tm['u0'], tE=tm['tE'], tmpl=j))
+   267	    # merge across templates: keep the best within max(fwhm_a, fwhm_b) of each other
+   268	    events.sort(key=lambda e: -e['znorm'])
+   269	    kept = []
+   270	    for e in events:
+   271	        if all(abs(e['t0'] - k['t0']) >= max(e['fwhm'], k['fwhm'], 0.1) for k in kept):
+   272	            kept.append(e)
+   273	    return kept, scales
+   274	
+   275	
+   276	def _pspl_flux(p, x):
+   277	    t0, ltE, u0 = p
+   278	    tE = math.exp(ltE)
+   279	    return pspl_A(np.sqrt(u0 * u0 + ((x - t0) / tE) ** 2)) - 1
+   280	
+   281	
+   282	def _asym_flux(p, x):
+   283	    t0, l1, l2, u0 = p
+   284	    tE = np.where(x < t0, math.exp(l1), math.exp(l2))
+   285	    return pspl_A(np.sqrt(u0 * u0 + ((x - t0) / tE) ** 2)) - 1
+   286	
+   287	
+   288	def _fit(model, p0, lo, hi, x, yv, sg):
+   289	    """Linear in (amplitude, baseline a, slope b) for fixed shape parameters; least_squares over the shape."""
+   290	    def resid(p):
+   291	        s = model(p, x)
+   292	        xc = (x - x.mean()) / max(np.ptp(x), 1e-3)
+   293	        A = np.vstack([s, np.ones_like(x), xc, xc * xc]).T / sg[:, None]
+   294	        coef, *_ = np.linalg.lstsq(A, yv / sg, rcond=None)
+   295	        return yv / sg - A @ coef
+   296	    r = least_squares(resid, p0, bounds=(lo, hi), x_scale='jac', max_nfev=400)
+   297	    return r.x, float(np.sum(r.fun ** 2))
+   298	
+   299	
+   300	def shape_test(t, y, ok, ev):
+   301	    """Free symmetric PSPL fit vs asymmetric fit around one event. Returns dict(chi2_sym, chi2_asym,
+   302	    dchi2_asym, tE_ratio (after/before), npts)."""
+   303	    H = max(H_FWHM * ev['fwhm'] + 0.25, 0.5)
+   304	    m = ok & (np.abs(t - ev['t0']) <= H)
+   305	    x = t[m]; yv = y[m]
+   306	    if x.size < 15:
+   307	        return dict(chi2_sym=np.nan, chi2_asym=np.nan, dchi2_asym=np.nan, tE_ratio=np.nan, npts=int(x.size))
+   308	    d = np.diff(yv)
+   309	    sg = np.full(x.size, max(1.4826 * np.median(np.abs(d - np.median(d))) / math.sqrt(2), 1e-7))
+   310	    lt = math.log(ev['tE'])
+   311	    w = ev['fwhm']
+   312	    try:
+   313	        ps, c_sym = _fit(_pspl_flux, [ev['t0'], lt, ev['u0']],
+   314	                         [ev['t0'] - w, lt - 3, 0.01], [ev['t0'] + w, lt + 3, 3.0], x, yv, sg)
+   315	        pa, c_asym = _fit(_asym_flux, [ps[0], ps[1], ps[1], ps[2]],
+   316	                          [ev['t0'] - w, lt - 4, lt - 4, 0.01], [ev['t0'] + w, lt + 4, lt + 4, 3.0], x, yv, sg)
+   317	    except (ValueError, np.linalg.LinAlgError):
+   318	        return dict(chi2_sym=np.nan, chi2_asym=np.nan, dchi2_asym=np.nan, tE_ratio=np.nan, npts=int(x.size))
+   319	    return dict(chi2_sym=c_sym, chi2_asym=c_asym, dchi2_asym=c_sym - c_asym,
+   320	                tE_ratio=float(math.exp(pa[2] - pa[1])), npts=int(x.size), t0_fit=float(ps[0]),
+   321	                tE_fit=float(math.exp(ps[1])), u0_fit=float(ps[2]))
+   322	
+   323	
+   324	def amp_at(t, y, ok, qu, ev):
+   325	    """Bump size (and its z) of the event's template at its time, in another flux series (SAP)."""
+   326	    tm = BANK[ev['tmpl']]
+   327	    for k, tg, Y, W, sig in _grid(t, y, ok, qu):
+   328	        if tg[0] - CAD <= ev['t0'] <= tg[-1] + CAD:
+   329	            i = int(np.argmin(np.abs(tg - ev['t0'])))
+   330	            lo, hi = max(0, i - tm['k'].size), min(Y.size, i + tm['k'].size + 1)
+   331	            c, z = filter_quarter(Y[lo:hi], W[lo:hi], sig, ev['tmpl'])
+   332	            return float(c[i - lo]), float(z[i - lo])
+   333	    return float('nan'), float('nan')
+   334	
+   335	
+   336	def vet_one(t, y, ysap, ok, oksap, qu, edge, ev, events, a):
+   337	    """Checks of one brightening (see the module docstring). Returns dict with verdict ml_like / rejected."""
+   338	    out = dict(t0=ev['t0'], znorm=ev['znorm'], amp=ev['amp'], fwhm=ev['fwhm'], u0=ev['u0'])
+   339	    i = int(np.argmin(np.abs(t - ev['t0'])))
+   340	    out['edge_d'] = float(edge[i])
+   341	    core = np.abs(t - ev['t0']) <= max(ev['fwhm'] / 2, CAD)
+   342	    nexp = max(1, int(round(max(ev['fwhm'], CAD) / CAD)))
+   343	    out['core_cov'] = float(min(1.0, (core & ok).sum() / nexp))
+   344	    sap_c, sap_z = amp_at(t, ysap, oksap, qu, ev)
+   345	    out['sap_amp'] = sap_c
+   346	    out['sap_ratio'] = sap_c / ev['amp'] if ev['amp'] else float('nan')
+   347	    st = shape_test(t, y, ok, ev)
+   348	    out.update(st)
+   349	    reasons = []
+   350	    sym_ok = (np.isfinite(st['dchi2_asym']) and (st['dchi2_asym'] < a.max_dchi2_asym
+   351	              or 1 / a.max_asym <= st['tE_ratio'] <= a.max_asym))
+   352	    if not sym_ok:
+   353	        reasons.append('asymmetric')
+   354	    if not (np.isfinite(out['sap_ratio']) and 0.5 <= out['sap_ratio'] <= 2.0):
+   355	        reasons.append('sap')
+   356	    if out['edge_d'] < 1.0:
+   357	        reasons.append('edge')
+   358	    if out['core_cov'] < 0.6:
+   359	        reasons.append('coverage')
+   360	    out['reasons'] = ','.join(reasons)
+   361	    return out
+   362	
+   363	
+   364	def vet(t, y, ysap, ok, oksap, qu, edge, events, a):
+   365	    """Vets the a.n_vet strongest brightenings. The star's result is its strongest ml_like event if any,
+   366	    else its strongest event (verdict rejected), else verdict none; 'vetted' lists all checked events."""
+   367	    if not events:
+   368	        return dict(verdict='none', vetted=[])
+   369	    vs = [vet_one(t, y, ysap, ok, oksap, qu, edge, e, events, a) for e in events[:a.n_vet]]
+   370	    asym = {i for i, v in enumerate(vs) if 'asymmetric' in v['reasons']}
+   371	    for i, (e, v) in enumerate(zip(events, vs)):
+   372	        # repeats: another brightening of similar width (within x2), at least repeat_frac as strong, that is
+   373	        # not itself a flare (asymmetric). Events past n_vet are not shape-tested and always count.
+   374	        sim = [o['znorm'] for m, o in enumerate(events) if m != i and m not in asym
+   375	               and 0.5 <= o['fwhm'] / e['fwhm'] <= 2.0]
+   376	        v['repeat_frac'] = (max(sim) / e['znorm']) if sim else 0.0
+   377	        if v['repeat_frac'] >= a.repeat_frac:
+   378	            v['reasons'] = ','.join(['repeats'] + [r for r in v['reasons'].split(',') if r])
+   379	        v['verdict'] = 'ml_like' if not v['reasons'] else 'rejected'
+   380	    ml = [v for v in vs if v['verdict'] == 'ml_like']
+   381	    best = dict(ml[0] if ml else vs[0])
+   382	    best['n_events'] = len(events)
+   383	    best['vetted'] = [{k: v[k] for k in ('t0', 'znorm', 'fwhm', 'verdict', 'reasons')} for v in vs]
+   384	    return best
+   385	
+   386	
+   387	def _search(t, pdc, sap, q, qu, a):
+   388	    y, ok, edge = clean(t, pdc, q, qu)
+   389	    ys, oks, _ = clean(t, sap, q, qu)
+   390	    ev, scales = run_filter(t, y, ok, qu, +1, a.min_z)
+   391	    res = vet(t, y, ys, ok, oks, qu, edge, ev, a)
+   392	    res['top'] = [{k: round(v, 6) if isinstance(v, float) else v for k, v in e.items()} for e in ev[:a.top]]
+   393	    return res, (t, y, ok, qu)
+   394	
+   395	
+   396	def inject(t, pdc, sap, rng, a, tclean):
+   397	    """One random PSPL event multiplied into PDC and SAP flux at a time with good data around it."""
+   398	    tt, y, ok, qu = tclean
+   399	    good = np.where(ok)[0]
+   400	    u0 = float(rng.uniform(0.05, 1.2))
+   401	    fw = float(math.exp(rng.uniform(math.log(FWHMS[0]), math.log(FWHMS[-1]))))
+   402	    tE = fw / (2 * _half_width_unit(u0))
+   403	    amp = float(math.exp(rng.uniform(math.log(a.inj_min), math.log(a.inj_max))))
+   404	    for _ in range(50):
+   405	        t0 = float(tt[rng.choice(good)])
+   406	        if (np.abs(tt[ok] - t0) <= fw / 2).sum() >= 0.6 * max(1, fw / CAD):
+   407	            break
+   408	    sub = (np.arange(NSUB) + 0.5) / NSUB - 0.5
+   409	    xs = (t[:, None] - t0) + sub[None, :] * CAD
+   410	    with np.errstate(invalid='ignore'):
+   411	        bump = np.nan_to_num(_shape(xs, tE, u0).mean(axis=1))
+   412	    bump /= _shape(np.array([0.0]), tE, u0)[0]
+   413	    fac = 1 + amp * bump
+   414	    return pdc * fac, sap * fac, dict(t0=t0, fwhm=fw, u0=u0, tE=tE, amp=amp)
+   415	
+   416	
+   417	def search_star(path, a):
+   418	    z = np.load(path)
+   419	    t, pdc, sap, q, qu = (z['time'].astype(float), z['pdc'].astype(float), z['sap'].astype(float),
+   420	                          z['qual'].astype(np.int64), z['quarter'])
+   421	    kic = int(os.path.basename(path).split('.')[0])
+   422	    out = dict(kic=kic, status='ok')
+   423	    real, tclean = _search(t, pdc, sap, q, qu, a)
+   424	    out['real'] = real
+   425	    yd, okd, edge = clean(t, pdc, q, qu)
+   426	    dev, _ = run_filter(t, yd, okd, qu, -1, a.min_z)
+   427	    out['dip_best'] = dev[0]['znorm'] if dev else 0.0
+   428	    if a.dipside_vet:
+   429	        # the same vet on the flipped light curve: the control for how often noise (plus real dips) passes
+   430	        ysn, oksn, _ = clean(t, sap, q, qu)
+   431	        d = vet(t, -yd, -ysn, okd, oksn, qu, edge, dev, a)
+   432	        d['top'] = [{k: round(v, 6) if isinstance(v, float) else v for k, v in e.items()} for e in dev[:3]]
+   433	        out['dip'] = d
+   434	    rng = np.random.default_rng(a.seed + kic)
+   435	    inj = []
+   436	    for _ in range(a.inject):
+   437	        p2, s2, par = inject(t, pdc, sap, rng, a, tclean)
+   438	        r, _ = _search(t, p2, s2, q, qu, a)
+   439	        win = max(par['fwhm'] / 2, 0.1)
+   440	        near = [e for e in r['top'] if abs(e['t0'] - par['t0']) <= win]
+   441	        vnear = [v for v in r.get('vetted', []) if abs(v['t0'] - par['t0']) <= win]
+   442	        best_v = max(vnear, key=lambda v: v['znorm']) if vnear else None
+   443	        inj.append(dict(par, hit_any=bool(near), hit_ml=any(v['verdict'] == 'ml_like' for v in vnear),
+   444	                        znorm=max((e['znorm'] for e in near), default=0.0),
+   445	                        rank=(r['top'].index(near[0]) + 1) if near else 0,
+   446	                        verdict=best_v['verdict'] if best_v else ('unvetted' if near else 'missed'),
+   447	                        reasons=best_v['reasons'] if best_v else ''))
+   448	    out['inj'] = inj
+   449	    return out
+   450	
+   451	
+   452	def safe(path, a):
+   453	    try:
+   454	        return search_star(path, a)
+   455	    except Exception as e:  # noqa: BLE001 - one bad star must not stop a batch
+   456	        kic = os.path.basename(path).split('.')[0]
+   457	        return dict(kic=int(kic) if kic.isdigit() else kic, status=f'error:{type(e).__name__}:{e}'[:160])
+   458	
+   459	
+   460	def add_args(ap):
+   461	    ap.add_argument('--min-z', type=float, default=5.0)
+   462	    ap.add_argument('--repeat-frac', type=float, default=0.6)
+   463	    ap.add_argument('--max-dchi2-asym', type=float, default=25.0)
+   464	    ap.add_argument('--max-asym', type=float, default=2.0)
+   465	    ap.add_argument('--n-vet', type=int, default=3)
+   466	    ap.add_argument('--top', type=int, default=5, help='events kept in each top list')
+   467	    ap.add_argument('--inject', type=int, default=0)
+   468	    ap.add_argument('--inj-min', type=float, default=3e-5)
+   469	    ap.add_argument('--inj-max', type=float, default=3e-2)
+   470	    ap.add_argument('--seed', type=int, default=20261217)
+   471	    ap.add_argument('--dipside-vet', action='store_true')
+   472	    return ap
+   473	
+   474	
+   475	if __name__ == '__main__':
+   476	    import argparse, json
+   477	    ap = add_args(argparse.ArgumentParser())
+   478	    ap.add_argument('npz', nargs='+')
+   479	    a = ap.parse_args()
+   480	    for p in a.npz:
+   481	        print(json.dumps(safe(p, a), default=float))
+   482	    sys.exit(0)
+
+
+===== FILE: llm/facts/repo/tools/analysis/microlens_summary.py (138 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Microlensing pilot: summary of microlens_batch.py results (one or more results.jsonl[.gz]).
+     3	
+     4	1. Shared times: a brightening seen on many stars at once is the spacecraft, not the sky. Every event in
+     5	   every star's top list (real search) is binned by time (--shared-bin days); bins with events on
+     6	   >= --shared-min stars are flagged, and ml_like events in a flagged bin (or its neighbours) become
+     7	   'shared'. The dip-side control gets its own shared-time mask from the dip events.
+     8	2. Candidates: real ml_like events not shared, by z_norm, against the same count on the dip side
+     9	   (flipped light curves: noise plus real dips such as single transits and eclipses, so an upper bound
+    10	   on what noise alone passes), at several z_norm thresholds.
+    11	3. Injections: recovery (ml_like at the injected time, and any event there) by width and peak size.
+    12	Writes OUT/summary.md, OUT/candidates.csv, OUT/dip_passes.csv, OUT/injections.csv, OUT/shared_times.csv.
+    13	"""
+    14	import argparse, csv, glob, gzip, json, math, os, sys
+    15	from collections import Counter, defaultdict
+    16	
+    17	
+    18	def rows(paths):
+    19	    for p in paths:
+    20	        op = gzip.open if p.endswith('.gz') else open
+    21	        with op(p, 'rt') as f:
+    22	            for l in f:
+    23	                l = l.strip()
+    24	                if l:
+    25	                    try:
+    26	                        yield json.loads(l)
+    27	                    except ValueError:
+    28	                        pass
+    29	
+    30	
+    31	def shared_bins(events, binw, nmin):
+    32	    """events: (kic, t). Returns set of flagged bin indices (stars with an event in bin >= nmin)."""
+    33	    stars = defaultdict(set)
+    34	    for kic, t in events:
+    35	        stars[int(math.floor(t / binw))].add(kic)
+    36	    return {b for b, s in stars.items() if len(s) >= nmin}, stars
+    37	
+    38	
+    39	def is_shared(t, flagged, binw):
+    40	    b = int(math.floor(t / binw))
+    41	    return any(x in flagged for x in (b - 1, b, b + 1))
+    42	
+    43	
+    44	def main():
+    45	    ap = argparse.ArgumentParser()
+    46	    ap.add_argument('inputs', nargs='+')
+    47	    ap.add_argument('--out', required=True)
+    48	    ap.add_argument('--shared-bin', type=float, default=0.25)
+    49	    ap.add_argument('--shared-min', type=int, default=4)
+    50	    a = ap.parse_args()
+    51	    paths = []
+    52	    for p in a.inputs:
+    53	        paths += sorted(glob.glob(p)) if any(c in p for c in '*?') else [p]
+    54	    os.makedirs(a.out, exist_ok=True)
+    55	    data = list(rows(paths))
+    56	    status = Counter(r.get('status', '?').split(':')[0] for r in data)
+    57	    ok = [r for r in data if r.get('status') == 'ok']
+    58	    real_ev = [(r['kic'], e['t0']) for r in ok for e in r['real'].get('top', [])]
+    59	    dip_ev = [(r['kic'], e['t0']) for r in ok for e in (r.get('dip') or {}).get('top', [])]
+    60	    flag_r, stars_r = shared_bins(real_ev, a.shared_bin, a.shared_min)
+    61	    flag_d, _ = shared_bins(dip_ev, a.shared_bin, a.shared_min)
+    62	    with open(os.path.join(a.out, 'shared_times.csv'), 'w', newline='') as f:
+    63	        w = csv.writer(f); w.writerow(['t_start_mjd', 'n_stars'])
+    64	        for b in sorted(flag_r):
+    65	            w.writerow([round(b * a.shared_bin, 3), len(stars_r[b])])
+    66	
+    67	    def collect(key, flagged):
+    68	        out = []
+    69	        for r in ok:
+    70	            v = r.get(key) or {}
+    71	            for e in v.get('vetted', []):
+    72	                if e['verdict'] != 'ml_like':
+    73	                    continue
+    74	                full = v if abs(v.get('t0', -1) - e['t0']) < 1e-6 else {}
+    75	                out.append(dict(kic=r['kic'], t0=round(e['t0'], 4), znorm=round(e['znorm'], 2), fwhm_d=round(e['fwhm'], 3),
+    76	                                amp=full.get('amp'), u0=full.get('u0'), sap_ratio=full.get('sap_ratio'),
+    77	                                tE_ratio=full.get('tE_ratio'), dchi2_asym=full.get('dchi2_asym'),
+    78	                                shared=is_shared(e['t0'], flagged, a.shared_bin)))
+    79	        return sorted(out, key=lambda x: -x['znorm'])
+    80	    cands = collect('real', flag_r)
+    81	    dips = collect('dip', flag_d)
+    82	    for name, lst in (('candidates.csv', cands), ('dip_passes.csv', dips)):
+    83	        with open(os.path.join(a.out, name), 'w', newline='') as f:
+    84	            keys = ['kic', 't0', 'znorm', 'fwhm_d', 'amp', 'u0', 'sap_ratio', 'tE_ratio', 'dchi2_asym', 'shared']
+    85	            w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(lst)
+    86	    # injections
+    87	    inj = [i for r in ok for i in r.get('inj', [])]
+    88	    with open(os.path.join(a.out, 'injections.csv'), 'w', newline='') as f:
+    89	        if inj:
+    90	            w = csv.DictWriter(f, fieldnames=list(inj[0].keys())); w.writeheader(); w.writerows(inj)
+    91	    fw_bins = [(0.08, 0.25, '2-6 h'), (0.25, 1.0, '6-24 h'), (1.0, 4.0, '1-4 d'), (4.0, 11.0, '4-11 d')]
+    92	    amp_bins = [(3e-5, 1e-4, '30-100 ppm'), (1e-4, 3e-4, '100-300 ppm'), (3e-4, 1e-3, '0.03-0.1%'),
+    93	                (1e-3, 3e-3, '0.1-0.3%'), (3e-3, 3.1e-2, '0.3-3%')]
+    94	    L = ['# Microlensing pilot: Kepler single brightenings', '']
+    95	    L.append(f'Stars: {len(data)} ({", ".join(f"{k} {v}" for k, v in status.most_common())}).')
+    96	    L.append(f'Shared brightening times (>= {a.shared_min} stars within {a.shared_bin} d): {len(flag_r)} bins.')
+    97	    L.append('')
+    98	    L.append('## Passes, real vs flipped light curves (unique, symmetric, in SAP, away from gaps, not shared)')
+    99	    L.append('')
+   100	    L.append('| z_norm >= | real | flipped (dip side) |')
+   101	    L.append('|---|---|---|')
+   102	    for thr in (5, 6, 7, 8, 10, 15, 25):
+   103	        nr = sum(1 for c in cands if c['znorm'] >= thr and not c['shared'])
+   104	        nd = sum(1 for c in dips if c['znorm'] >= thr and not c['shared'])
+   105	        L.append(f'| {thr} | {nr} | {nd} |')
+   106	    L.append('')
+   107	    if inj:
+   108	        L.append(f'## Injection recovery ({len(inj)} injected events; ml_like at the right time / any event there)')
+   109	        L.append('')
+   110	        L.append('| width (FWHM) | ' + ' | '.join(b[2] for b in amp_bins) + ' |')
+   111	        L.append('|---|' + '---|' * len(amp_bins))
+   112	        for flo, fhi, fl in fw_bins:
+   113	            cells = []
+   114	            for alo, ahi, _ in amp_bins:
+   115	                s = [i for i in inj if flo <= i['fwhm'] < fhi and alo <= i['amp'] < ahi]
+   116	                if s:
+   117	                    cells.append(f"{sum(i['hit_ml'] for i in s) / len(s):.0%} / {sum(i['hit_any'] for i in s) / len(s):.0%} (n={len(s)})")
+   118	                else:
+   119	                    cells.append('-')
+   120	            L.append(f'| {fl} | ' + ' | '.join(cells) + ' |')
+   121	        L.append('')
+   122	        why = Counter()
+   123	        for i in inj:
+   124	            if i['hit_any'] and not i['hit_ml']:
+   125	                for x in (i.get('reasons') or i.get('verdict', '')).split(','):
+   126	                    why[x or i.get('verdict')] += 1
+   127	        L.append('Found but not passed, by reason: ' + ', '.join(f'{k} {v}' for k, v in why.most_common()))
+   128	        L.append('')
+   129	    L.append('## Strongest real passes (not shared)')
+   130	    L.append('')
+   131	    for c in [c for c in cands if not c['shared']][:25]:
+   132	        L.append(f"- KIC {c['kic']}: t0 {c['t0']} MJD, z_norm {c['znorm']}, FWHM {c['fwhm_d']} d, size {c['amp']}")
+   133	    open(os.path.join(a.out, 'summary.md'), 'w').write('\n'.join(L) + '\n')
+   134	    print('\n'.join(L))
+   135	
+   136	
+   137	if __name__ == '__main__':
+   138	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_batch.py (155 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Lopsided-dip (comet) search over a large star list, for free GitHub-hosted runners.
+     3	
+     4	For each star: download its Kepler long-cadence light curves from the public MAST S3 mirror (fetch code as in
+     5	glow_batch.py), run odd_pilot.run_comet on the real light curve AND on the flipped one (f -> 2 - f, the
+     6	false-alarm control), keep the top events of each, delete the files.
+     7	
+     8	Outputs in OUT:
+     9	  events.csv  kic,flip,rank,t_bkjd,ses,mirror_ses,asym,tau_d   (top --top events per star and per flip)
+    10	  status.txt  kic status n_files wall_s                           (a re-run skips stars already ok)
+    11	Stars are lines START .. START+COUNT-1 of --list; --skip FILE lists stars already done in an earlier wave.
+    12	"""
+    13	import argparse, os, re, shutil, sys, time
+    14	import urllib.error, urllib.request
+    15	from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, FIRST_COMPLETED, wait
+    16	
+    17	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    18	import odd_pilot as op  # noqa: E402
+    19	
+    20	S3 = 'https://stpubdata.s3.amazonaws.com'
+    21	
+    22	
+    23	def _get(url, tries=6):
+    24	    for i in range(tries):
+    25	        try:
+    26	            return urllib.request.urlopen(url, timeout=60).read()
+    27	        except urllib.error.HTTPError as e:
+    28	            if e.code < 500 or i == tries - 1:
+    29	                raise
+    30	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+    31	            if i == tries - 1:
+    32	                raise
+    33	        time.sleep(min(60, 2 ** i) + 0.1 * i)
+    34	
+    35	
+    36	def fetch_star(kic, d, threads=6):
+    37	    from astropy.io import fits
+    38	    kp = f'{kic:09d}'
+    39	    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+    40	    xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    41	    if '<IsTruncated>false</IsTruncated>' not in xml:
+    42	        raise IOError('S3 listing truncated or malformed')
+    43	    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+    44	    if not keys:
+    45	        return []
+    46	    os.makedirs(d, exist_ok=True)
+    47	
+    48	    def one(k):
+    49	        p = os.path.join(d, os.path.basename(k))
+    50	        with open(p, 'wb') as f:
+    51	            f.write(_get(f'{S3}/{k}'))
+    52	        with fits.open(p) as h:
+    53	            if not {'TIME', 'PDCSAP_FLUX', 'SAP_QUALITY'} <= set(h[1].columns.names):
+    54	                raise IOError(f'{os.path.basename(k)}: missing light-curve columns')
+    55	        return p
+    56	    with ThreadPoolExecutor(max(1, threads)) as ex:
+    57	        return list(ex.map(one, keys))
+    58	
+    59	
+    60	def run_star(args):
+    61	    kic, tmp, top, threads = args
+    62	    t0 = time.time()
+    63	    d = os.path.join(tmp, f'{kic:09d}')
+    64	    rows, nf = [], 0
+    65	    try:
+    66	        files = fetch_star(kic, d, threads)
+    67	        nf = len(files)
+    68	        if not files:
+    69	            return kic, rows, 'no-files', nf, time.time() - t0
+    70	        for flip in (0, 1):
+    71	            out = op.run_comet((kic, tmp, bool(flip), []))
+    72	            if 'error' in out:
+    73	                return kic, [], ('error:' + out['error'].replace(' ', '_'))[:160], nf, time.time() - t0
+    74	            for rank, e in enumerate(out['events'][:top], 1):
+    75	                rows.append((kic, flip, rank, e['t'], e['ses'], e['mirror_ses'], e['asym'], e['tau_d']))
+    76	        return kic, rows, 'ok', nf, time.time() - t0
+    77	    except Exception as e:  # noqa: BLE001 - one bad star must not stop a batch
+    78	        return kic, [], ('error:' + f'{type(e).__name__}:{e}'.replace(' ', '_'))[:160], nf, time.time() - t0
+    79	    finally:
+    80	        shutil.rmtree(d, ignore_errors=True)
+    81	
+    82	
+    83	def main(argv=None):
+    84	    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    85	    ap.add_argument('--list', required=True); ap.add_argument('--start', type=int, default=1)
+    86	    ap.add_argument('--count', type=int, default=0); ap.add_argument('--skip')
+    87	    ap.add_argument('--out', required=True); ap.add_argument('--tmp', required=True)
+    88	    ap.add_argument('--workers', type=int, default=os.cpu_count() or 1)
+    89	    ap.add_argument('--fetch-threads', type=int, default=6); ap.add_argument('--deadline', type=float, default=0)
+    90	    ap.add_argument('--top', type=int, default=5)
+    91	    a = ap.parse_args(argv)
+    92	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.tmp, exist_ok=True)
+    93	    ids, seen = [], set()
+    94	    with open(a.list) as fh:
+    95	        for i, line in enumerate(fh, 1):
+    96	            if i < a.start or (a.count and i >= a.start + a.count):
+    97	                continue
+    98	            s = line.split()
+    99	            if s and s[0].isdigit() and int(s[0]) not in seen:
+   100	                seen.add(int(s[0])); ids.append(int(s[0]))
+   101	    skip = set()
+   102	    if a.skip and os.path.exists(a.skip):
+   103	        skip = {int(x) for x in open(a.skip).read().split() if x.isdigit()}
+   104	    stp, evp = os.path.join(a.out, 'status.txt'), os.path.join(a.out, 'events.csv')
+   105	    if os.path.exists(stp):
+   106	        for l in open(stp):
+   107	            p = l.split()
+   108	            if len(p) >= 2 and p[0].isdigit() and not p[1].startswith('error'):
+   109	                skip.add(int(p[0]))
+   110	    todo = [k for k in ids if k not in skip]
+   111	    print(f'{len(ids)} stars in range, {len(ids) - len(todo)} skipped, {len(todo)} to run, {a.workers} workers',
+   112	          flush=True)
+   113	    new = not os.path.exists(evp)
+   114	    t_start, n, errs = time.time(), 0, 0
+   115	    with open(evp, 'a') as fe, open(stp, 'a') as fs, ProcessPoolExecutor(a.workers) as ex:
+   116	        if new:
+   117	            fe.write('kic,flip,rank,t_bkjd,ses,mirror_ses,asym,tau_d\n')
+   118	        it = iter(todo); inflight = set(); stopped = False
+   119	
+   120	        def submit():
+   121	            nonlocal stopped
+   122	            while not stopped and len(inflight) < 2 * a.workers:
+   123	                if a.deadline and time.time() > a.deadline:
+   124	                    stopped = True; break
+   125	                k = next(it, None)
+   126	                if k is None:
+   127	                    break
+   128	                inflight.add(ex.submit(run_star, (k, a.tmp, a.top, a.fetch_threads)))
+   129	        submit(); last = time.time()
+   130	        while inflight:
+   131	            fin, _ = wait(inflight, timeout=60, return_when=FIRST_COMPLETED)
+   132	            for fut in fin:
+   133	                inflight.discard(fut)
+   134	                kic, rows, st, nf, wall = fut.result()
+   135	                for r in rows:
+   136	                    fe.write(','.join(str(x) for x in r) + '\n')
+   137	                fs.write(f'{kic} {st} {nf} {wall:.1f}\n')
+   138	                n += 1; errs += st.startswith('error')
+   139	            fe.flush(); fs.flush()
+   140	            if n >= 50 and errs == n:
+   141	                print('all of the first 50 stars failed: stopping', flush=True)
+   142	                for fut in inflight:
+   143	                    fut.cancel()
+   144	                return 3
+   145	            if time.time() - last > 120:
+   146	                el = time.time() - t_start
+   147	                print(f'{n} done, {errs} errors, {3600 * n / el:.0f} stars/h', flush=True); last = time.time()
+   148	            submit()
+   149	    el = time.time() - t_start
+   150	    print(f'finished: {n} stars, {errs} errors, {el / 60:.1f} min, {3600 * n / max(el, 1):.0f} stars/h', flush=True)
+   151	    return 0
+   152	
+   153	
+   154	if __name__ == '__main__':
+   155	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_comet_shortlist.py (71 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Shortlist of comet-like (lopsided) dips from the full comet search, with the same cuts applied to the
+     3	flipped light curves so the flipped count estimates how many of the real ones are noise.
+     4	
+     5	Cuts, for each flip f (0 real, 1 flipped) separately:
+     6	  - lopsided: asym >= 0.5 x SES; SES between --smin and --smax (very deep dips are eclipses, not comets)
+     7	  - not in a shared-time bin (bad_times.txt from odd_comet_summary.py: dips many stars share are spacecraft effects)
+     8	  - the star has no known planet, TCE or eclipsing binary (data/known/all_known_signals.csv)
+     9	  - the same star's other flip has no lopsided dip above --fmax (a star that dips both ways is just noisy)
+    10	  - at most --nmax such dips on the star (exocomets so far show a handful; many means a variable star)
+    11	
+    12	  python3 tools/analysis/odd_comet_shortlist.py --dir data/odd_full/comet01 --known data/known/all_known_signals.csv
+    13	"""
+    14	import argparse, collections, csv, gzip, os
+    15	
+    16	
+    17	def main():
+    18	    ap = argparse.ArgumentParser()
+    19	    ap.add_argument('--dir', required=True); ap.add_argument('--known', required=True)
+    20	    ap.add_argument('--smin', type=float, default=20); ap.add_argument('--smax', type=float, default=300)
+    21	    ap.add_argument('--fmax', type=float, default=10, help='events file holds SES>=10 only, so lower values cut nothing extra'); ap.add_argument('--nmax', type=int, default=3)
+    22	    ap.add_argument('--bin', type=float, default=0.5)
+    23	    a = ap.parse_args()
+    24	    known = set()
+    25	    with open(a.known) as f:
+    26	        for r in csv.DictReader(f):
+    27	            try:
+    28	                known.add(int(r['kic']))
+    29	            except ValueError:
+    30	                pass
+    31	    bad = set()
+    32	    with open(os.path.join(a.dir, 'bad_times.txt')) as f:
+    33	        for line in f:
+    34	            if not line.startswith('#'):
+    35	                bad.add(round(float(line.split()[0]) / a.bin))
+    36	    ev = []
+    37	    best = collections.defaultdict(float)
+    38	    with gzip.open(os.path.join(a.dir, 'events_ses10.csv.gz'), 'rt') as f:
+    39	        for r in csv.DictReader(f):
+    40	            kic, flip, t = int(r['kic']), int(r['flip']), float(r['t_bkjd'])
+    41	            ses, asym = float(r['ses']), float(r['asym'])
+    42	            if asym < 0.5 * ses or int(t // a.bin) in bad:
+    43	                continue
+    44	            best[(kic, flip)] = max(best[(kic, flip)], ses)
+    45	            ev.append((kic, flip, t, ses, asym, float(r['tau_d'])))
+    46	    out = {}
+    47	    for flip in (0, 1):
+    48	        s = [e for e in ev if e[1] == flip and a.smin <= e[3] <= a.smax and e[0] not in known
+    49	             and best.get((e[0], 1 - flip), 0) < a.fmax]
+    50	        n = collections.Counter(e[0] for e in s)
+    51	        out[flip] = [e for e in s if n[e[0]] <= a.nmax]
+    52	    nr, nf = len(set(e[0] for e in out[0])), len(set(e[0] for e in out[1]))
+    53	    print(f'cuts: SES {a.smin}-{a.smax}, other flip < {a.fmax}, <= {a.nmax} dips per star')
+    54	    print(f'stars: real {nr}, flipped {nf}  (dips: real {len(out[0])}, flipped {len(out[1])})')
+    55	    print('  (stars per SES band below can appear in two bands; totals above are unique stars)')
+    56	    for lo, hi in ((20, 30), (30, 50), (50, 100), (100, 300)):
+    57	        r = len({e[0] for e in out[0] if lo <= e[3] < hi}); fl = len({e[0] for e in out[1] if lo <= e[3] < hi})
+    58	        print(f'   SES {lo}-{hi}: real {r} stars, flipped {fl}')
+    59	    for lo in (50, 100):
+    60	        r = len({e[0] for e in out[0] if e[3] >= lo}); fl = len({e[0] for e in out[1] if e[3] >= lo})
+    61	        print(f'   SES >= {lo} (unique stars): real {r}, flipped {fl}')
+    62	    path = os.path.join(a.dir, f'shortlist_ses{a.smin:g}.csv')
+    63	    with open(path, 'w') as f:
+    64	        w = csv.writer(f); w.writerow(['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 'flipped_best_ses'])
+    65	        for e in sorted(out[0], key=lambda e: -e[3]):
+    66	            w.writerow([e[0], e[2], e[3], e[4], e[5], best.get((e[0], 1), 0)])
+    67	    print('wrote', path)
+    68	
+    69	
+    70	if __name__ == '__main__':
+    71	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_comet_summary.py (140 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Summarize the full comet (lopsided-dip) search made by odd_batch.py / odd-hosted.yml.
+     3	
+     4	Reads events.csv(.gz) and status.txt, compares real light curves with flipped ones (the false-alarm control),
+     5	splits stars with a known planet or eclipsing binary from the rest, and marks events that fall on a known
+     6	transit or eclipse. Writes a short text summary and a candidate list.
+     7	
+     8	  python3 tools/analysis/odd_comet_summary.py --events merged/comet01/events.csv.gz \
+     9	      --status merged/comet01/status.txt --known data/known/all_known_signals.csv --out data/odd_full/comet01
+    10	"""
+    11	import argparse, collections, csv, gzip, os
+    12	
+    13	import numpy as np
+    14	
+    15	
+    16	def opener(p):
+    17	    return gzip.open(p, 'rt') if p.endswith('.gz') else open(p)
+    18	
+    19	
+    20	def load_known(path):
+    21	    k = collections.defaultdict(list)
+    22	    with open(path) as f:
+    23	        for r in csv.DictReader(f):
+    24	            try:
+    25	                kic = int(r['kic'])
+    26	            except ValueError:
+    27	                continue
+    28	            try:
+    29	                P = float(r['period_d']); t0 = float(r['epoch_bkjd']); d = float(r['duration_h'] or 0) / 24
+    30	            except (ValueError, TypeError):
+    31	                P = t0 = None; d = 0
+    32	            k[kic].append((r['source'], r['label'], P, t0, d))
+    33	    return k
+    34	
+    35	
+    36	def on_known(t, sigs):
+    37	    for src, lab, P, t0, d in sigs:
+    38	        if not P or P <= 0 or t0 is None:
+    39	            continue
+    40	        # half the listed duration plus 0.1 d for ephemeris drift and the comet tail's offset
+    41	        w = max(d / 2, 0.05) + 0.1
+    42	        ph = ((t - t0) / P + 0.5) % 1 - 0.5
+    43	        if abs(ph * P) < w:
+    44	            return lab
+    45	        if src.startswith('EB'):  # eclipsing binary: also the secondary eclipse near phase 0.5
+    46	            ph2 = ((t - t0) / P) % 1 - 0.5
+    47	            if abs(ph2 * P) < w:
+    48	                return lab + ' (2nd)'
+    49	    return ''
+    50	
+    51	
+    52	def main():
+    53	    ap = argparse.ArgumentParser()
+    54	    ap.add_argument('--events', required=True); ap.add_argument('--status', required=True)
+    55	    ap.add_argument('--known', required=True); ap.add_argument('--out', required=True)
+    56	    ap.add_argument('--asym-frac', type=float, default=0.5)
+    57	    ap.add_argument('--bin', type=float, default=0.5, help='days per time bin for the shared-time cut')
+    58	    ap.add_argument('--clust', type=float, default=3.0, help='a bin is bad if its count > clust*median+3')
+    59	    a = ap.parse_args()
+    60	    os.makedirs(a.out, exist_ok=True)
+    61	    known = load_known(a.known)
+    62	    st = collections.Counter(); ok = set()
+    63	    with opener(a.status) as f:
+    64	        for line in f:
+    65	            p = line.split()
+    66	            if len(p) >= 2:
+    67	                st[p[1].split(':')[0]] += 1
+    68	                if p[1] == 'ok':
+    69	                    ok.add(int(p[0]))
+    70	    # best lopsided event per star and flip
+    71	    best = {}
+    72	    allev = []
+    73	    with opener(a.events) as f:
+    74	        for r in csv.DictReader(f):
+    75	            kic = int(r['kic']); flip = int(r['flip'])
+    76	            ses = float(r['ses']); asym = float(r['asym']); t = float(r['t_bkjd'])
+    77	            lop = asym >= a.asym_frac * ses
+    78	            allev.append((kic, flip, t, ses, asym, float(r['tau_d']), lop))
+    79	            if lop and ses > best.get((kic, flip), (0,))[0]:
+    80	                best[(kic, flip)] = (ses, t, asym, float(r['tau_d']))
+    81	    # Events that many stars share at the same time are spacecraft effects, not comets: count the light
+    82	    # curves (star and flip; real and flipped pooled) with a lopsided SES>=10 event in each time bin, each
+    83	    # light curve once per bin, and drop every event in bins far above the median.
+    84	    pairs = {(int(np.floor(e[2] / a.bin)), e[0], e[1]) for e in allev if e[6] and e[3] >= 10}
+    85	    lb = np.array([b for b, _, _ in pairs])
+    86	    lo, hi = lb.min(), lb.max()
+    87	    cnt = np.bincount(lb - lo, minlength=int(hi - lo) + 1)
+    88	    limit = a.clust * np.median(cnt) + 3
+    89	    bad = {int(i + lo) for i in np.nonzero(cnt > limit)[0]}
+    90	    with open(os.path.join(a.out, 'bad_times.txt'), 'w') as f:
+    91	        f.write(f'# {a.bin}-day bins with more than {limit:.1f} light curves (real+flipped) having a lopsided SES>=10 event; bin start in BKJD, count\n')
+    92	        for i in sorted(bad):
+    93	            f.write(f'{i * a.bin:.1f} {cnt[i - int(lo)]}\n')
+    94	    nall = len(allev)
+    95	    allev = [e for e in allev if int(np.floor(e[2] / a.bin)) not in bad]
+    96	    best = {}
+    97	    for kic, flip, t, ses, asym, tau, lop in allev:
+    98	        if lop and ses > best.get((kic, flip), (0,))[0]:
+    99	            best[(kic, flip)] = (ses, t, asym, tau)
+   100	    lines = [f'shared-time cut: {len(bad)} bins of {a.bin} d with > {limit:.1f} events ({len(bad) * a.bin:.0f} d of '
+   101	             f'{len(cnt) * a.bin:.0f}); events kept {len(allev)} of {nall}']
+   102	    lines += [f'stars: {len(ok)} ok; status counts {dict(st)}', f'lopsided = asym >= {a.asym_frac} x SES', '']
+   103	    lines.append('stars with a lopsided dip at or above SES (real | flipped), split by known planet/EB on the star')
+   104	    lines.append('SES   all-real all-flip   noknown-real noknown-flip   known-real known-flip')
+   105	    for T in (10, 12, 15, 20, 25, 30, 40):
+   106	        c = collections.Counter()
+   107	        for (kic, flip), (ses, *_ ) in best.items():
+   108	            if ses >= T:
+   109	                c[('all', flip)] += 1
+   110	                c[('kn' if kic in known else 'nk', flip)] += 1
+   111	        lines.append(f'{T:>4} {c["all",0]:>8} {c["all",1]:>8}   {c["nk",0]:>12} {c["nk",1]:>12}   {c["kn",0]:>10} {c["kn",1]:>10}')
+   112	    # candidate list: real lopsided events, not on a known transit/eclipse
+   113	    cands = []
+   114	    for kic, flip, t, ses, asym, tau, lop in allev:
+   115	        if flip or not lop or ses < 10:
+   116	            continue
+   117	        lab = on_known(t, known.get(kic, []))
+   118	        fbest = best.get((kic, 1), (0,))[0]
+   119	        cands.append((ses, kic, t, asym, tau, lab, fbest, kic in known))
+   120	    cands.sort(reverse=True)
+   121	    with open(os.path.join(a.out, 'candidates.csv'), 'w') as f:
+   122	        w = csv.writer(f)
+   123	        w.writerow(['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 'on_known_signal', 'star_has_known', 'flipped_best_lopsided_ses'])
+   124	        for ses, kic, t, asym, tau, lab, fb, hk in cands:
+   125	            w.writerow([kic, t, ses, asym, tau, lab, int(hk), fb])
+   126	    nk = [c for c in cands if not c[5]]
+   127	    lines += ['', f'real lopsided events with SES >= 10: {len(cands)}; on a known transit/eclipse: {len(cands) - len(nk)}',
+   128	              f'not on a known signal: {len(nk)} events on {len(set(c[1] for c in nk))} stars', '',
+   129	              'top 25 not on a known signal (kic, t_bkjd, SES, asym, tau, star has known signal, flipped best):']
+   130	    for ses, kic, t, asym, tau, lab, fb, hk in nk[:25]:
+   131	        lines.append(f'  {kic:>9} {t:10.3f} {ses:6.1f} {asym:6.1f} {tau:5.2f} {int(hk)} {fb:6.1f}')
+   132	    for kic in (3542116, 11084727):
+   133	        ev = sorted([e for e in allev if e[0] == kic and e[1] == 0], key=lambda e: -e[3])
+   134	        lines.append(f'check KIC {kic}: ' + ', '.join(f'{e[2]:.2f}/{e[3]:.1f}{"L" if e[6] else ""}' for e in ev[:5]))
+   135	    open(os.path.join(a.out, 'summary.txt'), 'w').write('\n'.join(lines) + '\n')
+   136	    print('\n'.join(lines))
+   137	
+   138	
+   139	if __name__ == '__main__':
+   140	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_comet_vet.py (103 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Look at shortlisted lopsided dips from the full comet search: for each dip, measure depth, length and
+     3	shape on the detrended light curve and draw a panel (raw PDCSAP flux over 6 days, detrended flux over
+     4	1.5 days) so a person can tell a comet-like tail from an eclipse, a data glitch or a variable star.
+     5	
+     6	  python3 tools/analysis/odd_comet_vet.py --shortlist data/odd_full/comet01/shortlist_ses20.csv --smin 50 \
+     7	      --cache /tmp/vetcache --out data/odd_full/comet01/vet50
+     8	Writes dips.csv (one row per dip) and sheet_NN.png contact sheets (12 dips each).
+     9	"""
+    10	import argparse, csv, os, sys
+    11	
+    12	import numpy as np
+    13	
+    14	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    15	import odd_transits as ot  # noqa: E402
+    16	import odd_pilot as op  # noqa: E402
+    17	import odd_batch as ob  # noqa: E402
+    18	
+    19	
+    20	def measure(tg, r, t0):
+    21	    """Depth (ppm, 3-cadence mean at the bottom; snr_point = that depth over the single-point scatter), points below half depth before/after the bottom,
+    22	    and post-dip deficit over the next 1 day relative to the scatter."""
+    23	    w = (tg > t0 - 0.75) & (tg < t0 + 1.5)
+    24	    x, y = tg[w], r[w]
+    25	    ok = np.isfinite(y)
+    26	    if ok.sum() < 20:
+    27	        return None
+    28	    sm = np.convolve(np.where(ok, y, np.nan), np.ones(3) / 3, mode='same')
+    29	    i = int(np.nanargmin(sm))
+    30	    depth = -sm[i]
+    31	    out = r[(tg > t0 - 3) & (tg < t0 + 3) & ~((tg > t0 - 0.75) & (tg < t0 + 1.5))]
+    32	    sig = 1.4826 * np.nanmedian(np.abs(out - np.nanmedian(out))) if np.isfinite(out).sum() > 20 else np.nan
+    33	    half = sm < -depth / 2
+    34	    j = i
+    35	    while j > 0 and half[j - 1]:
+    36	        j -= 1
+    37	    k = i
+    38	    while k < len(sm) - 1 and half[k + 1]:
+    39	        k += 1
+    40	    return {'t_min': round(float(x[i]), 3), 'depth_ppm': round(float(depth) * 1e6, 1),
+    41	            'snr_point': round(float(depth / sig), 1) if sig > 0 else '',
+    42	            'fall_h': round(float((x[i] - x[j]) * 24), 2), 'rise_h': round(float((x[k] - x[i]) * 24), 2),
+    43	            'n_valid_window': int(ok.sum())}
+    44	
+    45	
+    46	def main():
+    47	    ap = argparse.ArgumentParser()
+    48	    ap.add_argument('--shortlist', required=True); ap.add_argument('--smin', type=float, default=50)
+    49	    ap.add_argument('--cache', required=True); ap.add_argument('--out', required=True)
+    50	    ap.add_argument('--keep-cache', action='store_true')
+    51	    a = ap.parse_args()
+    52	    import matplotlib
+    53	    matplotlib.use('Agg')
+    54	    import matplotlib.pyplot as plt
+    55	    os.makedirs(a.out, exist_ok=True)
+    56	    rows = [r for r in csv.DictReader(open(a.shortlist)) if float(r['ses']) >= a.smin]
+    57	    rows.sort(key=lambda r: (-float(r['ses'])))
+    58	    res = []
+    59	    panels = []
+    60	    for r in rows:
+    61	        kic, t0 = int(r['kic']), float(r['t_bkjd'])
+    62	        d = os.path.join(a.cache, f'{kic:09d}')
+    63	        try:
+    64	            if not os.path.isdir(d) or not os.listdir(d):
+    65	                ob.fetch_star(kic, d)
+    66	            t, f = ot.load(kic, a.cache)
+    67	            tg, rr, _ = op.prep(kic, a.cache, False, 3.0)
+    68	        except Exception as e:
+    69	            print(kic, 'error', repr(e)); continue
+    70	        m = measure(tg, rr, t0) or {}
+    71	        row = {'kic': kic, 't_bkjd': t0, 'ses': r['ses'], 'asym': r['asym'], 'tau_d': r['tau_d'], **m}
+    72	        res.append(row); print(row, flush=True)
+    73	        w6 = (t > t0 - 3) & (t < t0 + 3)
+    74	        w1 = (tg > t0 - 0.5) & (tg < t0 + 1.0)
+    75	        panels.append((kic, t0, r['ses'], m.get('depth_ppm'), t[w6], f[w6], tg[w1], rr[w1]))
+    76	        if not a.keep_cache:
+    77	            for p in os.listdir(d):
+    78	                os.remove(os.path.join(d, p))
+    79	    keys = ['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 't_min', 'depth_ppm', 'snr_point', 'fall_h', 'rise_h', 'n_valid_window']
+    80	    with open(os.path.join(a.out, 'dips.csv'), 'w') as fo:
+    81	        w = csv.DictWriter(fo, keys); w.writeheader()
+    82	        for row in res:
+    83	            w.writerow({k: row.get(k, '') for k in keys})
+    84	    for s in range(0, len(panels), 12):
+    85	        chunk = panels[s:s + 12]
+    86	        fig, ax = plt.subplots(len(chunk), 2, figsize=(11, 1.6 * len(chunk)), squeeze=False)
+    87	        for i, (kic, t0, ses, dep, t6, f6, t1, r1) in enumerate(chunk):
+    88	            med = np.nanmedian(f6) if np.isfinite(f6).any() else 1
+    89	            ax[i, 0].plot(t6 - t0, f6 / med - 1, ',', color='k'); ax[i, 0].axvline(0, color='r', lw=0.5)
+    90	            ax[i, 0].set_ylabel(f'{kic}', fontsize=7)
+    91	            ax[i, 1].plot((t1 - t0) * 24, r1 * 1e6, '.', ms=2, color='k'); ax[i, 1].axvline(0, color='r', lw=0.5)
+    92	            ax[i, 1].set_title(f'KIC {kic}  t={t0:.2f}  SES {ses}  depth {dep} ppm', fontsize=7, pad=2)
+    93	            for j in (0, 1):
+    94	                ax[i, j].tick_params(labelsize=6)
+    95	        ax[-1, 0].set_xlabel('days from dip (raw PDCSAP)', fontsize=7)
+    96	        ax[-1, 1].set_xlabel('hours from dip (detrended, ppm)', fontsize=7)
+    97	        fig.tight_layout(h_pad=0.3)
+    98	        fig.savefig(os.path.join(a.out, f'sheet_{s // 12:02d}.png'), dpi=90); plt.close(fig)
+    99	    print('done', len(res), 'dips')
+   100	
+   101	
+   102	if __name__ == '__main__':
+   103	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_fap.py (99 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Full-period false-alarm test for the timing-wobble search (unusual-transits pilot, docs/odd_transits_pilot.md).
+     3	
+     4	The planted-planet test scored each method against a narrow period window around the planted period. A real search
+     5	looks at every period, so its threshold must be the highest z that blank stars reach ANYWHERE in 1..PMAX days. For
+     6	each star in --list (real and flipped light curve) and each transit length in --durs, this computes the strict fold
+     7	('lin') and wobble-tolerant fold ('tol1', each transit free within +-1 transit length) spectra over PMIN..PMAX days,
+     8	z-normalises them as the pilot did (median/MAD over +-0.1 dex in period), and writes the top peaks.
+     9	
+    10	Output OUT/fap.jsonl: {kic, flip, dur_h, method, max_z, top: [[P, z, mes], ...]} per (star, flip, dur, method);
+    11	OUT/status.txt: kic status wall_s.
+    12	"""
+    13	import argparse, json, os, shutil, sys, time
+    14	from concurrent.futures import ProcessPoolExecutor
+    15	import numpy as np
+    16	
+    17	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    18	import odd_pilot as op, odd_transits as ot  # noqa: E402
+    19	from odd_batch import fetch_star  # noqa: E402
+    20	
+    21	CAD = ot.CAD
+    22	
+    23	
+    24	def zspec_fast(P, m, halfdex=0.1, minn=8):
+    25	    lp = np.log10(np.asarray(P)); m = np.asarray(m, float)
+    26	    lo = np.searchsorted(lp, lp - halfdex, 'left'); hi = np.searchsorted(lp, lp + halfdex, 'right')
+    27	    z = np.full(m.size, np.nan)
+    28	    for i in range(m.size):
+    29	        if hi[i] - lo[i] < minn or not np.isfinite(m[i]):
+    30	            continue
+    31	        x = m[lo[i]:hi[i]]; x = x[np.isfinite(x)]
+    32	        med = np.median(x); mad = 1.4826 * np.median(np.abs(x - med))
+    33	        if mad > 0:
+    34	            z[i] = (m[i] - med) / mad
+    35	    return z
+    36	
+    37	
+    38	def tops(P, z, m, k=5, sep_dex=0.02):
+    39	    out = []; lp = np.log10(P)
+    40	    for i in np.argsort(np.where(np.isfinite(z), -z, np.inf)):
+    41	        if not np.isfinite(z[i]) or len(out) >= k:
+    42	            break
+    43	        if any(abs(lp[i] - np.log10(p)) < sep_dex for p, _, _ in out):
+    44	            continue
+    45	        out.append([round(float(P[i]), 4), round(float(z[i]), 2), round(float(m[i]), 2)])
+    46	    return out
+    47	
+    48	
+    49	def one(args):
+    50	    kic, tmp, flip, dh, pmin, pmax = args
+    51	    tg, r, _ = op.prep(kic, tmp, bool(flip), 2.0)
+    52	    nd = max(1, int(round(dh / 24 / CAD))); D = nd * CAD
+    53	    s, _ = ot.ses(r, np.ones(nd)); valid = np.isfinite(s)
+    54	    rows = []
+    55	    for name, k in (('lin', 0), ('tol1', nd)):
+    56	        P, M = ot.fold_spectrum(s, valid, pmin, pmax, max(D, 2 * k * CAD), tol_cad=k)
+    57	        P = np.asarray(P); M = np.asarray(M)
+    58	        z = zspec_fast(P, M)
+    59	        t = tops(P, z, M)
+    60	        rows.append({'kic': kic, 'flip': flip, 'dur_h': dh, 'method': name,
+    61	                     'max_z': t[0][1] if t else None, 'top': t})
+    62	    return rows
+    63	
+    64	
+    65	def main():
+    66	    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    67	    ap.add_argument('--list', required=True); ap.add_argument('--start', type=int, default=1)
+    68	    ap.add_argument('--count', type=int, default=0)
+    69	    ap.add_argument('--out', required=True); ap.add_argument('--tmp', required=True)
+    70	    ap.add_argument('--durs', default='2.5,5'); ap.add_argument('--pmin', type=float, default=1.0)
+    71	    ap.add_argument('--pmax', type=float, default=300.0)
+    72	    ap.add_argument('--workers', type=int, default=os.cpu_count() or 1)
+    73	    a = ap.parse_args()
+    74	    ids = [int(l.split()[0]) for i, l in enumerate(open(a.list), 1)
+    75	           if l.split() and i >= a.start and (not a.count or i < a.start + a.count)]
+    76	    os.makedirs(a.out, exist_ok=True); os.makedirs(a.tmp, exist_ok=True)
+    77	    durs = [float(x) for x in a.durs.split(',')]
+    78	    with open(os.path.join(a.out, 'fap.jsonl'), 'a') as fo, open(os.path.join(a.out, 'status.txt'), 'a') as fs, \
+    79	            ProcessPoolExecutor(a.workers) as ex:
+    80	        for kic in ids:
+    81	            t0 = time.time(); d = os.path.join(a.tmp, f'{kic:09d}')
+    82	            try:
+    83	                if not fetch_star(kic, d):
+    84	                    fs.write(f'{kic} no-files 0\n'); continue
+    85	                jobs = [(kic, a.tmp, f, dh, a.pmin, a.pmax) for f in (0, 1) for dh in durs]
+    86	                for rows in ex.map(one, jobs):
+    87	                    for r in rows:
+    88	                        fo.write(json.dumps(r) + '\n')
+    89	                fs.write(f'{kic} ok {time.time() - t0:.0f}\n')
+    90	            except Exception as e:  # noqa: BLE001
+    91	                fs.write(f'{kic} error:{type(e).__name__}:{str(e)[:80].replace(" ", "_")} {time.time() - t0:.0f}\n')
+    92	            finally:
+    93	                shutil.rmtree(d, ignore_errors=True)
+    94	            fo.flush(); fs.flush()
+    95	            print(kic, f'{time.time() - t0:.0f}s', flush=True)
+    96	
+    97	
+    98	if __name__ == '__main__':
+    99	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_fap_table.py (68 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Full-period false-alarm thresholds for the wobble search (odd_fap.py output) and what they do to the
+     3	planted-planet recovery of the pilot (inj2).
+     4	
+     5	A blank light curve's score is its highest z over all periods (1-300 d) and both transit lengths. Stars with any
+     6	known transit, TCE or eclipsing binary in --known (and KIC 8739797, left out of the planted test too) are dropped,
+     7	since their peaks are real signals, not false alarms. Each star's real and flipped curves count as two runs, pooled;
+     8	the threshold is the 99 % (or 95 %) point of those runs, per method. inj2's z uses the same statistic (zspec over
+     9	+-0.1 dex) on the same period spacing, so the thresholds apply to it directly.
+    10	
+    11	Optional flip veto (applied to blanks only): a peak does not count when the other flip of the same star has a peak
+    12	at least half as strong at the same period or a 2x/3x harmonic. A transit only dims, so a signal in both the real
+    13	and the flipped curve is star variability. Planted planets were not scored with it; their flipped curves carry no
+    14	planted signal, so the veto would rarely touch them (unless the host star's own variability sits at that period).
+    15	
+    16	  python3 tools/analysis/odd_fap_table.py data/odd_full/fap02/fap.jsonl data/odd_pilot/results/inj2.jsonl \
+    17	      data/known/all_known_signals.csv
+    18	"""
+    19	import collections, csv, json, sys
+    20	
+    21	import numpy as np
+    22	
+    23	fap, inj, knownf = sys.argv[1], sys.argv[2], sys.argv[3]
+    24	kn = {8739797}
+    25	for r in csv.DictReader(open(knownf)):
+    26	    try:
+    27	        kn.add(int(r['kic']))
+    28	    except ValueError:
+    29	        pass
+    30	F = [json.loads(l) for l in open(fap)]
+    31	tops = collections.defaultdict(list)  # (kic, flip, method) -> top peaks over both durations
+    32	for r in F:
+    33	    if r.get('max_z') is not None:
+    34	        tops[(r['kic'], r['flip'], r['method'])] += [tuple(t) for t in r['top']]
+    35	allstars = sorted({r['kic'] for r in F})
+    36	stars = [k for k in allstars if k not in kn]
+    37	
+    38	
+    39	def harm(p, q):
+    40	    return any(abs(p - q * a) / p < 0.01 for a in (1, 2, 3, 0.5, 1 / 3))
+    41	
+    42	
+    43	def score(k, f, m, veto):
+    44	    best = 0.0
+    45	    for P, z, _ in tops[(k, f, m)]:
+    46	        if veto and any(harm(P, Q) for Q, zz, _ in tops[(k, 1 - f, m)] if zz >= 0.5 * z):
+    47	            continue
+    48	        best = max(best, z)
+    49	    return best
+    50	
+    51	
+    52	R = [r for r in map(json.loads, open(inj)) if r['kic'] != 8739797 and r['mes_target'] > 0]
+    53	print(f'{len(allstars)} blank stars, {len(allstars) - len(stars)} dropped for known signals; {len(stars)} x 2 runs')
+    54	print('pilot thresholds (narrow window): lin 10.45, tol1 4.63')
+    55	for veto in (False, True):
+    56	    for q in (0.99, 0.95):
+    57	        th = {m: float(np.quantile([score(k, f, m, veto) for k in stars for f in (0, 1)], q)) for m in ('lin', 'tol1')}
+    58	        print(f'\nflip veto {"on" if veto else "off"}, {round((1 - q) * 100)} % of blank runs cross: '
+    59	              f'lin z >= {th["lin"]:.2f}, tol1 z >= {th["tol1"]:.2f}')
+    60	        print('  planted planets found | wobble 0 / 1 / 2 / 4 transit lengths')
+    61	        for label, sel in (('MES 14-20', lambda r: 14 <= r['mes_target'] <= 20),
+    62	                           ('MES 8-10', lambda r: 8 <= r['mes_target'] <= 10)):
+    63	            for m in ('lin', 'tol1'):
+    64	                cells = []
+    65	                for v in (0, 1, 2, 4):
+    66	                    s = [r for r in R if r['amp_dur'] == v and sel(r)]
+    67	                    cells.append('%d/%d' % (sum((r[m + '_z'] or 0) >= th[m] for r in s), len(s)))
+    68	                print(f'  {label:9s} {m:5s}', '  '.join(cells))
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_inj2_table.py (19 lines) =====
+     1	"""Recovery table for the unusual-transits pilot's second planted test (docs/odd_transits_pilot.md).
+     2	Threshold per method = second-highest z in the blank runs (~1 % false alarms). KIC 8739797 is dropped:
+     3	it has a real ~6-day stellar signal, so its 'blank' runs are not blank."""
+     4	import json, sys
+     5	path = sys.argv[1] if len(sys.argv) > 1 else 'data/odd_pilot/results/inj2.jsonl'
+     6	R = [r for r in map(json.loads, open(path)) if r['kic'] != 8739797]
+     7	nul = [r for r in R if r['mes_target'] == 0]
+     8	inj = [r for r in R if r['mes_target'] > 0]
+     9	M = ['lin', 'tol1', 'tol3', 'qats']
+    10	th = {m: sorted(r[m + '_z'] for r in nul)[-2] for m in M}
+    11	print(len(nul), 'blank,', len(inj), 'planted; thresholds', {k: round(v, 2) for k, v in th.items()})
+    12	for label, sel in (('MES 14-20', lambda r: r['mes_target'] >= 14), ('MES 8-10', lambda r: r['mes_target'] < 14)):
+    13	    print(label, '| wobble 0 / 1 / 2 / 4 transit lengths')
+    14	    for m in M:
+    15	        cells = []
+    16	        for v in (0, 1, 2, 4):
+    17	            s = [r for r in inj if r['amp_dur'] == v and sel(r)]
+    18	            cells.append('%d/%d' % (sum(r[m + '_z'] >= th[m] for r in s), len(s)))
+    19	        print('  %-5s' % m, '  '.join(cells))
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_pilot.py (462 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Odd-transit pilot driver. One JSON line per (star, mode, flip[, injection]).
+     3	
+     4	  odd_pilot.py ttv   --list L --cache C --out O.jsonl [--invert] [--known all_known_signals.csv]
+     5	  odd_pilot.py inj   --list L --cache C --out O.jsonl --n N --seed S
+     6	  odd_pilot.py cbp   --list L --cache C --out O.jsonl [--invert] --known all_known_signals.csv
+     7	  odd_pilot.py comet --list L --cache C --out O.jsonl [--invert] [--known ...]
+     8	
+     9	ttv: quasi-periodic (QATS) spectra 2-300 d, consecutive spacings within +-max(1.5 % P, duration),
+    10	     durations 1.5-12 h; per duration a z-spectrum (QATS MES against the running median / MAD of the
+    11	     star's own spectrum over +-0.15 dex in period), so stars and periods are comparable. For known
+    12	     KOI periods also the strictly periodic fold MES (the baseline).
+    13	inj: box transits with sinusoidal timing wobbles injected into quiet stars; strictly periodic fold
+    14	     MES at the true period vs the QATS z near the true period.
+    15	cbp: eclipses of the binary found by folding at the EB period and masked (+ padding), then single
+    16	     events and a QATS spectrum 10-500 d with +-5 % spacing tolerance.
+    17	comet: matched filter with an exocomet profile (sharp ingress, exponential egress, tau 0.1-1 d) and
+    18	     with its mirror image; events ranked by comet SES, with asymmetry = comet SES - mirror SES.
+    19	     For known short periods also per-transit depth scatter (chi2/dof) and the post-egress deficit
+    20	     of the fold (disintegrating-planet tails).
+    21	"""
+    22	import argparse, csv, json, math, os, sys, random
+    23	from multiprocessing import Pool
+    24	import numpy as np
+    25	
+    26	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    27	import odd_transits as ot  # noqa: E402
+    28	
+    29	CAD = ot.CAD
+    30	TTV_DURS = [1.5, 2.5, 3.5, 5.0, 7.0, 9.0, 12.0]
+    31	CBP_DURS = [3.0, 5.0, 7.0, 10.0, 14.0]
+    32	# Comet-tail decay times. Longer tails (0.5, 1 d) were tried after review: their 4-8 d templates overlap the 3-day
+    33	# running-median trend and pick up starspot variability (22 of 60 quiet stars gave a lopsided dip at SES >= 15,
+    34	# and KIC 3542116's published dips fell in rank), so they are left out.
+    35	TAUS = [0.1, 0.25]
+    36	
+    37	
+    38	def load_known(path):
+    39	    known = {}
+    40	    eb = {}
+    41	    if not path:
+    42	        return known, eb
+    43	    for r in csv.DictReader(open(path)):
+    44	        try:
+    45	            k = int(r['kic']); p = float(r['period_d'])
+    46	        except ValueError:
+    47	            continue
+    48	        if r['source'] == 'KOI':
+    49	            known.setdefault(k, []).append((r['label'], r['disposition'], p,
+    50	                                            float(r['epoch_bkjd'] or 'nan'), float(r['duration_h'] or 'nan')))
+    51	        if r['source'] == 'EB_Kirk2016' or (r['source'] == 'KOI' and r['disposition'] == 'FALSE POSITIVE'):
+    52	            eb.setdefault(k, []).append(p)
+    53	    return known, eb
+    54	
+    55	
+    56	def zspec(P, m, halfdex=0.15):
+    57	    P = np.asarray(P); m = np.asarray(m)
+    58	    lp = np.log10(P)
+    59	    z = np.full(m.size, np.nan)
+    60	    for i in range(m.size):
+    61	        w = np.abs(lp - lp[i]) <= halfdex
+    62	        if w.sum() < 8:
+    63	            continue
+    64	        x = m[w]; med = np.median(x); mad = 1.4826 * np.median(np.abs(x - med))
+    65	        if mad > 0:
+    66	            z[i] = (m[i] - med) / mad
+    67	    return z
+    68	
+    69	
+    70	def prep(kic, cache, invert, window, mask_fn=None, inject=None):
+    71	    t, f = ot.load(kic, cache, invert=invert)
+    72	    if inject is not None:
+    73	        f = f * inject(t)
+    74	    tg, fg = ot.to_grid(t, f)
+    75	    mask = mask_fn(tg, fg) if mask_fn else None
+    76	    r = ot.detrend(tg, fg, window, mask=mask, clip_sign=-1 if invert else 1)
+    77	    return tg, r, mask
+    78	
+    79	
+    80	def spectrum_summary(sp, keep_top=5):
+    81	    P = [x[0] for x in sp]; m = [x[1] for x in sp]; n = [x[2] for x in sp]
+    82	    z = zspec(P, m)
+    83	    order = np.argsort(np.where(np.isfinite(z), -z, np.inf))
+    84	    top = []
+    85	    for i in order[:keep_top]:
+    86	        if np.isfinite(z[i]):
+    87	            top.append({'P': round(P[i], 4), 'mes': round(m[i], 2), 'z': round(float(z[i]), 2), 'n': n[i]})
+    88	    return P, m, z, top
+    89	
+    90	
+    91	def near(P, z, p0, tol):
+    92	    best = -np.inf
+    93	    for p, zz in zip(P, z):
+    94	        if np.isfinite(zz) and abs(p - p0) <= tol:
+    95	            best = max(best, zz)
+    96	    return best
+    97	
+    98	
+    99	# ---------------------------------------------------------------- ttv
+   100	def run_ttv(args_tuple):
+   101	    kic, cache, invert, known = args_tuple
+   102	    try:
+   103	        tg, r, _ = prep(kic, cache, invert, 2.0)
+   104	    except Exception as e:
+   105	        return {'kic': kic, 'mode': 'ttv', 'invert': invert, 'error': repr(e)}
+   106	    res = {'kic': kic, 'mode': 'ttv', 'invert': invert, 'durs': {}}
+   107	    kp = [(lab, disp, p) for lab, disp, p, *_ in known.get(kic, []) if 2 <= p <= 300]
+   108	    kres = {lab: {'P': p, 'disp': disp, 'fold_mes': -1e9, 'qats_z': -1e9, 'qats_mes': -1e9} for lab, disp, p in kp}
+   109	    best = {'z': -np.inf}
+   110	    for dh in TTV_DURS:
+   111	        nd = max(1, int(round(dh / 24 / CAD)))
+   112	        s, _ = ot.ses(r, np.ones(nd))
+   113	        valid = np.isfinite(s)
+   114	        sp = ot.qats_spectrum(s, valid, 2.0, 300.0, 0.015, nd * CAD)
+   115	        P, m, z, top = spectrum_summary(sp)
+   116	        res['durs'][str(dh)] = top
+   117	        if top and top[0]['z'] > best['z']:
+   118	            best = dict(top[0], dur_h=dh)
+   119	        for lab, disp, p in kp:
+   120	            tol = max(0.02 * p, nd * CAD)
+   121	            zq = near(P, z, p, tol)
+   122	            mq = max([mm for pp, mm in zip(P, m) if abs(pp - p) <= tol] or [-1e9])
+   123	            fm = ot.fold_mes(s, valid, p, dur_d=nd * CAD)[0]
+   124	            k = kres[lab]
+   125	            k['fold_mes'] = max(k['fold_mes'], round(fm, 2))
+   126	            if zq > k['qats_z']:
+   127	                k['qats_z'] = round(float(zq), 2); k['qats_mes'] = round(mq, 2); k['qats_dur_h'] = dh
+   128	    res['best'] = best
+   129	    res['known'] = kres
+   130	    return res
+   131	
+   132	
+   133	# ---------------------------------------------------------------- injections
+   134	def run_inj(a):
+   135	    kic, cache, P, dh, mes_target, amp_dur, pttv_n, phase, seed = a
+   136	    rng = np.random.default_rng(seed)
+   137	    try:
+   138	        tg, r0, _ = prep(kic, cache, False, 2.0)
+   139	    except Exception as e:
+   140	        return {'kic': kic, 'mode': 'inj', 'error': repr(e)}
+   141	    nd = max(1, int(round(dh / 24 / CAD)))
+   142	    D = nd * CAD
+   143	    _, dep0 = ot.ses(r0, np.ones(nd))
+   144	    sig_box = 1.4826 * np.nanmedian(np.abs(dep0 - np.nanmedian(dep0)))
+   145	    t_lo, t_hi = tg[0], tg[-1]
+   146	    t0 = t_lo + rng.uniform(0, P)
+   147	    ntr = int((t_hi - t0) / P) + 1
+   148	    n = np.arange(ntr)
+   149	    A = amp_dur * D
+   150	    tt = t0 + n * P + A * np.sin(2 * np.pi * n / pttv_n + phase)
+   151	    # expected number of transits with data
+   152	    have = np.isfinite(r0)
+   153	    idx = np.clip(np.round((tt - t_lo) / CAD).astype(int), 0, tg.size - 1)
+   154	    nwith = int(have[idx].sum())
+   155	    depth = mes_target * sig_box / math.sqrt(max(nwith, 1))
+   156	
+   157	    def inject(t):
+   158	        m = np.ones_like(t)
+   159	        j = np.searchsorted(tt, t)
+   160	        for jj in (j - 1, j):
+   161	            ok = (jj >= 0) & (jj < tt.size)
+   162	            c = np.where(ok, tt[np.clip(jj, 0, tt.size - 1)], np.inf)
+   163	            m[np.abs(t - c) <= D / 2] = 1 - depth
+   164	        return m
+   165	    tg, r, _ = prep(kic, cache, False, 2.0, inject=inject)
+   166	    s, _ = ot.ses(r, np.ones(nd))
+   167	    valid = np.isfinite(s)
+   168	    fm = ot.fold_mes(s, valid, P, dur_d=D)[0]
+   169	    sp = ot.qats_spectrum(s, valid, 2.0, 300.0, 0.015, D)
+   170	    Ps, m, z, top = spectrum_summary(sp)
+   171	    zq = near(Ps, z, P, max(0.02 * P, D))
+   172	    return {'kic': kic, 'mode': 'inj', 'P': P, 'dur_h': dh, 'mes_target': mes_target, 'amp_dur': amp_dur,
+   173	            'amp_h': round(A * 24, 2), 'pttv_n': pttv_n, 'depth_ppm': round(depth * 1e6, 1), 'n_with': nwith,
+   174	            'fold_mes': round(fm, 2), 'qats_z': round(float(zq), 2), 'top': top[:2]}
+   175	
+   176	
+   177	def run_inj2(a):
+   178	    """Planted timing-wobble planets (or none, mes_target 0, for the null) scored by four methods on the
+   179	    same light curve, each as a z-score against its own spectrum over P/1.3..1.3P (+-0.1 dex):
+   180	    lin  strictly periodic fold; tol1 / tol3  fold with each transit free within +-1 / +-3 durations;
+   181	    qats  quasi-periodic chain with consecutive spacings within +-max(D/2, 0.2 % P)."""
+   182	    kic, cache, P, dh, mes_target, amp_dur, pttv_n, phase, seed, invert = a
+   183	    rng = np.random.default_rng(seed)
+   184	    try:
+   185	        tg, r0, _ = prep(kic, cache, invert, 2.0)
+   186	    except Exception as e:
+   187	        return {'kic': kic, 'mode': 'inj2', 'error': repr(e)}
+   188	    nd = max(1, int(round(dh / 24 / CAD)))
+   189	    D = nd * CAD
+   190	    _, dep0 = ot.ses(r0, np.ones(nd))
+   191	    sig_box = 1.4826 * np.nanmedian(np.abs(dep0 - np.nanmedian(dep0)))
+   192	    t0 = tg[0] + rng.uniform(0, P)
+   193	    n = np.arange(int((tg[-1] - t0) / P) + 1)
+   194	    A = amp_dur * D
+   195	    tt = t0 + n * P + A * np.sin(2 * np.pi * n / pttv_n + phase)
+   196	    have = np.isfinite(r0)
+   197	    idx = np.clip(np.round((tt - tg[0]) / CAD).astype(int), 0, tg.size - 1)
+   198	    nwith = int(have[idx].sum())
+   199	    depth = mes_target * sig_box / math.sqrt(max(nwith, 1))
+   200	    r = r0
+   201	    if mes_target > 0:
+   202	        def inject(t):
+   203	            m = np.ones_like(t)
+   204	            j = np.searchsorted(tt, t)
+   205	            for jj in (j - 1, j):
+   206	                ok = (jj >= 0) & (jj < tt.size)
+   207	                c = np.where(ok, tt[np.clip(jj, 0, tt.size - 1)], np.inf)
+   208	                m[np.abs(t - c) <= D / 2] = 1 - depth
+   209	            return m
+   210	        tg, r, _ = prep(kic, cache, invert, 2.0, inject=inject)
+   211	    s, _ = ot.ses(r, np.ones(nd))
+   212	    valid = np.isfinite(s)
+   213	    lo, hi = P / 1.3, P * 1.3
+   214	    tol = max(0.01 * P, D)
+   215	    out = {'kic': kic, 'mode': 'inj2', 'invert': invert, 'P': P, 'dur_h': dh, 'mes_target': mes_target,
+   216	           'amp_dur': amp_dur, 'amp_h': round(A * 24, 2), 'pttv_n': pttv_n, 'depth_ppm': round(depth * 1e6, 1),
+   217	           'n_with': nwith}
+   218	    for name, k in (('lin', 0), ('tol1', nd), ('tol3', 3 * nd)):
+   219	        Ps, M = ot.fold_spectrum(s, valid, lo, hi, max(D, 2 * k * CAD), tol_cad=k)
+   220	        z = zspec(Ps, M, halfdex=0.1)
+   221	        w = np.abs(Ps - P) <= tol + k * CAD
+   222	        out[name + '_z'] = round(float(np.nanmax(z[w])), 2) if w.any() else None
+   223	        out[name + '_mes'] = round(float(np.max(M[w])), 2) if w.any() else None
+   224	    sp = ot.qats_spectrum(s, valid, lo, hi, 0.002, D / 2)
+   225	    Pq = [x[0] for x in sp]; mq = [x[1] for x in sp]
+   226	    zq = zspec(Pq, mq, halfdex=0.1)
+   227	    out['qats_z'] = round(float(near(Pq, zq, P, tol)), 2)
+   228	    return out
+   229	
+   230	
+   231	# ---------------------------------------------------------------- circumbinary
+   232	def eclipse_mask_fn(p_eb, invert=False):
+   233	    def fn(tg, fg):
+   234	        # eclipses are found on the un-flipped curve, so the flipped control masks the same cadences
+   235	        r = ot.detrend(tg, 2.0 - fg if invert else fg, 3.0)
+   236	        ok = np.isfinite(r)
+   237	        nb = max(50, int(p_eb / CAD))
+   238	        nb = min(nb, 4000)
+   239	        ph = ((tg - tg[0]) / p_eb) % 1.0
+   240	        b = np.minimum((ph * nb).astype(int), nb - 1)
+   241	        med = np.full(nb, np.nan)
+   242	        for i in range(nb):
+   243	            x = r[ok & (b == i)]
+   244	            if x.size >= 3:
+   245	                med[i] = np.median(x)
+   246	        g = np.isfinite(med)
+   247	        s = 1.4826 * np.median(np.abs(med[g] - np.median(med[g])))
+   248	        ecl = g & (med < -5 * s)
+   249	        # also catch shallow broad secondary: 3-bin smoothed
+   250	        sm = np.convolve(np.where(g, med, 0), np.ones(3) / 3, mode='same')
+   251	        ecl |= g & (sm < -6 * s / math.sqrt(3))
+   252	        # pad each eclipse phase by max(0.15 d, 30 % of its width)
+   253	        pad_bins = max(1, int(math.ceil(0.15 / (p_eb / nb))))
+   254	        e = ecl.copy()
+   255	        idx = np.flatnonzero(ecl)
+   256	        for i in idx:
+   257	            for d in range(-pad_bins, pad_bins + 1):
+   258	                e[(i + d) % nb] = True
+   259	        # widen by 30 % of each run's length
+   260	        out = e.copy()
+   261	        runs = np.flatnonzero(np.diff(np.concatenate([[0], e.astype(int), [0]])))
+   262	        for a, c in zip(runs[::2], runs[1::2]):
+   263	            w = int(math.ceil(0.3 * (c - a)))
+   264	            for d in range(a - w, c + w):
+   265	                out[d % nb] = True
+   266	        return out[b]
+   267	    return fn
+   268	
+   269	
+   270	def edge_mask(r, edge_d=0.5, gap_d=0.25):
+   271	    """True within edge_d days of the start or end of a continuous data segment (gaps > gap_d split
+   272	    segments): the running-median trend is least reliable there."""
+   273	    v = np.isfinite(r)
+   274	    e = np.zeros(r.size, bool)
+   275	    idx = np.flatnonzero(v)
+   276	    if idx.size == 0:
+   277	        return e
+   278	    br = np.flatnonzero(np.diff(idx) > gap_d / CAD)
+   279	    ne = int(edge_d / CAD)
+   280	    for seg in np.split(idx, br + 1):
+   281	        e[seg[0]: seg[0] + ne] = True
+   282	        e[max(seg[-1] - ne, 0): seg[-1] + 1] = True
+   283	    return e
+   284	
+   285	
+   286	def events(s_by_dur, tg, min_sep=1.0, k=15, edge=None):
+   287	    """Merge per-duration SES series into a list of separate events (best duration each); events
+   288	    whose centre is in `edge` are skipped (reported in the count only)."""
+   289	    stack = np.vstack([np.where(np.isfinite(s), s, -np.inf) for s in s_by_dur.values()])
+   290	    if edge is not None:
+   291	        stack[:, edge] = -np.inf
+   292	    durs = list(s_by_dur.keys())
+   293	    smax = stack.max(axis=0); arg = stack.argmax(axis=0)
+   294	    order = np.argsort(-smax)
+   295	    taken = []
+   296	    sep = int(min_sep / CAD)
+   297	    blocked = np.zeros(smax.size, bool)
+   298	    for i in order:
+   299	        if not np.isfinite(smax[i]) or len(taken) >= k:
+   300	            break
+   301	        if blocked[i]:
+   302	            continue
+   303	        taken.append({'t': round(float(tg[i]), 3), 'ses': round(float(smax[i]), 2), 'dur_h': durs[arg[i]]})
+   304	        blocked[max(0, i - sep): i + sep + 1] = True
+   305	    return taken
+   306	
+   307	
+   308	def run_cbp(a):
+   309	    kic, cache, invert, p_eb, truth = a
+   310	    try:
+   311	        tg, r, mask = prep(kic, cache, invert, 2.5, mask_fn=eclipse_mask_fn(p_eb, invert))
+   312	    except Exception as e:
+   313	        return {'kic': kic, 'mode': 'cbp', 'invert': invert, 'error': repr(e)}
+   314	    masked_frac = float(np.mean(mask)) if mask is not None else 0.0
+   315	    sdur = {}
+   316	    for dh in CBP_DURS:
+   317	        nd = max(1, int(round(dh / 24 / CAD)))
+   318	        s, _ = ot.ses(r, np.ones(nd))
+   319	        sdur[dh] = s
+   320	    ev = events(sdur, tg, edge=edge_mask(r))
+   321	    # QATS on the max-over-durations SES (circumbinary durations change from transit to transit)
+   322	    smax = np.nanmax(np.vstack([np.where(np.isfinite(s), s, np.nan) for s in sdur.values()]), axis=0)
+   323	    valid = np.isfinite(smax)
+   324	    pmin = max(10.0, 3.0 * p_eb)
+   325	    sp = ot.qats_spectrum(smax, valid, pmin, 500.0, 0.05, 0.5)
+   326	    P, m, z, top = spectrum_summary(sp, keep_top=5)
+   327	    chain = []
+   328	    if sp and top:
+   329	        b = min(sp, key=lambda x: abs(x[0] - top[0]['P']))
+   330	        chain = [round(float(tg[c]), 2) for c in b[3] if valid[c] and smax[c] > 3]
+   331	    out = {'kic': kic, 'mode': 'cbp', 'invert': invert, 'p_eb': p_eb, 'masked_frac': round(masked_frac, 3),
+   332	           'events': ev, 'qats_top': top, 'qats_chain_strong': chain}
+   333	    if truth:
+   334	        tt = np.array(truth)
+   335	        hits = []
+   336	        for e in ev:
+   337	            d = np.min(np.abs(tt - e['t'])) if tt.size else 99
+   338	            hits.append(bool(d <= 0.5))
+   339	        out['event_is_truth'] = hits
+   340	        # truth transits that fell in data (not masked/gap) and their SES
+   341	        tin = []
+   342	        for t in tt:
+   343	            i = int(round((t - tg[0]) / CAD))
+   344	            if 0 <= i < smax.size:
+   345	                lo, hi = max(0, i - 12), min(smax.size, i + 13)
+   346	                w = smax[lo:hi]
+   347	                tin.append(round(float(np.nanmax(w)), 2) if np.isfinite(w).any() else None)
+   348	            else:
+   349	                tin.append(None)
+   350	        out['truth_ses'] = tin
+   351	    return out
+   352	
+   353	
+   354	# ---------------------------------------------------------------- comets / disintegrating
+   355	def run_comet(a):
+   356	    kic, cache, invert, kp = a
+   357	    try:
+   358	        tg, r, _ = prep(kic, cache, invert, 3.0)
+   359	    except Exception as e:
+   360	        return {'kic': kic, 'mode': 'comet', 'invert': invert, 'error': repr(e)}
+   361	    sc, sm = {}, {}
+   362	    for tau in TAUS:
+   363	        k = ot.comet_kernel(tau)
+   364	        # centre the kernel so its reported time is the ingress: pad on the left with zeros
+   365	        kk = np.concatenate([np.zeros(k.size), k])
+   366	        sc[tau], _ = ot.ses(r, kk)
+   367	        sm[tau], _ = ot.ses(r, kk[::-1])
+   368	    ev = events(sc, tg, min_sep=2.0, k=15, edge=edge_mask(r))
+   369	    for e in ev:
+   370	        i = int(round((e['t'] - tg[0]) / CAD))
+   371	        e['mirror_ses'] = round(float(np.nanmax([sm[tau][i] for tau in TAUS])), 2)
+   372	        e['asym'] = round(e['ses'] - e['mirror_ses'], 2)
+   373	        e['tau_d'] = e.pop('dur_h')
+   374	    out = {'kic': kic, 'mode': 'comet', 'invert': invert, 'events': ev}
+   375	    # disintegrating-planet metrics at known short periods
+   376	    dis = []
+   377	    for lab, disp, p, ep, dur_h in kp:
+   378	        if not (p < 5 and np.isfinite(ep)):
+   379	            continue
+   380	        D = max(dur_h / 24, 0.04) if np.isfinite(dur_h) else 0.06
+   381	        ph = ((tg - ep + 0.5 * p) % p) - 0.5 * p
+   382	        ok = np.isfinite(r)
+   383	        ep_n = np.round((tg - ep) / p).astype(int)
+   384	        intr = ok & (np.abs(ph) <= D / 2)
+   385	        oot = ok & (np.abs(ph) > D) & (np.abs(ph) < 3 * D)
+   386	        sig = 1.4826 * np.median(np.abs(r[oot] - np.median(r[oot])))
+   387	        deps, errs = [], []
+   388	        for e_ in np.unique(ep_n[intr]):
+   389	            w = intr & (ep_n == e_)
+   390	            if w.sum() >= max(2, int(0.6 * D / CAD)):
+   391	                deps.append(-np.mean(r[w])); errs.append(sig / math.sqrt(w.sum()))
+   392	        deps = np.array(deps); errs = np.array(errs)
+   393	        if deps.size < 10:
+   394	            continue
+   395	        mu = np.average(deps, weights=1 / errs**2)
+   396	        chi2 = float(np.sum(((deps - mu) / errs) ** 2) / (deps.size - 1))
+   397	        pre = ok & (ph > -2.5 * D) & (ph < -1.0 * D)
+   398	        post = ok & (ph > 1.0 * D) & (ph < 2.5 * D)
+   399	        dpost = float(np.mean(r[pre]) - np.mean(r[post]))   # >0: post-egress deficit (tail)
+   400	        epost = sig * math.sqrt(1 / pre.sum() + 1 / post.sum())
+   401	        dis.append({'label': lab, 'P': p, 'depth_ppm': round(mu * 1e6, 1), 'n': int(deps.size),
+   402	                    'depth_chi2dof': round(chi2, 2), 'post_deficit_ppm': round(dpost * 1e6, 1),
+   403	                    'post_deficit_sig': round(dpost / epost, 2)})
+   404	    out['disint'] = dis
+   405	    return out
+   406	
+   407	
+   408	def main():
+   409	    ap = argparse.ArgumentParser()
+   410	    ap.add_argument('mode', choices=['ttv', 'inj', 'inj2', 'cbp', 'comet'])
+   411	    ap.add_argument('--list', required=True); ap.add_argument('--cache', required=True)
+   412	    ap.add_argument('--out', required=True); ap.add_argument('--invert', action='store_true')
+   413	    ap.add_argument('--known'); ap.add_argument('--truth')
+   414	    ap.add_argument('--n', type=int, default=200); ap.add_argument('--seed', type=int, default=20261216)
+   415	    ap.add_argument('--procs', type=int, default=4)
+   416	    a = ap.parse_args()
+   417	    kics = [int(x) for x in open(a.list).read().split()]
+   418	    known, eb = load_known(a.known)
+   419	    if a.mode == 'ttv':
+   420	        jobs = [(k, a.cache, a.invert, known) for k in kics]; fn = run_ttv
+   421	    elif a.mode == 'inj':
+   422	        rng = random.Random(a.seed)
+   423	        jobs = []
+   424	        for i in range(a.n):
+   425	            jobs.append((rng.choice(kics), a.cache, rng.choice([6.0, 15.0, 40.0, 90.0]),
+   426	                         rng.choice([2.5, 5.0]), rng.choice([7.0, 9.0, 12.0, 16.0]),
+   427	                         rng.choice([0.0, 1.0, 3.0, 6.0]), rng.choice([10, 25, 60]),
+   428	                         rng.uniform(0, 2 * math.pi), a.seed * 1000 + i))
+   429	        fn = run_inj
+   430	    elif a.mode == 'inj2':
+   431	        rng = random.Random(a.seed)
+   432	        jobs = []
+   433	        for i in range(a.n):
+   434	            null = i % 3 == 0                      # one in three: nothing planted (half of those flipped)
+   435	            jobs.append((rng.choice(kics), a.cache, rng.choice([6.0, 15.0, 40.0, 90.0]), rng.choice([2.5, 5.0]),
+   436	                         0.0 if null else rng.choice([8.0, 10.0, 14.0, 20.0]),
+   437	                         rng.choice([0.0, 1.0, 2.0, 4.0]), rng.choice([10, 25, 60]),
+   438	                         rng.uniform(0, 2 * math.pi), a.seed * 1000 + i, null and (i % 2 == 1)))
+   439	        fn = run_inj2
+   440	    elif a.mode == 'cbp':
+   441	        truth = {}
+   442	        if a.truth:
+   443	            for r in csv.DictReader(open(a.truth)):
+   444	                if r['kind'] in ('primary', 'secondary'):
+   445	                    truth.setdefault(int(r['kic']), []).append(float(r['time_bkjd']))
+   446	        jobs = []
+   447	        for k in kics:
+   448	            ps = [p for p in eb.get(k, []) if p > 0.3]
+   449	            if not ps:
+   450	                print(f'{k}: no EB period, skipped', file=sys.stderr); continue
+   451	            jobs.append((k, a.cache, a.invert, min(ps, key=lambda p: abs(p - np.median(ps))), sorted(set(truth.get(k, [])))))
+   452	        fn = run_cbp
+   453	    else:
+   454	        jobs = [(k, a.cache, a.invert, known.get(k, [])) for k in kics]; fn = run_comet
+   455	    with Pool(a.procs) as pool, open(a.out, 'a') as fo:
+   456	        for res in pool.imap_unordered(fn, jobs):
+   457	            fo.write(json.dumps(res) + '\n'); fo.flush()
+   458	            print(res.get('kic'), res.get('error', 'ok'), file=sys.stderr, flush=True)
+   459	
+   460	
+   461	if __name__ == '__main__':
+   462	    main()
+
+
+===== FILE: llm/facts/repo/tools/analysis/odd_transits.py (277 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Odd-transit pilot (stretch goal: planets that don't follow the solar system's tidy pattern).
+     3	
+     4	NASA's search (and ours) folds each light curve on a strictly periodic ephemeris with box-shaped
+     5	dips. Three kinds of real transits break that assumption:
+     6	
+     7	  ttv   transits whose times wobble (planets tugging each other); the fold smears them.
+     8	  cbp   planets around two stars (circumbinary); transit times and durations change from one
+     9	        transit to the next by days and hours, and the eclipses of the two stars dominate the curve.
+    10	  comet lopsided dips: a sharp ingress and a slow, tail-like egress (exocomets, disintegrating
+    11	        planets).
+    12	
+    13	Shared machinery on a uniform 29.4-minute grid (gaps are NaN):
+    14	  load()      PDCSAP long-cadence flux, quality 0 only, per-quarter normalised; --invert flips the
+    15	              flux (dips become bumps) for the false-alarm control used throughout this project.
+    16	  detrend()   running median (window W days) per continuous segment, masked cadences excluded.
+    17	  ses()       single-event statistic of a template (box or comet) at every cadence: depth estimate
+    18	              divided by the local robust scatter of that depth estimate (+-3 d), so red noise at the
+    19	              template's own time scale is in the denominator.
+    20	  qats()      quasi-periodic search (after Carter & Agol 2013, QATS): the best chain of events whose
+    21	              consecutive spacings lie in [P - dP, P + dP], found by dynamic programming; a strictly
+    22	              periodic fold is the special case dP = 0. Chains may run through data gaps (those slots
+    23	              add nothing). Statistic: sum of SES on the chain / sqrt(number of chain events with data).
+    24	  fold_mes()  the ordinary strictly periodic fold (best epoch, fine period search near a given P),
+    25	              as the baseline the odd searches are compared with.
+    26	
+    27	This is a pilot tool: everything here is measured against known systems and flipped/control stars
+    28	before any claim. Subcommands write JSON lines; see tools/analysis/odd_pilot.py for the scoring.
+    29	"""
+    30	import glob, json, math, os, sys
+    31	import numpy as np
+    32	from scipy.ndimage import maximum_filter1d
+    33	
+    34	CAD = 29.4243814 / 1440.0
+    35	
+    36	
+    37	def load(kic, cache, invert=False):
+    38	    from astropy.io import fits
+    39	    d = os.path.join(cache, f'{kic:09d}')
+    40	    T, F = [], []
+    41	    for p in sorted(glob.glob(os.path.join(d, f'kplr{kic:09d}-*_llc.fits'))):
+    42	        with fits.open(p) as h:
+    43	            t = np.asarray(h[1].data['TIME'], float)
+    44	            f = np.asarray(h[1].data['PDCSAP_FLUX'], float)
+    45	            q = np.asarray(h[1].data['SAP_QUALITY'], int)
+    46	        ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
+    47	        if ok.sum() < 100:
+    48	            continue
+    49	        f = f[ok] / np.nanmedian(f[ok])
+    50	        T.append(t[ok]); F.append(f)
+    51	    if not T:
+    52	        raise IOError(f'no light curve for {kic}')
+    53	    t = np.concatenate(T); f = np.concatenate(F)
+    54	    o = np.argsort(t); t, f = t[o], f[o]
+    55	    if invert:
+    56	        f = 2.0 - f
+    57	    return t, f
+    58	
+    59	
+    60	def to_grid(t, f):
+    61	    t0 = t[0]
+    62	    i = np.round((t - t0) / CAD).astype(int)
+    63	    n = i[-1] + 1
+    64	    g = np.full(n, np.nan)
+    65	    g[i] = f
+    66	    return t0 + np.arange(n) * CAD, g
+    67	
+    68	
+    69	def detrend(tg, fg, window=2.0, mask=None, node=0.25, clip_sign=1):
+    70	    """Running median per continuous segment (gaps > 1 d split segments). mask: True = exclude from
+    71	    the trend (e.g. eclipses), those cadences are set NaN in the output.
+    72	    clip_sign: +1 clips cadences more than 5 sigma ABOVE the trend (flares, cosmic rays in a real light curve);
+    73	    -1 clips those more than 5 sigma BELOW it, which is the same cut mirrored for a flipped (f -> 2 - f) light
+    74	    curve, so that a flipped control is processed exactly as the mirror image of the real one."""
+    75	    f = fg.copy()
+    76	    if mask is not None:
+    77	        f[mask] = np.nan
+    78	    out = np.full_like(f, np.nan)
+    79	    good = np.isfinite(f)
+    80	    idx = np.flatnonzero(good)
+    81	    if idx.size == 0:
+    82	        return out
+    83	    br = np.flatnonzero(np.diff(tg[idx]) > 1.0)
+    84	    for seg in np.split(idx, br + 1):
+    85	        ts, fs = tg[seg], f[seg]
+    86	        if ts[-1] - ts[0] < 0.5:
+    87	            continue
+    88	        nodes = np.arange(ts[0], ts[-1] + node, node)
+    89	        med = np.full(nodes.size, np.nan)
+    90	        lo = np.searchsorted(ts, nodes - window / 2); hi = np.searchsorted(ts, nodes + window / 2)
+    91	        for k in range(nodes.size):
+    92	            if hi[k] - lo[k] >= 10:
+    93	                med[k] = np.median(fs[lo[k]:hi[k]])
+    94	        ok = np.isfinite(med)
+    95	        if ok.sum() < 2:
+    96	            continue
+    97	        trend = np.interp(ts, nodes[ok], med[ok])
+    98	        out[seg] = fs / trend - 1.0
+    99	    # clip outliers above the trend (flares, cosmic rays) only; dips are the signal. For a flipped light curve
+   100	    # the flares lie below the trend, so the mirrored cut (clip_sign=-1) is applied instead.
+   101	    r = out[np.isfinite(out)]
+   102	    if r.size:
+   103	        s = 1.4826 * np.median(np.abs(r - np.median(r)))
+   104	        out[clip_sign * out > 5 * s] = np.nan
+   105	    return out
+   106	
+   107	
+   108	def comet_kernel(tau_d, nmax=None):
+   109	    """Sharp ingress, exponential egress (Rappaport-style exocomet / dust-tail profile), unit peak,
+   110	    truncated at 4 tau. Returned left-to-right in time."""
+   111	    n = int(math.ceil(4 * tau_d / CAD)) + 1
+   112	    k = np.exp(-np.arange(n) * CAD / tau_d)
+   113	    return k
+   114	
+   115	
+   116	def ses(r, kernel, block=1.0, halfwin=3.0, minfrac=0.75):
+   117	    """Matched-filter depth estimate of a unit-depth template `kernel` (positive = dip) centred
+   118	    on each cadence of residual series r (NaN = no data), divided by the local robust scatter of
+   119	    that depth series. Returns (ses, depth)."""
+   120	    k = np.asarray(kernel, float)
+   121	    n = k.size
+   122	    x = np.where(np.isfinite(r), -r, 0.0)
+   123	    v = np.isfinite(r).astype(float)
+   124	    num = np.convolve(x, k[::-1], mode='full')[: x.size + n - 1]
+   125	    den = np.convolve(v, (k * k)[::-1], mode='full')[: x.size + n - 1]
+   126	    cov = np.convolve(v, k[::-1] * 0 + 1, mode='full')[: x.size + n - 1]
+   127	    # template starting at cadence j: entries j..j+n-1 -> full-conv index j+n-1; centre at j + n//2
+   128	    j = np.arange(x.size) - n // 2
+   129	    jj = j + n - 1
+   130	    okj = (j >= 0) & (jj < num.size)
+   131	    dep = np.full(x.size, np.nan)
+   132	    good = np.zeros(x.size, bool)
+   133	    good[okj] = (cov[jj[okj]] >= minfrac * n) & (den[jj[okj]] > 0)
+   134	    dep[good] = num[jj[good]] / den[jj[good]]
+   135	    # local robust scatter of the depth series
+   136	    nb = int(round(block / CAD)); hw = int(round(halfwin / block))
+   137	    # the scatter needs several kernel lengths of depth samples: widen the window for long kernels (a template
+   138	    # longer than ~2.3 d, e.g. a comet tail with tau >= 0.5 d, would otherwise never get a scatter estimate)
+   139	    hw = max(hw, int(math.ceil((3 * n / nb - 1) / 2)))
+   140	    nblk = int(math.ceil(x.size / nb))
+   141	    sig = np.full(nblk, np.nan)
+   142	    for b in range(nblk):
+   143	        lo = max(0, (b - hw) * nb); hi = min(x.size, (b + hw + 1) * nb)
+   144	        d = dep[lo:hi]; d = d[np.isfinite(d)]
+   145	        if d.size >= 3 * n and d.size >= 20:
+   146	            sig[b] = 1.4826 * np.median(np.abs(d - np.median(d)))
+   147	    okb = np.isfinite(sig) & (sig > 0)
+   148	    if okb.sum() == 0:
+   149	        return np.full(x.size, np.nan), dep
+   150	    sig = np.interp(np.arange(nblk), np.flatnonzero(okb), sig[okb])
+   151	    s = dep / np.repeat(sig, nb)[: x.size]
+   152	    return s, dep
+   153	
+   154	
+   155	def trailing_max(a, w):
+   156	    """m[i] = max(a[max(0, i-w+1) : i+1])."""
+   157	    if w <= 1:
+   158	        return a.copy()
+   159	    pad = np.concatenate([np.full(w - 1, -np.inf), a])
+   160	    m = maximum_filter1d(pad, size=w, origin=(w - 1) // 2 if w % 2 else w // 2 - 1 + 0, mode='nearest')
+   161	    # maximum_filter1d with origin o centres the window at i+o; we want window [i-w+1, i]
+   162	    return m[w - 1:]
+   163	
+   164	
+   165	def _trailing_max_checked(a, w):
+   166	    m = trailing_max(a, w)
+   167	    return m
+   168	
+   169	
+   170	def qats(s, lmin, lmax, return_chain=False):
+   171	    """Best chain sum: S[j] = s[j] + max(S[k], k in [j-lmax, j-lmin]); chains start in [0, lmax)
+   172	    and end in [N-lmax, N). s must have NaN replaced by 0 (gaps). Returns (best_sum, end, S)."""
+   173	    N = s.size
+   174	    S = s.copy()
+   175	    w = lmax - lmin + 1
+   176	    b = lmin
+   177	    while b < N:
+   178	        e = min(b + lmin, N)
+   179	        lo = max(0, b - lmax)
+   180	        seg = S[lo:b]
+   181	        tm = trailing_max(seg, w)
+   182	        # for j in [b, e): window end = j - lmin -> index (j - lmin - lo) in seg
+   183	        ends = np.arange(b, e) - lmin - lo
+   184	        prev = tm[ends]
+   185	        js = np.arange(b, e)
+   186	        start_ok = js < lmax
+   187	        prev = np.where(start_ok, np.maximum(prev, 0.0), prev)
+   188	        S[b:e] = s[b:e] + prev
+   189	        b = e
+   190	    tail = S[max(0, N - lmax):]
+   191	    end = max(0, N - lmax) + int(np.argmax(tail))
+   192	    return float(S[end]), end, S
+   193	
+   194	
+   195	def backtrack(S, s, end, lmin, lmax):
+   196	    chain = [end]
+   197	    j = end
+   198	    while j >= lmax or (j >= lmin and S[j] - s[j] > 1e-12):
+   199	        lo = max(0, j - lmax); hi = j - lmin + 1
+   200	        if hi <= lo:
+   201	            break
+   202	        k = lo + int(np.argmax(S[lo:hi]))
+   203	        if j < lmax and S[k] <= 0:
+   204	            break
+   205	        chain.append(k); j = k
+   206	    return chain[::-1]
+   207	
+   208	
+   209	def qats_spectrum(s, valid, pmin, pmax, frac, dur_d):
+   210	    """Quasi-periodic search over mean spacing P: windows [P-dP, P+dP], dP = max(frac*P, dur),
+   211	    P stepping by dP. Returns list of (P, mes, n_valid, chain)."""
+   212	    s0 = np.where(np.isfinite(s), s, 0.0)
+   213	    out = []
+   214	    P = pmin
+   215	    span = s.size * CAD
+   216	    while P <= pmax and span / P >= 2.0:
+   217	        dP = max(frac * P, dur_d)
+   218	        lmin = max(1, int(math.floor((P - dP) / CAD))); lmax = int(math.ceil((P + dP) / CAD))
+   219	        best, end, S = qats(s0, lmin, lmax)
+   220	        ch = backtrack(S, s0, end, lmin, lmax)
+   221	        nv = int(sum(valid[c] for c in ch))
+   222	        if nv >= 2:
+   223	            mes = float(sum(s0[c] for c in ch)) / math.sqrt(nv)
+   224	            out.append((P, mes, nv, ch))
+   225	        P += dP
+   226	    return out
+   227	
+   228	
+   229	def fold_mes(s, valid, period, rel=0.003, t_span=None, dur_d=0.1):
+   230	    """Strictly periodic fold: best (MES, period, epoch index) for periods within period*(1 +- rel),
+   231	    period step small enough that the phase drifts < dur/2 over the data."""
+   232	    s0 = np.where(np.isfinite(s), s, 0.0)
+   233	    v = valid.astype(float)
+   234	    N = s.size
+   235	    T = N * CAD
+   236	    step = max(period * dur_d / (2 * T), 1e-6)
+   237	    best = (-np.inf, period, 0)
+   238	    i = np.arange(N)
+   239	    for P in np.arange(period * (1 - rel), period * (1 + rel) + step, step):
+   240	        nb = int(math.ceil(P / CAD))
+   241	        ph = np.floor(((i * CAD) % P) / CAD).astype(int)
+   242	        ph[ph >= nb] = nb - 1
+   243	        num = np.bincount(ph, weights=s0, minlength=nb)
+   244	        cnt = np.bincount(ph, weights=v, minlength=nb)
+   245	        with np.errstate(invalid='ignore', divide='ignore'):
+   246	            mes = np.where(cnt >= 2, num / np.sqrt(np.maximum(cnt, 1)), -np.inf)
+   247	        k = int(np.argmax(mes))
+   248	        if mes[k] > best[0]:
+   249	            best = (float(mes[k]), float(P), k)
+   250	    return best
+   251	
+   252	
+   253	def fold_spectrum(s, valid, pmin, pmax, dstep, tol_cad=0):
+   254	    """Fold MES over periods pmin..pmax with phase drift <= dstep/2 over the data. tol_cad > 0 first
+   255	    replaces each SES by its max over +-tol_cad cadences: a 'TTV-tolerant fold' that lets every
+   256	    transit sit anywhere within +-tol of a linear ephemeris (noise floor rises accordingly; the
+   257	    spectrum is normalised per star by zspec). Returns (P array, MES array)."""
+   258	    s0 = np.where(np.isfinite(s), s, -np.inf if tol_cad else 0.0)
+   259	    if tol_cad:
+   260	        s0 = maximum_filter1d(s0, size=2 * tol_cad + 1, mode='constant', cval=-np.inf)
+   261	        s0 = np.where(np.isfinite(s0), s0, 0.0)
+   262	        v = (maximum_filter1d(valid.astype(np.int8), size=2 * tol_cad + 1) > 0).astype(float)
+   263	    else:
+   264	        v = valid.astype(float)
+   265	    N = s0.size; T = N * CAD
+   266	    i = np.arange(N) * CAD
+   267	    Ps, Ms = [], []
+   268	    P = pmin
+   269	    while P <= pmax:
+   270	        nb = int(math.ceil(P / CAD))
+   271	        ph = np.minimum((np.mod(i, P) / CAD).astype(np.int64), nb - 1)
+   272	        num = np.bincount(ph, weights=s0, minlength=nb)
+   273	        cnt = np.bincount(ph, weights=v, minlength=nb)
+   274	        mes = np.where(cnt >= 2, num / np.sqrt(np.maximum(cnt, 1)), -np.inf)
+   275	        Ps.append(P); Ms.append(float(mes.max()))
+   276	        P += max(P * dstep / (2 * T), 1e-5)
+   277	    return np.array(Ps), np.array(Ms)
+
+
+===== FILE: llm/facts/repo/tools/analysis/ogle_pilot.py (217 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Microlensing pilot, part B: can a simple, automatic fit find known microlensing planets in public OGLE
+     3	alert-system (EWS) photometry?
+     4	
+     5	Sample (all OGLE-IV EWS events, 2011-2019):
+     6	  planets   hosts of microlensing planets in the NASA Exoplanet Archive (pscomppars, discoverymethod
+     7	            Microlensing) whose name is an OGLE-YYYY-BLG-NNNN event (planets named only by KMTNet or MOA
+     8	            are left out: their OGLE number, if any, is not in the table);
+     9	  ffp       short events published as free-floating-planet candidates (--ffp);
+    10	  control   --n-control random event numbers per year, 2016-2019, not in the lists above (mostly single
+    11	            lenses; a few percent are binary stars, whose caustics are real anomalies too).
+    12	For each event: download phot.dat (HJD, I mag, error, seeing, sky), fit a point-source point-lens model
+    13	(t0, tE, u0; source and blend flux linear), rescale the errors so the residuals' robust scatter is 1,
+    14	then scan the residuals within 2 tE of the peak for a localised deviation: a Gaussian bump or dip of
+    15	width 0.02-2 d at every data time, Delta chi2 = (sum r g)^2 / sum g^2 (r = normalised residuals), with
+    16	at least 4 points above half its peak. The PSPL fit is redone with the best window masked and the scan
+    17	repeated (an anomaly pulls the first fit). Output: OUT/ogle_events.csv (one line per event), the
+    18	anomaly statistic's distribution for each group, and OUT/kmt_probe.txt: what KMTNet's public pages serve.
+    19	Only numpy and scipy. Network: exoplanetarchive.ipac.caltech.edu, ogle.astrouw.edu.pl, kmtnet.kasi.re.kr.
+    20	"""
+    21	import argparse, csv, io, math, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+    22	
+    23	import numpy as np
+    24	from scipy.optimize import least_squares
+    25	
+    26	EWS = 'https://ogle.astrouw.edu.pl/ogle4/ews/{y}/blg-{n:04d}/phot.dat'
+    27	TAP = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
+    28	FFP = ['OGLE-2012-BLG-1323', 'OGLE-2016-BLG-1540', 'OGLE-2016-BLG-1928', 'OGLE-2019-BLG-0551']
+    29	WIDTHS = (0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0)
+    30	
+    31	
+    32	def get(url, tries=4):
+    33	    for i in range(tries):
+    34	        try:
+    35	            req = urllib.request.Request(url, headers={'User-Agent': 'kepler-tps-rewrite microlensing pilot'})
+    36	            return urllib.request.urlopen(req, timeout=60).read()
+    37	        except urllib.error.HTTPError as e:
+    38	            if e.code < 500 or i == tries - 1:
+    39	                raise
+    40	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+    41	            if i == tries - 1:
+    42	                raise
+    43	        time.sleep(2 ** i)
+    44	
+    45	
+    46	def planet_hosts():
+    47	    q = ("select pl_name,hostname,disc_year,pl_bmasse,pl_orbsmax from pscomppars "
+    48	         "where discoverymethod='Microlensing'")
+    49	    txt = get(f'{TAP}?query={urllib.parse.quote(q)}&format=csv').decode()
+    50	    rows = list(csv.DictReader(io.StringIO(txt)))
+    51	    hosts = {}
+    52	    for r in rows:
+    53	        m = re.search(r'OGLE-(\d{4})-BLG-(\d{3,4})', r['hostname'])
+    54	        if not m:
+    55	            continue
+    56	        y, n = int(m.group(1)), int(m.group(2))
+    57	        if 2011 <= y <= 2019:
+    58	            hosts.setdefault((y, n), []).append(r)
+    59	    return hosts, len(rows)
+    60	
+    61	
+    62	def A(u):
+    63	    return (u * u + 2) / (u * np.sqrt(u * u + 4))
+    64	
+    65	
+    66	def pspl_fit(t, F, s, t0g, mask=None):
+    67	    """Best PSPL (t0, tE, u0) with source/blend flux solved linearly; coarse grid then least squares."""
+    68	    use = np.ones(t.size, bool) if mask is None else mask
+    69	
+    70	    def lin(p):
+    71	        t0, ltE, u0 = p
+    72	        a = A(np.sqrt(u0 * u0 + ((t[use] - t0) / math.exp(ltE)) ** 2))
+    73	        X = np.vstack([a, np.ones_like(a)]).T / s[use, None]
+    74	        coef, *_ = np.linalg.lstsq(X, F[use] / s[use], rcond=None)
+    75	        return coef, F[use] / s[use] - X @ coef
+    76	    best = None
+    77	    for ltE in np.log([0.1, 0.3, 1, 3, 10, 30, 100]):
+    78	        for u0 in (0.01, 0.05, 0.2, 0.5, 1.0):
+    79	            r = lin((t0g, ltE, u0))[1]
+    80	            c2 = float(r @ r)
+    81	            if best is None or c2 < best[0]:
+    82	                best = (c2, (t0g, ltE, u0))
+    83	    p0 = best[1]
+    84	    r = least_squares(lambda p: lin(p)[1], p0, bounds=([t0g - 50, math.log(0.01), 1e-4], [t0g + 50, math.log(500), 3]),
+    85	                      x_scale=[1.0, 0.3, 0.05], max_nfev=2000)
+    86	    coef, _ = lin(r.x)
+    87	    t0, ltE, u0 = r.x
+    88	    model = coef[0] * A(np.sqrt(u0 * u0 + ((t - t0) / math.exp(ltE)) ** 2)) + coef[1]
+    89	    return dict(t0=float(t0), tE=float(math.exp(ltE)), u0=float(u0), fs=float(coef[0]), fb=float(coef[1])), model
+    90	
+    91	
+    92	def scan(t, r, sel):
+    93	    """Best localised bump/dip in normalised residuals r over the points in sel. Returns (dchi2, tc, w, amp)."""
+    94	    best = (0.0, float('nan'), float('nan'), 0.0)
+    95	    ts, rs = t[sel], r[sel]
+    96	    for w in WIDTHS:
+    97	        for tc in ts:
+    98	            g = np.exp(-0.5 * ((ts - tc) / w) ** 2)
+    99	            m = g > 0.01
+   100	            if (g > 0.5).sum() < 4:
+   101	                continue
+   102	            num = float(np.dot(rs[m], g[m])); den = float(np.dot(g[m], g[m]))
+   103	            d = num * num / den
+   104	            if d > best[0]:
+   105	                best = (d, float(tc), w, num / den)
+   106	    return best
+   107	
+   108	
+   109	def analyse(txt):
+   110	    d = np.loadtxt(io.StringIO(txt), usecols=(0, 1, 2))
+   111	    d = d[np.isfinite(d).all(axis=1)]
+   112	    t, mag, em = d[:, 0] - 2450000, d[:, 1], d[:, 2]
+   113	    F = 10 ** (-0.4 * (mag - 18)); s = 0.4 * math.log(10) * F * np.clip(em, 0.003, None)
+   114	    # peak guess: highest 5-point running median
+   115	    o = np.argsort(t); t, F, s = t[o], F[o], s[o]
+   116	    k = 5
+   117	    sm = np.array([np.median(F[max(0, i - k // 2):i + k // 2 + 1]) for i in range(F.size)])
+   118	    t0g = float(t[np.argmax(sm)])
+   119	    keep = np.abs(t - t0g) < 400                       # the event's season and the next/previous one
+   120	    t, F, s = t[keep], F[keep], s[keep]
+   121	    par, model = pspl_fit(t, F, s, t0g)
+   122	    r = (F - model) / s
+   123	    k_err = 1.4826 * np.median(np.abs(r - np.median(r)))
+   124	    k_err = max(k_err, 1.0)
+   125	    r /= k_err
+   126	    sel = np.abs(t - par['t0']) <= max(2 * par['tE'], 1.0)
+   127	    d1 = scan(t, r, sel)
+   128	    # refit with the anomaly window masked, rescan (an anomaly drags the first PSPL fit)
+   129	    if np.isfinite(d1[1]):
+   130	        mask = np.abs(t - d1[1]) > 2 * d1[2]
+   131	        try:
+   132	            par2, model2 = pspl_fit(t, F, s, par['t0'], mask)
+   133	            r2 = (F - model2) / s / k_err
+   134	            sel2 = np.abs(t - par2['t0']) <= max(2 * par2['tE'], 1.0)
+   135	            d2 = scan(t, r2, sel2)
+   136	            if d2[0] > d1[0]:
+   137	                par, d1 = par2, d2
+   138	        except (ValueError, np.linalg.LinAlgError):
+   139	            pass
+   140	    chi2_pspl = float(np.sum(r[sel] ** 2))
+   141	    npk = int(sel.sum())
+   142	    return dict(npts=int(t.size), npeak=npk, err_scale=round(float(k_err), 3), chi2dof_peak=round(chi2_pspl / max(1, npk - 3), 3),
+   143	                t0=round(par['t0'], 4), tE=round(par['tE'], 4), u0=round(par['u0'], 5),
+   144	                Amax=round(float(A(max(par['u0'], 1e-4))), 2),
+   145	                anom_dchi2=round(d1[0], 1), anom_t=round(d1[1], 4), anom_w=d1[2], anom_amp=round(d1[3], 3))
+   146	
+   147	
+   148	def kmt_probe(out):
+   149	    lines = []
+   150	    for url in ('https://kmtnet.kasi.re.kr/ulens/', 'https://kmtnet.kasi.re.kr/~ulens/',
+   151	                'https://kmtnet.kasi.re.kr/ulens/event/2019/', 'https://kmtnet.kasi.re.kr/~ulens/event/2019/'):
+   152	        try:
+   153	            b = get(url, tries=2)
+   154	            lines.append(f'== {url} OK {len(b)} bytes\n' + b[:6000].decode('utf-8', 'replace'))
+   155	        except Exception as e:  # noqa: BLE001
+   156	            lines.append(f'== {url} FAILED {type(e).__name__}: {e}')
+   157	    open(os.path.join(out, 'kmt_probe.txt'), 'w').write('\n\n'.join(lines))
+   158	
+   159	
+   160	def main():
+   161	    ap = argparse.ArgumentParser()
+   162	    ap.add_argument('--out', required=True)
+   163	    ap.add_argument('--n-control', type=int, default=40)
+   164	    ap.add_argument('--seed', type=int, default=20261217)
+   165	    a = ap.parse_args()
+   166	    os.makedirs(a.out, exist_ok=True)
+   167	    kmt_probe(a.out)
+   168	    hosts, nall = planet_hosts()
+   169	    print(f'{nall} microlensing planets in the archive; {len(hosts)} OGLE-IV EWS host events (2011-2019)', flush=True)
+   170	    events = [(y, n, 'planet', ';'.join(r['pl_name'] for r in rs)) for (y, n), rs in sorted(hosts.items())]
+   171	    for name in FFP:
+   172	        y, n = int(name[5:9]), int(name[-4:])
+   173	        if (y, n) not in hosts:
+   174	            events.append((y, n, 'ffp', name))
+   175	    rng = np.random.default_rng(a.seed)
+   176	    taken = {(y, n) for y, n, _, _ in events}
+   177	    for y in (2016, 2017, 2018, 2019):
+   178	        cnt = 0
+   179	        for n in rng.permutation(np.arange(1, 1400)):
+   180	            if (y, int(n)) not in taken:
+   181	                events.append((y, int(n), 'control', '')); cnt += 1
+   182	                if cnt >= a.n_control:
+   183	                    break
+   184	    rows = []
+   185	    for y, n, grp, name in events:
+   186	        row = dict(event=f'OGLE-{y}-BLG-{n:04d}', group=grp, planets=name)
+   187	        try:
+   188	            txt = get(EWS.format(y=y, n=n)).decode('utf-8', 'replace')
+   189	            row.update(analyse(txt)); row['status'] = 'ok'
+   190	        except urllib.error.HTTPError as e:
+   191	            row['status'] = f'http{e.code}'
+   192	        except Exception as e:  # noqa: BLE001 - one bad event must not stop the pilot
+   193	            row['status'] = f'error:{type(e).__name__}:{e}'[:120]
+   194	        rows.append(row)
+   195	        print(row['event'], grp, row['status'], row.get('tE'), row.get('anom_dchi2'), flush=True)
+   196	    keys = []
+   197	    for r in rows:
+   198	        for k in r:
+   199	            if k not in keys:
+   200	                keys.append(k)
+   201	    with open(os.path.join(a.out, 'ogle_events.csv'), 'w', newline='') as f:
+   202	        w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(rows)
+   203	    # summary: fraction above several thresholds, per group
+   204	    lines = []
+   205	    for thr in (25, 50, 100, 200, 500, 1000):
+   206	        parts = []
+   207	        for g in ('planet', 'ffp', 'control'):
+   208	            v = [r['anom_dchi2'] for r in rows if r['group'] == g and r.get('status') == 'ok']
+   209	            if v:
+   210	                parts.append(f'{g} {sum(x >= thr for x in v)}/{len(v)}')
+   211	        lines.append(f'anomaly dchi2 >= {thr}: ' + ', '.join(parts))
+   212	    open(os.path.join(a.out, 'summary.txt'), 'w').write('\n'.join(lines) + '\n')
+   213	    print('\n'.join(lines))
+   214	
+   215	
+   216	if __name__ == '__main__':
+   217	    sys.exit(main())

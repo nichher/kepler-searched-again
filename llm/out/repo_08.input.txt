@@ -1,0 +1,2350 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_08.txt (10 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tests/golden/wt_golden.py  (branch origin/followup-ports)
+     3	tests/golden/wt_independent.py  (branch origin/followup-ports)
+     4	tests/test_single_events.py  (branch origin/vet-v24)
+     5	tools/ab_gpu.cu  (branch origin/tess-check-run)
+     6	tools/analysis/anomalies.py  (branch origin/vet-v24)
+     7	tools/analysis/batch_candidates.py  (branch origin/vet-v24)
+     8	tools/analysis/centroid_stack.py  (branch origin/vet-v24)
+     9	tools/analysis/diff_image.py  (branch origin/vet-v24)
+    10	tools/analysis/diff_image_periodic.py  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/tests/golden/wt_golden.py (393 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""wt_golden.py - Golden accuracy tests comparing C/CUDA ports against wotan 2.1.2.
+     3	
+     4	Ported test harness for wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke).
+     5	Builds libwt_slide.so via gcc, runs wotan.flatten vs wt_flatten (and wt_flatten_batch)
+     6	across synthetic Kepler-like light curves and edge cases, and also tests the CUDA CLI
+     7	when nvcc and an NVIDIA GPU are available. Exits with status 1 if any relative
+     8	difference exceeds 1e-10 or if NaN masks disagree.
+     9	"""
+    10	from __future__ import print_function, division
+    11	
+    12	import ctypes
+    13	import os
+    14	import shutil
+    15	import subprocess
+    16	import sys
+    17	import tempfile
+    18	import warnings
+    19	
+    20	import numpy as np
+    21	import wotan
+    22	
+    23	ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    24	TOL = 1e-10
+    25	
+    26	METHODS = [
+    27	    ("biweight", 1),
+    28	    ("andrewsinewave", 2),
+    29	    ("welsch", 3),
+    30	    ("median", 5),
+    31	    ("mean", 6),
+    32	    ("hampelfilt", 9),
+    33	    ("huber_psi", 10),
+    34	]
+    35	
+    36	
+    37	def add_limb_darkened_transit(time, flux, t0, period, dur, depth, u1=0.4, u2=0.26):
+    38	    """Add a simple quadratic limb-darkened transit dip."""
+    39	    phase = ((time - t0 + 0.5 * period) % period) - 0.5 * period
+    40	    in_tr = np.abs(phase) < 0.5 * dur
+    41	    b = 2.0 * np.abs(phase[in_tr]) / dur  # impact parameter proxy in [0, 1)
+    42	    mu = np.sqrt(np.clip(1.0 - b * b, 0.0, 1.0))
+    43	    ld = 1.0 - u1 * (1.0 - mu) - u2 * (1.0 - mu) ** 2
+    44	    ld_norm = 1.0 - u1 / 3.0 - u2 / 6.0
+    45	    flux[in_tr] -= depth * (ld / ld_norm)
+    46	
+    47	
+    48	def add_box_transit(time, flux, t0, period, dur, depth):
+    49	    phase = ((time - t0 + 0.5 * period) % period) - 0.5 * period
+    50	    flux[np.abs(phase) < 0.5 * dur] -= depth
+    51	
+    52	
+    53	def make_cases():
+    54	    """Build synthetic Kepler-like light curves and edge cases."""
+    55	    rng = np.random.default_rng(42)
+    56	    cases = []
+    57	
+    58	    # 1. Kepler 29.4-min long cadence, 4 years, 2% spot variability, box + LD transits,
+    59	    #    3 gaps > break_tolerance, NaNs/infs, unsorted chunk, edge_cutoff > 0.
+    60	    cad_lc = 29.4 / 1440.0
+    61	    t = np.arange(0.0, 4.0 * 365.25, cad_lc)
+    62	    keep = ~(((t > 180.0) & (t < 185.0)) |
+    63	             ((t > 620.0) & (t < 628.0)) |
+    64	             ((t > 1100.0) & (t < 1103.5)))
+    65	    t = t[keep].copy()
+    66	    f = (1.0
+    67	         + 0.02 * np.sin(2.0 * np.pi * t / 13.7)
+    68	         + 0.008 * np.cos(2.0 * np.pi * t / 6.85 + 0.5)
+    69	         + rng.normal(0.0, 5e-4, size=len(t)))
+    70	    add_box_transit(t, f, t0=12.3, period=31.4, dur=0.18, depth=0.004)
+    71	    add_limb_darkened_transit(t, f, t0=5.1, period=19.2, dur=0.14, depth=0.0025)
+    72	    # Inject NaNs and infs in both time and flux
+    73	    f[100:105] = np.nan
+    74	    t[500] = np.nan
+    75	    f[1000] = np.inf
+    76	    t[1500] = -np.inf
+    77	    # Unsorted chunk
+    78	    chunk = slice(2000, 2250)
+    79	    perm = rng.permutation(250)
+    80	    t[chunk] = t[chunk][perm]
+    81	    f[chunk] = f[chunk][perm]
+    82	    cases.append(dict(
+    83	        name="kepler_lc_4yr",
+    84	        time=t, flux=f, mask=None,
+    85	        window=0.75, edge_cutoff=0.1, break_tolerance=-1.0, cval=0.0,
+    86	    ))
+    87	
+    88	    # 2. Kepler 29.4-min long cadence, 1 year, 3% spot variability, masked transit,
+    89	    #    break_tolerance = 0 (infinity), NaNs.
+    90	    t = np.arange(0.0, 365.25, cad_lc)
+    91	    keep = ~(((t > 90.0) & (t < 92.0)) | ((t > 240.0) & (t < 244.0)))
+    92	    t = t[keep].copy()
+    93	    f = (1.0
+    94	         + 0.03 * np.sin(2.0 * np.pi * t / 9.3)
+    95	         + rng.normal(0.0, 4e-4, size=len(t)))
+    96	    add_limb_darkened_transit(t, f, t0=4.0, period=11.5, dur=0.20, depth=0.01)
+    97	    # Mask the transit: c_mask uses 0 = masked, 1 = usable
+    98	    phase = ((t - 4.0 + 0.5 * 11.5) % 11.5) - 0.5 * 11.5
+    99	    c_mask = (np.abs(phase) >= 0.12).astype(np.uint8)
+   100	    f[40] = np.nan
+   101	    cases.append(dict(
+   102	        name="kepler_lc_1yr_masked",
+   103	        time=t, flux=f, mask=c_mask,
+   104	        window=0.5, edge_cutoff=0.0, break_tolerance=0.0, cval=0.0,
+   105	    ))
+   106	
+   107	    # 3. 1-min short cadence, 14 days (~20k points), 1.5% spot variability,
+   108	    #    box + LD transits, 2 gaps > break_tolerance.
+   109	    cad_sc = 1.0 / 1440.0
+   110	    t = np.arange(0.0, 14.0, cad_sc)
+   111	    keep = ~(((t > 4.2) & (t < 4.9)) | ((t > 9.5) & (t < 10.3)))
+   112	    t = t[keep].copy()
+   113	    f = (1.0
+   114	         + 0.015 * np.sin(2.0 * np.pi * t / 3.1)
+   115	         + rng.normal(0.0, 8e-4, size=len(t)))
+   116	    add_box_transit(t, f, t0=1.2, period=2.8, dur=0.08, depth=0.005)
+   117	    add_limb_darkened_transit(t, f, t0=0.6, period=1.9, dur=0.06, depth=0.003)
+   118	    cases.append(dict(
+   119	        name="kepler_sc_1min",
+   120	        time=t, flux=f, mask=None,
+   121	        window=0.25, edge_cutoff=0.02, break_tolerance=-1.0, cval=0.0,
+   122	    ))
+   123	
+   124	    # 4. Edge cases: short segments (< 1 window), single-point segment, constant-flux
+   125	    #    segment (MAD == 0), fully masked window, unsorted chunk, NaNs, custom cval,
+   126	    #    edge_cutoff > window/2 (clamped to window/2).
+   127	    t_seg1 = np.arange(0.0, 0.2, cad_lc)               # shorter than window=0.5
+   128	    f_seg1 = 1.0 + 0.01 * np.sin(10.0 * t_seg1) + rng.normal(0.0, 1e-4, len(t_seg1))
+   129	    t_seg2 = np.array([5.0])                            # isolated single point
+   130	    f_seg2 = np.array([1.005])
+   131	    t_seg3 = np.arange(10.0, 14.0, cad_lc)             # constant flux (MAD == 0)
+   132	    f_seg3 = np.full(len(t_seg3), 1.25)
+   133	    t_seg4 = np.arange(20.0, 26.0, cad_lc)             # normal + fully masked window
+   134	    f_seg4 = 1.0 + 0.02 * np.cos(t_seg4) + rng.normal(0.0, 3e-4, len(t_seg4))
+   135	    t = np.concatenate([t_seg1, t_seg2, t_seg3, t_seg4])
+   136	    f = np.concatenate([f_seg1, f_seg2, f_seg3, f_seg4])
+   137	    c_mask = np.ones(len(t), dtype=np.uint8)
+   138	    # Fully mask a 1.0-day span inside seg4
+   139	    c_mask[(t >= 22.0) & (t <= 23.0)] = 0
+   140	    f[3] = np.nan
+   141	    # Swap two chunks to make unsorted
+   142	    t = np.concatenate([t[50:], t[:50]])
+   143	    f = np.concatenate([f[50:], f[:50]])
+   144	    c_mask = np.concatenate([c_mask[50:], c_mask[:50]])
+   145	    cases.append(dict(
+   146	        name="edge_cases",
+   147	        time=t, flux=f, mask=c_mask,
+   148	        window=0.5, edge_cutoff=0.05, break_tolerance=0.25, cval=0.0,
+   149	    ))
+   150	
+   151	    # 5. Edge cutoff clamping (edge_cutoff > window/2) and non-default cval.
+   152	    t = np.arange(0.0, 30.0, cad_lc)
+   153	    f = 1.0 + 0.015 * np.sin(2.0 * np.pi * t / 5.0) + rng.normal(0.0, 3e-4, len(t))
+   154	    cases.append(dict(
+   155	        name="clamped_edge_custom_cval",
+   156	        time=t, flux=f, mask=None,
+   157	        window=0.6, edge_cutoff=0.9, break_tolerance=-1.0, cval=2.5,
+   158	    ))
+   159	
+   160	    return cases
+   161	
+   162	
+   163	def build_shared_lib(tmpdir):
+   164	    so_path = os.path.join(tmpdir, "libwt_slide.so")
+   165	    src = os.path.join(ROOT, "src", "wt_slide.c")
+   166	    cmd = ["gcc", "-std=c99", "-O3", "-fPIC", "-shared", "-fopenmp", src, "-o", so_path, "-lm"]
+   167	    subprocess.check_call(cmd)
+   168	    lib = ctypes.CDLL(so_path)
+   169	
+   170	    c_dbl_p = ctypes.POINTER(ctypes.c_double)
+   171	    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+   172	    c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+   173	
+   174	    lib.wt_flatten.argtypes = [
+   175	        c_dbl_p, c_dbl_p, c_u8_p, ctypes.c_size_t,
+   176	        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+   177	        ctypes.c_int, c_dbl_p,
+   178	    ]
+   179	    lib.wt_flatten.restype = ctypes.c_int
+   180	
+   181	    lib.wt_flatten_batch.argtypes = [
+   182	        c_dbl_p, c_dbl_p, c_u8_p, ctypes.c_size_t, c_sz_p,
+   183	        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+   184	        ctypes.c_int, c_dbl_p,
+   185	    ]
+   186	    lib.wt_flatten_batch.restype = ctypes.c_int
+   187	    return lib
+   188	
+   189	
+   190	def call_c_flatten(lib, case, method_code):
+   191	    t = np.ascontiguousarray(case["time"], dtype=np.float64)
+   192	    f = np.ascontiguousarray(case["flux"], dtype=np.float64)
+   193	    n = len(t)
+   194	    out = np.empty(n, dtype=np.float64)
+   195	    if case["mask"] is not None:
+   196	        m = np.ascontiguousarray(case["mask"], dtype=np.uint8)
+   197	        m_ptr = m.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+   198	    else:
+   199	        m_ptr = ctypes.POINTER(ctypes.c_uint8)()
+   200	
+   201	    rc = lib.wt_flatten(
+   202	        t.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+   203	        f.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+   204	        m_ptr,
+   205	        ctypes.c_size_t(n),
+   206	        ctypes.c_double(case["window"]),
+   207	        ctypes.c_double(case["edge_cutoff"]),
+   208	        ctypes.c_double(case["break_tolerance"]),
+   209	        ctypes.c_double(case["cval"]),
+   210	        ctypes.c_int(method_code),
+   211	        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+   212	    )
+   213	    if rc != 0:
+   214	        raise RuntimeError("wt_flatten returned %d" % rc)
+   215	    return out
+   216	
+   217	
+   218	def call_c_batch(lib, cases, method_code, window, edge_cutoff, break_tolerance, cval):
+   219	    ts = [np.ascontiguousarray(c["time"], dtype=np.float64) for c in cases]
+   220	    fs = [np.ascontiguousarray(c["flux"], dtype=np.float64) for c in cases]
+   221	    ms = [np.ascontiguousarray(c["mask"], dtype=np.uint8) if c["mask"] is not None
+   222	          else np.ones(len(c["time"]), dtype=np.uint8) for c in cases]
+   223	    offsets = np.zeros(len(cases) + 1, dtype=np.uintp)
+   224	    for i, t in enumerate(ts):
+   225	        offsets[i + 1] = offsets[i] + len(t)
+   226	    t_all = np.ascontiguousarray(np.concatenate(ts), dtype=np.float64)
+   227	    f_all = np.ascontiguousarray(np.concatenate(fs), dtype=np.float64)
+   228	    m_all = np.ascontiguousarray(np.concatenate(ms), dtype=np.uint8)
+   229	    out = np.empty(len(t_all), dtype=np.float64)
+   230	    rc = lib.wt_flatten_batch(
+   231	        t_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+   232	        f_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+   233	        m_all.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+   234	        ctypes.c_size_t(len(cases)),
+   235	        offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_size_t)),
+   236	        ctypes.c_double(window),
+   237	        ctypes.c_double(edge_cutoff),
+   238	        ctypes.c_double(break_tolerance),
+   239	        ctypes.c_double(cval),
+   240	        ctypes.c_int(method_code),
+   241	        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+   242	    )
+   243	    if rc != 0:
+   244	        raise RuntimeError("wt_flatten_batch returned %d" % rc)
+   245	    return out, offsets
+   246	
+   247	
+   248	def call_wotan(case, method_name):
+   249	    bt = None if case["break_tolerance"] < 0 else case["break_tolerance"]
+   250	    cv = None if case["cval"] <= 0 else case["cval"]
+   251	    # wotan.flatten uses True = masked; C/running_segment uses 0 = masked.
+   252	    py_mask = None if case["mask"] is None else (case["mask"] == 0)
+   253	    with warnings.catch_warnings():
+   254	        warnings.simplefilter("ignore")
+   255	        _, trend = wotan.flatten(
+   256	            case["time"],
+   257	            case["flux"],
+   258	            window_length=case["window"],
+   259	            edge_cutoff=case["edge_cutoff"],
+   260	            break_tolerance=bt,
+   261	            cval=cv,
+   262	            return_trend=True,
+   263	            method=method_name,
+   264	            mask=py_mask,
+   265	        )
+   266	    return trend
+   267	
+   268	
+   269	def compare_arrays(a, b):
+   270	    nan_a = np.isnan(a)
+   271	    nan_b = np.isnan(b)
+   272	    if not np.array_equal(nan_a, nan_b):
+   273	        n_diff = int(np.count_nonzero(nan_a != nan_b))
+   274	        return float("inf"), "NaN mask mismatch (%d points)" % n_diff
+   275	    valid = ~nan_a
+   276	    if not np.any(valid):
+   277	        return 0.0, "ok (all NaN)"
+   278	    denom = np.maximum(np.abs(b[valid]), 1e-15)
+   279	    rel = np.max(np.abs(a[valid] - b[valid]) / denom)
+   280	    return float(rel), "ok"
+   281	
+   282	
+   283	def gpu_available():
+   284	    if shutil.which("nvcc") is None or shutil.which("nvidia-smi") is None:
+   285	        return False
+   286	    try:
+   287	        r = subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+   288	        return r.returncode == 0 and b"GPU " in r.stdout
+   289	    except OSError:
+   290	        return False
+   291	
+   292	
+   293	def run_cuda_tests(tmpdir, cases, c_results):
+   294	    cuda_bin = os.path.join(tmpdir, "wt_detrend_cuda")
+   295	    cmd = [
+   296	        "nvcc", "-O3", "-arch=native",
+   297	        os.path.join(ROOT, "src", "wt_slide.c"),
+   298	        os.path.join(ROOT, "src", "wt_slide_cuda.cu"),
+   299	        os.path.join(ROOT, "tools", "wt_detrend_cuda.cu"),
+   300	        "-o", cuda_bin,
+   301	    ]
+   302	    print("\nBuilding CUDA tool for GPU verification...")
+   303	    subprocess.check_call(cmd)
+   304	
+   305	    failed = False
+   306	    print("\n%-26s %-16s %12s  %s" % ("CASE (CUDA vs C)", "METHOD", "MAX_REL_DIFF", "STATUS"))
+   307	    print("-" * 68)
+   308	    for case in cases:
+   309	        in_csv = os.path.join(tmpdir, case["name"] + ".csv")
+   310	        m_arr = case["mask"] if case["mask"] is not None else np.ones(len(case["time"]), dtype=np.uint8)
+   311	        with open(in_csv, "w") as fp:
+   312	            fp.write("time,flux,mask\n")
+   313	            for tv, fv, mv in zip(case["time"], case["flux"], m_arr):
+   314	                fp.write("%.17g,%.17g,%d\n" % (tv, fv, int(mv)))
+   315	
+   316	        for mname, mcode in METHODS:
+   317	            out_csv = os.path.join(tmpdir, "%s_%s_cuda.csv" % (case["name"], mname))
+   318	            run_cmd = [
+   319	                cuda_bin,
+   320	                "--method", mname,
+   321	                "--window", repr(case["window"]),
+   322	                "--edge-cutoff", repr(case["edge_cutoff"]),
+   323	                "--break-tolerance", repr(case["break_tolerance"]),
+   324	                "--cval", repr(case["cval"]),
+   325	                "--output", out_csv,
+   326	                in_csv,
+   327	            ]
+   328	            subprocess.check_call(run_cmd)
+   329	            data = np.loadtxt(out_csv, delimiter=",", skiprows=1)
+   330	            cuda_trend = data[:, 2]
+   331	            c_trend = c_results[(case["name"], mname)]
+   332	            rel, msg = compare_arrays(cuda_trend, c_trend)
+   333	            ok = rel <= TOL
+   334	            if not ok:
+   335	                failed = True
+   336	            print("%-26s %-16s %12.3e  %s" % (
+   337	                case["name"], mname, rel, "PASS" if ok else "FAIL (" + msg + ")"))
+   338	    return failed
+   339	
+   340	
+   341	def main():
+   342	    cases = make_cases()
+   343	    failed = False
+   344	    c_results = {}
+   345	
+   346	    with tempfile.TemporaryDirectory(prefix="wt_golden_") as tmpdir:
+   347	        lib = build_shared_lib(tmpdir)
+   348	
+   349	        print("%-26s %-16s %12s  %s" % ("CASE (C vs wotan)", "METHOD", "MAX_REL_DIFF", "STATUS"))
+   350	        print("-" * 68)
+   351	        for case in cases:
+   352	            for mname, mcode in METHODS:
+   353	                w_trend = call_wotan(case, mname)
+   354	                c_trend = call_c_flatten(lib, case, mcode)
+   355	                c_results[(case["name"], mname)] = c_trend
+   356	                rel, msg = compare_arrays(c_trend, w_trend)
+   357	                ok = rel <= TOL
+   358	                if not ok:
+   359	                    failed = True
+   360	                print("%-26s %-16s %12.3e  %s" % (
+   361	                    case["name"], mname, rel, "PASS" if ok else "FAIL (" + msg + ")"))
+   362	
+   363	        # Verify wt_flatten_batch matches wt_flatten bit-for-bit across all cases
+   364	        print("\nVerifying wt_flatten_batch against wt_flatten...")
+   365	        for mname, mcode in METHODS:
+   366	            b_out, offsets = call_c_batch(lib, cases, mcode, 0.5, 0.05, -1.0, 0.0)
+   367	            max_rel = 0.0
+   368	            for idx, case in enumerate(cases):
+   369	                c_single = call_c_flatten(
+   370	                    lib,
+   371	                    dict(time=case["time"], flux=case["flux"], mask=case["mask"],
+   372	                         window=0.5, edge_cutoff=0.05, break_tolerance=-1.0, cval=0.0),
+   373	                    mcode,
+   374	                )
+   375	                c_slice = b_out[offsets[idx]:offsets[idx + 1]]
+   376	                rel, msg = compare_arrays(c_slice, c_single)
+   377	                max_rel = max(max_rel, rel)
+   378	            ok = max_rel <= TOL
+   379	            if not ok:
+   380	                failed = True
+   381	            print("  batch %-16s max_rel=%.3e  %s" % (mname, max_rel, "PASS" if ok else "FAIL"))
+   382	
+   383	        if gpu_available():
+   384	            if run_cuda_tests(tmpdir, cases, c_results):
+   385	                failed = True
+   386	        else:
+   387	            print("\nCUDA/GPU not detected; skipping CUDA comparison.")
+   388	
+   389	    sys.exit(1 if failed else 0)
+   390	
+   391	
+   392	if __name__ == "__main__":
+   393	    main()
+
+
+===== FILE: llm/facts/repo/tests/golden/wt_independent.py (28 lines) =====
+     1	import ctypes, numpy as np, wotan, time
+     2	lib=ctypes.CDLL('libwt_slide.so')
+     3	P=ctypes.POINTER(ctypes.c_double)
+     4	lib.wt_flatten.argtypes=[P,P,ctypes.c_void_p,ctypes.c_size_t,ctypes.c_double,ctypes.c_double,ctypes.c_double,ctypes.c_double,ctypes.c_int,P]
+     5	def c_flat(t,f,w,method,cval=-1,edge=0.0,bt=-1.0):
+     6	    tr=np.empty_like(f); r=lib.wt_flatten(t.ctypes.data_as(P),f.ctypes.data_as(P),None,t.size,w,edge,bt,cval,method,tr.ctypes.data_as(P)); assert r==0,r; return tr
+     7	rng=np.random.default_rng(42); bad=0
+     8	codes={'biweight':1,'andrewsinewave':2,'welsch':3,'median':5,'hampelfilt':9,'huber_psi':10}
+     9	for trial in range(30):
+    10	    n=rng.integers(200,40000); t=np.sort(rng.uniform(0,rng.uniform(20,1500),n))
+    11	    f=1+0.02*np.sin(t/rng.uniform(1,10))+rng.standard_t(3,n)*1e-3
+    12	    f[rng.random(n)<0.01]=np.nan
+    13	    w=rng.uniform(0.2,3); edge=float(rng.choice([0,0.5])); m=list(codes)[trial%6]
+    14	    ref=wotan.flatten(t,f,method=m,window_length=w,edge_cutoff=edge,return_trend=True)[1]
+    15	    got=c_flat(t,f,w,codes[m],edge=edge)
+    16	    same_nan=np.array_equal(np.isnan(ref),np.isnan(got)); ok=np.isfinite(ref)
+    17	    d=np.max(np.abs(got[ok]/ref[ok]-1)) if ok.any() else 0
+    18	    if not same_nan or d>1e-10: bad+=1; print("FAIL",trial,m,n,w,edge,same_nan,d)
+    19	print("independent trials failing:",bad,"of 30")
+    20	# negative control: wrong cval must differ
+    21	t=np.sort(rng.uniform(0,100,5000)); f=1+rng.standard_t(3,5000)*1e-3
+    22	d=np.max(np.abs(c_flat(t,f,0.5,1,cval=3)/wotan.flatten(t,f,window_length=0.5,return_trend=True)[1]-1)); print("neg control diff (should be >1e-6):",d)
+    23	# speed, 4-yr LC
+    24	t=np.arange(0,1461,29.4/1440); f=1+0.01*np.sin(t/7)+rng.normal(0,1e-4,t.size)
+    25	wotan.flatten(t,f,window_length=0.75)
+    26	t0=time.perf_counter(); [wotan.flatten(t,f,window_length=0.75) for _ in range(5)]; tw=(time.perf_counter()-t0)/5
+    27	t0=time.perf_counter(); [c_flat(t,f,0.75,1) for _ in range(5)]; tc=(time.perf_counter()-t0)/5
+    28	print(f"4-yr biweight: wotan {tw*1000:.0f} ms, C {tc*1000:.0f} ms, speedup {tw/tc:.2f}x (1 star, this 2-core box)")
+
+
+===== FILE: llm/facts/repo/tests/test_single_events.py (188 lines) =====
+     1	import csv
+     2	import importlib.util
+     3	import sys
+     4	from pathlib import Path
+     5	from unittest.mock import patch
+     6	
+     7	
+     8	ROOT = Path(__file__).resolve().parents[1]
+     9	SCRIPT = ROOT / "tools" / "analysis" / "single_events.py"
+    10	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    11	SPEC = importlib.util.spec_from_file_location("single_events_under_test", SCRIPT)
+    12	SINGLE_EVENTS = importlib.util.module_from_spec(SPEC)
+    13	SPEC.loader.exec_module(SINGLE_EVENTS)
+    14	
+    15	
+    16	def ses_line(kic, duration, rank, ses, time, edge=0):
+    17	    suffix = f" {int(bool(edge))}" if edge is not None else ""
+    18	    return f"ses {kic} {duration:g} {rank} {ses:g} {time:g}{suffix}"
+    19	
+    20	
+    21	def run_selection(tmp_path, events, durations=None, tce_rows=None, **options):
+    22	    event_dir = tmp_path / "stars"
+    23	    event_dir.mkdir(parents=True)
+    24	
+    25	    floor_durations = durations or sorted({event[1] for event in events})
+    26	    lines = [ses_line(*event) for event in events]
+    27	    for duration in floor_durations:
+    28	        lines.extend(
+    29	            ses_line(1234567, duration, rank, 1.0, 57000.0 + rank)
+    30	            for rank in range(10, 15)
+    31	        )
+    32	    (event_dir / "star.txt").write_text("\n".join(lines) + "\n")
+    33	
+    34	    output = tmp_path / "selected"
+    35	    arguments = [
+    36	        str(SCRIPT),
+    37	        str(event_dir),
+    38	        "--out",
+    39	        str(output),
+    40	    ]
+    41	    if tce_rows is not None:
+    42	        known = tmp_path / "known_tce.csv"
+    43	        with known.open("w", newline="") as f:
+    44	            writer = csv.DictWriter(
+    45	                f,
+    46	                fieldnames=[
+    47	                    "kepid",
+    48	                    "tce_period",
+    49	                    "tce_time0bk",
+    50	                    "tce_duration",
+    51	                    "tce_max_mult_ev",
+    52	                ],
+    53	            )
+    54	            writer.writeheader()
+    55	            writer.writerows(tce_rows)
+    56	        arguments.extend(["--tce", str(known)])
+    57	
+    58	    for name, value in options.items():
+    59	        arguments.extend([f"--{name.replace('_', '-')}", str(value)])
+    60	
+    61	    with patch.object(sys, "argv", arguments):
+    62	        assert SINGLE_EVENTS.main() == 0
+    63	
+    64	    def read(name):
+    65	        path = Path(f"{output}_{name}.csv")
+    66	        if not path.exists():
+    67	            return []
+    68	        with path.open(newline="") as f:
+    69	            return list(csv.DictReader(f))
+    70	
+    71	    return read("single"), read("double")
+    72	
+    73	
+    74	def test_clean_single_transit_is_kept(tmp_path):
+    75	    singles, doubles = run_selection(
+    76	        tmp_path,
+    77	        [(1234567, 6.0, 1, 10.0, 55000.0)],
+    78	    )
+    79	
+    80	    assert len(singles) == 1
+    81	    assert float(singles[0]["time_mjd"]) == 55000.0
+    82	    assert not doubles
+    83	
+    84	
+    85	def test_second_transit_at_half_strength_is_not_a_double(tmp_path):
+    86	    events = [
+    87	        (1234567, 6.0, 1, 10.0, 55000.0),
+    88	        (1234567, 6.0, 2, 5.0, 55200.0),
+    89	    ]
+    90	
+    91	    # With realistic thresholds, the half-strength event never becomes "strong";
+    92	    # the star is retained as a single instead.
+    93	    singles, doubles = run_selection(tmp_path / "realistic", events, min_ses=4)
+    94	    assert [float(row["time_mjd"]) for row in singles] == [55000.0]
+    95	    assert not doubles
+    96	
+    97	    # If it is admitted to the strong set, the default strength ratio 2/1.5 rejects it.
+    98	    singles, doubles = run_selection(
+    99	        tmp_path / "matching",
+   100	        events,
+   101	        min_ses=4,
+   102	        strong=4,
+   103	    )
+   104	    assert not singles
+   105	    assert not doubles
+   106	
+   107	
+   108	def test_event_at_known_transit_is_dropped_and_nearby_real_single_is_lost(tmp_path):
+   109	    known_time = 55000.0
+   110	    near_known_planet = known_time + 0.6
+   111	    independent_event = 55123.4
+   112	    known_rows = [
+   113	        {
+   114	            "kepid": 1234567,
+   115	            "tce_period": 1000.0,
+   116	            "tce_time0bk": known_time - BKJD_TO_MJD,
+   117	            "tce_duration": 6.0,
+   118	            "tce_max_mult_ev": 10.0,
+   119	        }
+   120	    ]
+   121	
+   122	    singles, doubles = run_selection(
+   123	        tmp_path,
+   124	        [
+   125	            (1234567, 6.0, 1, 10.0, near_known_planet),
+   126	            (1234567, 6.0, 2, 9.0, independent_event),
+   127	        ],
+   128	        tce_rows=known_rows,
+   129	    )
+   130	
+   131	    assert len(singles) == 1
+   132	    assert float(singles[0]["time_mjd"]) == independent_event
+   133	    assert not doubles
+   134	
+   135	
+   136	def test_competitor_exactly_at_second_threshold_disqualifies_single(tmp_path):
+   137	    events = [
+   138	        (1234567, 6.0, 1, 10.0, 55000.0),
+   139	        (1234567, 6.0, 2, 7.5, 55200.0),
+   140	    ]
+   141	
+   142	    singles, doubles = run_selection(tmp_path, events)
+   143	
+   144	    assert not singles
+   145	    assert not doubles
+   146	
+   147	
+   148	def test_competitor_just_below_second_threshold_keeps_single(tmp_path):
+   149	    events = [
+   150	        (1234567, 6.0, 1, 10.0, 55000.0),
+   151	        (1234567, 6.0, 2, 7.499, 55200.0),
+   152	    ]
+   153	
+   154	    singles, doubles = run_selection(tmp_path, events)
+   155	
+   156	    assert len(singles) == 1
+   157	    assert float(singles[0]["time_mjd"]) == 55000.0
+   158	    assert not doubles
+   159	
+   160	
+   161	def test_duration_ratio_exactly_two_is_accepted(tmp_path):
+   162	    singles, doubles = run_selection(
+   163	        tmp_path,
+   164	        [
+   165	            (1234567, 6.0, 1, 10.0, 55000.0),
+   166	            (1234567, 12.0, 1, 10.0, 55200.0),
+   167	        ],
+   168	        durations=[6.0, 12.0],
+   169	    )
+   170	
+   171	    assert not singles
+   172	    assert len(doubles) == 1
+   173	    assert float(doubles[0]["dur1_h"]) == 6.0
+   174	    assert float(doubles[0]["dur2_h"]) == 12.0
+   175	
+   176	
+   177	def test_duration_ratio_just_above_two_is_rejected(tmp_path):
+   178	    singles, doubles = run_selection(
+   179	        tmp_path,
+   180	        [
+   181	            (1234567, 6.0, 1, 10.0, 55000.0),
+   182	            (1234567, 12.01, 1, 10.0, 55200.0),
+   183	        ],
+   184	        durations=[6.0, 12.01],
+   185	    )
+   186	
+   187	    assert not singles
+   188	    assert not doubles
+
+
+===== FILE: llm/facts/repo/tools/ab_gpu.cu (65 lines) =====
+     1	/* A/B timing of the GPU fold: baseline kernel (tools/kfold_cuda_baseline.cu, the version on main)
+     2	 * vs the candidate in src/kfold_cuda.cu, on the same data and GPU. Reports kernel time (best of 3)
+     3	 * per duration and checks the candidate against the baseline: lags identical except near-ties,
+     4	 * MES within 1e-6 relative, valid fraction and histogram identical.
+     5	 * Usage: ab_gpu <prefix> <n_long_cadences> [durations...] */
+     6	#include "../src/kfold.h"
+     7	#include "../src/kfold_cuda.h"
+     8	#include <math.h>
+     9	#include <stdio.h>
+    10	#include <stdlib.h>
+    11	extern "C" int kfg_fold_periods_base(const float *, const float *, int32_t, const kf_q *, int32_t, kf_q, int32_t,
+    12	                                     float *, kf_q *, float *, kf_q *, float *, float *, const kf_hist_spec *, double *, double *);
+    13	#define CAD_MIN 29.4243814
+    14	#define SR 3
+    15	static float *readf(const char *p, int32_t *n) {
+    16	    FILE *f = fopen(p, "rb"); if (!f) { perror(p); exit(1); }
+    17	    fseek(f, 0, SEEK_END); long b = ftell(f); rewind(f);
+    18	    float *x = (float *)malloc(b); *n = (int32_t)(b / 4); if (fread(x, 4, *n, f) != (size_t)*n) exit(1); fclose(f); return x;
+    19	}
+    20	static double *grid(double dur_h, int32_t n_lc, int32_t n_sr, double *step, int32_t *np) {
+    21	    const double rho = 0.95, cph = 60.0 / CAD_MIN, cpd = cph * 24.0, dur_cad = dur_h * cph * SR;
+    22	    double minP = fmax((dur_h / 24.0) / 0.16, 0.5) * cpd * SR;
+    23	    double maxP = fmin(pow((dur_h / 24.0) / 0.01696, 3), (ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * SR;
+    24	    double maxSep = 4.0 * (1.0 - rho) * dur_cad; *step = fmin((1.0 - rho) * dur_cad, 1.0);
+    25	    int32_t cap = 1 << 21, k = 0; double *p = (double *)malloc(cap * sizeof(double));
+    26	    for (double P = minP; P <= maxP && k < cap;) { p[k++] = P; double nT = ceil((double)n_sr / P), dP = fmin(maxSep / nT, 1.0);
+    27	        if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP; }
+    28	    *np = k; return p;
+    29	}
+    30	int main(int argc, char **argv) {
+    31	    if (argc < 3) return 2;
+    32	    char pc[512], pn[512]; snprintf(pc, 512, "%s.corr.f32", argv[1]); snprintf(pn, 512, "%s.norm2.f32", argv[1]);
+    33	    int32_t n, n2, n_lc = atoi(argv[2]); float *c = readf(pc, &n), *w = readf(pn, &n2);
+    34	    double all[14] = {1.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 6.0, 7.5, 9.0, 10.5, 12.0, 12.5, 15.0};
+    35	    int nd = argc > 3 ? argc - 3 : 14; if (nd > 64) return 2; double durs[64];
+    36	    for (int i = 0; i < nd; i++) durs[i] = argc > 3 ? atof(argv[3 + i]) : all[i];
+    37	    double tb_all = 0, tn_all = 0; int bad = 0;
+    38	    printf("%-6s %9s %10s %10s %8s %11s %8s\n", "dur_h", "periods", "base_ms", "new_ms", "speedup", "max_rel_d", "lag_diff");
+    39	    for (int di = 0; di < nd; di++) {
+    40	        double step; int32_t np; double *per = grid(durs[di], n_lc, n, &step, &np);
+    41	        kf_q *pq = (kf_q *)malloc(np * 8); for (int i = 0; i < np; i++) pq[i] = kf_to_q(per[i]);
+    42	        float *a[8]; kf_q *l[4]; double ha[300], hb[300]; kf_hist_spec hs = {-10, 20, 0.1, 300};
+    43	        for (int i = 0; i < 8; i++) a[i] = (float *)malloc(np * 4); for (int i = 0; i < 4; i++) l[i] = (kf_q *)malloc(np * 8);
+    44	        double tb = 1e30, tn = 1e30, ms;
+    45	        for (int r = 0; r < 3; r++) {
+    46	            if (kfg_fold_periods_base(c, w, n, pq, np, kf_to_q(step), 3, a[0], l[0], a[1], l[1], a[2], a[3], &hs, ha, &ms)) return 1; tb = fmin(tb, ms);
+    47	            if (kfg_fold_periods(c, w, n, pq, np, kf_to_q(step), 3, a[4], l[2], a[5], l[3], a[6], a[7], &hs, hb, &ms)) return 1; tn = fmin(tn, ms);
+    48	        }
+    49	        double dm = 0; int ld = 0, ldb = 0;
+    50	        for (int i = 0; i < np; i++) {
+    51	            double r0 = fabs(a[4][i] - a[0][i]) / fmax(1.0, fabs(a[0][i])), r1 = fabs(a[5][i] - a[1][i]) / fmax(1.0, fabs(a[1][i]));
+    52	            double r2 = fabs(a[6][i] - a[2][i]) / fmax(1e-30, fabs(a[2][i]));
+    53	            dm = fmax(dm, fmax(r0, fmax(r1, r2))); if (a[7][i] != a[3][i]) dm = fmax(dm, 1.0);
+    54	            if (l[2][i] != l[0][i]) { ld++; if (r0 > 1e-6) ldb++; }
+    55	            if (l[3][i] != l[1][i]) { ld++; if (r1 > 1e-6) ldb++; }
+    56	        }
+    57	        for (int b = 0; b < 300; b++) if (ha[b] != hb[b]) dm = fmax(dm, 1.0);
+    58	        printf("%-6.1f %9d %10.1f %10.1f %7.2fx %11.2e %5d/%-3d\n", durs[di], np, tb, tn, tb / tn, dm, ld, ldb);
+    59	        if (dm > 1e-6 || ldb) bad++;
+    60	        tb_all += tb; tn_all += tn;
+    61	        free(per); free(pq); for (int i = 0; i < 8; i++) free(a[i]); for (int i = 0; i < 4; i++) free(l[i]);
+    62	    }
+    63	    printf("TOTAL base %.1f ms, new %.1f ms: %.2fx\nA/B MATCH: %s\n", tb_all, tn_all, tb_all / tn_all, bad ? "FAIL" : "PASS");
+    64	    return bad != 0;
+    65	}
+
+
+===== FILE: llm/facts/repo/tools/analysis/anomalies.py (132 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Anomaly list (stretch goal 5): stars whose single-event lists look like nothing the transit search
+     3	is built for. Uses the same inputs as single_events.py (ses lines, shared-glitch intervals, DR25 TCE/KOI)
+     4	and flags, per star, after removing glitch times and known transits:
+     5	
+     6	  dipper      >= 3 strong, long (>= 9 h template) events whose spacings fit no common period
+     7	              (Boyajian's-star-like dimming, disintegrating bodies, circumstellar material)
+     8	  deep_single one event with SES >= --deep not explained by any known signal (a lone eclipse: a
+     9	              long-period eclipsing binary, a large single-transiting object, or an occultation)
+    10	  wide_dip    an event whose best SES is in the longest templates and is much stronger there than in
+    11	              the shortest ones at the same time (a dip longer than the 15 h grid: long-period
+    12	              companion around an evolved star, or an exocomet-like tail)
+    13	  busy        many strong unexplained events (top-30 list saturated above --strong): very active or
+    14	              contaminated star, or a systematics-dominated light curve (useful mainly as a veto list)
+    15	
+    16	Each row has a score to sort by within its category. This is a list of things to look at, not a
+    17	classification: run tools/analysis/vet_events.py on it and keep only events that pass. In the first 10k
+    18	stars the top "deep_single" events were all single-cadence outliers (some quality-flagged, some not) that
+    19	NASA's outlier removal let through; vet_events' median-based depth rejects those.
+    20	Usage: anomalies.py STARDIR [...] --glitches G_flagged.csv --tce dr25_tce.csv --koi dr25_koi.csv --out PREFIX
+    21	"""
+    22	import argparse, csv, math, os, sys
+    23	from collections import defaultdict
+    24	
+    25	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    26	import single_events as se   # noqa: E402  (same readers and known-signal logic)
+    27	
+    28	
+    29	def fits_period(times, tol=0.3):
+    30	    """True if the event times are consistent with one period (all gaps near integer multiples of the
+    31	    smallest gap, or of the smallest gap / 2 or / 3)."""
+    32	    ts = sorted(times)
+    33	    gaps = [b - a for a, b in zip(ts, ts[1:]) if b - a > 0.5]
+    34	    if len(gaps) < 2:
+    35	        return False
+    36	    g0 = min(gaps)
+    37	    for div in (1, 2, 3):
+    38	        p = g0 / div
+    39	        if p < 0.5:
+    40	            break
+    41	        if all(abs(g / p - round(g / p)) * p <= tol for g in gaps):
+    42	            return True
+    43	    return False
+    44	
+    45	
+    46	def main():
+    47	    ap = argparse.ArgumentParser()
+    48	    ap.add_argument('dirs', nargs='+')
+    49	    ap.add_argument('--glitches'); ap.add_argument('--glitch-pad', type=float, default=0.25)
+    50	    ap.add_argument('--tce'); ap.add_argument('--koi')
+    51	    ap.add_argument('--strong', type=float, default=8.0)
+    52	    ap.add_argument('--deep', type=float, default=30.0)
+    53	    ap.add_argument('--merge-days', type=float, default=0.5)
+    54	    ap.add_argument('--contrast', type=float, default=2.5, help='event SES / star noise floor')
+    55	    ap.add_argument('--out', default='anomalies')
+    56	    a = ap.parse_args()
+    57	    known = se.load_known(a.tce, a.koi)
+    58	    in_glitch, _ = se.load_glitches(a.glitches, a.glitch_pad)
+    59	    rows = []
+    60	    nstars = 0
+    61	    for kic, ev in se.read_stars(a.dirs):
+    62	        nstars += 1
+    63	        durs = sorted({e[1] for e in ev})
+    64	        if not durs:
+    65	            continue
+    66	        dmin, dmax = durs[0], durs[-1]
+    67	        keep = [e for e in ev if not in_glitch(e[4]) and not at_known(e[4], known.get(kic, ()))]
+    68	        strong = sorted((e for e in keep if e[3] >= a.strong), key=lambda e: e[4])
+    69	        # cluster across durations
+    70	        cl = []
+    71	        for e in strong:
+    72	            if cl and e[4] - cl[-1][-1][4] <= a.merge_days:
+    73	                cl[-1].append(e)
+    74	            else:
+    75	                cl.append([e])
+    76	        events = [max(c, key=lambda e: e[3]) for c in cl]
+    77	        if not events:
+    78	            continue
+    79	        nk = len(known.get(kic, ()))
+    80	        # the star's own noise floor per duration (median SES of ranks >= 10): a variable star has a high
+    81	        # floor, and its 'events' are just its variability; anomalies must stand out from it
+    82	        fl = defaultdict(list)
+    83	        for e in ev:
+    84	            if e[2] >= 10:
+    85	                fl[e[1]].append(e[3])
+    86	        floor = {d: sorted(v)[len(v) // 2] for d, v in fl.items() if len(v) >= 5}
+    87	        def contrast(e):
+    88	            f0 = floor.get(e[1])
+    89	            return e[3] / f0 if f0 and f0 > 0 else 0.0
+    90	        events = [e for e in events if contrast(e) >= a.contrast]
+    91	        if not events:
+    92	            continue
+    93	        long_ev = [e for e in events if e[1] >= 9]
+    94	        if len(long_ev) >= 3 and not fits_period([e[4] for e in long_ev]):
+    95	            rows.append(dict(kic=kic, category='dipper', score=round(sum(e[3] for e in long_ev), 1),
+    96	                             n_events=len(long_ev), times=' '.join(f'{e[4]:.3f}' for e in long_ev[:8]), known=nk))
+    97	        top = max(events, key=lambda e: e[3])
+    98	        others = [e for e in events if e is not top and e[3] >= 0.5 * top[3]]
+    99	        if top[3] >= a.deep and not others:
+   100	            rows.append(dict(kic=kic, category='deep_single', score=round(top[3], 1), n_events=len(events),
+   101	                             times=f'{top[4]:.3f}', known=nk))
+   102	        # wide dip: same time, longest-template SES >> shortest-template SES
+   103	        for e in events:
+   104	            if e[1] != dmax:
+   105	                continue
+   106	            short = [x[3] for x in keep if x[1] == dmin and abs(x[4] - e[4]) <= dmax / 48]
+   107	            s_short = max(short) if short else 0.0
+   108	            if e[3] >= a.strong and e[3] >= 5 * max(s_short, 1.0):
+   109	                rows.append(dict(kic=kic, category='wide_dip', score=round(e[3] / max(s_short, 1.0), 2),
+   110	                                 n_events=len(events), times=f'{e[4]:.3f}', known=nk))
+   111	                break
+   112	        nsat = sum(1 for e in keep if e[2] >= 25 and e[3] >= a.strong)
+   113	        if nsat >= 3:
+   114	            rows.append(dict(kic=kic, category='busy', score=nsat, n_events=len(events), times='', known=nk))
+   115	    order = {'dipper': 0, 'deep_single': 1, 'wide_dip': 2, 'busy': 3}
+   116	    rows.sort(key=lambda r: (order[r['category']], -float(r['score'])))
+   117	    with open(a.out + '.csv', 'w', newline='') as f:
+   118	        if rows:
+   119	            w = csv.DictWriter(f, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+   120	    cnt = defaultdict(int)
+   121	    for r in rows:
+   122	        cnt[r['category']] += 1
+   123	    print(f'{nstars} stars; ' + ', '.join(f'{k} {cnt[k]}' for k in order) + f' -> {a.out}.csv')
+   124	    return 0
+   125	
+   126	
+   127	def at_known(t, signals):
+   128	    return se.at_known_transit(t, signals)
+   129	
+   130	
+   131	if __name__ == '__main__':
+   132	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/batch_candidates.py (37 lines) =====
+     1	"""candidates.csv of one result batch, for vetting while the search still runs (scripts/vet_live.sh).
+     2	
+     3	Usage: batch_candidates.py UNPACKED_DIR --tce dr25_tce.csv --koi dr25_koi.csv [--passes 6] --out candidates.csv
+     4	UNPACKED_DIR is tools/analysis/unpack_results.sh's output for a stage dir holding just that batch.
+     5	The rows are those of pilot_report.py section 6 (same columns, same rules) for the stars of the batch:
+     6	this is a copy of that loop without the rest of the report (recovery, figures, cost), which needs the
+     7	whole stage. If pilot_report.py's candidate rules change, change them here too; tests/py/test_batch_candidates.py
+     8	checks both give the same rows."""
+     9	import argparse, csv, math, os, sys
+    10	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    11	import kr_common as kc
+    12	
+    13	ap = argparse.ArgumentParser()
+    14	ap.add_argument('unpacked'); ap.add_argument('--tce', required=True); ap.add_argument('--koi', required=True)
+    15	ap.add_argument('--passes', type=int, default=6); ap.add_argument('--out', required=True)
+    16	a = ap.parse_args()
+    17	status, lines = kc.read_results([a.unpacked])
+    18	stars = list(status); sset = set(stars)
+    19	tces = kc.read_catalog(a.tce, 'tce', sset); kois = kc.read_catalog(a.koi, 'koi', sset)
+    20	cands = []
+    21	for k in stars:
+    22	    if status[k][0] != 'ok': continue
+    23	    known = tces.get(k, []) + kois.get(k, [])
+    24	    for d in kc.passes(lines.get(k, []), a.passes):
+    25	        if not d['det']: continue
+    26	        if any(kc.match(t, d) for t in known): continue      # a known TCE/KOI, its harmonic or a secondary eclipse
+    27	        robust = d['nev'] >= 3 and d['mes_wo'] >= 7.1 and (math.isnan(d['mes_unmasked']) or d['mes_unmasked'] >= 7.1)
+    28	        cands.append(dict(kic=k, pass_=d['ps'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], mes=d['mes'], events=d['nev'],
+    29	                          max_ses=d['sesmax'], mes_without_max=d['mes_wo'], mes_unmasked=d['mes_unmasked'], robust=int(robust),
+    30	                          star_has_dr25=int(k in tces)))
+    31	cands.sort(key=lambda c: (-c['robust'], -c['mes']))
+    32	# header always written in full, so an empty batch still gives a CSV that vet_periodic.py and the summary can read
+    33	cols = ['kic', 'pass_', 'period_d', 'epoch_mjd', 'duration_h', 'mes', 'events', 'max_ses', 'mes_without_max',
+    34	        'mes_unmasked', 'robust', 'star_has_dr25']
+    35	with open(a.out, 'w', newline='') as fh:
+    36	    w = csv.DictWriter(fh, fieldnames=cols); w.writeheader(); w.writerows(cands)
+    37	print(f'{len(stars)} stars, {len(cands)} candidates, {sum(c["robust"] for c in cands)} robust', file=sys.stderr)
+
+
+===== FILE: llm/facts/repo/tools/analysis/centroid_stack.py (918 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Stack Kepler MOM_CENTR in/out of transit to locate a transit source.
+     3	
+     4	Intended repo location: tools/analysis/centroid_stack.py, next to
+     5	gp_depth.py (tasks 13/18), whose fetch() and mask convention it reuses
+     6	when importable.
+     7	
+     8	Question it answers: if a dip of observed depth delta (fraction of the
+     9	total aperture flux) comes from a source offset by vector s (arcsec)
+    10	from the target, the flux-weighted centroid moves during transit by
+    11	
+    12	    shift ~= -delta * s          (away from the dimming source)
+    13	
+    14	to first order in delta and in the source flux fraction.  If the dip
+    15	is on the target itself the shift is ~0 (more precisely
+    16	+delta * f_companion * s_companion, negligible for faint companions).
+    17	So a stacked centroid shift measured to ~0.05 mas can test blend
+    18	hypotheses for shallow signals: e.g. delta = 88 ppm from a source
+    19	1.6 arcsec away predicts a 0.14 mas shift away from that source.
+    20	
+    21	Method (gp_vet-style windows):
+    22	  1. Load every long-cadence file for the star; keep SAP_QUALITY == 0
+    23	     cadences with finite TIME / MOM_CENTR1/2 / POS_CORR1/2.
+    24	  2. Convert MOM_CENTR (CCD column/row, pixels) and POS_CORR (pixels)
+    25	     to sky offsets (arcsec east/north) with each file's APERTURE
+    26	     extension WCS (PC matrix and CDELT; TAN intermediate
+    27	     coordinates are already sky degrees, no cos(dec) factor).
+    28	     Only the derivative of the WCS is needed for shifts, so the
+    29	     absolute reference pixel cancels.
+    30	  3. Optionally mask another planet's transits (--mask, same
+    31	     P,EPOCH_MJD,T14_H[,FACTOR] convention as gp_depth.py).
+    32	  4. Cut +-half_days windows around each predicted transit centre.  A
+    33	     window is used only with >= 2 cadences of template > 0.5 and
+    34	     >= min_oot_side (default 10, ~5 h) cadences with template == 0 on
+    35	     EACH side of the transit (no separate total-cadence minimum: two
+    36	     10-cadence baselines already fix the window's offset and slope),
+    37	     so the per-window
+    38	     offset/slope is interpolated across the transit rather than
+    39	     extrapolated from one side; half_days must leave room for that
+    40	     (half_days >= T14/2 + (min_oot_side + 1) cadences).  Fit, jointly
+    41	     over all windows, east and north with one shared design and one
+    42	     shared cadence set:
+    43	
+    44	         centroid = window offset + window slope * dt
+    45	                    + per-quarter POS_CORR coefficients (2 per quarter)
+    46	                    + shift * template
+    47	
+    48	     where template is the box of width T14 convolved with the
+    49	     29.424 min long cadence.  The per-window offset/slope absorbs
+    50	     slow drift (thermal, velocity aberration); POS_CORR absorbs
+    51	     pointing motion, which dominates the raw MOM_CENTR wander
+    52	     (~0.03-0.1 pix over a quarter, vs ~2e-4 pix cadence-to-cadence).
+    53	     The fit is by SVD of the column-normalised design; a rank-deficient
+    54	     design or condition number > 1e8 makes the result indeterminate.
+    55	  5. Errors three ways: formal OLS (2x2, from the residual covariance of
+    56	     the two axes), jackknife over windows (2x2: each deleted window
+    57	     gives an (east, north) vector), and empirical nulls (same fit at
+    58	     epochs offset by phase U[m, 1-m] of the period, m = (half_days +
+    59	     T14/2 + 1 cadence) / P, so no null window holds the real transit;
+    60	     for periods too short for that, m = (T14 + 2 cadences) / P and the
+    61	     real transit gets its own template column in the null fits, so the
+    62	     null windows keep the same cadences (and gaps) as the data instead
+    63	     of having holes cut where the real transits fall).  Draws that
+    64	     cannot be fitted are redrawn; the report says how many nulls were
+    65	     obtained of those asked for and warns when that is fewer.  The
+    66	     formal error alone is
+    67	     optimistic -- residual centroid noise is correlated and occasional
+    68	     cadence jumps survive quality flags -- so quote the jackknife/null
+    69	     scale.  For a neighbour direction u the report gives
+    70	     z = (shift . u) / sqrt(u^T C u) with the jackknife covariance C, and
+    71	     the same against the predicted blend shift.  An iterative sigma
+    72	     clip (default 6 x MAD of residuals per axis, up to 3 passes; a
+    73	     cadence clipped on either axis leaves both) removes jump cadences,
+    74	     and the reported shift always comes from one final fit on the final
+    75	     sample; the same clipping is applied to the null fits.
+    76	
+    77	Limits: periods shorter than 2 * half_days (windows would overlap) are
+    78	reported as INDETERMINATE (exit code 3), as is any ephemeris with fewer
+    79	than 3 usable windows.  Since half_days >= T14/2 + (min_oot_side + 1)
+    80	cadences, periods below T14 + 2 * (min_oot_side + 1) cadences (~0.45 d
+    81	+ T14 with the default 10) can never be measured here; they need
+    82	multi-event blocks or a global phase model with drift terms, which is
+    83	not implemented.  For periods of ~0.5-3 d pass a smaller --half-days.
+    84	
+    85	Units: times MJD, T14 hours, shifts milliarcsec (mas) in the report,
+    86	arcsec internally.  Only numpy is required; astropy is used for FITS
+    87	reading if importable, else a small stdlib binary-table parser (the
+    88	same approach as gp_depth.py) reads the columns and APERTURE WCS.
+    89	Importing this module does no network or file I/O.
+    90	"""
+    91	
+    92	import argparse
+    93	import json
+    94	import os
+    95	import re
+    96	import sys
+    97	
+    98	import numpy as np
+    99	
+   100	BKJD_TO_MJD = 2454833.0 - 2400000.5
+   101	CAD_D = 29.424 / 60.0 / 24.0          # long cadence, days
+   102	KEPLER_PIX_ARCSEC = 3.98
+   103	
+   104	
+   105	# ---------------------------------------------------------------------------
+   106	# FITS reading (astropy if present, else stdlib)
+   107	# ---------------------------------------------------------------------------
+   108	
+   109	_FITS_FMT = {"B": ("B", 1), "I": ("h", 2), "J": ("i", 4), "K": ("q", 8),
+   110	             "E": ("f", 4), "D": ("d", 8), "A": ("s", 1), "L": ("B", 1)}
+   111	
+   112	
+   113	def _fits_header(f):
+   114	    cards = {}
+   115	    while True:
+   116	        block = f.read(2880)
+   117	        if len(block) < 2880:
+   118	            raise IOError("truncated FITS header")
+   119	        done = False
+   120	        for i in range(0, 2880, 80):
+   121	            card = block[i:i + 80].decode("ascii", "replace")
+   122	            key = card[:8].strip()
+   123	            if key == "END":
+   124	                done = True
+   125	                break
+   126	            if card[8:10] == "= ":
+   127	                val = card[10:].split("/")[0].strip()
+   128	                if val.startswith("'"):
+   129	                    val = val.strip("'").strip()
+   130	                else:
+   131	                    try:
+   132	                        val = int(val)
+   133	                    except ValueError:
+   134	                        try:
+   135	                            val = float(val.replace("D", "E"))
+   136	                        except ValueError:
+   137	                            pass
+   138	                cards[key] = val
+   139	        if done:
+   140	            return cards
+   141	
+   142	
+   143	def _fits_skip_data(f, header):
+   144	    if int(header.get("NAXIS", 0)) == 0:
+   145	        return
+   146	    n = abs(int(header.get("BITPIX", 8))) // 8
+   147	    for i in range(1, int(header["NAXIS"]) + 1):
+   148	        n *= int(header.get("NAXIS%d" % i, 0))
+   149	    if str(header.get("XTENSION", "")).strip() in ("BINTABLE", "A3DTABLE"):
+   150	        n = (int(header["NAXIS1"]) * int(header["NAXIS2"])
+   151	             + int(header.get("PCOUNT", 0))) * int(header.get("GCOUNT", 1))
+   152	    f.seek(((n + 2879) // 2880) * 2880, os.SEEK_CUR)
+   153	
+   154	
+   155	def _read_llc_stdlib(path):
+   156	    """(quarter, {column: ndarray}, aperture_header) for a Kepler LLC file."""
+   157	    with open(path, "rb") as f:
+   158	        primary = _fits_header(f)
+   159	        _fits_skip_data(f, primary)
+   160	        ext = _fits_header(f)
+   161	        nrow, rowlen = int(ext["NAXIS2"]), int(ext["NAXIS1"])
+   162	        data_start = f.tell()
+   163	        raw = f.read(nrow * rowlen)
+   164	        padded = ((nrow * rowlen + int(ext.get("PCOUNT", 0)) + 2879)
+   165	                  // 2880) * 2880
+   166	        f.seek(data_start + padded)
+   167	        aperture = _fits_header(f)
+   168	    if len(raw) < nrow * rowlen:
+   169	        raise IOError("%s: truncated table" % path)
+   170	    cols, offset = {}, 0
+   171	    for i in range(1, int(ext["TFIELDS"]) + 1):
+   172	        name = str(ext["TTYPE%d" % i]).strip()
+   173	        form = str(ext["TFORM%d" % i]).strip().upper()
+   174	        m = re.match(r"(\d*)([BIJKEDAL])", form.replace(" ", ""))
+   175	        if not m or m.group(2) not in _FITS_FMT:
+   176	            raise IOError("%s: unsupported TFORM %r" % (path, form))
+   177	        repeat = int(m.group(1) or 1)
+   178	        code, size = _FITS_FMT[m.group(2)]
+   179	        if repeat == 1 and code != "s":
+   180	            void = np.frombuffer(raw, dtype=np.dtype(
+   181	                {"names": ["x"], "formats": [np.dtype(">" + code)],
+   182	                 "offsets": [offset], "itemsize": rowlen}))
+   183	            arr = void["x"].astype(np.float64 if code in "fd" else np.int64)
+   184	            tscal = float(ext.get("TSCAL%d" % i, 1.0))
+   185	            tzero = float(ext.get("TZERO%d" % i, 0.0))
+   186	            if tscal != 1.0 or tzero != 0.0:
+   187	                arr = arr.astype(np.float64) * tscal + tzero
+   188	            cols[name] = arr
+   189	        offset += repeat * size
+   190	    return int(primary.get("QUARTER", -1)), cols, aperture
+   191	
+   192	
+   193	def _read_llc(path):
+   194	    try:
+   195	        from astropy.io import fits
+   196	    except Exception:
+   197	        return _read_llc_stdlib(path)
+   198	    with fits.open(path) as h:
+   199	        quarter = int(h[0].header.get("QUARTER", -1))
+   200	        data = h[1].data
+   201	        cols = {name: np.asarray(data[name]) for name in data.names}
+   202	        aperture = dict(h[2].header)
+   203	    return quarter, cols, aperture
+   204	
+   205	
+   206	def wcs_matrix(aperture):
+   207	    """2x2 matrix mapping (dcol, drow) pixels -> (east, north) arcsec."""
+   208	    pc = np.array([[float(aperture["PC1_1"]), float(aperture["PC1_2"])],
+   209	                   [float(aperture["PC2_1"]), float(aperture["PC2_2"])]])
+   210	    cd = np.diag([float(aperture["CDELT1"]), float(aperture["CDELT2"])])
+   211	    # TAN projection: the intermediate coordinates CDELT.PC.(p-CRPIX)
+   212	    # are already in degrees on the sky (east coordinate is
+   213	    # cos(dec)*dRA to first order), so no extra cos(dec) factor.
+   214	    return 3600.0 * cd @ pc
+   215	
+   216	
+   217	def parse_mask(spec):
+   218	    """'P,EPOCH_MJD,T14_H[,FACTOR]' -> tuple (gp_depth convention)."""
+   219	    parts = [float(x) for x in spec.split(",")]
+   220	    if len(parts) == 3:
+   221	        parts.append(2.0)
+   222	    if len(parts) != 4:
+   223	        raise ValueError("mask must be P,EPOCH_MJD,T14_H[,FACTOR]: %r" % spec)
+   224	    return _validate_mask(tuple(parts))
+   225	
+   226	
+   227	def _validate_mask(mask):
+   228	    """(P, epoch_mjd, t14_h, factor): finite, P/T14/factor > 0."""
+   229	    if len(mask) != 4:
+   230	        raise ValueError("mask must have 4 values (P, EPOCH_MJD, T14_H, "
+   231	                         "FACTOR): %r" % (mask,))
+   232	    mp, mepoch, mt14, mfactor = (float(x) for x in mask)
+   233	    if not all(np.isfinite([mp, mepoch, mt14, mfactor])):
+   234	        raise ValueError("mask values must be finite: %r" % (mask,))
+   235	    if mp <= 0 or mt14 <= 0 or mfactor <= 0:
+   236	        raise ValueError("mask period, T14 and factor must be > 0: %r"
+   237	                         % (mask,))
+   238	    return (mp, mepoch, mt14, mfactor)
+   239	
+   240	
+   241	def load_centroids(files, masks=()):
+   242	    """Kept cadences: dict t (MJD), quarter, east/north centroid (arcsec,
+   243	    arbitrary per-quarter zero point), pos_east/pos_north (arcsec)."""
+   244	    T, Q, E, N, PE, PN = [], [], [], [], [], []
+   245	    n_total = n_masked = 0
+   246	    masks = [_validate_mask(m) for m in masks]
+   247	    for path in files:
+   248	        quarter, cols, aperture = _read_llc(path)
+   249	        t = np.asarray(cols["TIME"], float) + BKJD_TO_MJD
+   250	        qcol = "SAP_QUALITY" if "SAP_QUALITY" in cols else "QUALITY"
+   251	        qual = np.asarray(cols[qcol])
+   252	        c1 = np.asarray(cols["MOM_CENTR1"], float)
+   253	        c2 = np.asarray(cols["MOM_CENTR2"], float)
+   254	        p1 = np.asarray(cols["POS_CORR1"], float)
+   255	        p2 = np.asarray(cols["POS_CORR2"], float)
+   256	        n_total += t.size
+   257	        keep = (qual == 0) & np.isfinite(t) & np.isfinite(c1) \
+   258	            & np.isfinite(c2) & np.isfinite(p1) & np.isfinite(p2)
+   259	        for (mp, mepoch, mt14, mfactor) in masks:
+   260	            phase = ((t - mepoch + 0.5 * mp) % mp) - 0.5 * mp
+   261	            drop = np.abs(phase) <= mfactor * mt14 / 48.0
+   262	            n_masked += int((keep & drop).sum())
+   263	            keep &= ~drop
+   264	        m = wcs_matrix(aperture)
+   265	        east = m[0, 0] * c1 + m[0, 1] * c2
+   266	        north = m[1, 0] * c1 + m[1, 1] * c2
+   267	        pe = m[0, 0] * p1 + m[0, 1] * p2
+   268	        pn = m[1, 0] * p1 + m[1, 1] * p2
+   269	        T.append(t[keep]); Q.append(np.full(int(keep.sum()), quarter, int))
+   270	        E.append(east[keep]); N.append(north[keep])
+   271	        PE.append(pe[keep]); PN.append(pn[keep])
+   272	    t = np.concatenate(T)
+   273	    order = np.argsort(t)
+   274	    return {"t": t[order], "quarter": np.concatenate(Q)[order],
+   275	            "east": np.concatenate(E)[order],
+   276	            "north": np.concatenate(N)[order],
+   277	            "pos_east": np.concatenate(PE)[order],
+   278	            "pos_north": np.concatenate(PN)[order],
+   279	            "n_total": int(n_total), "n_masked": int(n_masked),
+   280	            "quarters": sorted({int(q) for q in np.concatenate(Q)})}
+   281	
+   282	
+   283	# ---------------------------------------------------------------------------
+   284	# Stack fit
+   285	# ---------------------------------------------------------------------------
+   286	
+   287	class Indeterminate(ValueError):
+   288	    """The stack cannot give a centroid shift for this ephemeris and data
+   289	    (e.g. period too short for independent windows, too few windows with
+   290	    out-of-transit baseline on both sides, rank-deficient design).  A
+   291	    ValueError subclass so callers that catch ValueError still work."""
+   292	
+   293	
+   294	def box_template(t, tc, t14_h):
+   295	    """Box of width T14 convolved with the long cadence, in [0, 1]."""
+   296	    half = 0.5 * t14_h / 24.0
+   297	    lo = np.maximum(t - 0.5 * CAD_D, tc - half)
+   298	    hi = np.minimum(t + 0.5 * CAD_D, tc + half)
+   299	    return np.clip(hi - lo, 0.0, None) / CAD_D
+   300	
+   301	
+   302	def _finite_pos(name, x):
+   303	    try:
+   304	        x = float(x)
+   305	    except (TypeError, ValueError):
+   306	        raise ValueError("%s must be a number, got %r" % (name, x))
+   307	    if not np.isfinite(x) or x <= 0:
+   308	        raise ValueError("%s must be finite and > 0, got %r" % (name, x))
+   309	    return x
+   310	
+   311	
+   312	def validate_ephemeris(period, epoch_mjd, t14_h, half_days, min_oot_side=10):
+   313	    """Check the ephemeris and window size before any data is loaded.
+   314	
+   315	    Raises ValueError for invalid numbers and when +-half_days cannot hold
+   316	    the transit plus min_oot_side out-of-transit cadences on each side."""
+   317	    period = _finite_pos("period", period)
+   318	    t14_h = _finite_pos("t14_h", t14_h)
+   319	    half_days = _finite_pos("half_days", half_days)
+   320	    try:
+   321	        epoch_mjd = float(epoch_mjd)
+   322	    except (TypeError, ValueError):
+   323	        raise ValueError("epoch_mjd must be a number, got %r" % (epoch_mjd,))
+   324	    if not np.isfinite(epoch_mjd):
+   325	        raise ValueError("epoch_mjd must be finite, got %r" % (epoch_mjd,))
+   326	    if int(min_oot_side) < 1:
+   327	        raise ValueError("min_oot_side must be >= 1")
+   328	    need = t14_h / 48.0 + CAD_D + int(min_oot_side) * CAD_D
+   329	    if half_days < need:
+   330	        raise ValueError(
+   331	            "half_days=%.4f d is too short for T14=%.2f h: each side needs "
+   332	            "%d out-of-transit cadences beyond ingress/egress "
+   333	            "(half_days >= %.4f d)" % (half_days, t14_h, int(min_oot_side),
+   334	                                       need))
+   335	    return period, epoch_mjd, t14_h, half_days
+   336	
+   337	
+   338	def _design(quarter, pos_e, pos_n, template, dt, win, nuisance=None):
+   339	    """Window offset+slope, per-quarter POS_CORR coeffs, optional nuisance
+   340	    column (e.g. the real transit in a null fit), template last."""
+   341	    cols = []
+   342	    wins = sorted(set(win.astype(int)))
+   343	    for w in wins:
+   344	        cols.append((win == w).astype(float))
+   345	    for w in wins:
+   346	        cols.append(np.where(win == w, dt, 0.0))
+   347	    for qq in sorted(set(quarter.astype(int))):
+   348	        m = quarter == qq
+   349	        cols.append(np.where(m, pos_e, 0.0))
+   350	        cols.append(np.where(m, pos_n, 0.0))
+   351	    if nuisance is not None and np.any(nuisance != 0):
+   352	        cols.append(nuisance)
+   353	    cols.append(template)
+   354	    return np.column_stack(cols)
+   355	
+   356	
+   357	MAX_COND = 1e8      # on the column-normalised design
+   358	
+   359	
+   360	def _ols(X, Y):
+   361	    """Least squares by SVD of the column-normalised design.
+   362	
+   363	    Y is (n,) or (n, k).  Returns beta (p[,k]), unscaled covariance
+   364	    (X^T X)^-1 (p,p), residuals, and the condition number of the
+   365	    column-normalised X.  Raises Indeterminate on rank deficiency or a
+   366	    condition number above MAX_COND (the shift would be numerically
+   367	    meaningless even if an inverse exists)."""
+   368	    n, p = X.shape
+   369	    if n <= p:
+   370	        raise Indeterminate("design has %d rows for %d parameters" % (n, p))
+   371	    norms = np.sqrt((X * X).sum(axis=0))
+   372	    if np.any(norms == 0):
+   373	        raise Indeterminate("design has an all-zero column")
+   374	    Xs = X / norms
+   375	    U, s, Vt = np.linalg.svd(Xs, full_matrices=False)
+   376	    tol = s[0] * max(n, p) * np.finfo(float).eps
+   377	    rank = int((s > tol).sum())
+   378	    cond = float(s[0] / s[-1]) if s[-1] > 0 else float("inf")
+   379	    if rank < p:
+   380	        raise Indeterminate("design rank %d < %d parameters" % (rank, p))
+   381	    if cond > MAX_COND:
+   382	        raise Indeterminate("design condition number %.3g > %.0e"
+   383	                            % (cond, MAX_COND))
+   384	    V = Vt.T / s                       # (p, p): columns v_i / s_i
+   385	    beta_s = V @ (U.T @ Y)
+   386	    beta = beta_s / (norms[:, None] if beta_s.ndim == 2 else norms)
+   387	    cov_s = V @ V.T
+   388	    cov = cov_s / np.outer(norms, norms)
+   389	    resid = Y - X @ beta
+   390	    return beta, cov, resid, cond
+   391	
+   392	
+   393	def _ols_shift(X, y):
+   394	    """(shift, formal_err, resid, scatter) for one axis (kept for callers)."""
+   395	    beta, cov, resid, _ = _ols(X, y)
+   396	    dof = max(len(y) - X.shape[1], 1)
+   397	    s2 = float(resid @ resid) / dof
+   398	    return float(beta[-1]), float(np.sqrt(max(s2 * cov[-1, -1], 0.0))), \
+   399	        resid, float(np.sqrt(s2))
+   400	
+   401	
+   402	def _window_ok(template, dt, min_in, min_oot_side, min_cadences=None):
+   403	    """Per-window acceptance: enough in-transit cadences and enough strictly
+   404	    out-of-transit (template == 0) cadences before AND after the transit;
+   405	    min_cadences (default None = no separate rule) is an optional extra
+   406	    minimum on all cadences.  Returns (ok, n_in, n_pre, n_post)."""
+   407	    oot = template == 0
+   408	    n_in = int((template > 0.5).sum())
+   409	    n_pre = int((oot & (dt < 0)).sum())
+   410	    n_post = int((oot & (dt > 0)).sum())
+   411	    ok = (n_in >= min_in and n_pre >= min_oot_side
+   412	          and n_post >= min_oot_side
+   413	          and (min_cadences is None or len(dt) >= min_cadences))
+   414	    return ok, n_in, n_pre, n_post
+   415	
+   416	
+   417	def _select_windows(k, template, dt, idx, min_in, min_oot_side,
+   418	                    min_cadences):
+   419	    """Subset of cadence indices idx whose windows pass _window_ok."""
+   420	    keep = np.zeros(len(idx), bool)
+   421	    reasons = {"few_in": 0, "one_sided": 0, "few_cadences": 0}
+   422	    kk = k[idx]
+   423	    for w in np.unique(kk):
+   424	        m = kk == w
+   425	        ok, n_in, n_pre, n_post = _window_ok(
+   426	            template[idx[m]], dt[idx[m]], min_in, min_oot_side, min_cadences)
+   427	        if ok:
+   428	            keep |= m
+   429	        elif n_in < min_in:
+   430	            reasons["few_in"] += 1
+   431	        elif n_pre < min_oot_side or n_post < min_oot_side:
+   432	            reasons["one_sided"] += 1
+   433	        else:
+   434	            reasons["few_cadences"] += 1
+   435	    return idx[keep], reasons
+   436	
+   437	
+   438	def _fit_2d(data, template, dt, k, use, nuisance=None):
+   439	    """Joint east/north fit on one cadence set (same design for both axes).
+   440	
+   441	    Returns shift (2,), formal covariance (2,2), residuals (n,2), residual
+   442	    covariance (2,2) per cadence, condition number."""
+   443	    X = _design(data["quarter"][use], data["pos_east"][use],
+   444	                data["pos_north"][use], template[use], dt[use], k[use],
+   445	                None if nuisance is None else nuisance[use])
+   446	    Y = np.column_stack([data["east"][use], data["north"][use]])
+   447	    beta, cov, resid, cond = _ols(X, Y)
+   448	    dof = max(len(use) - X.shape[1], 1)
+   449	    S = resid.T @ resid / dof
+   450	    return beta[-1].copy(), S * cov[-1, -1], resid, S, cond
+   451	
+   452	
+   453	def fit_shift(data, period, epoch_mjd, t14_h, half_days=1.5,
+   454	              clip_sigma=6.0, clip_passes=3, min_in=2, min_oot_side=10,
+   455	              min_cadences=None, min_windows=3, jackknife=True,
+   456	              return_index=False, nuisance=None):
+   457	    """Stacked (east, north) centroid shift in arcsec for one ephemeris.
+   458	
+   459	    Windows: cadences with |t - tc| <= half_days, accepted only with
+   460	    >= min_in cadences of template > 0.5, >= min_oot_side cadences of
+   461	    template == 0 on EACH side of the transit (so the per-window
+   462	    offset/slope is interpolated across the transit, never extrapolated),
+   463	    and, only if min_cadences is given, >= min_cadences in all.
+   464	    nuisance (array over data["t"], optional) is fitted as one more
+   465	    shared column, e.g. the real transit's template in a null fit.  Both
+   466	    axes share one design and one
+   467	    cadence set (a cadence clipped on either axis is dropped from both),
+   468	    so the formal and jackknife errors form 2x2 covariances.
+   469	
+   470	    Raises ValueError for invalid inputs and Indeterminate when the data
+   471	    cannot support a fit (see the module docstring, short periods).
+   472	    """
+   473	    period, epoch_mjd, t14_h, half_days = validate_ephemeris(
+   474	        period, epoch_mjd, t14_h, half_days, min_oot_side)
+   475	    if period < 2.0 * half_days:
+   476	        raise Indeterminate(
+   477	            "period %.4f d < 2*half_days = %.4f d: windows would overlap. "
+   478	            "Use a smaller --half-days if one window can still hold the "
+   479	            "transit and its baseline; shorter periods need multi-event "
+   480	            "blocks or a global phase model (not implemented)"
+   481	            % (period, 2 * half_days))
+   482	    t = data["t"]
+   483	    k = np.round((t - epoch_mjd) / period).astype(int)
+   484	    tc = epoch_mjd + k * period
+   485	    dt = t - tc
+   486	    template = box_template(t, tc, t14_h)
+   487	    idx0 = np.where(np.abs(dt) <= half_days)[0]
+   488	    idx, reasons = _select_windows(k, template, dt, idx0, min_in,
+   489	                                   min_oot_side, min_cadences)
+   490	    n_win_cand = int(len(np.unique(k[idx0])))
+   491	    if len(np.unique(k[idx])) < min_windows:
+   492	        raise Indeterminate(
+   493	            "%d usable windows (< %d) of %d with data; rejected: %s"
+   494	            % (len(np.unique(k[idx])), min_windows, n_win_cand, reasons))
+   495	
+   496	    use = idx.copy()
+   497	    passes_done = 0
+   498	    if clip_sigma is not None and clip_passes > 0:
+   499	        for _ in range(clip_passes):
+   500	            _, _, resid, _, _ = _fit_2d(data, template, dt, k, use,
+   501	                                        nuisance)
+   502	            bad = np.zeros(len(use), bool)
+   503	            for j in range(2):
+   504	                r = resid[:, j] - np.median(resid[:, j])
+   505	                mad = 1.4826 * np.median(np.abs(r))
+   506	                if mad > 0:
+   507	                    bad |= np.abs(r) > clip_sigma * mad
+   508	            passes_done += 1
+   509	            if not bad.any():
+   510	                break
+   511	            use = use[~bad]
+   512	            # Clipping can thin a window below the acceptance rules.
+   513	            use, _ = _select_windows(k, template, dt, use, min_in,
+   514	                                     min_oot_side, min_cadences)
+   515	            if len(np.unique(k[use])) < min_windows:
+   516	                raise Indeterminate("fewer than %d windows left after "
+   517	                                    "clipping" % min_windows)
+   518	    # Final fit always on the final sample.
+   519	    shift, cov_formal, resid, S, cond = _fit_2d(data, template, dt, k, use,
+   520	                                                nuisance)
+   521	
+   522	    wins = np.unique(k[use])
+   523	    cov_jk = np.full((2, 2), np.nan)
+   524	    jk = np.zeros((0, 2))
+   525	    if jackknife:
+   526	        vals = []
+   527	        for w in wins:
+   528	            sub = use[k[use] != w]
+   529	            vals.append(_fit_2d(data, template, dt, k, sub, nuisance)[0])
+   530	        jk = np.array(vals)
+   531	        d = jk - jk.mean(axis=0)
+   532	        cov_jk = (len(jk) - 1) / len(jk) * (d.T @ d)
+   533	
+   534	    result = {"status": "ok",
+   535	              "n_cadences": int(len(use)),
+   536	              "n_windows": int(len(wins)),
+   537	              "n_windows_with_data": n_win_cand,
+   538	              "windows_rejected": reasons,
+   539	              "template_sum": float(template[use].sum()),
+   540	              "n_clipped": int(len(idx) - len(use)),
+   541	              "clip_passes_done": passes_done,
+   542	              "cond": cond,
+   543	              "shift_arcsec": shift.tolist(),
+   544	              "cov_formal_arcsec2": cov_formal.tolist(),
+   545	              "cov_jackknife_arcsec2": cov_jk.tolist(),
+   546	              "jackknife_shifts_arcsec": jk.tolist()}
+   547	    for j, axis in enumerate(("east", "north")):
+   548	        result[axis] = {
+   549	            "shift_arcsec": float(shift[j]),
+   550	            "formal_err_arcsec": float(np.sqrt(cov_formal[j, j])),
+   551	            "jackknife_err_arcsec": float(np.sqrt(cov_jk[j, j]))
+   552	            if jackknife else float("nan"),
+   553	            "resid_scatter_arcsec": float(np.sqrt(S[j, j])),
+   554	            "n_clipped": int(len(idx) - len(use))}
+   555	    if return_index:
+   556	        result["use_index"] = use      # ndarray, not JSON; for tests
+   557	    return result
+   558	
+   559	
+   560	def null_shifts(data, period, epoch_mjd, t14_h, n_null=40, seed=19,
+   561	                half_days=1.5, max_tries=None, **fit_kw):
+   562	    """fit_shift at epochs offset from the real one; returns ((n,2) arcsec,
+   563	    info).
+   564	
+   565	    The offset is phase * period with phase ~ U[margin, 1 - margin],
+   566	    margin = (half_days + T14/2 + 1 cadence) / period, so no null window
+   567	    contains the real transit ("window-margin" mode).  When the period is
+   568	    too short for that (P <= 2 * margin days), the margin becomes
+   569	    (T14 + 2 cadences) / period, so null and real transit templates never
+   570	    overlap, and the real transit's template is fitted as one extra shared
+   571	    column in every null fit ("real-transit-modelled" mode).  The real
+   572	    in-transit cadences are kept, so the null windows have exactly the
+   573	    cadences and gaps of the data (cutting them out would leave holes the
+   574	    real windows do not have).
+   575	
+   576	    Draws whose fit is Indeterminate are redrawn, up to max_tries draws in
+   577	    all (default 3 * n_null + 10).  info gives mode, requested, obtained,
+   578	    failed, tries, phase_range and per-null n_windows / n_cadences;
+   579	    obtained < requested is reported, never hidden."""
+   580	    n_null = int(n_null)
+   581	    if n_null < 0:
+   582	        raise ValueError("n_null must be >= 0")
+   583	    period, epoch_mjd, t14_h, half_days = validate_ephemeris(
+   584	        period, epoch_mjd, t14_h, half_days,
+   585	        fit_kw.get("min_oot_side", 10))
+   586	    rng = np.random.default_rng(seed)
+   587	    margin_d = half_days + t14_h / 48.0 + CAD_D
+   588	    mode = "window-margin"
+   589	    nuisance = None
+   590	    if period <= 2.0 * margin_d:
+   591	        mode = "real-transit-modelled"
+   592	        margin_d = t14_h / 24.0 + 2 * CAD_D
+   593	        if period <= 2.0 * margin_d:
+   594	            raise Indeterminate("period too short for null epochs")
+   595	        tt = data["t"]
+   596	        kr = np.round((tt - epoch_mjd) / period)
+   597	        nuisance = box_template(tt, epoch_mjd + kr * period, t14_h)
+   598	    lo, hi = margin_d / period, 1.0 - margin_d / period
+   599	    if max_tries is None:
+   600	        max_tries = 3 * n_null + 10
+   601	    out, n_win, n_cad, failed, tries = [], [], [], 0, 0
+   602	    while len(out) < n_null and tries < max_tries:
+   603	        tries += 1
+   604	        off = rng.uniform(lo, hi) * period
+   605	        try:
+   606	            r = fit_shift(data, period, epoch_mjd + off, t14_h,
+   607	                          half_days=half_days, jackknife=False,
+   608	                          nuisance=nuisance, **fit_kw)
+   609	        except Indeterminate:
+   610	            failed += 1
+   611	            continue
+   612	        out.append(r["shift_arcsec"])
+   613	        n_win.append(r["n_windows"])
+   614	        n_cad.append(r["n_cadences"])
+   615	    info = {"mode": mode, "requested": n_null, "obtained": len(out),
+   616	            "failed": failed, "tries": tries, "phase_range": [lo, hi],
+   617	            "n_windows": n_win, "n_cadences": n_cad}
+   618	    return np.array(out, float).reshape(-1, 2), info
+   619	
+   620	
+   621	def predicted_shift(depth_ppm, source_offset_arcsec):
+   622	    """Shift (arcsec, east/north) if the dip is on a source offset by
+   623	    source_offset_arcsec = (east, north) from the target: -delta * s."""
+   624	    return -depth_ppm * 1e-6 * np.asarray(source_offset_arcsec, float)
+   625	
+   626	
+   627	def projection_z(shift, cov, direction):
+   628	    """Projection of a 2-D shift on a direction and its z-score.
+   629	
+   630	    u = direction / |direction|; returns (shift@u, sqrt(u^T C u),
+   631	    (shift@u) / sqrt(u^T C u))."""
+   632	    u = np.asarray(direction, float)
+   633	    nu = np.linalg.norm(u)
+   634	    if not np.isfinite(nu) or nu == 0:
+   635	        raise ValueError("direction must be a finite non-zero vector")
+   636	    u = u / nu
+   637	    C = np.asarray(cov, float)
+   638	    proj = float(np.asarray(shift, float) @ u)
+   639	    sig = float(np.sqrt(u @ C @ u))
+   640	    return proj, sig, proj / sig if sig > 0 else float("nan")
+   641	
+   642	
+   643	def chi2_2d(diff, cov, rcond=1e-10):
+   644	    """diff^T C^-1 diff for a 2-D difference (2 degrees of freedom).
+   645	
+   646	    Returns nan, never raises, when C is not finite, not symmetric
+   647	    positive definite, or singular (smallest eigenvalue <= rcond *
+   648	    largest): a 2-D chi2 is meaningless then."""
+   649	    diff = np.asarray(diff, float)
+   650	    C = np.asarray(cov, float)
+   651	    if diff.shape != (2,) or C.shape != (2, 2) \
+   652	            or not np.all(np.isfinite(diff)) or not np.all(np.isfinite(C)):
+   653	        return float("nan")
+   654	    C = 0.5 * (C + C.T)
+   655	    w, V = np.linalg.eigh(C)
+   656	    if w[-1] <= 0 or w[0] <= rcond * w[-1]:
+   657	        return float("nan")
+   658	    y = V.T @ diff
+   659	    return float(np.sum(y * y / w))
+   660	
+   661	
+   662	def _corr(C):
+   663	    C = np.asarray(C, float)
+   664	    d = C[0, 0] * C[1, 1]
+   665	    return float(C[0, 1] / np.sqrt(d)) if np.isfinite(d) and d > 0 \
+   666	        else float("nan")
+   667	
+   668	
+   669	def _std(v):
+   670	    """Sample std (ddof=1), nan for fewer than 2 values (no warning)."""
+   671	    v = np.asarray(v, float)
+   672	    return float(v.std(ddof=1)) if v.size >= 2 else float("nan")
+   673	
+   674	
+   675	MIN_NULLS_FOR_Z = 10    # null-std z-scores are printed only above this
+   676	
+   677	
+   678	def analyse(kic, period, epoch_mjd, t14_h, cache, masks=(), n_null=40,
+   679	            half_days=1.5, files=None, min_oot_side=10, data=None):
+   680	    """Fit + nulls for one star.  data (a load_centroids()-style dict)
+   681	    skips fetching and loading; masks are then assumed already applied."""
+   682	    validate_ephemeris(period, epoch_mjd, t14_h, half_days, min_oot_side)
+   683	    if int(n_null) < 0:
+   684	        raise ValueError("n_null must be >= 0")
+   685	    for m in masks:
+   686	        _validate_mask(m)
+   687	    if data is not None:
+   688	        pass
+   689	    elif files is None:
+   690	        try:
+   691	            import gp_depth
+   692	        except Exception:
+   693	            raise RuntimeError(
+   694	                "gp_depth.fetch unavailable; pass files= or run in the "
+   695	                "repo next to gp_depth.py")
+   696	        files, _source = gp_depth.fetch(kic, cache)
+   697	    if data is None:
+   698	        data = load_centroids(files, masks=masks)
+   699	    res = {"kic": kic, "period": period, "epoch_mjd": epoch_mjd,
+   700	           "t14_h": t14_h, "half_days": half_days,
+   701	           "masks": [list(m) for m in masks],
+   702	           "quarters": data.get("quarters",
+   703	                                sorted({int(q) for q in data["quarter"]})),
+   704	           "n_total": int(data.get("n_total", len(data["t"]))),
+   705	           "n_kept": int(len(data["t"])),
+   706	           "n_masked": int(data.get("n_masked", 0))}
+   707	    try:
+   708	        fit = fit_shift(data, period, epoch_mjd, t14_h, half_days=half_days,
+   709	                        min_oot_side=min_oot_side)
+   710	    except Indeterminate as e:
+   711	        res.update({"status": "indeterminate", "reason": str(e)})
+   712	        return res
+   713	    if n_null:
+   714	        try:
+   715	            nulls, info = null_shifts(data, period, epoch_mjd, t14_h,
+   716	                                      n_null=n_null, half_days=half_days,
+   717	                                      min_oot_side=min_oot_side)
+   718	        except Indeterminate as e:
+   719	            nulls, info = np.zeros((0, 2)), {"requested": int(n_null),
+   720	                                             "obtained": 0, "error": str(e)}
+   721	    else:
+   722	        nulls, info = np.zeros((0, 2)), {"requested": 0, "obtained": 0}
+   723	    obtained = len(nulls)
+   724	    if n_null == 0:
+   725	        null_status = "not-requested"
+   726	    elif obtained == 0:
+   727	        null_status = "none"
+   728	    elif obtained < int(n_null):
+   729	        null_status = "short"
+   730	    else:
+   731	        null_status = "ok"
+   732	    res.update({"status": "ok", "fit": fit, "null_info": info,
+   733	                "null_status": null_status,
+   734	                "null_shifts_mas": (nulls * 1000.0).tolist()})
+   735	    return res
+   736	
+   737	
+   738	def _mas(x):
+   739	    return x * 1000.0
+   740	
+   741	
+   742	def validate_neighbour(depth_ppm, neighbour):
+   743	    """(depth_ppm, (east, north)) checked for the blend prediction: depth
+   744	    finite and > 0, offset finite and non-zero; both or neither."""
+   745	    if depth_ppm is None and neighbour is None:
+   746	        return None, None
+   747	    if depth_ppm is None or neighbour is None:
+   748	        raise ValueError("depth and neighbour offset must be given together")
+   749	    depth_ppm = _finite_pos("depth_ppm", depth_ppm)
+   750	    try:
+   751	        nb = tuple(float(x) for x in neighbour)
+   752	    except (TypeError, ValueError):
+   753	        raise ValueError("neighbour must be (east, north) arcsec, got %r"
+   754	                         % (neighbour,))
+   755	    if len(nb) != 2 or not np.all(np.isfinite(nb)):
+   756	        raise ValueError("neighbour must be 2 finite numbers 'east,north' "
+   757	                         "arcsec, got %r" % (neighbour,))
+   758	    if np.hypot(*nb) == 0:
+   759	        raise ValueError("neighbour offset must be non-zero (0,0 is the "
+   760	                         "target itself)")
+   761	    return depth_ppm, nb
+   762	
+   763	
+   764	def _fmt_mas(x, spec="%+.3f"):
+   765	    return spec % _mas(x) if np.isfinite(x) else "n/a"
+   766	
+   767	
+   768	def report(res, depth_ppm=None, neighbour=None):
+   769	    depth_ppm, neighbour = validate_neighbour(depth_ppm, neighbour)
+   770	    head = "KIC %s  P=%.8f d  epoch MJD %.6f  T14=%.2f h" % (
+   771	        res["kic"], res["period"], res["epoch_mjd"], res["t14_h"])
+   772	    if res.get("status") == "indeterminate":
+   773	        return "\n".join([head, "INDETERMINATE: " + res["reason"]])
+   774	    fit = res["fit"]
+   775	    lines = [
+   776	        head,
+   777	        "quarters %s; %d cadences kept of %d, %d masked; %d windows used "
+   778	        "of %d with data (rejected %s), %d cadences, template sum %.1f, "
+   779	        "%d clipped, design cond %.3g" % (
+   780	            res["quarters"], res.get("n_kept", -1), res["n_total"],
+   781	            res["n_masked"], fit["n_windows"], fit["n_windows_with_data"],
+   782	            fit["windows_rejected"], fit["n_cadences"], fit["template_sum"],
+   783	            fit["n_clipped"], fit["cond"]),
+   784	    ]
+   785	    for axis in ("east", "north"):
+   786	        a = fit[axis]
+   787	        lines.append(
+   788	            "%s shift %+.3f mas (formal +-%.3f, jackknife +-%s); "
+   789	            "resid scatter %.2f mas/cadence" % (
+   790	                axis, _mas(a["shift_arcsec"]),
+   791	                _mas(a["formal_err_arcsec"]),
+   792	                _fmt_mas(a["jackknife_err_arcsec"], "%.3f"),
+   793	                _mas(a["resid_scatter_arcsec"])))
+   794	    cj = np.array(fit["cov_jackknife_arcsec2"], float)
+   795	    shift = np.array(fit["shift_arcsec"])
+   796	    chi0 = chi2_2d(shift, cj)
+   797	    lines.append("jackknife east/north correlation %+.2f; 2-D chi2 vs no "
+   798	                 "shift %s (2 dof)%s" % (
+   799	                     _corr(cj), "%.2f" % chi0 if np.isfinite(chi0) else "n/a",
+   800	                     "" if np.isfinite(chi0) else
+   801	                     " [jackknife covariance singular or undefined]"))
+   802	    nulls = np.array(res.get("null_shifts_mas", []), float).reshape(-1, 2)
+   803	    info = res.get("null_info", {}) or {}
+   804	    nst = res.get("null_status")
+   805	    if nst in ("none", "short"):
+   806	        lines.append(
+   807	            "WARNING: %d null epochs obtained of %d requested (%s); "
+   808	            "null-based errors %s" % (
+   809	                len(nulls), info.get("requested", -1),
+   810	                info.get("error") or "%d draws failed in %d tries" % (
+   811	                    info.get("failed", 0), info.get("tries", 0)),
+   812	                "unavailable" if len(nulls) == 0 else "less reliable"))
+   813	    if len(nulls):
+   814	        for i, axis in enumerate(("east", "north")):
+   815	            v = nulls[:, i]
+   816	            sd = _std(v)
+   817	            lines.append(
+   818	                "null %s: median %+.3f mas, MAD-std %.3f, std %s, "
+   819	                "range [%+.3f, %+.3f] (n=%d)" % (
+   820	                    axis, np.median(v),
+   821	                    1.4826 * np.median(np.abs(v - np.median(v))),
+   822	                    "%.3f" % sd if np.isfinite(sd) else "n/a",
+   823	                    v.min(), v.max(), len(v)))
+   824	        if "mode" in info:
+   825	            lines.append("null epochs: %s, %d obtained of %d, %d draws "
+   826	                         "failed" % (info["mode"], len(nulls),
+   827	                                     info.get("requested", len(nulls)),
+   828	                                     info["failed"]))
+   829	    if depth_ppm and neighbour:
+   830	        pred = predicted_shift(depth_ppm, neighbour)
+   831	        u = -np.asarray(neighbour, float)
+   832	        un = u / np.linalg.norm(u)
+   833	        p_m, s_m, z_m = projection_z(shift, cj, u)
+   834	        p_p = float(pred @ un)
+   835	        z_diff = (p_m - p_p) / s_m if s_m > 0 else float("nan")
+   836	        chi_p = chi2_2d(shift - pred, cj)
+   837	        lines.append(
+   838	            "predicted shift if source is the neighbour at "
+   839	            "(%+.2f, %+.2f) arcsec and depth %.1f ppm: (%+.3f, %+.3f) mas; "
+   840	            "on-target prediction ~0" % (
+   841	                neighbour[0], neighbour[1], depth_ppm, _mas(pred[0]),
+   842	                _mas(pred[1])))
+   843	        lines.append(
+   844	            "away-from-neighbour projection: measured %+.3f +- %s mas "
+   845	            "(jackknife, 2-D cov) -> z = %+.2f vs 0 (on target); "
+   846	            "predicted %+.3f mas -> measured - predicted z = %+.2f; "
+   847	            "2-D chi2 vs neighbour prediction %s (2 dof)" % (
+   848	                _mas(p_m), _fmt_mas(s_m, "%.3f"), z_m, _mas(p_p), z_diff,
+   849	                "%.2f" % chi_p if np.isfinite(chi_p) else "n/a"))
+   850	        if len(nulls) >= 2:
+   851	            proj = nulls / 1000.0 @ un
+   852	            sd = _std(proj)
+   853	            line = ("null projection: median %+.3f mas, std %.3f, range "
+   854	                    "[%+.3f, %+.3f] (n=%d)" % (
+   855	                        _mas(np.median(proj)), _mas(sd), _mas(proj.min()),
+   856	                        _mas(proj.max()), len(proj)))
+   857	            if len(proj) >= MIN_NULLS_FOR_Z and sd > 0:
+   858	                line += ("; with null std: z vs 0 %+.2f, measured - "
+   859	                         "predicted z %+.2f" % (p_m / sd, (p_m - p_p) / sd))
+   860	            else:
+   861	                line += ("; fewer than %d nulls, no null-std z"
+   862	                         % MIN_NULLS_FOR_Z)
+   863	            lines.append(line)
+   864	    return "\n".join(lines)
+   865	
+   866	
+   867	def main(argv=None):
+   868	    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+   869	    ap.add_argument("kic", type=int)
+   870	    ap.add_argument("--period", type=float, required=True)
+   871	    ap.add_argument("--epoch-mjd", type=float, required=True)
+   872	    ap.add_argument("--t14-h", type=float, required=True)
+   873	    ap.add_argument("--cache", default="lc_cache")
+   874	    ap.add_argument("--mask", action="append", default=[],
+   875	                    help="P,EPOCH_MJD,T14_H[,FACTOR], repeatable")
+   876	    ap.add_argument("--half-days", type=float, default=1.5)
+   877	    ap.add_argument("--nulls", type=int, default=40)
+   878	    ap.add_argument("--min-oot-side", type=int, default=10,
+   879	                    help="out-of-transit cadences needed on each side of "
+   880	                         "a transit for its window to be used")
+   881	    ap.add_argument("--depth-ppm", type=float, default=None)
+   882	    ap.add_argument("--neighbour", default=None,
+   883	                    help="source offset 'east_arcsec,north_arcsec'")
+   884	    ap.add_argument("--out-json", default=None)
+   885	    args = ap.parse_args(argv)
+   886	    try:
+   887	        masks = [parse_mask(s) for s in args.mask]
+   888	        if args.nulls < 0:
+   889	            raise ValueError("--nulls must be >= 0")
+   890	        validate_ephemeris(args.period, args.epoch_mjd, args.t14_h,
+   891	                           args.half_days, args.min_oot_side)
+   892	        neighbour = None
+   893	        if args.neighbour is not None:
+   894	            parts = args.neighbour.split(",")
+   895	            if len(parts) != 2:
+   896	                raise ValueError("--neighbour must be 'east,north' arcsec")
+   897	            try:
+   898	                neighbour = tuple(float(x) for x in parts)
+   899	            except ValueError:
+   900	                raise ValueError("--neighbour must be 'east,north' arcsec")
+   901	        depth, neighbour = validate_neighbour(args.depth_ppm, neighbour)
+   902	    except ValueError as e:
+   903	        ap.error(str(e))
+   904	    res = analyse(args.kic, args.period, args.epoch_mjd, args.t14_h,
+   905	                  args.cache, masks=masks, n_null=args.nulls,
+   906	                  half_days=args.half_days, min_oot_side=args.min_oot_side)
+   907	    print(report(res, depth_ppm=depth, neighbour=neighbour))
+   908	    if args.out_json:
+   909	        with open(args.out_json, "w") as f:
+   910	            json.dump(res, f, indent=2)
+   911	    # Exit 3 = indeterminate (no usable fit), so scripts cannot mistake it
+   912	    # for a measured shift.
+   913	    return 0 if res.get("status") == "ok" else 3
+   914	
+   915	
+   916	if __name__ == "__main__":
+   917	    sys.exit(main())
+   918	
+
+
+===== FILE: llm/facts/repo/tools/analysis/diff_image.py (180 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Pixel-level difference image for one transit event: where on the sky does the dimming come from?
+     3	
+     4	Usage: python3 tools/analysis/diff_image.py KIC EVENT_MJD DURATION_H [--out DIR] [--cache DIR]
+     5	                                            [--neighbour RA,DEC ...]
+     6	Downloads the long-cadence target pixel file (TPF) that covers the event from MAST's public S3 bucket,
+     7	then compares the mean image in transit (|t - t0| < 0.4 T14) with the mean image just before and after
+     8	(0.75 T14 to 1.75 T14 from t0 on each side), using cadences with quality 0.
+     9	  diff = out-of-transit - in-transit (positive where flux was lost).
+    10	Reports, in pixels and arcsec (from the TPF's WCS):
+    11	  - the flux-weighted centroid of the positive part of diff vs the target's catalogue position and the
+    12	    out-of-transit image centroid (an on-target event gives offsets well under a pixel, ~4 arcsec);
+    13	  - corr: Pearson correlation of diff with the out-of-transit image over the aperture's bounding box
+    14	    (on-target dimming makes diff a scaled copy of the star's image: corr near 1);
+    15	  - peak_snr: the strongest pixel in diff in units of its own noise (from the out-of-transit scatter).
+    16	With --neighbour, also the distance of the diff centroid to each listed star.
+    17	Writes DIR/KIC_diff.png and DIR/KIC_diff.json.
+    18	"""
+    19	import argparse, json, os, re, sys
+    20	import numpy as np
+    21	from astropy.io import fits
+    22	from astropy.wcs import WCS
+    23	import matplotlib
+    24	matplotlib.use('Agg')
+    25	import matplotlib.pyplot as plt
+    26	
+    27	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    28	from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
+    29	
+    30	KEPLER_PIX_ARCSEC = 3.98
+    31	
+    32	
+    33	def tpf_for(kic, mjd, cache):
+    34	    kp = f'{kic:09d}'
+    35	    d = os.path.join(cache, 'tpf', kp)
+    36	    os.makedirs(d, exist_ok=True)
+    37	    keys = []
+    38	    for top in ('tpf', 'target_pixel_files', 'tpfs'):
+    39	        pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+    40	        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    41	        if '<IsTruncated>false</IsTruncated>' not in xml:
+    42	            raise IOError('S3 listing truncated or malformed')
+    43	        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_lpd-targ\.fits(?:\.gz)?)</Key>', xml)))
+    44	        if keys:
+    45	            break
+    46	    if not keys:
+    47	        top = _get(f'{S3}/?list-type=2&prefix=kepler/public/&delimiter=/').decode()
+    48	        raise IOError(f'no long-cadence TPFs listed for {kic}; kepler/public/ holds '
+    49	                      + ' '.join(re.findall(r'<Prefix>([^<]+)</Prefix>', top)))
+    50	    bk = mjd - BKJD_TO_MJD
+    51	    for k in keys:
+    52	        p = os.path.join(d, os.path.basename(k))
+    53	        if not os.path.exists(p):
+    54	            tmp = p + f'.{os.getpid()}.part'
+    55	            open(tmp, 'wb').write(_get(f'{S3}/{k}'))
+    56	            fits.open(tmp).close()
+    57	            os.replace(tmp, p)
+    58	        with fits.open(p) as h:
+    59	            t = h[1].data['TIME']
+    60	            t = t[np.isfinite(t)]
+    61	            if len(t) and t.min() - 0.5 <= bk <= t.max() + 0.5:
+    62	                return p
+    63	    raise IOError(f'no TPF covers MJD {mjd} (BKJD {bk:.2f})')
+    64	
+    65	
+    66	def wmean(img, w):
+    67	    yy, xx = np.indices(img.shape)
+    68	    s = np.nansum(w)
+    69	    return float(np.nansum(w * xx) / s), float(np.nansum(w * yy) / s)
+    70	
+    71	
+    72	def analyse(path, mjd, dur_h, neighbours=()):
+    73	    with fits.open(path) as h:
+    74	        d = h[1].data
+    75	        t, flux, q = d['TIME'], d['FLUX'].astype(float), d['QUALITY']
+    76	        ap = h[2].data
+    77	        wcs = WCS(h[2].header)
+    78	        hdr0, hdr1 = h[0].header, h[1].header
+    79	        ra_t, dec_t = hdr0.get('RA_OBJ'), hdr0.get('DEC_OBJ')
+    80	        quarter = hdr0.get('QUARTER')
+    81	    t0 = mjd - BKJD_TO_MJD
+    82	    T = dur_h / 24.0
+    83	    good = (q == 0) & np.isfinite(t) & np.all(np.isfinite(flux.reshape(len(t), -1)) | (ap.reshape(-1) == 0), axis=1)
+    84	    dt = np.abs(t - t0)
+    85	    inn = good & (dt < 0.4 * T)
+    86	    out = good & (dt > 0.75 * T) & (dt < 1.75 * T)
+    87	    if inn.sum() < 3 or out.sum() < 6:
+    88	        raise ValueError(f'too few cadences: {inn.sum()} in transit, {out.sum()} out')
+    89	    # remove a linear trend per pixel fitted to the out-of-transit cadences
+    90	    X = np.vstack([np.ones(out.sum()), t[out] - t0]).T
+    91	    F = flux[out].reshape(out.sum(), -1)
+    92	    coef, *_ = np.linalg.lstsq(X, np.nan_to_num(F), rcond=None)
+    93	    model_in = (np.vstack([np.ones(inn.sum()), t[inn] - t0]).T @ coef)
+    94	    resid_out = F - X @ coef
+    95	    img_out = coef[0].reshape(flux.shape[1:])                     # out-of-transit image at t0
+    96	    diff = (model_in - flux[inn].reshape(inn.sum(), -1)).mean(0).reshape(flux.shape[1:])
+    97	    sig = (np.nanstd(resid_out, 0, ddof=2) / np.sqrt(inn.sum())).reshape(flux.shape[1:])
+    98	    snr = diff / sig
+    99	    inap = (ap & 2) > 0
+   100	    depth_ppm = 1e6 * np.nansum(diff[inap]) / np.nansum(img_out[inap])
+   101	    # centroids: positive diff within the pixels around the aperture (1-pixel margin)
+   102	    ys, xs = np.where(inap)
+   103	    box = np.zeros_like(inap)
+   104	    box[max(0, ys.min() - 1):ys.max() + 2, max(0, xs.min() - 1):xs.max() + 2] = True
+   105	    wd = np.where(box & (diff > 0), diff, 0.0)
+   106	    cx_d, cy_d = wmean(diff, wd)
+   107	    cx_o, cy_o = wmean(img_out, np.where(box, np.clip(img_out, 0, None), 0.0))
+   108	    xt, yt = (np.array(wcs.all_world2pix([[ra_t, dec_t]], 0))[0] if ra_t is not None else (np.nan, np.nan))
+   109	    a, b = img_out[box], diff[box]
+   110	    ok = np.isfinite(a) & np.isfinite(b)
+   111	    corr = float(np.corrcoef(a[ok], b[ok])[0, 1]) if ok.sum() > 3 else float('nan')
+   112	    # bootstrap the diff centroid over in-transit cadences for its uncertainty
+   113	    rng = np.random.default_rng(1)
+   114	    fin = flux[inn].reshape(inn.sum(), -1)
+   115	    cs = []
+   116	    for _ in range(300):
+   117	        i = rng.integers(0, inn.sum(), inn.sum())
+   118	        dd = (model_in[i] - fin[i]).mean(0).reshape(flux.shape[1:])
+   119	        cs.append(wmean(dd, np.where(box & (dd > 0), dd, 0.0)))
+   120	    cs = np.array(cs)
+   121	    ecx, ecy = np.nanstd(cs[:, 0]), np.nanstd(cs[:, 1])
+   122	    off_t = float(np.hypot(cx_d - xt, cy_d - yt))
+   123	    res = dict(tpf=os.path.basename(path), quarter=quarter, n_in=int(inn.sum()), n_out=int(out.sum()),
+   124	               depth_ppm=round(float(depth_ppm), 1), peak_snr=round(float(np.nanmax(snr[box])), 2),
+   125	               corr=round(corr, 3),
+   126	               diff_centroid_px=[round(cx_d, 3), round(cy_d, 3)], diff_centroid_err_px=[round(float(ecx), 3), round(float(ecy), 3)],
+   127	               target_px=[round(float(xt), 3), round(float(yt), 3)], image_centroid_px=[round(cx_o, 3), round(cy_o, 3)],
+   128	               offset_from_target_px=round(off_t, 3), offset_from_target_arcsec=round(off_t * KEPLER_PIX_ARCSEC, 2),
+   129	               offset_from_target_sigma=round(off_t / max(1e-6, float(np.hypot(ecx, ecy))), 2),
+   130	               offset_from_image_centroid_arcsec=round(float(np.hypot(cx_d - cx_o, cy_d - cy_o)) * KEPLER_PIX_ARCSEC, 2))
+   131	    nb = []
+   132	    for s in neighbours:
+   133	        r, dc = map(float, s.split(','))
+   134	        xn, yn = np.array(wcs.all_world2pix([[r, dc]], 0))[0]
+   135	        nb.append(dict(radec=s, px=[round(float(xn), 3), round(float(yn), 3)],
+   136	                       diff_centroid_distance_arcsec=round(float(np.hypot(cx_d - xn, cy_d - yn)) * KEPLER_PIX_ARCSEC, 2)))
+   137	    res['neighbours'] = nb
+   138	    return res, img_out, diff, snr, inap, (cx_d, cy_d), (xt, yt), [n['px'] for n in nb]
+   139	
+   140	
+   141	def plot(path, title, img_out, diff, snr, inap, cd, tg, nbs):
+   142	    fig, ax = plt.subplots(1, 3, figsize=(13, 4.2))
+   143	    for a, im, lab in zip(ax, (img_out, diff, snr), ('out of transit (e-/s)', 'out - in (e-/s)', 'difference SNR')):
+   144	        m = a.imshow(im, origin='lower', cmap='viridis' if a is ax[0] else 'RdBu_r',
+   145	                     vmin=None if a is ax[0] else -np.nanmax(np.abs(im)), vmax=None if a is ax[0] else np.nanmax(np.abs(im)))
+   146	        fig.colorbar(m, ax=a, fraction=0.046)
+   147	        yy, xx = np.where(inap)
+   148	        a.plot(xx, yy, 's', mfc='none', mec='w', ms=7, alpha=0.6)
+   149	        a.plot(*tg, 'r*', ms=14, mec='k', label='target (catalogue)')
+   150	        a.plot(*cd, 'kx', ms=12, mew=2.5, label='diff centroid')
+   151	        for n in nbs:
+   152	            a.plot(*n, 'o', mfc='none', mec='orange', ms=12, mew=2, label='neighbour')
+   153	        a.set_title(lab, fontsize=10)
+   154	    ax[0].legend(fontsize=7, loc='upper right')
+   155	    fig.suptitle(title, fontsize=10)
+   156	    fig.tight_layout()
+   157	    fig.savefig(path, dpi=90)
+   158	    plt.close(fig)
+   159	
+   160	
+   161	def main():
+   162	    ap = argparse.ArgumentParser()
+   163	    ap.add_argument('kic', type=int); ap.add_argument('mjd', type=float); ap.add_argument('dur_h', type=float)
+   164	    ap.add_argument('--out', default='diffimg'); ap.add_argument('--cache', default='lc_cache')
+   165	    ap.add_argument('--neighbour', nargs='*', default=[])
+   166	    a = ap.parse_args()
+   167	    os.makedirs(a.out, exist_ok=True)
+   168	    p = tpf_for(a.kic, a.mjd, a.cache)
+   169	    res, img_out, diff, snr, inap, cd, tg, nbs = analyse(p, a.mjd, a.dur_h, a.neighbour)
+   170	    res.update(kic=a.kic, mjd=a.mjd, dur_h=a.dur_h)
+   171	    title = (f"KIC {a.kic} MJD {a.mjd} Q{res['quarter']}: depth {res['depth_ppm']} ppm, peak SNR {res['peak_snr']}, "
+   172	             f"corr {res['corr']}, diff centroid {res['offset_from_target_arcsec']}\" from target "
+   173	             f"({res['offset_from_target_sigma']} sigma)")
+   174	    plot(os.path.join(a.out, f'{a.kic}_diff.png'), title, img_out, diff, snr, inap, cd, tg, nbs)
+   175	    json.dump(res, open(os.path.join(a.out, f'{a.kic}_diff.json'), 'w'), indent=1)
+   176	    print(json.dumps(res))
+   177	
+   178	
+   179	if __name__ == '__main__':
+   180	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/diff_image_periodic.py (357 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Pixel-level difference image for a periodic candidate, stacked over every transit in every quarter.
+     3	
+     4	Usage: python3 tools/analysis/diff_image_periodic.py KIC PERIOD_D EPOCH_MJD DURATION_H
+     5	                                                     [--out DIR] [--cache DIR] [--neighbour RA,DEC ...]
+     6	A shallow periodic signal (a few hundred ppm) is invisible in one transit's pixels, so this tool stacks.
+     7	For each long-cadence target pixel file (TPF) of the star, and each transit inside it:
+     8	  in transit: |t - tn| < 0.4 T14; out of transit: 0.75 T14 to 1.75 T14 from tn on each side;
+     9	  a per-pixel straight line is fitted to the out-of-transit cadences and each in-transit cadence gives
+    10	  one row of (model - flux) per pixel. Quality-0 cadences only.
+    11	Rows are pooled within a group of quarters that share the same pixels (same CCD module/output, same
+    12	TPF shape and the target on the same pixel to 0.05 px), because Kepler rotates by 90 degrees each quarter.
+    13	For each group:
+    14	  - depth in the optimal aperture, peak pixel SNR, correlation of the difference image with the star image;
+    15	  - the source position by two methods, each with a bootstrap error over whole transits (a transit's cadences share its trend fit):
+    16	      centroid: flux-weighted centroid of the positive difference image (aperture box, 1 px margin);
+    17	      psf:      weighted least-squares fit of one Gaussian point source (width fitted to the star's image)
+    18	                to the whole difference image over the box, positive and negative pixels alike.
+    19	    The centroid is biased toward the middle of the box when the signal is weak (noise only adds positive
+    20	    pixels), and its bootstrap error does not include that bias; trust the psf fit for shallow signals.
+    21	  - converted to an offset on the sky (east, north, arcsec) from the catalogue position with the TPF's WCS.
+    22	Groups are combined by inverse-variance weighting on the sky. The positions mean something only when the
+    23	stacked pixel depth is significant (positions_meaningful: depth at least 3 sigma). On bright stars the
+    24	statistical errors are tiny and a systematic floor of about 0.3 arcsec remains (Kepler-7 b: 0.29 arcsec).
+    25	Writes DIR/KIC_pdiff.json and .png.
+    26	"""
+    27	import argparse, json, os, re, sys
+    28	import numpy as np
+    29	from astropy.io import fits
+    30	from astropy.wcs import WCS
+    31	import matplotlib
+    32	matplotlib.use('Agg')
+    33	import matplotlib.pyplot as plt
+    34	
+    35	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    36	from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
+    37	from diff_image import KEPLER_PIX_ARCSEC, wmean  # noqa: E402
+    38	
+    39	NBOOT = 300
+    40	
+    41	
+    42	def all_tpfs(kic, cache):
+    43	    kp = f'{kic:09d}'
+    44	    d = os.path.join(cache, 'tpf', kp)
+    45	    os.makedirs(d, exist_ok=True)
+    46	    keys = []
+    47	    for top in ('tpf', 'target_pixel_files', 'tpfs'):
+    48	        pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+    49	        xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    50	        if '<IsTruncated>false</IsTruncated>' not in xml:
+    51	            raise IOError('S3 listing truncated or malformed')
+    52	        keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_lpd-targ\.fits(?:\.gz)?)</Key>', xml)))
+    53	        if keys:
+    54	            break
+    55	    if not keys:
+    56	        raise IOError(f'no long-cadence TPFs listed for {kic}')
+    57	    paths = []
+    58	    for k in keys:
+    59	        p = os.path.join(d, os.path.basename(k))
+    60	        if not os.path.exists(p):
+    61	            tmp = p + f'.{os.getpid()}.part'
+    62	            open(tmp, 'wb').write(_get(f'{S3}/{k}'))
+    63	            fits.open(tmp).close()
+    64	            os.replace(tmp, p)
+    65	        paths.append(p)
+    66	    return paths
+    67	
+    68	
+    69	def quarter_rows(path, P, epoch_bk, T):
+    70	    """Per-cadence difference rows for every transit in one TPF (None if no usable transit)."""
+    71	    with fits.open(path) as h:
+    72	        d = h[1].data
+    73	        t, flux, q = np.asarray(d['TIME'], float), d['FLUX'].astype(float), d['QUALITY']
+    74	        ap = np.asarray(h[2].data)
+    75	        hdr2 = h[2].header
+    76	        h0 = h[0].header
+    77	    shape = flux.shape[1:]
+    78	    F = flux.reshape(len(t), -1)
+    79	    good = (q == 0) & np.isfinite(t) & np.all(np.isfinite(F) | (ap.reshape(-1) == 0), axis=1)
+    80	    F = np.nan_to_num(F)
+    81	    tg = t[good]
+    82	    if len(tg) == 0:
+    83	        return None
+    84	    n0, n1 = int(np.ceil((tg.min() - epoch_bk) / P - 0.1)), int(np.floor((tg.max() - epoch_bk) / P + 0.1))
+    85	    rows, imgs, used, tid = [], [], [], []
+    86	    for n in range(n0, n1 + 1):
+    87	        tn = epoch_bk + n * P
+    88	        dt = np.abs(t - tn)
+    89	        inn = good & (dt < 0.4 * T)
+    90	        out = good & (dt > 0.75 * T) & (dt < 1.75 * T)
+    91	        # both sides of the transit must have data, or the line extrapolates
+    92	        if inn.sum() < 2 or (out & (t < tn)).sum() < 3 or (out & (t > tn)).sum() < 3:
+    93	            continue
+    94	        X = np.vstack([np.ones(out.sum()), t[out] - tn]).T
+    95	        coef, *_ = np.linalg.lstsq(X, F[out], rcond=None)
+    96	        model_in = np.vstack([np.ones(inn.sum()), t[inn] - tn]).T @ coef
+    97	        rows.append(model_in - F[inn])
+    98	        tid.append(np.full(inn.sum(), len(used)))
+    99	        imgs.append(coef[0])
+   100	        used.append(n)
+   101	    if not rows:
+   102	        return None
+   103	    wcs = WCS(hdr2)
+   104	    ra_t, dec_t = h0.get('RA_OBJ'), h0.get('DEC_OBJ')
+   105	    xt, yt = np.array(wcs.all_world2pix([[ra_t, dec_t]], 0))[0]
+   106	    return dict(path=path, quarter=h0.get('QUARTER'), module=h0.get('MODULE'), output=h0.get('OUTPUT'),
+   107	                shape=shape, ap=ap, wcs=wcs, radec=(ra_t, dec_t), target_px=(float(xt), float(yt)),
+   108	                rows=np.vstack(rows), tid=np.concatenate(tid), img=np.mean(imgs, 0), n_transits=len(used))
+   109	
+   110	
+   111	def group_key(r):
+   112	    return (r['module'], r['output'], r['shape'])
+   113	
+   114	
+   115	def sky_offset(wcs, radec, x, y):
+   116	    """(east, north) arcsec of pixel (x, y) from the catalogue position."""
+   117	    ra, dec = np.array(wcs.all_pix2world([[x, y]], 0))[0]
+   118	    return (float((ra - radec[0]) * np.cos(np.radians(radec[1])) * 3600), float((dec - radec[1]) * 3600))
+   119	
+   120	
+   121	def _gauss_grid(xs, ys, x0, y0, s):
+   122	    """Gaussian images, normalised to unit sum over the whole stamp, for arrays of centres x0, y0."""
+   123	    g = np.exp(-((xs[None] - x0[:, None]) ** 2 + (ys[None] - y0[:, None]) ** 2) / (2 * s * s))
+   124	    return g / (2 * np.pi * s * s)
+   125	
+   126	
+   127	def psf_fit(diff, w, box, s, x_start, y_start):
+   128	    """Best point-source position for diff over the box pixels, weights w = 1/sigma^2 (amplitude solved)."""
+   129	    yy, xx = np.where(box)
+   130	    d, ww = diff[box], w[box]
+   131	    best = (np.nan, np.nan, -np.inf)
+   132	    cx, cy, half, step = x_start, y_start, 3.0, 0.15
+   133	    for _ in range(3):
+   134	        gx = np.arange(cx - half, cx + half + 1e-9, step)
+   135	        gy = np.arange(cy - half, cy + half + 1e-9, step)
+   136	        X0, Y0 = [a.ravel() for a in np.meshgrid(gx, gy)]
+   137	        keep = (X0 >= xx.min() - 1) & (X0 <= xx.max() + 1) & (Y0 >= yy.min() - 1) & (Y0 <= yy.max() + 1)
+   138	        X0, Y0 = X0[keep], Y0[keep]
+   139	        G = _gauss_grid(xx, yy, X0, Y0, s)
+   140	        num = (G * (ww * d)[None]).sum(1)
+   141	        den = (G * G * ww[None]).sum(1)
+   142	        gain = np.where(num > 0, num * num / den, -np.inf)       # chi2 reduction, positive amplitude only
+   143	        i = int(np.argmax(gain))
+   144	        best = (X0[i], Y0[i], gain[i])
+   145	        cx, cy, half, step = X0[i], Y0[i], 3 * step, step / 5
+   146	    return best[0], best[1]
+   147	
+   148	
+   149	def psf_width(img, box):
+   150	    """Gaussian width (px) that best matches the star's image near its brightest pixel."""
+   151	    yy, xx = np.where(box)
+   152	    v = img[box]
+   153	    j = int(np.argmax(v))
+   154	    near = (np.abs(xx - xx[j]) <= 1) & (np.abs(yy - yy[j]) <= 1)
+   155	    best = (1.0, np.inf)
+   156	    for s in np.arange(0.5, 2.51, 0.05):
+   157	        X0, Y0 = [a.ravel() for a in np.meshgrid(xx[j] + np.arange(-0.5, 0.51, 0.1), yy[j] + np.arange(-0.5, 0.51, 0.1))]
+   158	        G = _gauss_grid(xx[near], yy[near], X0, Y0, s)
+   159	        A = (G * v[near][None]).sum(1) / (G * G).sum(1)
+   160	        r = ((v[near][None] - A[:, None] * G) ** 2).sum(1) / (v[near] ** 2).sum()
+   161	        if r.min() < best[1]:
+   162	            best = (s, r.min())
+   163	    return float(best[0])
+   164	
+   165	
+   166	def analyse_group(qs, rng):
+   167	    rows = np.vstack([q['rows'] for q in qs])
+   168	    # transit label per row, unique across the group: cadences of one transit share its trend fit, so
+   169	    # errors come from resampling whole transits (a block bootstrap), not single cadences
+   170	    tid, off = [], 0
+   171	    for q in qs:
+   172	        tid.append(q['tid'] + off); off += q['n_transits']
+   173	    tid = np.concatenate(tid)
+   174	    members = [np.where(tid == k)[0] for k in range(off)]
+   175	    w = np.array([len(q['rows']) for q in qs], float)
+   176	    img = np.average([q['img'] for q in qs], axis=0, weights=w)
+   177	    q0 = qs[0]
+   178	    shape, ap, wcs, radec = q0['shape'], q0['ap'], q0['wcs'], q0['radec']
+   179	    xt, yt = q0['target_px']
+   180	    img2 = img.reshape(shape)
+   181	    diff = rows.mean(0).reshape(shape)
+   182	    sig = (rows.std(0, ddof=1) / np.sqrt(len(rows))).reshape(shape)
+   183	    inap = (ap & 2) > 0
+   184	    ys, xs = np.where(inap)
+   185	    box = np.zeros_like(inap)
+   186	    box[max(0, ys.min() - 1):ys.max() + 2, max(0, xs.min() - 1):xs.max() + 2] = True
+   187	    depth = 1e6 * diff[inap].sum() / img2[inap].sum()
+   188	    a, b = img2[box], diff[box]
+   189	    corr = float(np.corrcoef(a, b)[0, 1])
+   190	    cx_o, cy_o = wmean(img2, np.where(box, np.clip(img2, 0, None), 0.0))
+   191	
+   192	    width = psf_width(img2, box)
+   193	    wpix = 1.0 / np.where(sig > 0, sig, np.inf) ** 2
+   194	
+   195	    def est(dd):
+   196	        c = wmean(dd, np.where(box & (dd > 0), dd, 0.0))
+   197	        return c, psf_fit(dd, wpix, box, width, cx_o, cy_o)
+   198	
+   199	    (cxd, cyd), (sx, sy) = est(diff)
+   200	    boots_c, boots_s = [], []
+   201	    boots_d = []
+   202	    for _ in range(NBOOT):
+   203	        i = np.concatenate([members[k] for k in rng.integers(0, len(members), len(members))])
+   204	        dd = rows[i].mean(0).reshape(shape)
+   205	        c, s = est(dd)
+   206	        boots_c.append(sky_offset(wcs, radec, *c))
+   207	        boots_s.append(sky_offset(wcs, radec, *s))
+   208	        boots_d.append(1e6 * dd[inap].sum() / img2[inap].sum())
+   209	    # the block bootstrap needs a few transits; below 4 it understates the error, so keep the larger of it
+   210	    # and the cadence-level error
+   211	    depth_err_cad = 1e6 * np.sqrt((sig[inap] ** 2).sum()) / img2[inap].sum()
+   212	    depth_err = max(float(np.std(boots_d, ddof=1)), depth_err_cad)
+   213	    out = dict(quarters=[q['quarter'] for q in qs], module=q0['module'], output=q0['output'],
+   214	               n_transits=int(sum(q['n_transits'] for q in qs)), n_in=int(len(rows)),
+   215	               depth_ppm=round(float(depth), 1), depth_err_ppm=round(depth_err, 1),
+   216	               depth_err_cadence_ppm=round(float(depth_err_cad), 1),
+   217	               peak_snr=round(float(np.nanmax((diff / sig)[box])), 2), corr=round(corr, 3),
+   218	               psf_width_px=round(width, 2))
+   219	    for name, (x, y), bs in (('centroid', (cxd, cyd), boots_c), ('psf', (sx, sy), boots_s)):
+   220	        bs = np.array(bs)
+   221	        e = np.nanstd(bs, 0)
+   222	        out[name] = dict(east_arcsec=round(sky_offset(wcs, radec, x, y)[0], 3),
+   223	                         north_arcsec=round(sky_offset(wcs, radec, x, y)[1], 3),
+   224	                         err_east=round(float(e[0]), 3), err_north=round(float(e[1]), 3))
+   225	    out['image_centroid'] = dict(zip(('east_arcsec', 'north_arcsec'),
+   226	                                     [round(v, 3) for v in sky_offset(wcs, radec, cx_o, cy_o)]))
+   227	    return out, img2, diff, diff / sig, inap, (xt, yt), (cxd, cyd), (sx, sy)
+   228	
+   229	
+   230	def combine(groups, name):
+   231	    E, N, wE, wN = [], [], [], []
+   232	    for g in groups:
+   233	        m = g[name]
+   234	        if not (np.isfinite(m['east_arcsec']) and m['err_east'] > 0 and m['err_north'] > 0):
+   235	            continue
+   236	        E.append(m['east_arcsec']); N.append(m['north_arcsec'])
+   237	        wE.append(1 / m['err_east'] ** 2); wN.append(1 / m['err_north'] ** 2)
+   238	    if not E:
+   239	        return None
+   240	    E, N, wE, wN = map(np.array, (E, N, wE, wN))
+   241	    e, n = float((E * wE).sum() / wE.sum()), float((N * wN).sum() / wN.sum())
+   242	    se, sn = float(1 / np.sqrt(wE.sum())), float(1 / np.sqrt(wN.sum()))
+   243	    chi2 = float((((E - e) ** 2) * wE).sum() + (((N - n) ** 2) * wN).sum())
+   244	    return dict(east_arcsec=round(e, 3), north_arcsec=round(n, 3), err_east=round(se, 3), err_north=round(sn, 3),
+   245	                offset_arcsec=round(float(np.hypot(e, n)), 3),
+   246	                offset_sigma=round(float(np.hypot(e / se, n / sn)), 2),
+   247	                chi2=round(chi2, 1), dof=int(2 * len(E) - 2))
+   248	
+   249	
+   250	def run(kic, P, epoch_mjd, dur_h, cache, neighbours=()):
+   251	    epoch_bk = epoch_mjd - BKJD_TO_MJD
+   252	    T = dur_h / 24.0
+   253	    qs = [r for r in (quarter_rows(p, P, epoch_bk, T) for p in all_tpfs(kic, cache)) if r is not None]
+   254	    if not qs:
+   255	        raise ValueError('no transit has usable pixel data')
+   256	    return analyse_quarters(qs, neighbours)
+   257	
+   258	
+   259	def analyse_quarters(qs, neighbours=()):
+   260	    rng = np.random.default_rng(7)
+   261	    groups, images = {}, []
+   262	    for q in qs:
+   263	        groups.setdefault(group_key(q), []).append(q)
+   264	    res_groups = []
+   265	    for key in sorted(groups, key=str):
+   266	        members = groups[key]
+   267	        # split further if the target is not on the same pixel to 0.05 px
+   268	        sub = {}
+   269	        for q in members:
+   270	            sub.setdefault(tuple(np.round(np.array(q['target_px']) / 0.05).astype(int)), []).append(q)
+   271	        for qq in sub.values():
+   272	            g, img, diff, snr, inap, tg, cd, sh = analyse_group(qq, rng)
+   273	            res_groups.append(g)
+   274	            images.append((g, snr, inap, tg, cd, sh))
+   275	    res = dict(groups=res_groups, centroid=combine(res_groups, 'centroid'), psf=combine(res_groups, 'psf'))
+   276	    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 for g in res_groups])
+   277	    res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
+   278	    res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+   279	    # positions mean nothing when the pixels show no dip: both methods then fit noise
+   280	    res['pixel_detection_sigma'] = round(res['depth_ppm'] / max(res['depth_err_ppm'], 1e-9), 1)
+   281	    res['positions_meaningful'] = bool(res['pixel_detection_sigma'] >= 3)
+   282	    nb = []
+   283	    for s in neighbours:
+   284	        r, dc = map(float, s.split(','))
+   285	        ra0, dec0 = qs[0]['radec']
+   286	        e, n = (r - ra0) * np.cos(np.radians(dec0)) * 3600, (dc - dec0) * 3600
+   287	        item = dict(radec=s, east_arcsec=round(e, 2), north_arcsec=round(n, 2))
+   288	        for name in ('centroid', 'psf'):
+   289	            c = res[name]
+   290	            if c:
+   291	                item[f'{name}_distance_arcsec'] = round(float(np.hypot(c['east_arcsec'] - e, c['north_arcsec'] - n)), 2)
+   292	        nb.append(item)
+   293	    res['neighbours'] = nb
+   294	    return res, images
+   295	
+   296	
+   297	def plot(path, title, res, images):
+   298	    k = min(len(images), 4)
+   299	    best = sorted(images, key=lambda x: -x[0]['peak_snr'])[:k]
+   300	    fig, ax = plt.subplots(1, k + 1, figsize=(3.6 * (k + 1), 3.8))
+   301	    ax = np.atleast_1d(ax)
+   302	    for a, (g, snr, inap, tg, cd, sh) in zip(ax, best):
+   303	        v = np.nanmax(np.abs(snr))
+   304	        m = a.imshow(snr, origin='lower', cmap='RdBu_r', vmin=-v, vmax=v)
+   305	        fig.colorbar(m, ax=a, fraction=0.046)
+   306	        yy, xx = np.where(inap)
+   307	        a.plot(xx, yy, 's', mfc='none', mec='k', ms=6, alpha=0.4)
+   308	        a.plot(*tg, 'r*', ms=13, mec='k')
+   309	        a.plot(*cd, 'kx', ms=10, mew=2)
+   310	        a.plot(*sh, 'g+', ms=12, mew=2)
+   311	        a.set_title(f"Q{','.join(map(str, g['quarters']))[:22]} SNR, depth {g['depth_ppm']}", fontsize=8)
+   312	    a = ax[-1]
+   313	    for name, c in (('centroid', 'k'), ('psf', 'g')):
+   314	        for g in res['groups']:
+   315	            m = g[name]
+   316	            a.errorbar(m['east_arcsec'], m['north_arcsec'], xerr=m['err_east'], yerr=m['err_north'],
+   317	                       fmt='o', color=c, alpha=0.35, ms=3)
+   318	        cmb = res[name]
+   319	        if cmb:
+   320	            a.errorbar(cmb['east_arcsec'], cmb['north_arcsec'], xerr=cmb['err_east'], yerr=cmb['err_north'],
+   321	                       fmt='s', color=c, ms=8, label=f"{name}: {cmb['offset_arcsec']}\" ({cmb['offset_sigma']} sig)")
+   322	    for n in res['neighbours']:
+   323	        a.plot(n['east_arcsec'], n['north_arcsec'], 'o', mfc='none', mec='orange', ms=12, mew=2)
+   324	    a.plot(0, 0, 'r*', ms=14, mec='k')
+   325	    lim = 8
+   326	    a.set_xlim(lim, -lim); a.set_ylim(-lim, lim)
+   327	    a.set_xlabel('east (arcsec)'); a.set_ylabel('north (arcsec)')
+   328	    a.legend(fontsize=7)
+   329	    a.set_title('source offset by quarter group', fontsize=9)
+   330	    fig.suptitle(title, fontsize=9)
+   331	    fig.tight_layout()
+   332	    fig.savefig(path, dpi=90)
+   333	    plt.close(fig)
+   334	
+   335	
+   336	def main():
+   337	    ap = argparse.ArgumentParser()
+   338	    ap.add_argument('kic', type=int); ap.add_argument('period', type=float)
+   339	    ap.add_argument('epoch_mjd', type=float); ap.add_argument('dur_h', type=float)
+   340	    ap.add_argument('--out', default='diffimg'); ap.add_argument('--cache', default='lc_cache')
+   341	    ap.add_argument('--neighbour', nargs='*', default=[])
+   342	    a = ap.parse_args()
+   343	    os.makedirs(a.out, exist_ok=True)
+   344	    res, images = run(a.kic, a.period, a.epoch_mjd, a.dur_h, a.cache, a.neighbour)
+   345	    res.update(kic=a.kic, period_d=a.period, epoch_mjd=a.epoch_mjd, dur_h=a.dur_h)
+   346	    c, s = res['centroid'] or {}, res['psf'] or {}
+   347	    title = (f"KIC {a.kic} P={a.period} d: stacked depth {res['depth_ppm']}+-{res['depth_err_ppm']} ppm "
+   348	             f"({res['pixel_detection_sigma']} sig); "
+   349	             f"centroid {c.get('offset_arcsec')}\" ({c.get('offset_sigma')} sig), "
+   350	             f"PSF fit {s.get('offset_arcsec')}\" ({s.get('offset_sigma')} sig) from target")
+   351	    plot(os.path.join(a.out, f'{a.kic}_pdiff.png'), title, res, images)
+   352	    json.dump(res, open(os.path.join(a.out, f'{a.kic}_pdiff.json'), 'w'), indent=1)
+   353	    print(json.dumps({k: res[k] for k in ('depth_ppm', 'depth_err_ppm', 'pixel_detection_sigma', 'positions_meaningful', 'centroid', 'psf', 'neighbours')}))
+   354	
+   355	
+   356	if __name__ == '__main__':
+   357	    sys.exit(main())

@@ -1,0 +1,1427 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_20.txt (13 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/k2/k2_summarize.py  (branch origin/k2/search)
+     3	tools/k2/k2_vet2.py  (branch origin/k2/search)
+     4	tools/k2/k2_xmatch.py  (branch origin/k2/search)
+     5	tools/k2/k2_xmatch2.py  (branch origin/k2/search)
+     6	tools/k2/make_k2_list.py  (branch origin/k2/search)
+     7	tools/kbonus/fold_candidate_psf.py  (branch origin/kbonus-cands)
+     8	tools/kbonus/kbonus_to_llc.py  (branch origin/vet-v24)
+     9	tools/kbonus/make_pilot_list.py  (branch origin/vet-v24)
+    10	tools/kbonus/make_stage_list.py  (branch origin/vet-v24)
+    11	tools/kbonus/pilot_summary.py  (branch origin/vet-v24)
+    12	tools/kbonus/vet_pilot.sh  (branch origin/vet-v24)
+    13	tools/kfold_cuda_baseline.cu  (branch origin/tess-check-run)
+
+
+===== FILE: llm/facts/repo/tools/k2/k2_summarize.py (153 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""First-pass vetting of K2 search results (chunk files from scripts/k2/k2_machine.sh).
+     3	
+     4	Reads chunk .txt.gz files (k2dump, tce, best, star, fold lines), keeps every search-pass detection
+     5	(tce line, MES >= 7.1) and labels it:
+     6	  * known      : same EPIC as a known K2 planet or candidate (NASA Exoplanet Archive k2pandc table,
+     7	                 --known CSV) whose period matches within 1% (or at 1/2, 2, 1/3, 3 x)
+     8	  * known_star : same EPIC as a known one, other period (a possible extra signal in a known system)
+     9	  * fails      : reasons the signal looks like noise or systematics, comma-separated:
+    10	      few_transits (< 3 events), single_event (MES without the largest event < 0.6 x MES or < 5),
+    11	      common_mode (period and epoch shared by >= --common stars of the campaign: spacecraft systematics),
+    12	      noisy (6.5 h robust noise > --max-cdpp ppm), short_span (fewer than 1000 good cadences)
+    13	Writes a TSV of all detections and prints a summary. Signals of interest = detections with no fails
+    14	and not known; they still need a closer look (light-curve plots, centroids, odd/even), they are not planets.
+    15	Usage: k2_summarize.py --known k2pandc.csv[.gz] --out detections.tsv chunk*.txt.gz
+    16	"""
+    17	import argparse
+    18	import csv
+    19	import gzip
+    20	import io
+    21	import math
+    22	from collections import Counter, defaultdict
+    23	
+    24	
+    25	def opener(p):
+    26	    return gzip.open(p, "rt") if p.endswith(".gz") else open(p)
+    27	
+    28	
+    29	def load_known(path):
+    30	    known = defaultdict(list)
+    31	    if not path:
+    32	        return known
+    33	    with opener(path) as fh:
+    34	        rows = csv.DictReader(line for line in fh if not line.startswith("#"))
+    35	        for r in rows:
+    36	            name = r.get("epic_hostname") or r.get("hostname") or ""
+    37	            epic = None
+    38	            for tok in (name, r.get("epic_candname", ""), r.get("hd_name", "")):
+    39	                if tok and "EPIC" in tok:
+    40	                    digits = "".join(ch for ch in tok.split("EPIC")[1] if ch.isdigit())[:9]
+    41	                    if len(digits) == 9:
+    42	                        epic = int(digits)
+    43	                        break
+    44	            if epic is None:
+    45	                continue
+    46	            try:
+    47	                p = float(r.get("pl_orbper") or "nan")
+    48	            except ValueError:
+    49	                p = float("nan")
+    50	            known[epic].append((p, r.get("pl_name") or r.get("epic_candname") or "?", r.get("disposition") or "?"))
+    51	    return known
+    52	
+    53	
+    54	def period_match(p, q, tol=0.01):
+    55	    if not (p > 0 and q > 0):
+    56	        return False
+    57	    for f in (1, 0.5, 2, 1 / 3, 3):
+    58	        if abs(p / (q * f) - 1) < tol:
+    59	            return True
+    60	    return False
+    61	
+    62	
+    63	def main():
+    64	    ap = argparse.ArgumentParser()
+    65	    ap.add_argument("--known")
+    66	    ap.add_argument("--out", default="k2_detections.tsv")
+    67	    ap.add_argument("--common", type=int, default=4)
+    68	    ap.add_argument("--max-cdpp", type=float, default=2000.0)
+    69	    ap.add_argument("files", nargs="+")
+    70	    a = ap.parse_args()
+    71	    known = load_known(a.known)
+    72	    meta = {}
+    73	    dets = []
+    74	    nstar = Counter()
+    75	    for f in a.files:
+    76	        with opener(f) as fh:
+    77	            camp_of = {}
+    78	            for line in fh:
+    79	                w = line.split()
+    80	                if not w:
+    81	                    continue
+    82	                if w[0] == "k2dump" and len(w) > 2 and w[2] != "-":
+    83	                    epic, camp = int(w[1]), int(w[2])
+    84	                    cd = float(w[w.index("cdpp_ppm") + 1]) if "cdpp_ppm" in w else float("nan")
+    85	                    good = int(w[w.index("good") + 1]) if "good" in w else 0
+    86	                    meta[(epic, camp)] = (cd, good)
+    87	                    camp_of[epic] = camp
+    88	                elif w[0] == "star":
+    89	                    nstar["ok" if w[2] == "ok" else "fail"] += 1
+    90	                elif w[0] == "tce" and len(w) >= 11:
+    91	                    if "det" in w and w[w.index("det") + 1] == "0":
+    92	                        continue
+    93	                    epic = int(w[1])
+    94	                    dets.append(dict(epic=epic, camp=camp_of.get(epic, -1), pas=int(w[2]), dur=float(w[3]),
+    95	                                     mes=float(w[4]), P=float(w[5]), t0=float(w[6]), n=int(w[7]),
+    96	                                     maxses=float(w[8]), mes_wo=float(w[9])))
+    97	    # common mode: same campaign, period within 0.2% and epoch (mod P) within 0.1 d
+    98	    by_camp = defaultdict(list)
+    99	    for d in dets:
+   100	        by_camp[d["camp"]].append(d)
+   101	    for camp, ds in by_camp.items():
+   102	        ds.sort(key=lambda d: d["P"])
+   103	        for i, d in enumerate(ds):
+   104	            stars = {d["epic"]}
+   105	            j = i - 1
+   106	            while j >= 0 and d["P"] - ds[j]["P"] < 0.002 * d["P"]:
+   107	                j -= 1
+   108	            for e in ds[j + 1:]:
+   109	                if e["P"] - d["P"] > 0.002 * d["P"]:
+   110	                    break
+   111	                dt = (e["t0"] - d["t0"]) % d["P"]
+   112	                if min(dt, d["P"] - dt) < 0.1:
+   113	                    stars.add(e["epic"])
+   114	            d["ncommon"] = len(stars)
+   115	    out = []
+   116	    for d in dets:
+   117	        cd, good = meta.get((d["epic"], d["camp"]), (float("nan"), 0))
+   118	        fails = []
+   119	        if d["n"] < 3:
+   120	            fails.append("few_transits")
+   121	        if d["mes_wo"] < 0.6 * d["mes"] or d["mes_wo"] < 5:
+   122	            fails.append("single_event")
+   123	        if d.get("ncommon", 1) >= a.common:
+   124	            fails.append("common_mode")
+   125	        if not (cd <= a.max_cdpp):
+   126	            fails.append("noisy")
+   127	        if good < 1000:
+   128	            fails.append("short_span")
+   129	        k = known.get(d["epic"], [])
+   130	        match = [x for x in k if period_match(d["P"], x[0])]
+   131	        d.update(cdpp=cd, good=good, fails=",".join(fails) or "-",
+   132	                 known=(match[0][1] + ":" + match[0][2]) if match else ("star:" + k[0][1]) if k else "-")
+   133	        out.append(d)
+   134	    cols = ["epic", "camp", "pas", "dur", "mes", "P", "t0", "n", "maxses", "mes_wo", "ncommon", "cdpp", "good", "fails", "known"]
+   135	    with open(a.out, "w") as fh:
+   136	        fh.write("\t".join(cols) + "\n")
+   137	        for d in sorted(out, key=lambda d: (-d["mes"])):
+   138	            fh.write("\t".join(str(d.get(c, "")) for c in cols) + "\n")
+   139	    clean = [d for d in out if d["fails"] == "-"]
+   140	    print(f"stars searched ok {nstar['ok']}, failed {nstar['fail']}; detections {len(out)}; "
+   141	          f"passing first-pass vetting {len(clean)}")
+   142	    print(f"  of those matching a known K2 planet or candidate: {sum(d['known'] != '-' and not d['known'].startswith('star:') for d in clean)}")
+   143	    print(f"  in a known system at another period: {sum(d['known'].startswith('star:') for d in clean)}")
+   144	    print(f"  new signals of interest: {sum(d['known'] == '-' for d in clean)}")
+   145	    print("  fail reasons:", dict(Counter(r for d in out for r in d["fails"].split(",") if r != "-")))
+   146	    kn_all = sum(len(v) for v in known.values())
+   147	    if kn_all:
+   148	        rec = {e for e, v in known.items() if any(period_match(d["P"], x[0]) for d in out if d["epic"] == e for x in v)}
+   149	        print(f"  known K2 systems with a period match among all detections: {len(rec)} of {len(known)}")
+   150	
+   151	
+   152	if __name__ == "__main__":
+   153	    main()
+
+
+===== FILE: llm/facts/repo/tools/k2/k2_vet2.py (104 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Second-pass vetting of K2 detections: bad-time veto from the whole population, plus shape cuts.
+     3	
+     4	K2 systematics (thruster firings, momentum dumps, safe-mode recoveries, pointing jumps) hit every star of a
+     5	campaign at the same times, so their false events pile up at those times across thousands of stars. This
+     6	script reads detection tables from k2_summarize.py, puts every predicted event (t0 + k P, k < n) of every
+     7	detection into 0.25 d bins of absolute time, counts distinct stars per bin, and marks a bin bad when its
+     8	count is more than --bad-sigma robust standard deviations above the median of the bins within +-10 d. A detection is
+     9	vetoed (bad_times) when half or more of its events fall in bad bins, or fewer than 3 events are left
+    10	outside them. The population for the bad bins is the --pop table(s) (the normal run); the same bins are
+    11	used for every table scored, so an inverted-flux table is judged against the normal population's bad times.
+    12	
+    13	Then shape cuts on what is left: n >= --min-n events, MES without the strongest event >= --min-wo x MES,
+    14	MES >= --min-mes, cdpp <= --max-cdpp, ncommon < --common.
+    15	Writes <table>.vet2.tsv (input columns + nbad, vet2) for each scored table and prints the counts.
+    16	Usage: k2_vet2.py --pop normal.tsv [--pop more.tsv] [--known-col] normal.tsv inv.tsv
+    17	"""
+    18	import argparse
+    19	import csv
+    20	import math
+    21	from collections import defaultdict
+    22	
+    23	BIN = 0.25
+    24	
+    25	
+    26	def load(p):
+    27	    with open(p) as fh:
+    28	        return list(csv.DictReader(fh, delimiter="\t"))
+    29	
+    30	
+    31	def events(r):
+    32	    P, t0, n = float(r["P"]), float(r["t0"]), int(r["n"])
+    33	    return [t0 + k * P for k in range(max(n, 0))]
+    34	
+    35	
+    36	def main():
+    37	    ap = argparse.ArgumentParser()
+    38	    ap.add_argument("--pop", action="append", required=True)
+    39	    ap.add_argument("--bad-sigma", type=float, default=5.0)
+    40	    ap.add_argument("--min-n", type=int, default=3)
+    41	    ap.add_argument("--min-wo", type=float, default=0.6)
+    42	    ap.add_argument("--min-mes", type=float, default=7.1)
+    43	    ap.add_argument("--max-cdpp", type=float, default=2000.0)
+    44	    ap.add_argument("--common", type=int, default=4)
+    45	    ap.add_argument("tables", nargs="+")
+    46	    a = ap.parse_args()
+    47	
+    48	    # distinct stars per 0.25 d bin of absolute time over the population (campaigns don't overlap in time,
+    49	    # so no campaign label is needed); a bin is bad when its count is more than --bad-sigma robust standard
+    50	    # deviations above the median of the non-empty bins within +-10 d
+    51	    stars_in = defaultdict(set)
+    52	    for p in a.pop:
+    53	        for r in load(p):
+    54	            for t in events(r):
+    55	                stars_in[int(math.floor(t / BIN))].add(r["epic"])
+    56	    cnt = {b: len(s) for b, s in stars_in.items()}
+    57	    bad = set()
+    58	    W = int(10 / BIN)
+    59	    for b, c in cnt.items():
+    60	        v = sorted(cnt[x] for x in range(b - W, b + W + 1) if x in cnt)
+    61	        med = v[len(v) // 2]
+    62	        mad = sorted(abs(x - med) for x in v)[len(v) // 2] or 1
+    63	        if len(v) >= 20 and c > med + a.bad_sigma * 1.4826 * mad:
+    64	            bad.add(b)
+    65	    print(f"{len(cnt)} non-empty bins, {len(bad)} bad")
+    66	
+    67	    for p in a.tables:
+    68	        rows = load(p)
+    69	        out = p.rsplit(".", 1)[0] + ".vet2.tsv"
+    70	        keep = 0
+    71	        for r in rows:
+    72	            ev = events(r)
+    73	            nbad = sum(int(math.floor(t / BIN)) in bad for t in ev)
+    74	            fails = []
+    75	            if ev and (nbad >= 0.5 * len(ev) or len(ev) - nbad < 3):
+    76	                fails.append("bad_times")
+    77	            mes, n = float(r["mes"]), int(r["n"])
+    78	            if n < a.min_n:
+    79	                fails.append("few_transits")
+    80	            if float(r["mes_wo"]) < a.min_wo * mes:
+    81	                fails.append("single_event")
+    82	            if mes < a.min_mes:
+    83	                fails.append("low_mes")
+    84	            cd = float(r["cdpp"]) if r["cdpp"] not in ("", "nan") else float("nan")
+    85	            if not (cd <= a.max_cdpp):
+    86	                fails.append("noisy")
+    87	            if int(r["ncommon"]) >= a.common:
+    88	                fails.append("common_mode")
+    89	            if int(r["good"]) < 1000:
+    90	                fails.append("short_span")
+    91	            r["nbad"] = nbad
+    92	            r["vet2"] = ",".join(fails) or "-"
+    93	            keep += r["vet2"] == "-"
+    94	        cols = list(rows[0].keys()) if rows else []
+    95	        with open(out, "w") as fh:
+    96	            fh.write("\t".join(cols) + "\n")
+    97	            for r in rows:
+    98	                fh.write("\t".join(str(r[c]) for c in cols) + "\n")
+    99	        nst = len({(r["epic"], r["camp"]) for r in rows if r["vet2"] == "-"})
+   100	        print(f"{p}: {len(rows)} detections, {keep} pass ({nst} star-campaigns) -> {out}")
+   101	
+   102	
+   103	if __name__ == "__main__":
+   104	    main()
+
+
+===== FILE: llm/facts/repo/tools/k2/k2_xmatch.py (286 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Cross-match K2 signals of interest with public catalogs (run where the network is open, e.g. GitHub Actions).
+     3	One CDS XMatch call per catalog for all stars; the optional all-catalog VizieR cone (--all-limit) is per star and slow.
+     4	
+     5	Input: TSV with columns epic, ra, dec, P (days), depth (ppm). Output (to --out dir):
+     6	  xmatch.tsv   one row per star: SIMBAD name/type, VSX type/period, Gaia DR3 (G, RUWE, neighbours within 12"
+     7	               and how much fainter, variability class, eclipsing-binary period), EPIC (Kp, Teff, radius), nearest
+     8	               TOI, and the VizieR catalogs (titles) that list a source within 4" of the star.
+     9	  raw/<epic>.txt the raw answers, for checking.
+    10	Every query is a free public service; failures are recorded as "err" and the rest go on.
+    11	"""
+    12	import argparse, csv, io, json, math, os, sys, time, urllib.parse, urllib.request
+    13	
+    14	UA = {"User-Agent": "k2-xmatch/1.0 (research script)"}
+    15	
+    16	
+    17	def get(url, data=None, timeout=60, tries=3):
+    18	    for k in range(tries):
+    19	        try:
+    20	            req = urllib.request.Request(url, data=data, headers=UA)
+    21	            with urllib.request.urlopen(req, timeout=timeout) as r:
+    22	                return r.read().decode("utf-8", "replace")
+    23	        except Exception as e:  # noqa: BLE001
+    24	            err = e
+    25	            time.sleep(2 + 3 * k)
+    26	    raise err
+    27	
+    28	
+    29	VIZ = ["https://vizier.cfa.harvard.edu", "https://vizier.nao.ac.jp", "https://vizier.cds.unistra.fr"]
+    30	SIMB = ["https://simbad.cfa.harvard.edu", "https://simbad.cds.unistra.fr"]
+    31	
+    32	
+    33	def get_any(bases, path, data=None, timeout=30):
+    34	    """Try each mirror in turn; remember the first one that answers."""
+    35	    err = None
+    36	    for b in list(bases):
+    37	        try:
+    38	            txt = get(b + path, data=data, timeout=timeout, tries=1)
+    39	            if bases[0] != b:
+    40	                bases.remove(b); bases.insert(0, b)
+    41	            return txt
+    42	        except Exception as e:  # noqa: BLE001
+    43	            err = e
+    44	    raise err
+    45	
+    46	
+    47	def vizier(source, ra, dec, rad_s, cols="**", maxrows=50):
+    48	    q = {"-source": source, "-c": f"{ra} {dec}", "-c.rs": str(rad_s), "-out": cols, "-out.add": "_r",
+    49	         "-out.max": str(maxrows), "-sort": "_r"}
+    50	    txt = get_any(VIZ, "/viz-bin/asu-tsv?" + urllib.parse.urlencode(q))
+    51	    lines = [l for l in txt.splitlines() if l and not l.startswith("#")]
+    52	    if len(lines) < 3:
+    53	        return [], txt
+    54	    hdr = lines[0].split("\t")
+    55	    rows = [dict(zip(hdr, [x.strip() for x in l.split("\t")])) for l in lines[3:]]
+    56	    return rows, txt
+    57	
+    58	
+    59	def vizier_all(ra, dec, rad_s):
+    60	    """Titles of every VizieR table with a source within rad_s arcsec."""
+    61	    q = {"-c": f"{ra} {dec}", "-c.rs": str(rad_s), "-out.max": "1", "-out": "_r"}
+    62	    txt = get_any(VIZ, "/viz-bin/asu-tsv?" + urllib.parse.urlencode(q), timeout=60)
+    63	    names, titles = [], []
+    64	    for l in txt.splitlines():
+    65	        if l.startswith("#Table"):
+    66	            names.append(l.split("\t")[1].strip() if "\t" in l else l[7:].strip())
+    67	        elif l.startswith("#Title") and len(titles) < len(names):
+    68	            titles.append(l.split("\t", 1)[-1].strip())
+    69	    return [f"{n} {t}" for n, t in zip(names, titles)], txt
+    70	
+    71	
+    72	def simbad(ra, dec, rad_s):
+    73	    adql = ("SELECT TOP 5 main_id, otype, sp_type, DISTANCE(POINT('ICRS',ra,dec), POINT('ICRS',%f,%f))*3600 AS r "
+    74	            "FROM basic WHERE CONTAINS(POINT('ICRS',ra,dec), CIRCLE('ICRS',%f,%f,%f))=1 ORDER BY r") % (
+    75	        ra, dec, ra, dec, rad_s / 3600.0)
+    76	    data = urllib.parse.urlencode({"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}).encode()
+    77	    txt = get_any(SIMB, "/simbad/sim-tap/sync", data=data)
+    78	    return list(csv.DictReader(io.StringIO(txt))), txt
+    79	
+    80	
+    81	def cds_xmatch(inp_csv, cat, dist):
+    82	    """One CDS XMatch call for all stars (cat = vizier:<table> or simbad). Returns rows keyed by epic."""
+    83	    import subprocess
+    84	    for host in ("https://cdsxmatch.cds.unistra.fr", "https://cdsxmatch.u-strasbg.fr"):
+    85	        r = subprocess.run(["curl", "-sS", "--connect-timeout", "20", "--max-time", "150", "-X", "POST",
+    86	                            host + "/xmatch/api/v1/sync",
+    87	                            "-F", "request=xmatch", "-F", f"distMaxArcsec={dist}", "-F", "RESPONSEFORMAT=csv",
+    88	                            "-F", f"cat1=@{inp_csv}", "-F", "colRA1=ra", "-F", "colDec1=dec", "-F", f"cat2={cat}"],
+    89	                           capture_output=True, text=True)
+    90	        if r.returncode == 0 and "angDist" in r.stdout[:2000]:
+    91	            break
+    92	    if not (r.returncode == 0 and "angDist" in r.stdout[:2000]):
+    93	        raise RuntimeError((r.stderr or r.stdout)[:300])
+    94	    out = {}
+    95	    for row in csv.DictReader(io.StringIO(r.stdout)):
+    96	        out.setdefault(row.get("epic", ""), []).append(row)
+    97	    for v in out.values():
+    98	        v.sort(key=lambda x: float(x.get("angDist") or 99))
+    99	    return out, r.stdout[:20000] + r.stderr
+   100	
+   101	
+   102	def pick(row, *names):
+   103	    for n in names:
+   104	        for k in row:
+   105	            if k == n or k.lower() == n.lower():
+   106	                return row[k]
+   107	    return ""
+   108	
+   109	
+   110	def load_tois():
+   111	    try:
+   112	        txt = get("https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv", timeout=90, tries=2)
+   113	        rows = list(csv.DictReader(io.StringIO(txt)))
+   114	        out = []
+   115	        for r in rows:
+   116	            try:
+   117	                out.append((float(r["RA (deg)"]) if "RA (deg)" in r else hms(r["RA"], 15),
+   118	                            float(r["Dec (deg)"]) if "Dec (deg)" in r else hms(r["Dec"], 1),
+   119	                            r.get("TOI", ""), r.get("TFOPWG Disposition", ""), r.get("Period (days)", "")))
+   120	            except Exception:  # noqa: BLE001
+   121	                pass
+   122	        return out
+   123	    except Exception as e:  # noqa: BLE001
+   124	        print("TOI list failed:", e, file=sys.stderr)
+   125	        return None
+   126	
+   127	
+   128	def hms(s, mult):
+   129	    s = s.strip(); sign = -1 if s.startswith("-") else 1
+   130	    p = [float(x) for x in s.lstrip("+-").split(":")]
+   131	    return sign * mult * (p[0] + p[1] / 60 + p[2] / 3600)
+   132	
+   133	
+   134	def sep(ra1, dec1, ra2, dec2):
+   135	    d = math.radians
+   136	    c = math.sin(d(dec1)) * math.sin(d(dec2)) + math.cos(d(dec1)) * math.cos(d(dec2)) * math.cos(d(ra1 - ra2))
+   137	    return math.degrees(math.acos(max(-1, min(1, c)))) * 3600
+   138	
+   139	
+   140	def load_planets():
+   141	    q = "select pl_name,ra,dec,pl_orbper,disc_facility from pscomppars"
+   142	    txt = get("https://exoplanetarchive.ipac.caltech.edu/TAP/sync?" + urllib.parse.urlencode({"query": q, "format": "csv"}),
+   143	              timeout=120)
+   144	    out = []
+   145	    for r in csv.DictReader(io.StringIO(txt)):
+   146	        try:
+   147	            out.append((float(r["ra"]), float(r["dec"]), r["pl_name"], r["pl_orbper"], r["disc_facility"]))
+   148	        except ValueError:
+   149	            pass
+   150	    return out
+   151	
+   152	
+   153	def one_star(r, a):
+   154	    ra, dec, e = float(r["ra"]), float(r["dec"]), r["epic"]
+   155	    o = {"epic": e, "P": r.get("P", ""), "depth": r.get("depth", "")}
+   156	    raw = io.StringIO()
+   157	
+   158	    def step(name, fn):
+   159	        try:
+   160	            fn()
+   161	        except Exception as ex:  # noqa: BLE001
+   162	            raw.write(f"## {name} ERROR {ex}\n"); o[name] = "err"
+   163	
+   164	    def s_simbad():
+   165	        res, txt = simbad(ra, dec, 5); raw.write("## simbad\n" + txt + "\n")
+   166	        o["simbad"], o["simbad_type"] = (res[0]["main_id"], res[0]["otype"]) if res else ("-", "")
+   167	    def s_vsx():
+   168	        res, txt = vizier("B/vsx/vsx", ra, dec, 10, "Name,Type,Period"); raw.write("## vsx\n" + txt + "\n")
+   169	        o["vsx"], o["vsx_type"], o["vsx_period"] = (res[0].get("Name", ""), res[0].get("Type", ""), res[0].get("Period", "")) if res else ("-", "", "")
+   170	    def s_gaia():
+   171	        res, txt = vizier("I/355/gaiadr3", ra, dec, 12, "Source,Gmag,RUWE"); raw.write("## gaia\n" + txt + "\n")
+   172	        res = [x for x in res if x.get("Gmag")]
+   173	        if res:
+   174	            g0 = float(res[0]["Gmag"]); o["gaia_G"], o["gaia_ruwe"] = res[0]["Gmag"], res[0].get("RUWE", "")
+   175	            o["gaia_nb12"] = str(len(res) - 1)
+   176	            o["gaia_nb_dG"] = ",".join(f"{float(x['Gmag']) - g0:.1f}@{float(x['_r']):.1f}" for x in res[1:6])
+   177	        else:
+   178	            o["gaia_G"] = "-"
+   179	    def s_gvar():
+   180	        res, txt = vizier("I/358/vclassre", ra, dec, 3, "Source,Class"); raw.write("## gaia var\n" + txt + "\n")
+   181	        o["gaia_var"] = res[0].get("Class", "") if res else "-"
+   182	        res, txt = vizier("I/358/veb", ra, dec, 3, "Source,Freq"); raw.write("## gaia eb\n" + txt + "\n")
+   183	        o["gaia_eb_P"] = (f"{1 / float(res[0]['Freq']):.5f}" if res[0].get("Freq") else "yes") if res else "-"
+   184	    B = getattr(a, "bulk", {})
+   185	    def f(x):
+   186	        try: return float(x)
+   187	        except Exception: return None  # noqa: E701
+   188	    if "simbad" in B:
+   189	        m = B["simbad"].get(e, []); o["simbad"] = pick(m[0], "main_id") if m else "-"
+   190	        o["simbad_type"] = pick(m[0], "main_type", "otype", "other_types") if m else ""
+   191	    if "vsx" in B:
+   192	        m = B["vsx"].get(e, [])
+   193	        o["vsx"], o["vsx_type"], o["vsx_period"] = (pick(m[0], "Name"), pick(m[0], "Type"), pick(m[0], "Period")) if m else ("-", "", "")
+   194	    if "gaia" in B:
+   195	        m = [x for x in B["gaia"].get(e, []) if f(pick(x, "Gmag")) is not None]
+   196	        if m:
+   197	            g0 = f(pick(m[0], "Gmag")); o["gaia_G"], o["gaia_ruwe"] = pick(m[0], "Gmag"), pick(m[0], "RUWE")
+   198	            o["gaia_nb12"] = str(len(m) - 1)
+   199	            o["gaia_nb_dG"] = ",".join(f"{f(pick(x, 'Gmag')) - g0:.1f}@{f(x['angDist']):.1f}" for x in m[1:6])
+   200	        else:
+   201	            o["gaia_G"] = "-"
+   202	    if "gvar" in B:
+   203	        m = B["gvar"].get(e, []); o["gaia_var"] = pick(m[0], "Class") if m else "-"
+   204	    if "geb" in B:
+   205	        m = B["geb"].get(e, []); fr = f(pick(m[0], "Freq")) if m else None
+   206	        o["gaia_eb_P"] = (f"{1 / fr:.5f}" if fr else "yes") if m else "-"
+   207	    need = {"simbad": "simbad", "vsx": "vsx", "gaia_G": "gaia", "gaia_var": "gvar"}
+   208	    for name, fn in (("simbad", s_simbad), ("vsx", s_vsx), ("gaia_G", s_gaia), ("gaia_var", s_gvar)):
+   209	        if need[name] not in B or (name == "gaia_var" and "geb" not in B):
+   210	            step(name, fn)
+   211	    if a._i < a.all_limit:
+   212	        try:
+   213	            names, txt = vizier_all(ra, dec, 4)
+   214	            o["n_catalogs"] = str(len(names))
+   215	            keys = ("eclips", "binar", "variab", "planet", "candidate", "transit", "flare", "rotation")
+   216	            o["flag_catalogs"] = " | ".join(n for n in names if any(k in n.lower() for k in keys))[:900]
+   217	            raw.write("## all catalogs\n" + "\n".join(names) + "\n")
+   218	        except Exception:  # noqa: BLE001
+   219	            o["n_catalogs"] = "err"
+   220	    open(f"{a.out}/raw/{e}.txt", "w").write(raw.getvalue())
+   221	    return o
+   222	
+   223	
+   224	def main():
+   225	    from concurrent.futures import ThreadPoolExecutor
+   226	    ap = argparse.ArgumentParser()
+   227	    ap.add_argument("inp"); ap.add_argument("--out", default="xmatch")
+   228	    ap.add_argument("--all-limit", type=int, default=0, help="also list every VizieR catalog near the first N stars (slow)")
+   229	    ap.add_argument("--threads", type=int, default=4)
+   230	    a = ap.parse_args()
+   231	    os.makedirs(f"{a.out}/raw", exist_ok=True)
+   232	    t1 = time.time(); tois = load_tois(); print("TOI list", None if tois is None else len(tois), "in", round(time.time() - t1), "s", flush=True)
+   233	    try:
+   234	        pls = load_planets(); print("confirmed planets", len(pls), flush=True)
+   235	    except Exception as ex:  # noqa: BLE001
+   236	        pls = None; print("planet list failed", ex, flush=True)
+   237	    rows = list(csv.DictReader(open(a.inp), delimiter="\t"))
+   238	    for host_list, path in ((VIZ, "/viz-bin/asu-tsv?-source=B/vsx/vsx&-c=0+0&-c.rs=1"), (SIMB, "/simbad/sim-tap/availability")):
+   239	        for b in list(host_list):
+   240	            t = time.time()
+   241	            try:
+   242	                get(b + path, timeout=20, tries=1); print("reachable", b, round(time.time() - t, 1), "s", flush=True)
+   243	            except Exception as ex:  # noqa: BLE001
+   244	                print("NOT reachable", b, ex, flush=True); host_list.remove(b); host_list.append(b)
+   245	    bulk = {}
+   246	    tmp = f"{a.out}/in.csv"
+   247	    with open(tmp, "w") as f:
+   248	        f.write("epic,ra,dec\n" + "".join(f"{r['epic']},{r['ra']},{r['dec']}\n" for r in rows))
+   249	    for name, cat, dist in (("simbad", "simbad", 5), ("vsx", "vizier:B/vsx/vsx", 10), ("gaia", "vizier:I/355/gaiadr3", 12),
+   250	                            ("gvar", "vizier:I/358/vclassre", 3), ("geb", "vizier:I/358/veb", 3)):
+   251	        t = time.time()
+   252	        try:
+   253	            res, txt = cds_xmatch(tmp, cat, dist); bulk[name] = res
+   254	            open(f"{a.out}/raw/bulk_{name}.csv", "w").write(txt)
+   255	            print("bulk", name, "ok", len(res), "stars matched in", round(time.time() - t), "s", flush=True)
+   256	        except Exception as ex:  # noqa: BLE001
+   257	            print("bulk", name, "FAILED", str(ex)[:200], flush=True)
+   258	    a.bulk = bulk
+   259	    cols = ["epic", "P", "depth", "known_planet", "toi", "simbad", "simbad_type", "vsx", "vsx_type", "vsx_period",
+   260	            "gaia_G", "gaia_ruwe", "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P", "n_catalogs", "flag_catalogs"]
+   261	    jobs = []
+   262	    with ThreadPoolExecutor(a.threads) as ex:
+   263	        for i, r in enumerate(rows):
+   264	            a2 = argparse.Namespace(**vars(a)); a2._i = i
+   265	            jobs.append((r, ex.submit(one_star, r, a2)))
+   266	        wf = open(f"{a.out}/xmatch.tsv", "w"); w = csv.writer(wf, delimiter="\t"); w.writerow(cols)
+   267	        t0 = time.time()
+   268	        for r, f in jobs:
+   269	            o = f.result(); ra, dec = float(r["ra"]), float(r["dec"])
+   270	            if tois is not None:
+   271	                near = sorted((sep(ra, dec, t[0], t[1]), t) for t in tois if abs(t[1] - dec) < 0.01)
+   272	                o["toi"] = ";".join(f"TOI-{t[2]} {t[3]} P={t[4]}" for s_, t in near if s_ < 21) or "-"
+   273	            else:
+   274	                o["toi"] = "err"
+   275	            if pls is not None:
+   276	                near = sorted((sep(ra, dec, p[0], p[1]), p) for p in pls if abs(p[1] - dec) < 0.01)
+   277	                o["known_planet"] = ";".join(f"{p[2]} P={p[3]} ({p[4]})" for s_, p in near if s_ < 10) or "-"
+   278	            else:
+   279	                o["known_planet"] = "err"
+   280	            w.writerow([o.get(c, "") for c in cols]); wf.flush()
+   281	            print(o["epic"], o.get("known_planet"), o.get("toi"), o.get("simbad_type"), o.get("vsx_type"), o.get("gaia_var"),
+   282	                  o.get("gaia_eb_P"), f"{time.time() - t0:.0f}s", flush=True)
+   283	
+   284	
+   285	if __name__ == "__main__":
+   286	    main()
+
+
+===== FILE: llm/facts/repo/tools/k2/k2_xmatch2.py (137 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Cross-match K2 signals of interest with public catalogs, without CDS (its hosts do not answer from GitHub runners).
+     3	
+     4	  SIMBAD   one TAP query with an uploaded star table, CfA mirror first (5")
+     5	  Gaia DR3 one TAP query with an uploaded star table at ESA's Gaia archive: sources within 12", RUWE,
+     6	           variability class (vari_classifier_result) and eclipsing-binary frequency (vari_eclipsing_binary)
+     7	  VSX      AAVSO's own API, one call per star in parallel (10")
+     8	  TOIs     ExoFOP list (21"); confirmed planets: NASA Exoplanet Archive pscomppars (10")
+     9	
+    10	Input: TSV with epic, ra, dec, P, depth. Output: <out>/xmatch.tsv and <out>/raw/*.
+    11	"""
+    12	import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
+    13	from concurrent.futures import ThreadPoolExecutor
+    14	
+    15	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    16	from k2_xmatch import get, load_tois, load_planets, sep  # noqa: E402
+    17	
+    18	UA = {"User-Agent": "k2-xmatch/1.0 (research script)"}
+    19	
+    20	
+    21	def votable(rows):
+    22	    tr = "".join(f"<TR><TD>{r['epic']}</TD><TD>{r['ra']}</TD><TD>{r['dec']}</TD></TR>" for r in rows)
+    23	    return ('<?xml version="1.0"?><VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3"><RESOURCE><TABLE>'
+    24	            '<FIELD name="epic" datatype="long"/><FIELD name="ra" datatype="double" unit="deg"/>'
+    25	            '<FIELD name="dec" datatype="double" unit="deg"/><DATA><TABLEDATA>' + tr +
+    26	            '</TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>')
+    27	
+    28	
+    29	def tap_upload(url, adql, vot, fmt="csv", timeout=180):
+    30	    b = "----k2xmatchboundary"
+    31	    parts = [("REQUEST", "doQuery"), ("LANG", "ADQL"), ("FORMAT", fmt), ("QUERY", adql), ("UPLOAD", "t,param:t")]
+    32	    body = "".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in parts)
+    33	    body += f'--{b}\r\nContent-Disposition: form-data; name="t"; filename="t.xml"\r\nContent-Type: text/xml\r\n\r\n{vot}\r\n--{b}--\r\n'
+    34	    req = urllib.request.Request(url, data=body.encode(), headers={**UA, "Content-Type": f"multipart/form-data; boundary={b}"})
+    35	    with urllib.request.urlopen(req, timeout=timeout) as r:
+    36	        return r.read().decode("utf-8", "replace")
+    37	
+    38	
+    39	def by_epic(txt):
+    40	    out = {}
+    41	    for row in csv.DictReader(io.StringIO(txt)):
+    42	        out.setdefault(str(row.get("epic", "")).strip(), []).append(row)
+    43	    for v in out.values():
+    44	        v.sort(key=lambda x: float(x.get("d") or 99))
+    45	    return out
+    46	
+    47	
+    48	def main():
+    49	    ap = argparse.ArgumentParser()
+    50	    ap.add_argument("inp"); ap.add_argument("--out", default="xmatch"); ap.add_argument("--threads", type=int, default=8)
+    51	    a = ap.parse_args()
+    52	    os.makedirs(f"{a.out}/raw", exist_ok=True)
+    53	    rows = list(csv.DictReader(open(a.inp), delimiter="\t"))
+    54	    vot = votable(rows)
+    55	    res = {}
+    56	
+    57	    t = time.time()
+    58	    q = ("SELECT t.epic, b.main_id, b.otype, DISTANCE(POINT('ICRS', b.ra, b.dec), POINT('ICRS', t.ra, t.dec))*3600 AS d "
+    59	         "FROM basic AS b JOIN TAP_UPLOAD.t AS t ON 1=CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', t.ra, t.dec, 5/3600.))")
+    60	    for base in ("https://simbad.cfa.harvard.edu", "https://simbad.cds.unistra.fr", "https://simbad.u-strasbg.fr"):
+    61	        try:
+    62	            txt = tap_upload(base + "/simbad/sim-tap/sync", q, vot); open(f"{a.out}/raw/simbad.csv", "w").write(txt)
+    63	            res["simbad"] = by_epic(txt); print("SIMBAD ok via", base, len(res["simbad"]), "stars matched", round(time.time() - t), "s", flush=True)
+    64	            break
+    65	        except Exception as ex:  # noqa: BLE001
+    66	            print("SIMBAD failed via", base, str(ex)[:200], flush=True)
+    67	
+    68	    t = time.time()
+    69	    q = ("SELECT t.epic, g.source_id, g.phot_g_mean_mag, g.ruwe, "
+    70	         "DISTANCE(POINT('ICRS', g.ra, g.dec), POINT('ICRS', t.ra, t.dec))*3600 AS d, g.phot_variable_flag "
+    71	         "FROM gaiadr3.gaia_source AS g JOIN tap_upload.t AS t ON 1=CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', t.ra, t.dec, 12/3600.))")
+    72	    try:
+    73	        txt = tap_upload("https://gea.esac.esa.int/tap-server/tap/sync", q, vot); open(f"{a.out}/raw/gaia.csv", "w").write(txt)
+    74	        res["gaia"] = by_epic(txt); print("Gaia ok", len(res["gaia"]), "stars matched", round(time.time() - t), "s", flush=True)
+    75	    except Exception as ex:  # noqa: BLE001
+    76	        print("Gaia failed", str(ex)[:300], flush=True)
+    77	
+    78	    def vsx(r):
+    79	        u = "https://www.aavso.org/vsx/index.php?" + urllib.parse.urlencode(
+    80	            {"view": "api.list", "ra": r["ra"], "dec": r["dec"], "radius": 10 / 3600, "format": "json"})
+    81	        try:
+    82	            j = json.loads(get(u, timeout=25, tries=2))
+    83	            objs = (j.get("VSXObjects") or {}).get("VSXObject") or []
+    84	            if isinstance(objs, dict):
+    85	                objs = [objs]
+    86	            return [(o.get("Name", ""), o.get("VariabilityType", ""), o.get("Period", "")) for o in objs]
+    87	        except Exception as ex:  # noqa: BLE001
+    88	            return f"err {str(ex)[:80]}"
+    89	    t = time.time()
+    90	    with ThreadPoolExecutor(a.threads) as ex:
+    91	        vs = dict(zip([r["epic"] for r in rows], ex.map(vsx, rows)))
+    92	    nerr = sum(isinstance(v, str) for v in vs.values())
+    93	    print("VSX done", len(vs) - nerr, "ok,", nerr, "errors,", round(time.time() - t), "s", flush=True)
+    94	    json.dump(vs, open(f"{a.out}/raw/vsx.json", "w"))
+    95	
+    96	    tois = load_tois(); print("TOI list", None if tois is None else len(tois), flush=True)
+    97	    try:
+    98	        pls = load_planets(); print("confirmed planets", len(pls), flush=True)
+    99	    except Exception as ex:  # noqa: BLE001
+   100	        pls = None; print("planet list failed", ex, flush=True)
+   101	
+   102	    cols = ["epic", "P", "depth", "known_planet", "toi", "simbad", "simbad_type", "vsx", "vsx_type", "vsx_period",
+   103	            "gaia_G", "gaia_ruwe", "gaia_nb12", "gaia_nb_dG", "gaia_var", "gaia_eb_P"]
+   104	    wf = open(f"{a.out}/xmatch.tsv", "w"); w = csv.writer(wf, delimiter="\t"); w.writerow(cols)
+   105	    for r in rows:
+   106	        e, ra, dec = r["epic"], float(r["ra"]), float(r["dec"])
+   107	        o = {"epic": e, "P": r.get("P", ""), "depth": r.get("depth", "")}
+   108	        if tois is not None:
+   109	            o["toi"] = ";".join(f"TOI-{x[2]} {x[3]} P={x[4]}" for s_, x in sorted((sep(ra, dec, x[0], x[1]), x) for x in tois if abs(x[1] - dec) < 0.01) if s_ < 21) or "-"
+   110	        if pls is not None:
+   111	            o["known_planet"] = ";".join(f"{p[2]} P={p[3]}" for s_, p in sorted((sep(ra, dec, p[0], p[1]), p) for p in pls if abs(p[1] - dec) < 0.01) if s_ < 10) or "-"
+   112	        if "simbad" in res:
+   113	            m = res["simbad"].get(e, []); o["simbad"], o["simbad_type"] = (m[0]["main_id"], m[0]["otype"]) if m else ("-", "")
+   114	        else:
+   115	            o["simbad"] = "err"
+   116	        v = vs.get(e)
+   117	        if isinstance(v, list):
+   118	            o["vsx"], o["vsx_type"], o["vsx_period"] = v[0] if v else ("-", "", "")
+   119	        else:
+   120	            o["vsx"] = "err"
+   121	        if "gaia" in res:
+   122	            m = [x for x in res["gaia"].get(e, []) if x.get("phot_g_mean_mag")]
+   123	            if m:
+   124	                g0 = float(m[0]["phot_g_mean_mag"]); o["gaia_G"], o["gaia_ruwe"] = f"{g0:.2f}", m[0].get("ruwe", "")
+   125	                o["gaia_nb12"] = str(len(m) - 1)
+   126	                o["gaia_nb_dG"] = ",".join(f"{float(x['phot_g_mean_mag']) - g0:.1f}@{float(x['d']):.1f}" for x in m[1:6])
+   127	                o["gaia_var"] = m[0].get("phot_variable_flag") or "-"
+   128	            else:
+   129	                o["gaia_G"] = "-"
+   130	        else:
+   131	            o["gaia_G"] = "err"
+   132	        w.writerow([o.get(c, "") for c in cols]); wf.flush()
+   133	    print("wrote", len(rows), "rows", flush=True)
+   134	
+   135	
+   136	if __name__ == "__main__":
+   137	    main()
+
+
+===== FILE: llm/facts/repo/tools/k2/make_k2_list.py (23 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""K2 search job list from an S3 key listing (k2_s3_keys.tsv: "key<TAB>size" lines of
+     3	s3://stpubdata/k2/public/lightcurves/). One job per EPIC star and campaign: "EPIC CAMPAIGN key [key]";
+     4	the two halves of campaign 11 (c111, c112) are one job, as are c101/c102 of campaign 10 where both exist.
+     5	Custom apertures (IDs below 201000000: moving objects, clusters, super-stamps) are left out.
+     6	Usage: make_k2_list.py k2_s3_keys.tsv > k2_jobs.txt"""
+     7	import re
+     8	import sys
+     9	from collections import defaultdict
+    10	
+    11	jobs = defaultdict(list)
+    12	for line in open(sys.argv[1]):
+    13	    key = line.split("\t")[0]
+    14	    m = re.search(r"/ktwo(\d{9})-c(\d+)_llc\.fits$", key)
+    15	    if not m:
+    16	        continue
+    17	    epic, c = int(m.group(1)), int(m.group(2))
+    18	    if epic < 201000000:
+    19	        continue
+    20	    camp = c // 10 if c >= 100 else c          # c111, c112 -> 11; c102 -> 10
+    21	    jobs[(epic, camp)].append(key)
+    22	for (epic, camp), keys in sorted(jobs.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+    23	    print(epic, camp, *sorted(keys))
+
+
+===== FILE: llm/facts/repo/tools/kbonus/fold_candidate_psf.py (38 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Fold one KBonus PSF light curve (PSF_FLAT_FLUX, SAP_QUALITY == 0) at a candidate ephemeris (kbonus-cands, 2026-12-16).
+     3	
+     4	Usage: fold_candidate_psf.py KBONUS.fits P_DAYS EPOCH_MJD DURATION_H [--ref TARGET_KBONUS.fits --g G --g-ref G_REF]
+     5	Depth = mean of a local out-of-transit band (1-4 durations from mid-transit) minus the in-transit mean (|t| < D/2),
+     6	in ppm of the source's own median PSF flux. The error is the standard deviation of the same depth at 400 random
+     7	epochs on the same light curve (red noise included); max_random_snr shows how far that noise reaches.
+     8	With --ref, also print the source's median flux relative to the reference source and the ratio expected from the
+     9	two Gaia G magnitudes: a ratio far above the expectation means KBonus cannot separate the two sources.
+    10	"""
+    11	import argparse, numpy as np
+    12	from astropy.io import fits
+    13	BKJD_TO_MJD = 54832.5
+    14	ap = argparse.ArgumentParser(); ap.add_argument('fits'); ap.add_argument('P', type=float); ap.add_argument('E', type=float)
+    15	ap.add_argument('D', type=float); ap.add_argument('--ref'); ap.add_argument('--g', type=float); ap.add_argument('--g-ref', type=float)
+    16	a = ap.parse_args()
+    17	def load(fn):
+    18	    d = fits.open(fn)[1].data
+    19	    t = np.asarray(d['TIME'], float); f = np.asarray(d['PSF_FLAT_FLUX'], float); q = np.asarray(d['SAP_QUALITY'])
+    20	    m = np.isfinite(t) & np.isfinite(f) & (q == 0)
+    21	    return t[m] + BKJD_TO_MJD, f[m]
+    22	def depth(t, f, P, E, D):
+    23	    x = (((t - E) / P + 0.5) % 1.0 - 0.5) * P * 24.0
+    24	    inn = np.abs(x) < D / 2; out = (np.abs(x) > D) & (np.abs(x) < 4 * D)
+    25	    if inn.sum() < 5 or out.sum() < 5: return np.nan, int(inn.sum())
+    26	    return float(np.mean(f[out]) - np.mean(f[inn])) * 1e6, int(inn.sum())
+    27	t, raw = load(a.fits)
+    28	if raw.size == 0:
+    29	    print('no usable PSF flux'); raise SystemExit
+    30	f = raw / np.median(raw) - 1.0
+    31	d0, nin = depth(t, f, a.P, a.E, a.D)
+    32	rnd = np.array([depth(t, f, a.P, a.E + a.P * u, a.D)[0] for u in np.random.default_rng(1).uniform(0.1, 0.9, 400)])
+    33	rnd = rnd[np.isfinite(rnd)]; err = float(np.std(rnd))
+    34	out = f'depth_ppm {d0:.1f} err_ppm {err:.1f} snr {d0 / err:.2f} n_in {nin} max_random_snr {np.max(np.abs(rnd)) / err:.2f}'
+    35	if a.ref:
+    36	    r = np.median(raw) / np.median(load(a.ref)[1]); e = 10 ** (-0.4 * (a.g - a.g_ref))
+    37	    out += f' flux_ratio_to_ref {r:.4f} expected_from_G {e:.4f}'
+    38	print(out)
+
+
+===== FILE: llm/facts/repo/tools/kbonus/kbonus_to_llc.py (122 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""KBonus-BKG light curve (one multi-extension FITS per Gaia source) -> per-quarter files shaped like
+     3	Kepler long-cadence light curves (kplr<PID>-q<NN>_llc.fits), so the unchanged pipeline reads them:
+     4	tools/export_tps.py (search input) and tools/analysis/vet_periodic.py (via its lc cache).
+     5	
+     6	Usage: kbonus_to_llc.py KBONUS.fits OUTDIR PID [--flux psf|sap|auto]
+     7	
+     8	Column mapping, per quarter (KBonus LIGHTCURVE_Q<n> extensions):
+     9	  --flux flat: PDCSAP_FLUX(_ERR) <- PSF_FLAT_FLUX(_ERR) of LIGHTCURVE_STITCHED (KBonus's flattened PSF flux),
+    10	                matched by CADENCENO, same PSFFRAC gate.
+    11	  PDCSAP_FLUX(_ERR)  <- FLUX(_ERR): KBonus corrected PSF photometry (velocity-aberration/perturbation
+    12	                        corrected; NOT flattened, so TPS does its own detrending as it does on PDC).
+    13	                        --flux auto (default): a quarter with < 50 % finite PSF flux uses SAP_FLUX instead.
+    14	  SAP_FLUX(_ERR)     <- SAP_FLUX(_ERR) (KBonus aperture photometry on the source's PSF-shaped aperture)
+    15	  MOM_CENTR1/2       <- CENTROID_COLUMN / CENTROID_ROW
+    16	  SAP_QUALITY        <- SAP_QUALITY
+    17	  header CROWDSAP    not written (not in the KBonus file): the vetter reads it as unknown (NaN)
+    18	Q0 is written too; export_tps.py's DR25 cadence range (1105-72531) drops it, as for Kepler targets.
+    19	Prints one line per quarter: q, n, finite fraction, flux source used.
+    20	"""
+    21	import argparse, os, sys
+    22	import numpy as np
+    23	from astropy.io import fits
+    24	
+    25	
+    26	def main():
+    27	    ap = argparse.ArgumentParser()
+    28	    ap.add_argument('src'); ap.add_argument('outdir'); ap.add_argument('pid', type=int)
+    29	    ap.add_argument('--flux', choices=('psf', 'sap', 'auto', 'flat'), default='auto')
+    30	    ap.add_argument('--min-psffrac', type=float, default=0.0,
+    31	                    help='quarters whose header PSFFRAC (share of the PSF on the stamp) is below this are written as '
+    32	                         'gaps: off-stamp seasons have 3-9x the scatter and 10%% drifts that TPS detects at every '
+    33	                         'period (KBonus pilot kbv1: every source detected, 6 passes each). KBonus_star default 0.5')
+    34	    ap.add_argument('--invert', action='store_true',
+    35	                    help='flip PDCSAP_FLUX about its per-quarter median (vetting the KR_INVERT false-alarm runs; the search '
+    36	                         'flips in export_tps.py the same way)')
+    37	    ap.add_argument('--min-quarters', type=int, default=1,
+    38	                    help='exit 3 (skip the source) if fewer quarters than this pass the PSFFRAC gate')
+    39	    a = ap.parse_args()
+    40	    if not (0 <= a.min_psffrac <= 1) or a.min_quarters < 1:
+    41	        sys.exit('--min-psffrac must be in [0, 1] and --min-quarters >= 1')
+    42	    if not (0 < a.pid < 10**9):
+    43	        sys.exit('pid must be 1..999999999')
+    44	    os.makedirs(a.outdir, exist_ok=True)
+    45	    names = []
+    46	    good = 0
+    47	    with fits.open(a.src) as h:
+    48	        hid = h[0].header.get('HLSPID', '')
+    49	        if 'KBONUS' not in str(hid).upper():
+    50	            sys.exit(f'{a.src}: not a KBonus file (HLSPID={hid!r})')
+    51	        obj = h[0].header.get('OBJECT', '')
+    52	        flatmap = {}
+    53	        if a.flux == 'flat':   # KBonus PSF_FLAT_FLUX (their detrended PSF flux) from the stitched extension, by cadence
+    54	            st = h['LIGHTCURVE_STITCHED'].data
+    55	            for c, f, e in zip(np.asarray(st['CADENCENO']), np.asarray(st['PSF_FLAT_FLUX'], float), np.asarray(st['PSF_FLAT_FLUX_ERR'], float)):
+    56	                flatmap[int(c)] = (f, e)
+    57	        for ext in h:
+    58	            if not ext.name.startswith('LIGHTCURVE_Q'):
+    59	                continue
+    60	            q = int(ext.name[len('LIGHTCURVE_Q'):])
+    61	            d = ext.data
+    62	            n = len(d)
+    63	            if n == 0:
+    64	                continue
+    65	            psf = np.asarray(d['FLUX'], float); psfe = np.asarray(d['FLUX_ERR'], float)
+    66	            sap = np.asarray(d['SAP_FLUX'], float); sape = np.asarray(d['SAP_FLUX_ERR'], float)
+    67	            fpsf = np.isfinite(psf).mean()
+    68	            use = a.flux if a.flux != 'auto' else ('psf' if fpsf >= 0.5 else 'sap')
+    69	            if use == 'flat':
+    70	                cad = np.asarray(d['CADENCENO'], int)
+    71	                flux = np.array([flatmap.get(int(c), (np.nan, np.nan))[0] for c in cad], float)
+    72	                ferr = np.array([flatmap.get(int(c), (np.nan, np.nan))[1] for c in cad], float)
+    73	            else:
+    74	                flux, ferr = (psf, psfe) if use == 'psf' else (sap, sape)
+    75	            pff = float(ext.header.get('PSFFRAC', np.nan))
+    76	            gate = not (pff >= a.min_psffrac) and a.min_psffrac > 0
+    77	            if gate:
+    78	                flux = np.full(n, np.nan); ferr = np.full(n, np.nan); use = 'gated'
+    79	            # non-positive PSF fluxes (a fit that went to zero) are not usable as a normalised light curve
+    80	            bad = ~(np.isfinite(flux) & (flux > 0))
+    81	            flux = np.where(bad, np.nan, flux); ferr = np.where(bad, np.nan, ferr)
+    82	            cols = [
+    83	                fits.Column('TIME', 'D', array=np.asarray(d['TIME'], float)),
+    84	                fits.Column('CADENCENO', 'J', array=np.asarray(d['CADENCENO'], np.int32)),
+    85	                fits.Column('PDCSAP_FLUX', 'E', array=flux.astype(np.float32)),
+    86	                fits.Column('PDCSAP_FLUX_ERR', 'E', array=ferr.astype(np.float32)),
+    87	                fits.Column('SAP_FLUX', 'E', array=sap.astype(np.float32)),
+    88	                fits.Column('SAP_FLUX_ERR', 'E', array=sape.astype(np.float32)),
+    89	                fits.Column('SAP_QUALITY', 'J', array=np.asarray(d['SAP_QUALITY'], np.int32)),
+    90	                fits.Column('MOM_CENTR1', 'E', array=np.asarray(d['CENTROID_COLUMN'], np.float32)),
+    91	                fits.Column('MOM_CENTR2', 'E', array=np.asarray(d['CENTROID_ROW'], np.float32)),
+    92	            ]
+    93	            ph = fits.PrimaryHDU()
+    94	            ph.header['KEPLERID'] = a.pid; ph.header['QUARTER'] = q
+    95	            ph.header['OBJECT'] = str(obj); ph.header['KBSRC'] = os.path.basename(a.src)[:68]
+    96	            ph.header['KBFLUX'] = use
+    97	            th = fits.BinTableHDU.from_columns(cols, name='LIGHTCURVE')
+    98	            name = f'kplr{a.pid:09d}-q{q:02d}_llc.fits'
+    99	            fits.HDUList([ph, th]).writeto(os.path.join(a.outdir, name), overwrite=True)
+   100	            names.append(name)
+   101	            # good quarter (MAI-2): Q1-Q17 only (export_tps.py drops Q0), and >= 50 % of cadences with finite
+   102	            # positive flux AND finite positive uncertainty (cadences export_tps.py actually keeps)
+   103	            if a.invert and np.isfinite(flux).any():
+   104	                med = np.nanmedian(flux)
+   105	                flux = 2 * med - flux
+   106	            usable = np.isfinite(flux) & (flux > 0) & np.isfinite(ferr) & (ferr > 0)
+   107	            if use != 'gated' and 1 <= q <= 17 and usable.mean() >= 0.5:
+   108	                good += 1
+   109	            print(f'q {q} n {n} psffrac {pff:.2f} psf_finite {fpsf:.2f} flux {use}')
+   110	    if not names:
+   111	        sys.exit(f'{a.src}: no quarter extensions')
+   112	    print(f'good quarters {good}')
+   113	    if good < a.min_quarters:
+   114	        print(f'skip: {good} good quarters < {a.min_quarters}', file=sys.stderr)
+   115	        sys.exit(3)
+   116	    # vet_events.fetch trusts a cache directory that has a MANIFEST of complete files
+   117	    with open(os.path.join(a.outdir, 'MANIFEST'), 'w') as f:
+   118	        f.write('\n'.join(names) + '\n')
+   119	
+   120	
+   121	if __name__ == '__main__':
+   122	    main()
+
+
+===== FILE: llm/facts/repo/tools/kbonus/make_pilot_list.py (58 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Pilot sample of KBonus background sources (docs/background_stars.md).
+     3	
+     4	Usage: make_pilot_list.py SOURCE_CATALOG.fits KOI_NN_CATALOG.fits OUT.txt [--n-field 300] [--radius 0.5]
+     5	       [--ra 298.9276 --dec 40.4060] [--gmax 17.5] [--min-q 8] [--seed 20261215]
+     6	
+     7	Background source = KBonus row whose KIC is not the TPF's own target (kic != tpforg).
+     8	Sample, inside one module-sized patch (radius in deg; the default centre is the 0.5-deg patch with the most
+     9	usable KOI neighbours, found once by a grid search over the catalog):
+    10	  role nn    every usable background source within 30" of a KOI host (KBonus KOI-neighbour catalog):
+    11	             the leakage test (the KOI's signal can bleed into a neighbour's PSF photometry)
+    12	  role field --n-field more usable background sources, seeded random draw
+    13	Usable = G < gmax and PSF photometry in >= min-q quarters (psf_avail).
+    14	Output lines: pid gaia_source_id mast_path G role tpf_target nn_koi_kic nn_dist_arcsec psffrac
+    15	pid = 900000000 + row number (a 9-digit stand-in for a KIC, which the pipeline scripts need).
+    16	"""
+    17	import argparse
+    18	import numpy as np
+    19	from astropy.io import fits
+    20	
+    21	ap = argparse.ArgumentParser()
+    22	ap.add_argument('src'); ap.add_argument('nn'); ap.add_argument('out')
+    23	ap.add_argument('--n-field', type=int, default=300); ap.add_argument('--radius', type=float, default=0.5)
+    24	ap.add_argument('--ra', type=float, default=298.9275548884112); ap.add_argument('--dec', type=float, default=40.40604170190533)
+    25	ap.add_argument('--gmax', type=float, default=17.5); ap.add_argument('--min-q', type=int, default=8)
+    26	ap.add_argument('--seed', type=int, default=20261215)
+    27	a = ap.parse_args()
+    28	
+    29	t = fits.open(a.src)[1].data
+    30	k = fits.open(a.nn)[1].data
+    31	nn = {r['gaia_designation']: (int(r['nn_koi']), float(r['nn_dist'])) for r in k if r['nn_dist'] > 0}
+    32	bkg = t['kic'] != t['tpforg']
+    33	G = t['phot_g_mean_mag']
+    34	nq = np.array([s.count('1') for s in t['psf_avail']])
+    35	d = np.hypot((t['ra'] - a.ra) * np.cos(np.radians(a.dec)), t['dec'] - a.dec)
+    36	use = bkg & (G < a.gmax) & (nq >= a.min_q) & (d < a.radius)
+    37	isnn = np.array([g in nn for g in t['gaia_designation']])
+    38	sel_nn = np.flatnonzero(use & isnn)
+    39	rest = np.flatnonzero(use & ~isnn)
+    40	rng = np.random.default_rng(a.seed)
+    41	sel_f = np.sort(rng.choice(rest, size=min(a.n_field, rest.size), replace=False))
+    42	
+    43	
+    44	def path(fname):
+    45	    s = fname.split('-')[-1]          # kic-003357387 -> 003357387 ; gaia-dr3-2049... -> 2049...
+    46	    return f'lcs/{s[:4]}/{s}/hlsp_kbonus-bkg_kepler_kepler_{fname}_kepler_v1.0_lc.fits'
+    47	
+    48	
+    49	with open(a.out, 'w') as f:
+    50	    f.write(f'# KBonus pilot: centre {a.ra:.4f} {a.dec:.4f} r {a.radius} deg, G < {a.gmax}, PSF quarters >= {a.min_q}; '
+    51	            f'{sel_nn.size} KOI neighbours + {sel_f.size} field (seed {a.seed})\n')
+    52	    f.write('# pid gaia_source_id mast_path G role tpf_target nn_koi_kic nn_dist_arcsec psffrac\n')
+    53	    for role, rows in (('nn', sel_nn), ('field', sel_f)):
+    54	        for i in rows:
+    55	            gid = t['gaia_designation'][i].split()[-1]
+    56	            nk, nd = nn.get(t['gaia_designation'][i], (0, 0.0))
+    57	            f.write(f'{900000000 + i} {gid} {path(t["fname"][i].strip())} {G[i]:.3f} {role} {t["tpforg"][i]} {nk} {nd:.2f} {t["psffrac"][i]:.3f}\n')
+    58	print(f'{sel_nn.size} nn + {sel_f.size} field -> {a.out}')
+
+
+===== FILE: llm/facts/repo/tools/kbonus/make_stage_list.py (43 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Random stage sample of usable KBonus background sources (docs/background_stars.md).
+     3	
+     4	Usage: make_stage_list.py SOURCE_CATALOG.fits OUT.txt [--n 10000] [--gmax 18] [--min-q 4] [--seed S]
+     5	       [--exclude data/lists/kbonus_pilot.txt]
+     6	Usable = background (KIC not the TPF's own target), G < gmax, PSF photometry in >= min-q quarters. Same line
+     7	format and pid rule as make_pilot_list.py (pid = 900000000 + catalog row), so lists never clash; role 'stage'.
+     8	"""
+     9	import argparse
+    10	import numpy as np
+    11	from astropy.io import fits
+    12	
+    13	ap = argparse.ArgumentParser()
+    14	ap.add_argument('src'); ap.add_argument('out')
+    15	ap.add_argument('--n', type=int, default=10000); ap.add_argument('--gmax', type=float, default=18.0)
+    16	ap.add_argument('--min-q', type=int, default=4); ap.add_argument('--seed', type=int, default=20261216)
+    17	ap.add_argument('--exclude', default='data/lists/kbonus_pilot.txt')
+    18	ap.add_argument('--nn', help='KBonus KOI-neighbour catalog: fills nn_koi_kic / nn_dist_arcsec for the leakage match')
+    19	a = ap.parse_args()
+    20	t = fits.open(a.src)[1].data
+    21	excl = {int(l.split()[0]) - 900000000 for l in open(a.exclude) if l.strip() and not l.startswith('#')}
+    22	nq = np.array([s.count('1') for s in t['psf_avail']])
+    23	use = (t['kic'] != t['tpforg']) & (t['phot_g_mean_mag'] < a.gmax) & (nq >= a.min_q)
+    24	cand = np.array([i for i in np.flatnonzero(use) if i not in excl])
+    25	nn = {}
+    26	if a.nn:
+    27	    nn = {r['gaia_designation']: (int(r['nn_koi']), float(r['nn_dist'])) for r in fits.open(a.nn)[1].data if r['nn_dist'] > 0}
+    28	sel = np.sort(np.random.default_rng(a.seed).choice(cand, size=min(a.n, cand.size), replace=False))
+    29	
+    30	
+    31	def path(fname):
+    32	    s = fname.split('-')[-1]
+    33	    return f'lcs/{s[:4]}/{s}/hlsp_kbonus-bkg_kepler_kepler_{fname}_kepler_v1.0_lc.fits'
+    34	
+    35	
+    36	with open(a.out, 'w') as f:
+    37	    f.write(f'# KBonus stage: {sel.size} of {cand.size} usable background sources (G < {a.gmax}, PSF quarters >= {a.min_q}), '
+    38	            f'seed {a.seed}, pilot excluded\n# pid gaia_source_id mast_path G role tpf_target nn_koi_kic nn_dist_arcsec psffrac\n')
+    39	    for i in sel:
+    40	        f.write(f"{900000000 + i} {t['gaia_designation'][i].split()[-1]} {path(t['fname'][i].strip())} "
+    41	                f"{t['phot_g_mean_mag'][i]:.3f} stage {t['tpforg'][i]} {nn.get(t['gaia_designation'][i], (0, 0))[0]} "
+    42	                f"{nn.get(t['gaia_designation'][i], (0, 0.0))[1]:.2f} {t['psffrac'][i]:.3f}\n")
+    43	print(f'{sel.size} of {cand.size} -> {a.out}')
+
+
+===== FILE: llm/facts/repo/tools/kbonus/pilot_summary.py (129 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Summarise a KBonus pilot run (docs/background_stars.md).
+     3	
+     4	Usage: pilot_summary.py LIST RESULTS_DIR [--invert DIR] [--known data/known/all_known_signals.csv]
+     5	                        [--betka compact-signals.csv.gz] [--out candidates.csv] [--min-mes 7.1]
+     6	
+     7	RESULTS_DIR (and --invert) hold stars/<pid>.txt from scripts/kbonus_star.sh.
+     8	For every detection the search acted on (det 1) with MES >= --min-mes:
+     9	  leak     the period (or 1/2, 2x, 1/3, 3x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
+    10	           stamp's own target or of the KOI host the source neighbours, AND the epochs agree within
+    11	           max(2 durations, 0.1 d) after folding: the target's signal leaking into the background source
+    12	  betka    the source has a Betka v1 signal at the same period (0.3 %, harmonics as above)
+    13	  new      neither
+    14	Inverted runs give the false-alarm count at the same threshold (the control).
+    15	"""
+    16	import argparse, collections, csv, glob, gzip, math, os
+    17	
+    18	BKJD_TO_MJD = 54832.5
+    19	HARM = (1, 2, 0.5, 3, 1 / 3)
+    20	
+    21	ap = argparse.ArgumentParser()
+    22	ap.add_argument('list'); ap.add_argument('res')
+    23	ap.add_argument('--invert'); ap.add_argument('--known', default='data/known/all_known_signals.csv')
+    24	ap.add_argument('--betka'); ap.add_argument('--out', default='kbonus_pilot_candidates.csv')
+    25	ap.add_argument('--min-mes', type=float, default=7.1)
+    26	a = ap.parse_args()
+    27	
+    28	src = {}
+    29	for line in open(a.list):
+    30	    if line.startswith('#'): continue
+    31	    f = line.split()
+    32	    src[int(f[0])] = dict(pid=int(f[0]), gaia=f[1], G=float(f[3]), role=f[4], tpf=int(f[5]), nn=int(f[6]),
+    33	                          nn_dist=float(f[7]), psffrac=float(f[8]))
+    34	
+    35	known = collections.defaultdict(list)
+    36	for r in csv.DictReader(open(a.known)):
+    37	    try:
+    38	        known[int(r['kic'])].append((float(r['period_d']), float(r['epoch_bkjd']) + BKJD_TO_MJD,
+    39	                                     float(r['duration_h'] or 'nan'), r['label'], r['source'], r['disposition']))
+    40	    except ValueError:
+    41	        pass
+    42	
+    43	betka = collections.defaultdict(list)
+    44	if a.betka:
+    45	    op = gzip.open if a.betka.endswith('.gz') else open
+    46	    with op(a.betka, 'rt') as fh:
+    47	        for r in csv.DictReader(fh):
+    48	            try: betka[r['source_id']].append((float(r['period_days']), r['disposition'], r['signal_id']))
+    49	            except ValueError: pass
+    50	
+    51	
+    52	def pmatch(p, q):
+    53	    return any(abs(p * h / q - 1) < 0.003 for h in HARM)
+    54	
+    55	
+    56	def leak_match(d, kics):
+    57	    for k in kics:
+    58	        for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
+    59	            if not pmatch(d['P'], P): continue
+    60	            tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
+    61	            ph = ((d['E'] - E) / P) % 1.0
+    62	            dt = min(ph, 1 - ph) * P
+    63	            # harmonic matches: accept the period match alone (epoch of a 2x/0.5x alias is ambiguous)
+    64	            if dt < tol or abs(d['P'] / P - 1) >= 0.003:
+    65	                return f'{lab}:{srcn}:{disp}:kic{k}'
+    66	    return ''
+    67	
+    68	
+    69	def read(d):
+    70	    st, det = {}, collections.defaultdict(list)
+    71	    for fn in glob.glob(f'{d}/stars/*.txt'):
+    72	        pid = int(os.path.basename(fn)[:-4])
+    73	        for line in open(fn):
+    74	            f = line.split()
+    75	            if not f: continue
+    76	            if f[0] == 'status': st[pid] = f[2]
+    77	            elif f[0] == 'tce':
+    78	                kv = {f[j]: f[j + 1] for j in range(10, len(f) - 1, 2)}
+    79	                if kv.get('det') == '1' and float(f[4]) >= a.min_mes:
+    80	                    det[pid].append(dict(ps=int(f[2]), dur=float(f[3]), mes=float(f[4]), P=float(f[5]), E=float(f[6]),
+    81	                                         nev=int(f[7])))
+    82	    return st, det
+    83	
+    84	
+    85	st, det = read(a.res)
+    86	rows = []
+    87	for pid, ds in det.items():
+    88	    s = src[pid]
+    89	    for d in sorted(ds, key=lambda d: d['ps']):
+    90	        lk = leak_match(d, [s['tpf']] + ([s['nn']] if s['nn'] else []))
+    91	        bk = [x for x in betka.get(s['gaia'], ()) if pmatch(d['P'], x[0])]
+    92	        if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
+    93	            for r0 in rows:
+    94	                if r0['pid'] == pid and r0['cls'] == 'leak' and pmatch(d['P'], r0['period_d']):
+    95	                    lk = 'repeat:' + r0['leak']; break
+    96	        cls = 'leak' if lk else ('betka' if bk else 'new')
+    97	        rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
+    98	                         pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
+    99	                         cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
+   100	# systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
+   101	def _same(a, b):
+   102	    if abs(a['period_d'] / b['period_d'] - 1) > 0.005: return False
+   103	    dd = (a['epoch_mjd'] - b['epoch_mjd']) % a['period_d']
+   104	    return min(dd, a['period_d'] - dd) < 0.5
+   105	for r in rows:
+   106	    r['coinc'] = sum(1 for o in rows if o['pid'] != r['pid'] and _same(r, o))
+   107	    if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
+   108	rows.sort(key=lambda r: (r['cls'], -r['mes']))
+   109	with open(a.out, 'w', newline='') as fh:
+   110	    w = csv.writer(fh)
+   111	    w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
+   112	                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources'])
+   113	    for r in rows:
+   114	        w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
+   115	                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc']])
+   116	
+   117	ok = collections.Counter(v for v in st.values())
+   118	print(f'status: {dict(ok)}  (of {len(src)} listed)')
+   119	for role in ('nn', 'field'):
+   120	    n_ok = sum(1 for p, v in st.items() if v == 'ok' and src[p]['role'] == role)
+   121	    c = collections.Counter(r['cls'] for r in rows if r['role'] == role)
+   122	    stars = len({r['pid'] for r in rows if r['role'] == role})
+   123	    print(f'{role:5s}: searched ok {n_ok}, stars with a detection >= {a.min_mes} {stars}, detections {dict(c)}')
+   124	if a.invert:
+   125	    sti, deti = read(a.invert)
+   126	    n_ok = sum(1 for v in sti.values() if v == 'ok')
+   127	    print(f'inverted control: searched ok {n_ok}, stars with a detection >= {a.min_mes} {len(deti)}, '
+   128	          f'detections {sum(len(v) for v in deti.values())}')
+   129	print(f'-> {a.out}')
+
+
+===== FILE: llm/facts/repo/tools/kbonus/vet_pilot.sh (84 lines) =====
+     1	#!/bin/bash
+     2	# Vet one KBonus pilot run's candidates with the unchanged tools/analysis/vet_periodic.py.
+     3	# Usage: vet_pilot.sh CANDS.csv OUTDIR [invert]   (CANDS from tools/kbonus/pilot_summary.py; vets class 'new',
+     4	#   passes <= 3, P < 30 d). Light curves: KBonus file -> kbonus_to_llc.py (flat flux, PSFFRAC gate, and --invert
+     5	#   for KR_INVERT runs) in OUTDIR/cache/<pid09>/, the layout vet_periodic.py's cache expects.
+     6	# Outputs: OUTDIR/tovet.csv (rows vetted), OUTDIR/vet/ (PNGs + one merged metrics.csv), OUTDIR/vet.log,
+     7	#   OUTDIR/fetch_failed.txt (sources that could not be fetched/converted; their rows are not vetted).
+     8	# Exit status: 0 only if every step and every vetter worker succeeded.
+     9	set -uo pipefail
+    10	die() { echo "vet_pilot: $*" >&2; exit 1; }
+    11	[ $# -ge 2 ] || die "usage: vet_pilot.sh CANDS.csv OUTDIR [invert]"
+    12	C=$1; O=$2; INV=${3:-}; mkdir -p "$O/cache" "$O/vet" || die "mkdir $O"
+    13	J=${VET_JOBS:-1}
+    14	[[ "$J" =~ ^[1-9][0-9]*$ ]] || die "VET_JOBS must be an integer >= 1 (got '$J')"
+    15	NP=$(nproc 2>/dev/null || echo 1); [ "$J" -le "$NP" ] || J=$NP
+    16	
+    17	python3 - "$C" "$O/tovet_all.csv" <<'PY' || die "candidate filter failed"
+    18	import csv, sys
+    19	rd = csv.DictReader(open(sys.argv[1])); fn = rd.fieldnames or ['kic']
+    20	r = [x for x in rd if x['class'] == 'new' and int(x['pass']) <= 3 and float(x['period_d']) < 30]
+    21	w = csv.DictWriter(open(sys.argv[2], 'w', newline=''), fieldnames=fn); w.writeheader(); w.writerows(r)
+    22	print(len(r), 'candidates on', len({x['kic'] for x in r}), 'sources', file=sys.stderr)
+    23	PY
+    24	
+    25	fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
+    26	  local p=$1 path d; d=$O/cache/$(printf %09d "$p"); [ -s "$d/MANIFEST" ] && return 0
+    27	  path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
+    28	  [ -n "$path" ] || { echo "fetch $p: not in list" >&2; return 1; }
+    29	  curl -fsSL --retry 4 --max-time 300 -o "$O/cache/$p.fits" "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
+    30	    || { echo "fetch $p: download failed" >&2; rm -f "$O/cache/$p.fits"; return 1; }
+    31	  python3 tools/kbonus/kbonus_to_llc.py "$O/cache/$p.fits" "$d" "$p" --flux flat --min-psffrac 0.5 --min-quarters 2 ${INV:+--invert} > /dev/null \
+    32	    || { echo "fetch $p: convert failed" >&2; rm -f "$O/cache/$p.fits"; rm -rf "$d"; return 1; }
+    33	  rm -f "$O/cache/$p.fits"
+    34	}
+    35	export -f fetch; export O INV
+    36	tail -n +2 "$O/tovet_all.csv" | cut -d, -f1 | sort -u > "$O/sources.txt"
+    37	xargs -P 6 -I{} bash -c 'fetch {}' < "$O/sources.txt"   # status checked per source below, not via xargs
+    38	: > "$O/fetch_failed.txt"
+    39	while read -r p; do [ -s "$O/cache/$(printf %09d "$p")/MANIFEST" ] || echo "$p" >> "$O/fetch_failed.txt"; done < "$O/sources.txt"
+    40	NF=$(wc -l < "$O/fetch_failed.txt"); [ "$NF" = 0 ] || echo "vet_pilot: $NF sources not fetched (fetch_failed.txt); their rows are skipped" >&2
+    41	
+    42	# keep only rows whose source has a complete cache entry, then split by CRC of the source id
+    43	python3 - "$O/tovet_all.csv" "$O/fetch_failed.txt" "$O/tovet.csv" "$O" "$J" <<'PY' || die "split failed"
+    44	import csv, sys, zlib
+    45	src, bad, out, o, n = sys.argv[1], set(open(sys.argv[2]).read().split()), sys.argv[3], sys.argv[4], int(sys.argv[5])
+    46	rd = csv.DictReader(open(src)); fn = rd.fieldnames or ['kic']
+    47	rows = [r for r in rd if r['kic'] not in bad]
+    48	csv.DictWriter(open(out, 'w', newline=''), fieldnames=fn).writeheader()
+    49	with open(out, 'a', newline='') as f: csv.DictWriter(f, fieldnames=fn).writerows(rows)
+    50	for i in range(n):
+    51	    w = csv.DictWriter(open(f'{o}/part{i}.csv', 'w', newline=''), fieldnames=fn); w.writeheader()
+    52	    w.writerows(r for r in rows if zlib.crc32(r['kic'].encode()) % n == i)
+    53	PY
+    54	rm -f "$O/tovet_all.csv" "$O/sources.txt"
+    55	
+    56	NROWS=$(($(wc -l < "$O/tovet.csv") - 1)); RC=0
+    57	if [ "$NROWS" -gt 0 ]; then
+    58	  pids=()
+    59	  for j in $(seq 0 $((J - 1))); do      # each worker gets its own outdir: vet_periodic.py writes one metrics.csv per outdir
+    60	    python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet$j" --cache "$O/cache" --kbonus > "$O/vet$j.log" 2>&1 &
+    61	    pids+=($!)
+    62	  done
+    63	  for j in "${!pids[@]}"; do wait "${pids[$j]}" || { echo "vet_pilot: worker $j failed (see vet$j.log)" >&2; RC=1; }; done
+    64	  cat "$O"/vet[0-9]*.log > "$O/vet.log"
+    65	  python3 - "$O" "$J" <<'PY' || { echo "vet_pilot: metrics merge failed" >&2; RC=1; }
+    66	import csv, os, sys, glob, shutil
+    67	o, n = sys.argv[1], int(sys.argv[2]); rows, fn = [], None
+    68	for j in range(n):
+    69	    d = f'{o}/vet{j}'; m = f'{d}/metrics.csv'
+    70	    if not os.path.isdir(d): continue
+    71	    if os.path.exists(m):
+    72	        rd = csv.DictReader(open(m)); fn = fn or rd.fieldnames; rows += list(rd)
+    73	    for p in glob.glob(f'{d}/*.png'): shutil.move(p, f'{o}/vet/{os.path.basename(p)}')
+    74	if fn:
+    75	    w = csv.DictWriter(open(f'{o}/vet/metrics.csv', 'w', newline=''), fieldnames=fn); w.writeheader(); w.writerows(rows)
+    76	print(len(rows), 'metric rows merged', file=sys.stderr)
+    77	PY
+    78	  [ "$RC" = 0 ] && rm -rf "$O"/vet[0-9]* || true   # keep per-worker dirs and logs if anything failed
+    79	else
+    80	  echo "vet_pilot: no candidates to vet" >&2; : > "$O/vet.log"
+    81	fi
+    82	rm -f "$O"/part[0-9]*.csv
+    83	[ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
+    84	exit $RC
+
+
+===== FILE: llm/facts/repo/tools/kfold_cuda_baseline.cu (186 lines) =====
+     1	/* kfold_cuda: GPU version of kf_fold_periods (all periods, all phases).
+     2	 *
+     3	 * Same semantics as src/kfold.c (and so as NASA's fold kernel, see kfold.h):
+     4	 *   positions are int64 fixed point (KF_SHIFT fractional bits); sample index = (c + KF_HALF) >> KF_SHIFT;
+     5	 *   phase lags are i * step, i = 0 .. ceil(P/step) - 1; MES = sum(corr) / sqrt(sum(norm2));
+     6	 *   MES = 0 if fewer than min_ses samples have norm2 > 0; histogram of nonzero MES with truncation binning.
+     7	 * Differences from the CPU reference, by design:
+     8	 *   - sums are float32 with Kahan compensation (consumer GPUs are slow at float64). Inputs are SES
+     9	 *     terms (|corr|, norm2 of order 1..1e4); float32 range is ample for them, but values near
+    10	 *     FLT_MAX would overflow where the CPU's double sums would not -- not a supported input;
+    11	 *   - histograms are limited to MAX_BINS (1024) bins (shared memory); more returns -1;
+    12	 *   - ties in max/min MES are broken by the smaller lag (CPU: first in phase order -- the same thing);
+    13	 *   - a phase counts as valid (histogram, valid fraction, mean MES estimate) when it has at least
+    14	 *     min_ses counting samples, not when MES != 0 as in NASA/kfold. In float32 a phase whose signal
+    15	 *     cancels to |MES| ~ 1e-8 can round to exactly 0; NASA's rule would then drop it. The two rules
+    16	 *     differ only for such phases (about 1 in 10^7 on real-size grids) and never for a detectable MES.
+    17	 * Layout: one thread block per trial period; threads take consecutive phases, so for a given
+    18	 * transit k neighbouring threads read neighbouring samples (coalesced). corr and norm2 are
+    19	 * interleaved as float2 so one load fetches both.
+    20	 */
+    21	#include "../src/kfold_cuda.h"
+    22	extern "C" int kfg_fold_periods_base(const float *corr, const float *norm2, int32_t n, const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses, float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag, float *mean_mes_est, float *valid_frac, const kf_hist_spec *hs, double *hist, double *kernel_ms);
+    23	#include <cuda_runtime.h>
+    24	#include <math.h>
+    25	#include <stdio.h>
+    26	#include <stdlib.h>
+    27	#include <string.h>
+    28	
+    29	#define THREADS 256
+    30	#define MAX_BINS 1024
+    31	
+    32	struct kahan { float s, c; };
+    33	__device__ __forceinline__ void kadd(kahan &k, float x) { float y = x - k.c; float t = k.s + y; k.c = (t - k.s) - y; k.s = t; }
+    34	
+    35	/* Reduction record for max/min with deterministic tie-break on lag. */
+    36	struct ext { float v; long long lag; };
+    37	__device__ __forceinline__ bool better_max(const ext &a, const ext &b) { return a.v > b.v || (a.v == b.v && a.lag >= 0 && (b.lag < 0 || a.lag < b.lag)); }
+    38	__device__ __forceinline__ bool better_min(const ext &a, const ext &b) { return a.v < b.v || (a.v == b.v && a.lag >= 0 && (b.lag < 0 || a.lag < b.lag)); }
+    39	
+    40	__global__ void fold_periods_kernel_base(const float2 *__restrict__ data, int n, const long long *__restrict__ periods,
+    41	                                    long long step, int min_ses,
+    42	                                    float *max_mes, long long *max_lag, float *min_mes, long long *min_lag,
+    43	                                    float *mean_mes_est, float *valid_frac,
+    44	                                    double hist_min, double hist_bin, int n_bins,
+    45	                                    unsigned long long *hist_counts, unsigned long long *hist_total)
+    46	{
+    47	    __shared__ ext s_max[THREADS], s_min[THREADS];
+    48	    __shared__ float s_mean[THREADS];
+    49	    __shared__ long long s_valid[THREADS];
+    50	    __shared__ unsigned long long s_hist[MAX_BINS];
+    51	    __shared__ unsigned long long s_hist_n;
+    52	
+    53	    const int p = blockIdx.x, t = threadIdx.x;
+    54	    const long long P = periods[p];
+    55	    const long long last = (long long)(n - 1) << KF_SHIFT;
+    56	    /* periods outside (0, KF_MAX_PERIOD] are skipped, as in the CPU reference: MES 0, lags -1, valid fraction -1 */
+    57	    const long long nph = (P > 0 && P <= KF_MAX_PERIOD && step > 0) ? (P + step - 1) / step : 0;
+    58	
+    59	    for (int b = t; b < n_bins; b += THREADS) s_hist[b] = 0;
+    60	    if (t == 0) s_hist_n = 0;
+    61	    __syncthreads();
+    62	
+    63	    ext bmax = {-INFINITY, -1}, bmin = {INFINITY, -1};
+    64	    float mean_acc = 0.0f; long long n_valid = 0;
+    65	    for (long long i = t; i < nph; i += THREADS) {
+    66	        const long long lag = i * step;
+    67	        kahan num = {0.f, 0.f}, den = {0.f, 0.f};
+    68	        int ns = 0;
+    69	        for (long long c = lag; c <= last; c += P) {
+    70	            const int k = (int)((c + KF_HALF) >> KF_SHIFT);
+    71	            const float2 d = __ldg(&data[k]);
+    72	            kadd(num, d.x); kadd(den, d.y);
+    73	            ns += (d.y > 0.0f);
+    74	        }
+    75	        const float sden = sqrtf(den.s);
+    76	        float mes = num.s / sden;
+    77	        const bool valid = ns >= min_ses && den.s > 0.0f;
+    78	        if (!valid) mes = 0.0f;
+    79	        if (valid) {
+    80	            if (n_bins > 0) {
+    81	                const double x = ((double)mes - hist_min) / hist_bin;
+    82	                if (x > -1.0 && x < (double)n_bins) { int hi = (int)x; if (hi >= 0) atomicAdd(&s_hist[hi], 1ull); }
+    83	            }
+    84	            atomicAdd(&s_hist_n, 1ull);
+    85	            n_valid++; mean_acc += sden;
+    86	        }
+    87	        if (den.s == 0.0f) mes = 0.0f;
+    88	        ext cand = {mes, lag};
+    89	        if (better_max(cand, bmax)) bmax = cand;
+    90	        if (better_min(cand, bmin)) bmin = cand;
+    91	    }
+    92	    s_max[t] = bmax; s_min[t] = bmin; s_mean[t] = mean_acc; s_valid[t] = n_valid;
+    93	    __syncthreads();
+    94	    for (int w = THREADS / 2; w > 0; w >>= 1) {
+    95	        if (t < w) {
+    96	            if (better_max(s_max[t + w], s_max[t])) s_max[t] = s_max[t + w];
+    97	            if (better_min(s_min[t + w], s_min[t])) s_min[t] = s_min[t + w];
+    98	            s_mean[t] += s_mean[t + w]; s_valid[t] += s_valid[t + w];
+    99	        }
+   100	        __syncthreads();
+   101	    }
+   102	    for (int b = t; b < n_bins; b += THREADS) if (s_hist[b]) atomicAdd(&hist_counts[b], s_hist[b]);
+   103	    if (t == 0) {
+   104	        if (s_hist_n) atomicAdd(hist_total, s_hist_n);
+   105	        const bool none = nph == 0;
+   106	        if (max_mes) max_mes[p] = none ? 0.0f : s_max[0].v;
+   107	        if (max_lag) max_lag[p] = s_max[0].lag;
+   108	        if (min_mes) min_mes[p] = none ? 0.0f : s_min[0].v;
+   109	        if (min_lag) min_lag[p] = s_min[0].lag;
+   110	        if (mean_mes_est) mean_mes_est[p] = s_valid[0] ? (float)((double)s_mean[0] / (double)s_valid[0]) : 0.0f;
+   111	        if (valid_frac) valid_frac[p] = nph ? (float)((double)s_valid[0] / (double)nph) : -1.0f;
+   112	    }
+   113	}
+   114	
+   115	extern "C" int kfg_fold_periods_base(const float *corr, const float *norm2, int32_t n,
+   116	                                const kf_q *periods, int32_t n_periods, kf_q step, int32_t min_ses,
+   117	                                float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
+   118	                                float *mean_mes_est, float *valid_frac,
+   119	                                const kf_hist_spec *hs, double *hist, double *kernel_ms)
+   120	{
+   121	    /* Validation identical to kf_fold_periods, plus one GPU limit: n_bins <= MAX_BINS (shared memory). */
+   122	    if (!kf_params_ok(n, 1, step) || n_periods < 0) return -1;
+   123	    if (hs && hist && !(hs->n_bins > 0 && hs->hist_bin > 0.0 && hs->hist_bin == hs->hist_bin
+   124	                        && hs->hist_min == hs->hist_min)) return -1;
+   125	    const int nb = (hs && hist) ? hs->n_bins : 0;
+   126	    if (nb > MAX_BINS) return -1;
+   127	    if (kernel_ms) *kernel_ms = 0.0;
+   128	    if (n_periods == 0) {                                /* no work: touch neither the data nor the GPU */
+   129	        for (int b = 0; b < nb; b++) hist[b] = 0.0;
+   130	        return 0;
+   131	    }
+   132	
+   133	    int rc = -1;
+   134	    const size_t np = (size_t)n_periods, nbz = (size_t)(nb > 0 ? nb : 1);
+   135	    float2 *hd = NULL, *dd = NULL; long long *dp = NULL, *dlx = NULL, *dln = NULL;
+   136	    float *dmx = NULL, *dmn = NULL, *dme = NULL, *dvf = NULL; unsigned long long *dh = NULL, *dht = NULL, *hc = NULL, tot = 0;
+   137	    float *o_mx = NULL, *o_mn = NULL, *o_me = NULL, *o_vf = NULL; long long *o_lx = NULL, *o_ln = NULL;
+   138	    cudaEvent_t e0 = NULL, e1 = NULL; float ms = 0;
+   139	#define CKG(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+   140	    fprintf(stderr, "CUDA %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); goto done; } } while (0)
+   141	
+   142	    hd = (float2 *)malloc((size_t)n * sizeof(float2));
+   143	    o_mx = (float *)malloc(np * 4); o_mn = (float *)malloc(np * 4); o_me = (float *)malloc(np * 4); o_vf = (float *)malloc(np * 4);
+   144	    o_lx = (long long *)malloc(np * 8); o_ln = (long long *)malloc(np * 8); hc = (unsigned long long *)malloc(nbz * 8);
+   145	    if (!hd || !o_mx || !o_mn || !o_me || !o_vf || !o_lx || !o_ln || !hc) goto done;
+   146	    for (int32_t i = 0; i < n; i++) { hd[i].x = corr[i]; hd[i].y = norm2[i]; }
+   147	
+   148	    CKG(cudaMalloc(&dd, (size_t)n * sizeof(float2)));
+   149	    CKG(cudaMalloc(&dp, np * 8));
+   150	    CKG(cudaMalloc(&dmx, np * 4)); CKG(cudaMalloc(&dmn, np * 4)); CKG(cudaMalloc(&dme, np * 4)); CKG(cudaMalloc(&dvf, np * 4));
+   151	    CKG(cudaMalloc(&dlx, np * 8)); CKG(cudaMalloc(&dln, np * 8));
+   152	    CKG(cudaMalloc(&dh, nbz * 8)); CKG(cudaMalloc(&dht, 8));
+   153	    CKG(cudaMemcpy(dd, hd, (size_t)n * sizeof(float2), cudaMemcpyHostToDevice));
+   154	    CKG(cudaMemcpy(dp, periods, np * 8, cudaMemcpyHostToDevice));
+   155	    CKG(cudaMemset(dh, 0, nbz * 8)); CKG(cudaMemset(dht, 0, 8));
+   156	    CKG(cudaEventCreate(&e0)); CKG(cudaEventCreate(&e1));
+   157	    CKG(cudaEventRecord(e0));
+   158	    fold_periods_kernel_base<<<n_periods, THREADS>>>(dd, n, dp, step, min_ses, dmx, dlx, dmn, dln, dme, dvf,
+   159	                                                nb ? hs->hist_min : 0.0, nb ? hs->hist_bin : 1.0, nb, dh, dht);
+   160	    CKG(cudaGetLastError());
+   161	    CKG(cudaEventRecord(e1)); CKG(cudaEventSynchronize(e1));
+   162	    CKG(cudaEventElapsedTime(&ms, e0, e1));
+   163	    /* stage every result first, so a failed copy never leaves the caller's outputs half-written */
+   164	    CKG(cudaMemcpy(o_mx, dmx, np * 4, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_mn, dmn, np * 4, cudaMemcpyDeviceToHost));
+   165	    CKG(cudaMemcpy(o_me, dme, np * 4, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_vf, dvf, np * 4, cudaMemcpyDeviceToHost));
+   166	    CKG(cudaMemcpy(o_lx, dlx, np * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(o_ln, dln, np * 8, cudaMemcpyDeviceToHost));
+   167	    CKG(cudaMemcpy(hc, dh, nbz * 8, cudaMemcpyDeviceToHost)); CKG(cudaMemcpy(&tot, dht, 8, cudaMemcpyDeviceToHost));
+   168	
+   169	    if (max_mes) memcpy(max_mes, o_mx, np * 4);
+   170	    if (min_mes) memcpy(min_mes, o_mn, np * 4);
+   171	    if (mean_mes_est) memcpy(mean_mes_est, o_me, np * 4);
+   172	    if (valid_frac) memcpy(valid_frac, o_vf, np * 4);
+   173	    if (max_lag) memcpy(max_lag, o_lx, np * 8);
+   174	    if (min_lag) memcpy(min_lag, o_ln, np * 8);
+   175	    for (int b = 0; b < nb; b++) hist[b] = tot ? (double)hc[b] / (double)tot : 0.0;
+   176	    if (kernel_ms) *kernel_ms = ms;
+   177	    rc = 0;
+   178	done:
+   179	#undef CKG
+   180	    free(hd); free(o_mx); free(o_mn); free(o_me); free(o_vf); free(o_lx); free(o_ln); free(hc);
+   181	    cudaFree(dd); cudaFree(dp); cudaFree(dmx); cudaFree(dmn); cudaFree(dme); cudaFree(dvf);
+   182	    cudaFree(dlx); cudaFree(dln); cudaFree(dh); cudaFree(dht);
+   183	    if (e0) cudaEventDestroy(e0);
+   184	    if (e1) cudaEventDestroy(e1);
+   185	    return rc;
+   186	}

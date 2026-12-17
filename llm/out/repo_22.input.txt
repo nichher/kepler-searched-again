@@ -1,0 +1,1366 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_22.txt (9 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/sc/sc_dump.py  (branch origin/sc-dev)
+     3	tools/sc/sc_report.py  (branch origin/sc-dev)
+     4	tools/sc/sc_vet.py  (branch origin/sc-dev)
+     5	tools/sc/sc_vet_batch.py  (branch origin/sc-dev)
+     6	tools/season_scramble.py  (branch origin/vet-v24)
+     7	tools/test_gpu_edges.cu  (branch origin/vet-v24)
+     8	tools/whiten_golden.c  (branch origin/vet-v24)
+     9	tools/whiten_units.c  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/tools/sc/sc_dump.py (175 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Short-cadence (1-minute) front end for tools/kr_search.cu.
+     3	
+     4	Kepler short-cadence light curves (kplr<KIC>-<stamp>_slc.fits, one file per month, 58.85 s cadences)
+     5	-> the dump that tests/octave/pilot/stitch_dump.m writes for long cadence (flux.f64, qlabel.f64, ...,
+     6	meta.txt), so the C whitening, de-emphasis and GPU fold run unchanged on 1-minute data.
+     7	
+     8	NASA never ran TPS on short cadence, so this is not NASA's stitching. Per month (one file = one
+     9	whitening segment, its own label):
+    10	  * PDCSAP flux, cadences with SAP_QUALITY anomaly bits (as tools/inj_depth.py) or NaN dropped;
+    11	  * optional binning of BIN consecutive cadences (default 2: ~2 min, still >= 7 samples in a 15 min
+    12	    transit; halves the fold's work);
+    13	  * flux / median - 1, minus a slow trend (median of 0.5 d windows, linearly interpolated), which removes
+    14	    spot modulation that the wavelet whitener would otherwise have to absorb; a transit of <= 2 h moves a
+    15	    12 h median by little;
+    16	  * positive outliers (flares, > POS_SIG robust sigma above the detrended series) are filled like gaps;
+    17	  * gaps inside a month filled linearly plus white noise of the month's point-to-point scatter, listed as
+    18	    fill cadences (weight 0 in the fold).
+    19	Cadences between months get label -1 and are listed as gaps (weight 0).
+    20	
+    21	The star's months are split into blocks wherever two observed months are more than MAX_GAP_D days apart,
+    22	or where a month would make the block longer than MAX_SPAN_D days (defaults: no split). Each block is its own dump DUMP/bNN, because the fold's work grows with
+    23	(span of the cadence series) x (number of trial periods), and the period grid grows with the span too.
+    24	
+    25	Usage: sc_dump.py FITSDIR DUMPDIR KIC [--bin 2] [--max-gap-d D] [--max-span-d D] (or env SC_BIN, SC_MAX_GAP_D, SC_MAX_SPAN_D)
+    26	Writes DUMPDIR/bNN/{flux.f64,...,meta.txt} and DUMPDIR/blocks.txt ("bNN months ncad span_d t0_bkjd").
+    27	"""
+    28	import argparse, glob, os, sys
+    29	import numpy as np
+    30	
+    31	SC_D = 58.84876 / 86400            # Kepler short cadence, days
+    32	ANOMALY_BITS = 1 | 2 | 4 | 8 | 16 | 128
+    33	BKJD2MJD = 2454833.0 - 2400000.5
+    34	
+    35	
+    36	def read_month(path):
+    37	    from astropy.io import fits
+    38	    with fits.open(path, memmap=False) as h:
+    39	        d = h[1].data
+    40	        cad = np.asarray(d['CADENCENO'], np.int64)
+    41	        t = np.asarray(d['TIME'], float)
+    42	        f = np.asarray(d['PDCSAP_FLUX'], float)
+    43	        q = np.asarray(d['SAP_QUALITY'], np.int64)
+    44	        hdr = h[0].header
+    45	        return dict(cad=cad, t=t, f=f, q=q, quarter=hdr.get('QUARTER', -1), month=hdr.get('SEASON', -1),
+    46	                    name=os.path.basename(path))
+    47	
+    48	
+    49	def slow_trend(x, good, per_bin, win):
+    50	    """median of consecutive windows of `win` samples (good samples only), interpolated to every sample"""
+    51	    n = x.size
+    52	    centres, meds = [], []
+    53	    for a in range(0, n, win):
+    54	        g = good[a:a + win]
+    55	        if g.sum() >= max(10, win // 4):
+    56	            centres.append(a + win / 2.0); meds.append(np.median(x[a:a + win][g]))
+    57	    if len(centres) < 2:
+    58	        return np.full(n, np.median(x[good]) if good.any() else 0.0)
+    59	    return np.interp(np.arange(n), centres, meds)
+    60	
+    61	
+    62	def main():
+    63	    ap = argparse.ArgumentParser()
+    64	    ap.add_argument('fitsdir'); ap.add_argument('dumpdir'); ap.add_argument('kic', type=int)
+    65	    ap.add_argument('--bin', type=int, default=int(os.environ.get('SC_BIN', 2)))
+    66	    ap.add_argument('--max-gap-d', type=float, default=float(os.environ.get('SC_MAX_GAP_D', 1e9)))
+    67	    ap.add_argument('--max-span-d', type=float, default=float(os.environ.get('SC_MAX_SPAN_D', 1e9)),
+    68	                    help='start a new block when a month would make the block span more than this')
+    69	    ap.add_argument('--trend-d', type=float, default=float(os.environ.get('SC_TREND_D', 0.5)))
+    70	    ap.add_argument('--safemode-d', type=float, default=float(os.environ.get('SC_SAFEMODE_D', 0.5)))
+    71	    ap.add_argument('--pos-sig', type=float, default=float(os.environ.get('SC_POS_SIG', 5.0)))
+    72	    ap.add_argument('--inject', default=os.environ.get('SC_INJECT', ''),
+    73	                    help='"P_d,t0_bkjd,depth_ppm,dur_h": box transit multiplied into the flux (tests)')
+    74	    a = ap.parse_args()
+    75	    B = max(1, a.bin)
+    76	    files = sorted(glob.glob(os.path.join(a.fitsdir, '*_slc.fits')))
+    77	    if not files:
+    78	        print('no slc files', file=sys.stderr); return 2
+    79	    months = []
+    80	    for p in files:
+    81	        m = read_month(p)
+    82	        ok = np.isfinite(m['t']) & np.isfinite(m['f']) & ((m['q'] & ANOMALY_BITS) == 0) & (m['f'] > 0)
+    83	        if ok.sum() < 1000:
+    84	            print(f'skip {m["name"]}: {ok.sum()} good cadences', file=sys.stderr); continue
+    85	        m['ok'] = ok
+    86	        months.append(m)
+    87	    if not months:
+    88	        print('no usable months', file=sys.stderr); return 2
+    89	    months.sort(key=lambda m: m['cad'][0])
+    90	    # a cadence-number -> time map from every month (linear: SC cadences are uniform within ~1e-6 d)
+    91	    allc = np.concatenate([m['cad'][np.isfinite(m['t'])] for m in months])
+    92	    allt = np.concatenate([m['t'][np.isfinite(m['t'])] for m in months])
+    93	    slope, icpt = np.polyfit(allc - allc[0], allt, 1); icpt -= slope * allc[0]
+    94	    # blocks
+    95	    blocks, cur = [], [months[0]]
+    96	    for m in months[1:]:
+    97	        gap_d = (m['cad'][0] - cur[-1]['cad'][-1]) * SC_D
+    98	        span_d = (m['cad'][-1] - cur[0]['cad'][0]) * SC_D
+    99	        if gap_d > a.max_gap_d or span_d > a.max_span_d:
+   100	            blocks.append(cur); cur = [m]
+   101	        else:
+   102	            cur.append(m)
+   103	    blocks.append(cur)
+   104	    inj = None
+   105	    if a.inject:
+   106	        P, t0, dep, dh = (float(v) for v in a.inject.split(','))
+   107	        inj = (P, t0, dep * 1e-6, dh / 24)
+   108	    os.makedirs(a.dumpdir, exist_ok=True)
+   109	    rng = np.random.default_rng(a.kic)
+   110	    summary = []
+   111	    for bi, blk in enumerate(blocks):
+   112	        c0 = blk[0]['cad'][0]; c1 = blk[-1]['cad'][-1]
+   113	        n = (c1 - c0) // B + 1
+   114	        flux = np.zeros(n); lab = np.full(n, -1.0); gapmask = np.ones(n, bool); fillmask = np.zeros(n, bool)
+   115	        for k, m in enumerate(blk):
+   116	            ok = m['ok']
+   117	            f = m['f'].copy()
+   118	            if inj is not None:
+   119	                P, t0, dep, dd = inj
+   120	                ph = ((m['t'] - t0 + 0.5 * P) % P) - 0.5 * P
+   121	                f[np.isfinite(ph) & (np.abs(ph) < dd / 2)] *= (1 - dep)
+   122	            bidx = (m['cad'] - c0) // B
+   123	            lo, hi = bidx.min(), bidx.max()
+   124	            nb = hi - lo + 1
+   125	            s = np.bincount(bidx[ok] - lo, weights=f[ok], minlength=nb)
+   126	            cnt = np.bincount(bidx[ok] - lo, minlength=nb)
+   127	            # a bin needs all B cadences good (a half-empty bin has a different noise level)
+   128	            good = cnt == B
+   129	            x = np.zeros(nb); x[good] = s[good] / B
+   130	            med = np.median(x[good])
+   131	            x[good] = x[good] / med - 1
+   132	            win = max(20, int(round(a.trend_d / (SC_D * B))))
+   133	            x[good] -= slow_trend(x, good, B, win)[good]
+   134	            sig = 1.4826 * np.median(np.abs(x[good] - np.median(x[good])))
+   135	            pos = good & (x > a.pos_sig * sig)
+   136	            # widen each flare by two bins on each side
+   137	            if pos.any():
+   138	                pi = np.flatnonzero(pos)
+   139	                for d in (-2, -1, 1, 2):
+   140	                    j = pi + d; j = j[(j >= 0) & (j < nb)]; pos[j] = True
+   141	                pos &= good
+   142	            good2 = good & ~pos
+   143	            p2p = 1.4826 * np.median(np.abs(np.diff(x[good2]))) / np.sqrt(2)
+   144	            gi = np.flatnonzero(good2)
+   145	            y = np.interp(np.arange(nb), gi, x[gi])
+   146	            bad = ~good2
+   147	            y[bad] += p2p * rng.standard_normal(bad.sum())
+   148	            sl = slice(lo, hi + 1)
+   149	            flux[sl] = y; lab[sl] = k + 1; gapmask[sl] = False; fillmask[sl] = bad
+   150	        d = os.path.join(a.dumpdir, f'b{bi:02d}')
+   151	        os.makedirs(d, exist_ok=True)
+   152	        w = lambda name, v: np.asarray(v, '<f8').tofile(os.path.join(d, name))  # noqa: E731
+   153	        w('flux.f64', flux); w('qlabel.f64', lab); w('outind.f64', np.zeros(n)); w('outfill.f64', [])
+   154	        w('posout.f64', []); w('gapidx.f64', np.flatnonzero(gapmask) + 1.0); w('fillidx.f64', np.flatnonzero(fillmask) + 1.0)
+   155	        w('outidx.f64', []); w('discidx.f64', []); w('deemph0.f64', np.ones(n)); w('durations.f64', [0.5, 1, 2])
+   156	        cad_d = SC_D * B
+   157	        cph = 1 / (cad_d * 24)
+   158	        # mid-time of the first bin and start of the first bin (BKJD -> MJD), from the cadence -> time fit
+   159	        tmid = icpt + slope * (c0 + (B - 1) / 2.0)
+   160	        tstart = tmid - cad_d / 2
+   161	        with open(os.path.join(d, 'meta.txt'), 'w') as fo:
+   162	            fo.write(f'kic {a.kic}\nncad {n}\nsr 3\ncph {cph:.17g}\ncpd {24 * cph:.17g}\nt0mjd {tmid + BKJD2MJD:.10f}\n'
+   163	                     f'minses 3\nrho 0.95\nt0start_mjd {tstart + BKJD2MJD:.10f}\ntweak_cad {12 * 30 // B}\nsafemode_days {a.safemode_d}\n'
+   164	                     f'max_ar_order 25\nmax_corr_win_x 5\ndropout_thr 1000000\ntransit_thr 7.1\nvar_win_x 7\n'
+   165	                     f'zero_cross 0\ndisc_shape 0 1\nsc_bin {B}\nsc_months {len(blk)}\n')
+   166	        span = n * cad_d
+   167	        summary.append(f'b{bi:02d} {len(blk)} {n} {span:.2f} {tmid:.6f} ' + ','.join(str(m['quarter']) for m in blk))
+   168	    with open(os.path.join(a.dumpdir, 'blocks.txt'), 'w') as fo:
+   169	        fo.write('\n'.join(summary) + '\n')
+   170	    print('\n'.join(summary))
+   171	    return 0
+   172	
+   173	
+   174	if __name__ == '__main__':
+   175	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/sc/sc_report.py (256 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Short-cadence stage report: GPU time per star and block, detections (tce lines with det 1), and a
+     3	cross-match of every detection against known signals (data/known/all_known_signals.csv: KOIs, TCEs, EBs;
+     4	plus data/usp_known.csv) at the same period or an alias (1/3, 1/2, 2, 3 x, P/n to 40).
+     5	
+     6	A match counts as known (column known = 1) only when the epoch agrees too: folded at the shorter of the two
+     7	trains, the detected box overlaps the known transit (centres within half the sum of the durations, plus 0.25 h
+     8	and the drift of a 1e-5 fractional period error). An EB may match on its secondary eclipse. A period match
+     9	with a missing or different epoch is labelled "period-only" and vetted like any new detection.
+    10	The leak column (another star's known signal at the same period and epoch) is a warning only: there is no
+    11	sky-position check here. Coverage counts only blocks whose search finished; a star found in several result
+    12	files is merged (all distinct blocks and tces kept).
+    13	
+    14	Usage: sc_report.py RESULTS_DIR [--known data/known/all_known_signals.csv] [--usp data/usp_known.csv]
+    15	       [--out detections.csv]
+    16	RESULTS_DIR holds star files KIC.txt (scripts/sc_star.sh) anywhere below it (also inside .tgz batches).
+    17	"""
+    18	import argparse, csv, glob, io, os, re, sys, tarfile
+    19	from collections import defaultdict
+    20	
+    21	BKJD2MJD = 2454833.0 - 2400000.5
+    22	# 1/n: the search stops at a few days, so a longer planet shows up folded at P/n
+    23	ALIASES = (1, 0.5, 2, 1 / 3, 3) + tuple(1 / n for n in range(4, 41))
+    24	
+    25	
+    26	def star_texts(root):
+    27	    for p in glob.glob(os.path.join(root, '**', '*.txt'), recursive=True):
+    28	        if re.fullmatch(r'\d+\.txt', os.path.basename(p)):
+    29	            yield open(p).read()
+    30	    for p in glob.glob(os.path.join(root, '**', '*.tgz'), recursive=True):
+    31	        with tarfile.open(p) as t:
+    32	            for m in t.getmembers():
+    33	                if re.fullmatch(r'stars/\d+\.txt', m.name):
+    34	                    yield t.extractfile(m).read().decode()
+    35	
+    36	
+    37	def parse(txt):
+    38	    st = {'blocks': [], 'tces': [], 'status': None}
+    39	    blk = None
+    40	    for line in txt.splitlines():
+    41	        w = line.split()
+    42	        if not w:
+    43	            continue
+    44	        if w[0] == 'status':
+    45	            st['kic'] = int(w[1]); st['status'] = ' '.join(w[2:])
+    46	        elif w[0] == 'block':
+    47	            blk = {'name': w[1], 'months': int(w[2]), 'ncad': int(w[3]), 'span': float(w[4]), 'quarters': w[6] if len(w) > 6 else ''}
+    48	            st['blocks'].append(blk)
+    49	        elif w[0] == 'star' and blk is not None:
+    50	            kv = dict(zip(w[3::2], w[4::2]))
+    51	            blk['ok'] = w[2] == 'ok'; blk['fold_s'] = float(kv.get('fold_s', 'nan')); blk['whiten_s'] = float(kv.get('whiten_s', 'nan'))
+    52	        elif w[0] == 'tce' and blk is not None:
+    53	            kv = dict(zip(w[10::2], w[11::2]))
+    54	            st['tces'].append(dict(kic=int(w[1]), block=blk['name'], quarters=blk['quarters'], months=blk['months'],
+    55	                                   npass=int(w[2]), dur_h=float(w[3]), mes=float(w[4]), period=float(w[5]),
+    56	                                   epoch_bkjd=float(w[6]) - BKJD2MJD, ntr=int(w[7]), det=int(kv.get('det', 0))))
+    57	    return st
+    58	
+    59	
+    60	def load_known(paths):
+    61	    k = defaultdict(list)
+    62	    for p in paths:
+    63	        if not p or not os.path.exists(p):
+    64	            continue
+    65	        for r in csv.DictReader(open(p)):
+    66	            try:
+    67	                P = float(r.get('period_d') or 'nan'); e = float(r.get('epoch_bkjd') or 'nan')
+    68	            except ValueError:
+    69	                continue
+    70	            if P > 0:
+    71	                lab = r.get('label') or r.get('koi') or r.get('kepler_name') or os.path.basename(p)
+    72	                try:
+    73	                    dk = float(r.get('duration_h') or 'nan')
+    74	                except ValueError:
+    75	                    dk = float('nan')
+    76	                k[int(r['kic'])].append((P, e, lab, r.get('disposition', ''), r.get('source', os.path.basename(p)), dk))
+    77	    return k
+    78	
+    79	
+    80	def fold_offset_h(t0, e, P):
+    81	    """Distance in hours from t0 to the nearest event of a period-P train through epoch e."""
+    82	    d = ((t0 - e) / P) % 1
+    83	    return min(d, 1 - d) * P * 24
+    84	
+    85	
+    86	def epoch_tol_h(t, e, P, dur_known=float('nan'), frac_err=1e-5):
+    87	    """Epoch tolerance: the detected box must overlap the known transit, i.e. centres closer than half the sum of
+    88	    the two durations (the detected duration twice when the known one is missing), plus 0.25 h for the
+    89	    one-minute timing grid and the drift that a fractional period error of frac_err builds up between the known
+    90	    epoch and this detection. A second-pass detection on the wing of a masked deep transit lands here."""
+    91	    dk = dur_known if dur_known == dur_known and dur_known > 0 else t['dur_h']
+    92	    drift = abs(t['epoch_bkjd'] - e) * frac_err * 24
+    93	    return 0.5 * (dk + t['dur_h']) + 0.25 + drift
+    94	
+    95	
+    96	def match(t, known, tol=2e-3):
+    97	    """Known signal at the same period or an alias AND the same epoch.
+    98	    Returns (label, confirmed): confirmed is False for a period-only match (known epoch missing, or the
+    99	    epoch is off); those rows are kept for vetting and only labelled."""
+   100	    best = None
+   101	    for P, e, lab, disp, src, dk in known.get(t['kic'], []):
+   102	        for a in ALIASES:
+   103	            if abs(t['period'] / (P * a) - 1) >= tol:
+   104	                continue
+   105	            if e != e:
+   106	                cand = (2, a != 1, f'period-only {lab} {disp} x{a:.3g} (no known epoch)')
+   107	            else:
+   108	                # fold at the shorter of the two trains, built from the known (more precise) period:
+   109	                # x>=1 (detection at 2P, 3P) folds at P; x<1 (P/n) folds at P/n
+   110	                Pf = P * min(a, 1)
+   111	                d = fold_offset_h(t['epoch_bkjd'], e, Pf)
+   112	                tolh = epoch_tol_h(t, e, Pf, dk)
+   113	                ok = d < tolh
+   114	                # an eclipsing binary can be caught on its secondary eclipse
+   115	                if not ok and 'EB' in f'{src} {disp} {lab}'.upper() and a >= 1:
+   116	                    d2 = fold_offset_h(t['epoch_bkjd'], e + P / 2, P)
+   117	                    if d2 < tolh:
+   118	                        ok, d = True, d2
+   119	                        lab = f'{lab} secondary'
+   120	                cand = ((0 if ok else 1), a != 1, f'{"" if ok else "period-only "}{lab} {disp} x{a:.3g} {d:.2f}h'
+   121	                        + ('' if ok else f' (epoch off, tol {tolh:.2f}h)'))
+   122	            if best is None or cand < best:
+   123	                best = cand
+   124	    if best is None:
+   125	        return '', False
+   126	    return best[2], best[0] == 0
+   127	
+   128	
+   129	def other_star_index(known):
+   130	    """(period, kic, label, epoch) for every known signal, sorted by period, for the leak check."""
+   131	    return sorted((P, kic, lab, e) for kic, rows in known.items() for P, e, lab, d, src, dk in rows)
+   132	
+   133	
+   134	def leak(t, idx, tol=3e-5):
+   135	    """Another star's known signal at the same period (or x2, x1/2) and the same epoch: possibly light from a
+   136	    neighbour. A WARNING only: there is no sky-position check (no coordinates here), and at periods of an hour or
+   137	    two the epoch test is weak, so these rows are still vetted. Epoch tolerance about half the transit duration."""
+   138	    import bisect
+   139	    out = []
+   140	    for a in (1, 2, 0.5):
+   141	        P = t['period'] * a
+   142	        i = bisect.bisect_left(idx, (P * (1 - tol),))
+   143	        while i < len(idx) and idx[i][0] <= P * (1 + tol):
+   144	            Pk, kic, lab, e = idx[i]
+   145	            if kic != t['kic'] and e == e and not any(f'KIC {kic} ' in o for o in out):
+   146	                Pf = min(Pk, t['period'])
+   147	                d = fold_offset_h(t['epoch_bkjd'], e, Pf)
+   148	                tolh = max(0.25, 0.5 * t['dur_h']) + abs(t['epoch_bkjd'] - e) * 1e-5 * 24
+   149	                # an epoch test is only informative when the window is a small part of the period
+   150	                if d < tolh and 2 * tolh / (Pf * 24) < 0.5:
+   151	                    out.append(f'{lab} KIC {kic} x{a:g} {d:.2f}h')
+   152	            i += 1
+   153	    return '; '.join(out[:3])
+   154	
+   155	
+   156	def shared(rows, tol=1e-4):
+   157	    """Unexplained detections at the same period on other stars of this stage (shared systematics or one source)."""
+   158	    rows = sorted(rows, key=lambda t: t['period'])
+   159	    for i, t in enumerate(rows):
+   160	        n = set()
+   161	        for j in range(i - 1, -1, -1):
+   162	            if rows[j]['period'] < t['period'] * (1 - tol): break
+   163	            n.add(rows[j]['kic'])
+   164	        for j in range(i + 1, len(rows)):
+   165	            if rows[j]['period'] > t['period'] * (1 + tol): break
+   166	            n.add(rows[j]['kic'])
+   167	        n.discard(t['kic'])
+   168	        t['shared'] = ' '.join(str(k) for k in sorted(n)[:5]) + (f' (+{len(n) - 5})' if len(n) > 5 else '')
+   169	
+   170	
+   171	def merge_stars(parsed):
+   172	    """One record per KIC. A star can appear in several result files (a rerun, or a stage that wrote it twice);
+   173	    keep every distinct block and tce instead of letting the last file win. Prefer a block copy that finished."""
+   174	    stars = {}
+   175	    for st in parsed:
+   176	        if 'kic' not in st:
+   177	            continue
+   178	        s = stars.setdefault(st['kic'], {'kic': st['kic'], 'blocks': [], 'tces': [], 'status': None, '_b': {}, '_t': set()})
+   179	        if st['status'] and (s['status'] is None or st['status'].startswith('ok')):
+   180	            s['status'] = st['status']
+   181	        for b in st['blocks']:
+   182	            key = (b['name'], b['quarters'], b['months'])
+   183	            old = s['_b'].get(key)
+   184	            if old is None:
+   185	                s['_b'][key] = b; s['blocks'].append(b)
+   186	            elif not old.get('ok') and b.get('ok'):
+   187	                s['blocks'][s['blocks'].index(old)] = b; s['_b'][key] = b
+   188	        for t in st['tces']:
+   189	            key = (t['block'], t['quarters'], t['npass'], round(t['period'], 7), round(t['epoch_bkjd'], 4), t['dur_h'])
+   190	            if key not in s['_t']:
+   191	                s['_t'].add(key); s['tces'].append(t)
+   192	    for s in stars.values():
+   193	        del s['_b'], s['_t']
+   194	    return stars
+   195	
+   196	
+   197	def main():
+   198	    ap = argparse.ArgumentParser()
+   199	    ap.add_argument('root')
+   200	    ap.add_argument('--known', default='data/known/all_known_signals.csv')
+   201	    ap.add_argument('--usp', default='data/usp_known.csv')
+   202	    ap.add_argument('--out', default='')
+   203	    a = ap.parse_args()
+   204	    known = load_known([a.known, a.usp])
+   205	    stars = merge_stars(parse(t) for t in star_texts(a.root))
+   206	    nok = sum(1 for s in stars.values() if s['status'] and s['status'].startswith('ok'))
+   207	    blocks = [b for s in stars.values() for b in s['blocks']]
+   208	    done = [b for b in blocks if b.get('ok')]
+   209	    failed = [b for b in blocks if b.get('ok') is False]
+   210	    fold = sum(b.get('fold_s', 0) for b in blocks if b.get('fold_s') == b.get('fold_s'))
+   211	    print(f'stars {len(stars)} ok {nok}; blocks attempted {len(blocks)}, completed {len(done)}, failed {len(failed)}, '
+   212	          f'no result {len(blocks) - len(done) - len(failed)}; months searched {sum(b["months"] for b in done)} '
+   213	          f'(attempted {sum(b["months"] for b in blocks)}); GPU fold {fold:.0f} s')
+   214	    print('per star: kic status blocks months span_d fold_s')
+   215	    for k, s in sorted(stars.items()):
+   216	        print(f'  {k} {s["status"].split("|")[0].strip() if s["status"] else "?"} {len(s["blocks"])} '
+   217	              f'{sum(b["months"] for b in s["blocks"] if b.get("ok"))} {sum(b["span"] for b in s["blocks"] if b.get("ok")):.0f} '
+   218	              f'{sum(b.get("fold_s", 0) for b in s["blocks"]):.1f}')
+   219	    rows, idx = [], other_star_index(known)
+   220	    for s in stars.values():
+   221	        for t in s['tces']:
+   222	            if t['det']:
+   223	                t['match'], t['known'] = match(t, known)
+   224	                t['known'] = int(t['known'])
+   225	                t['leak'] = '' if t['known'] else leak(t, idx)
+   226	                rows.append(t)
+   227	    shared([t for t in rows if not t['known']])
+   228	    rows.sort(key=lambda t: (t['kic'], t['period']))
+   229	    print(f'detections (det 1): {len(rows)}; matched to a known signal (period and epoch): {sum(t["known"] for t in rows)}; '
+   230	          f'period-only: {sum(1 for t in rows if t["match"] and not t["known"])}; leak warnings: {sum(1 for t in rows if t["leak"])}')
+   231	    for t in rows:
+   232	        print(f'  {t["kic"]} {t["block"]} q{t["quarters"]} P {t["period"]:.6f} d dur {t["dur_h"]} h MES {t["mes"]:.1f} '
+   233	              f'n {t["ntr"]} | {t["match"] if t["known"] else ("NEW" + (" | " + t["match"] if t["match"] else "") + (" | same period and epoch as " + t["leak"] if t["leak"] else ""))}'
+   234	              + (f' | also on {t["shared"]}' if t.get('shared') else ''))
+   235	    if a.out:
+   236	        with open(a.out, 'w', newline='') as f:
+   237	            w = csv.DictWriter(f, extrasaction='ignore', fieldnames=['kic', 'block', 'quarters', 'months', 'npass', 'dur_h', 'mes', 'period', 'epoch_bkjd', 'ntr', 'det', 'known', 'match', 'leak', 'shared'])
+   238	            w.writeheader(); w.writerows(rows)
+   239	    # known short-period signals on searched stars that no detection matched (recovery check)
+   240	    miss, seen = [], set()
+   241	    for k, s in stars.items():
+   242	        for P, e, lab, disp, src, dk in sorted(known.get(k, []), key=lambda r: not str(r[2]).startswith('K')):
+   243	            if not (0.1 <= P <= 2) or (k, round(P, 3)) in seen:
+   244	                continue
+   245	            seen.add((k, round(P, 3)))
+   246	            if not any(abs(t['period'] / P - 1) < 2e-3 and fold_offset_h(t['epoch_bkjd'], e, P) < epoch_tol_h(t, e, P, dk)
+   247	                       for t in s['tces'] if t['det'] and e == e):
+   248	                near = [t['mes'] for t in s['tces'] if abs(t['period'] / P - 1) < 2e-3]
+   249	                miss.append(f'{k} {lab} {disp} P {P:.5f} ' + (f'(below threshold, best MES {max(near):.1f})' if near else '(no tce at this period)'))
+   250	    print(f'known signals with 0.1 <= P <= 2 d not detected at their period: {len(miss)}')
+   251	    for m in miss:
+   252	        print('  ' + m)
+   253	
+   254	
+   255	if __name__ == '__main__':
+   256	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/sc/sc_vet.py (292 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vet one short-cadence detection on the 1-minute light curve.
+     3	
+     4	Usage: sc_vet.py FITSDIR KIC P_d EPOCH_BKJD DUR_H [--json]
+     5	FITSDIR holds the star's *_slc.fits. The light curve goes through tools/sc/sc_dump.py (same cleaning and
+     6	0.5-day trend removal as the search, one block, no span cap), and the checks run on the good bins only:
+     7	
+     8	  snr_search depth / error at the search's own duration and epoch (no refit, so no trials); the weak cut
+     9	  snr        the same after refitting width (x0.4-1.5) and epoch (+-half a duration); the error is the
+    10	             white-noise error of the inverse-variance mean of the event depths (falls as 1/sqrt(N)), times
+    11	             the larger of the red-noise factor beta at this duration and, with >= 6 events, sqrt(reduced chi2)
+    12	  odd_even   odd and even transit depths differ by this many sigma (EB at twice the period: > 3)
+    13	  secondary  depth at phase 0.5 in sigma, its box and neighbourhood kept a duration away from the primary
+    14	             (not measured when the duration is a quarter of the period or more)
+    15	  max_offtransit  strongest dip anywhere else off transit, against offtransit_expect = sqrt(2 ln N_phases)
+    16	  sub_k      true period k x P: one of the k phase classes holds the depth and the others are flat
+    17	  halves     depth in the first and second half of the data differ by this many sigma (halves_frac: by this
+    18	             fraction of the depth; half_snr: SNR in each half)
+    19	  shape      depth in the central half of the transit over the depth in the outer half (V-shaped: < 0.6)
+    20	  top_event  share of the summed signal in the single strongest event (fair share 1/N)
+    21	  oot_chi2   out-of-transit phase curve against flat, each bin's error from its scatter between six
+    22	             stretches of the data (a wave locked to P: pulsation, spots, a contact binary)
+    23	  bic_box_minus_sine  BIC of a box fit to the whole phase curve minus BIC of a two-harmonic sine fit;
+    24	             above 0 (warning wave_fits_better): a smooth wave describes the dip at least as well as a transit
+    25	
+    26	Hard flags (HARD below) drop a row from the look-by-eye list; the rest are warnings that ordinary planets
+    27	can raise (grazing, hot with an occultation or phase curve, on an active star) and go to the person looking.
+    28	No hard flag does not make a planet. It makes a signal of interest worth a closer look.
+    29	"""
+    30	import argparse, json, os, shutil, subprocess, sys, tempfile
+    31	import numpy as np
+    32	
+    33	HERE = os.path.dirname(os.path.abspath(__file__))
+    34	BKJD2MJD = 2454833.0 - 2400000.5
+    35	
+    36	
+    37	def load(fitsdir, kic):
+    38	    d = tempfile.mkdtemp(prefix=f'scvet{kic}_')
+    39	    subprocess.run([sys.executable, os.path.join(HERE, 'sc_dump.py'), fitsdir, d, str(kic), '--max-span-d', '1e9', '--max-gap-d', '1e9'],
+    40	                   check=True, stdout=subprocess.DEVNULL)
+    41	    b = os.path.join(d, 'b00')
+    42	    meta = dict(l.split(None, 1) for l in open(os.path.join(b, 'meta.txt')) if l.strip())
+    43	    f = np.fromfile(os.path.join(b, 'flux.f64'), '<f8')
+    44	    n = f.size
+    45	    bad = np.zeros(n, bool)
+    46	    for nm in ('fillidx.f64', 'gapidx.f64'):
+    47	        ix = np.fromfile(os.path.join(b, nm), '<f8').astype(int) - 1
+    48	        bad[ix[(ix >= 0) & (ix < n)]] = True
+    49	    cad = 1 / float(meta['cpd'])
+    50	    t = float(meta['t0mjd']) - BKJD2MJD + cad * np.arange(n)
+    51	    shutil.rmtree(d, ignore_errors=True)
+    52	    return t[~bad], f[~bad]
+    53	
+    54	
+    55	def white_sigma(f):
+    56	    """Per-cadence white noise from point-to-point differences (robust to slow trends and to transits)."""
+    57	    return 1.4826 * np.median(np.abs(np.diff(f))) / np.sqrt(2)
+    58	
+    59	
+    60	def red_beta(t, f, dur, sig):
+    61	    """Red-noise factor at the transit's time scale (time-averaging test): scatter of the light curve binned to the
+    62	    transit duration over what white noise of sig would give. At least 1."""
+    63	    if dur <= 0:
+    64	        return 1.0
+    65	    ib = np.floor((t - t[0]) / dur).astype(np.int64)
+    66	    n = np.bincount(ib); s = np.bincount(ib, f)
+    67	    full = n >= 0.8 * np.median(n[n > 0])
+    68	    if full.sum() < 20:
+    69	        return 1.0
+    70	    m = s[full] / n[full]
+    71	    m = m - np.median(m)
+    72	    rms = 1.4826 * np.median(np.abs(m))
+    73	    return float(max(1.0, rms / (sig / np.sqrt(n[full].mean()))))
+    74	
+    75	
+    76	class Noise:
+    77	    def __init__(self, t, f):
+    78	        self.t, self.f, self.sig = t, f, white_sigma(f)
+    79	        self._b = {}
+    80	
+    81	    def beta(self, dur):
+    82	        k = round(dur * 1440)
+    83	        if k not in self._b:
+    84	            self._b[k] = red_beta(self.t, self.f, dur, self.sig)
+    85	        return self._b[k]
+    86	
+    87	
+    88	def box(t, f, P, t0, dur, ph0=0.0, sel=None, noise=None, excl=None, nev=None):
+    89	    """Depth at phase ph0 (fraction of P) from single-event depths, each event against its own neighbouring
+    90	    out-of-transit flux (|phase| between 1 and 3 durations, never closer than one duration to the primary when
+    91	    ph0 != 0, and never past half the period), combined with inverse-variance weights.
+    92	    Error: the white-noise error of that weighted mean (cadence noise propagated through every event, so it
+    93	    falls as 1/sqrt(N events)), times the larger of the red-noise factor at this duration and, with 6 or more
+    94	    events, the square root of the reduced chi-square of the event depths about their mean."""
+    95	    x = (t - t0 - ph0 * P) / P
+    96	    ep = np.round(x).astype(np.int64)
+    97	    ph = (x - ep) * P
+    98	    inn = np.abs(ph) < dur / 2
+    99	    out = (np.abs(ph) > dur) & (np.abs(ph) < min(3 * dur, 0.5 * P - dur / 2))
+   100	    if excl is not None:
+   101	        inn &= ~excl; out &= ~excl
+   102	    if sel is not None:
+   103	        inn &= sel; out &= sel
+   104	    if inn.sum() < 3 or out.sum() < 3:
+   105	        return np.nan, np.nan
+   106	    e0 = ep.min(); nE = ep.max() - e0 + 1
+   107	    si = np.bincount(ep[inn] - e0, f[inn], nE); ni = np.bincount(ep[inn] - e0, None, nE)
+   108	    so = np.bincount(ep[out] - e0, f[out], nE); no = np.bincount(ep[out] - e0, None, nE)
+   109	    ok = (ni >= 2) & (no >= 4)
+   110	    if ok.sum() < 3:
+   111	        return np.nan, np.nan
+   112	    d = so[ok] / no[ok] - si[ok] / ni[ok]
+   113	    sig = noise.sig if noise is not None else white_sigma(f)
+   114	    var = sig ** 2 * (1 / ni[ok] + 1 / no[ok])
+   115	    w = 1 / var
+   116	    dep = float(np.sum(w * d) / np.sum(w))
+   117	    err = float(np.sqrt(1 / np.sum(w)))
+   118	    infl = noise.beta(dur) if noise is not None else 1.0
+   119	    if ok.sum() >= 6:
+   120	        chi2r = float(np.sum(w * (d - dep) ** 2) / (ok.sum() - 1))
+   121	        infl = max(infl, np.sqrt(chi2r))
+   122	    if nev is not None:
+   123	        nev.append(int(ok.sum()))
+   124	    return dep, err * max(1.0, infl)
+   125	
+   126	
+   127	# Hard flags remove a row from the look-by-eye list: the signal is not a transit-like dip on the target at
+   128	# this period, or too weak to say. Every other flag is a WARNING for the person looking: ordinary planets
+   129	# (grazing ones, hot ones with a phase curve or an occultation, ones on active stars) can raise them.
+   130	HARD = {'weak', 'too_deep', 'odd_even', 'secondary', 'one_event', 'too_few_events', 'half_only', 'fetch_failed', 'vet_failed'}
+   131	
+   132	
+   133	def vet(t, f, P, t0, dur_h):
+   134	    nz = Noise(t, f)
+   135	    r = {}
+   136	    # SNR at the search's own duration and epoch: the number the weak cut uses (no refit, so no trials)
+   137	    d0, e0_ = box(t, f, P, t0, dur_h / 24, noise=nz)
+   138	    r['snr_search'] = d0 / e0_ if e0_ and e0_ > 0 else np.nan
+   139	    # the search's grids are coarse; refit width and epoch on the light curve for the shape tests
+   140	    best = None
+   141	    for x in (0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.2, 1.5):
+   142	        for sh in np.arange(-0.5, 0.51, 0.125):
+   143	            tt = t0 + sh * dur_h / 24
+   144	            d_, e_ = box(t, f, P, tt, x * dur_h / 24, noise=nz)
+   145	            if d_ == d_ and e_ > 0 and (best is None or d_ / e_ > best[0]):
+   146	                best = (d_ / e_, x * dur_h, tt)
+   147	    if best:
+   148	        dur_h, t0 = best[1], best[2]
+   149	    dur = dur_h / 24
+   150	    r['dur_fit_h'] = dur_h; r['epoch_fit_bkjd'] = t0; r['duty'] = dur / P
+   151	    nev = []
+   152	    dep, err = box(t, f, P, t0, dur, noise=nz, nev=nev)
+   153	    r['depth_ppm'] = dep * 1e6; r['depth_err_ppm'] = err * 1e6; r['snr'] = dep / err
+   154	    r['beta'] = nz.beta(dur); r['n_events'] = nev[0] if nev else 0
+   155	    ep = np.round((t - t0) / P).astype(np.int64)
+   156	    phs = ((t - t0 + 0.5 * P) % P) - 0.5 * P
+   157	    prim = np.abs(phs) < dur          # primary transit and a half-duration pad, kept out of every off-transit box
+   158	    do, eo = box(t, f, P, t0, dur, sel=ep % 2 == 1, noise=nz)
+   159	    de, ee = box(t, f, P, t0, dur, sel=ep % 2 == 0, noise=nz)
+   160	    r['odd_even'] = abs(do - de) / np.hypot(eo, ee)
+   161	    # secondary at phase 0.5 needs room: its box and neighbourhood must stay a duration away from the primary
+   162	    if dur / P < 0.25:
+   163	        ds, es = box(t, f, P, t0, dur, 0.5, noise=nz, excl=prim)
+   164	    else:
+   165	        ds, es = np.nan, np.nan
+   166	    r['secondary'] = ds / es; r['sec_ppm'] = ds * 1e6
+   167	    best, nph = 0.0, 0
+   168	    for ph in np.arange(0, 1, max(dur / P / 2, 0.002)):
+   169	        if min(ph, 1 - ph) * P < 1.5 * dur or abs(ph - 0.5) * P < 1.5 * dur:
+   170	            continue
+   171	        d1, e1 = box(t, f, P, t0, dur, ph, noise=nz, excl=prim)
+   172	        if d1 == d1:
+   173	            nph += 1
+   174	            best = max(best, d1 / e1)
+   175	    r['max_offtransit'] = best if nph else np.nan
+   176	    # independent trial phases ~ half the scanned steps; the expected best of N noise boxes ~ sqrt(2 ln N)
+   177	    r['offtransit_expect'] = float(np.sqrt(2 * np.log(max(nph / 2, 2)))) if nph else np.nan
+   178	    r['sub_k'] = 0
+   179	    for k in range(2, 7):
+   180	        ds_k = [box(t, f, P, t0, dur, sel=ep % k == j, noise=nz) for j in range(k)]
+   181	        dd = np.array([x[0] for x in ds_k]); ee_k = np.array([x[1] for x in ds_k])
+   182	        if np.all(np.isfinite(dd)):
+   183	            j = int(np.argmax(dd)); rest = np.delete(dd, j); rerr = np.delete(ee_k, j)
+   184	            if dd[j] / ee_k[j] > 7 and np.all(np.abs(rest) < 3 * rerr) and dd[j] > 3 * np.abs(rest).max():
+   185	                r['sub_k'] = k; break
+   186	    mid = np.median(t)
+   187	    d1, e1 = box(t, f, P, t0, dur, sel=t < mid, noise=nz); d2, e2 = box(t, f, P, t0, dur, sel=t >= mid, noise=nz)
+   188	    r['halves'] = abs(d1 - d2) / np.hypot(e1, e2)
+   189	    r['halves_frac'] = abs(d1 - d2) / max(abs(dep), 1e-12)
+   190	    r['half_snr'] = f'{d1 / e1:.1f}/{d2 / e2:.1f}' if e1 == e1 and e2 == e2 else ''
+   191	    dc, _ = box(t, f, P, t0, dur / 2, noise=nz)
+   192	    edge = (np.abs(phs) >= dur / 4) & (np.abs(phs) < dur / 2)
+   193	    out = (np.abs(phs) > dur) & (np.abs(phs) < min(3 * dur, 0.5 * P - dur / 2))
+   194	    de_ = np.median(f[out]) - f[edge].mean() if edge.sum() > 3 and out.sum() > 3 else np.nan
+   195	    r['shape'] = de_ / dc if dc > 0 else np.nan
+   196	    inn = np.abs(phs) < dur / 2
+   197	    base = np.median(f[out]) if out.sum() > 3 else np.median(f)
+   198	    s = np.bincount(ep[inn] - ep.min(), weights=base - f[inn])
+   199	    r['top_event'] = s.max() / s[s > 0].sum() if (s > 0).any() else np.nan
+   200	    # out-of-transit phase curve: flat for a transit; a wave locked to P for a pulsating or spotted star or a
+   201	    # contact binary. The error of each phase bin comes from the data: the scatter of that bin's mean between six
+   202	    # stretches of the light curve. Noise and variability not locked to P scatter between stretches and so
+   203	    # raise the error; a wave locked to P repeats in every stretch and stands out against it.
+   204	    nb = int(min(60, max(20, P / (dur / 2))))
+   205	    phb = (((t - t0) / P + 0.5) % 1)
+   206	    ib = np.minimum((phb * nb).astype(int), nb - 1)
+   207	    cen = (np.arange(nb) + 0.5) / nb - 0.5
+   208	    keep = np.abs(cen * P) > dur
+   209	    chunk = np.minimum((np.arange(t.size) * 6) // t.size, 5)
+   210	    mus = []
+   211	    for c in range(6):
+   212	        sc = chunk == c
+   213	        cnt = np.bincount(ib[sc], None, nb)
+   214	        mu = np.bincount(ib[sc], f[sc], nb) / np.maximum(cnt, 1)
+   215	        mu[cnt < 5] = np.nan
+   216	        mus.append(mu)
+   217	    mus = np.array(mus)
+   218	    good = keep & (np.isfinite(mus).sum(0) >= 4)
+   219	    if good.sum() > 5:
+   220	        mu = np.nanmean(mus[:, good], 0)
+   221	        er = np.nanstd(mus[:, good], 0, ddof=1) / np.sqrt(np.isfinite(mus[:, good]).sum(0))
+   222	        er = np.maximum(er, 1e-12)
+   223	        z = (mu - np.average(mu, weights=1 / er ** 2)) / er
+   224	        r['oot_chi2'] = float(np.mean(z ** 2))
+   225	        r['oot_range_ppm'] = float((mu.max() - mu.min()) * 1e6)
+   226	    else:
+   227	        r['oot_chi2'] = np.nan; r['oot_range_ppm'] = np.nan
+   228	    # box or wave: fit the whole phase-binned curve with a box (2 parameters) and with two sine harmonics
+   229	    # (5 parameters); BIC_sine < BIC_box means a smooth wave describes the dip at least as well as a transit
+   230	    nb2 = 50
+   231	    ib2 = np.minimum(((((t - t0) / P + 0.5) % 1) * nb2).astype(int), nb2 - 1)
+   232	    c2 = np.bincount(ib2, None, nb2); m2 = c2 > 10
+   233	    if m2.sum() > 15:
+   234	        y = np.bincount(ib2, f, nb2)[m2] / c2[m2]
+   235	        e = nz.sig * nz.beta(P / nb2) / np.sqrt(c2[m2])
+   236	        ph2 = ((np.arange(nb2) + 0.5) / nb2 - 0.5)[m2]
+   237	        def chi(A):
+   238	            Aw = A / e[:, None]; cf, *_ = np.linalg.lstsq(Aw, y / e, rcond=None)
+   239	            return float(np.sum(((y - A @ cf) / e) ** 2))
+   240	        one = np.ones_like(ph2)
+   241	        cb = chi(np.c_[one, (np.abs(ph2 * P) < dur / 2).astype(float)])
+   242	        w = 2 * np.pi * ph2
+   243	        cs = chi(np.c_[one, np.cos(w), np.sin(w), np.cos(2 * w), np.sin(2 * w)])
+   244	        n2 = m2.sum()
+   245	        r['bic_box_minus_sine'] = (cb + 2 * np.log(n2)) - (cs + 5 * np.log(n2))
+   246	    else:
+   247	        r['bic_box_minus_sine'] = np.nan
+   248	    fl = []
+   249	    if r['snr_search'] < 7 or r['snr'] < 7: fl.append('weak')
+   250	    if r['n_events'] < 3: fl.append('too_few_events')
+   251	    if r['depth_ppm'] > 5e4: fl.append('too_deep')
+   252	    if r['odd_even'] > 3: fl.append('odd_even')
+   253	    if r['secondary'] > 3:
+   254	        # a hot planet's occultation is a few percent of its transit at most (KOI-13 b ~4%); a third or more is an EB
+   255	        fl.append('secondary' if r['sec_ppm'] > 0.3 * r['depth_ppm'] and r['secondary'] > 5 else 'occultation?')
+   256	    if r['secondary'] < -3 and -r['sec_ppm'] > 0.5 * r['depth_ppm']: fl.append('sinusoid')
+   257	    if dur / P >= 0.25: fl.append('no_room_for_secondary_test')
+   258	    if r['max_offtransit'] == r['max_offtransit'] and r['max_offtransit'] > max(0.7 * r['snr'], r['offtransit_expect'] + 2):
+   259	        fl.append('other_dip')
+   260	    if r['sub_k']: fl.append(f'period_x{r["sub_k"]}')
+   261	    if r['halves'] > 4 and r['halves_frac'] > 0.5:
+   262	        # all of it in one half: a hard flag; a changed depth with both halves clearly there: a warning
+   263	        fl.append('half_only' if (abs(d1 / e1) < 2 or abs(d2 / e2) < 2) else 'halves_differ')
+   264	    if r['shape'] == r['shape'] and r['shape'] < 0.6: fl.append('v_shape')
+   265	    # one event carries more than twice its fair share (1/N) and over 30 percent of the summed signal
+   266	    if r['top_event'] > max(0.3, 2 / max(r['n_events'], 1)): fl.append('one_event')
+   267	    # chi2 above 3: a wave that repeats in the six stretches at well over their scatter
+   268	    if r['bic_box_minus_sine'] > 0: fl.append('wave_fits_better')
+   269	    if r['oot_chi2'] > 3 and r['oot_range_ppm'] > 0.3 * r['depth_ppm']: fl.append('wave_out_of_transit')
+   270	    r['flags'] = [x for x in fl if x in HARD]
+   271	    r['warnings'] = [x for x in fl if x not in HARD]
+   272	    return r
+   273	
+   274	
+   275	def main():
+   276	    ap = argparse.ArgumentParser()
+   277	    ap.add_argument('fitsdir'); ap.add_argument('kic', type=int); ap.add_argument('P', type=float)
+   278	    ap.add_argument('epoch_bkjd', type=float); ap.add_argument('dur_h', type=float); ap.add_argument('--json', action='store_true')
+   279	    a = ap.parse_args()
+   280	    t, f = load(a.fitsdir, a.kic)
+   281	    r = vet(t, f, a.P, a.epoch_bkjd, a.dur_h)
+   282	    r.update(kic=a.kic, period=a.P, epoch_bkjd=a.epoch_bkjd, dur_h=a.dur_h, nbins=int(t.size))
+   283	    if a.json:
+   284	        print(json.dumps(r))
+   285	    else:
+   286	        print(' '.join(f'{k} {v:.3g}' if isinstance(v, float) else f'{k} {v}' for k, v in r.items() if k not in ('flags', 'warnings')))
+   287	        print('flags ' + (','.join(r['flags']) or 'none') + ' | warnings ' + (','.join(r['warnings']) or 'none'))
+   288	    return 0
+   289	
+   290	
+   291	if __name__ == '__main__':
+   292	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/sc/sc_vet_batch.py (109 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vet every unexplained short-cadence detection of a stage.
+     3	
+     4	Usage: sc_vet_batch.py DETECTIONS_CSV OUT_CSV [--fits /tmp/scfits] [--jobs 4] [--keep]
+     5	DETECTIONS_CSV is sc_report.py --out. Rows matched to a known signal in period and epoch are skipped (period-only matches are vetted); detections of one star within 0.1% in
+     6	period are merged (highest MES kept). Each star's 1-minute files are fetched from the public Kepler bucket on
+     7	AWS (s3://stpubdata, no account needed), vetted with sc_vet.py, and deleted afterwards unless --keep.
+     8	"""
+     9	import argparse, csv, json, os, re, shutil, subprocess, sys, time, urllib.request
+    10	from concurrent.futures import ThreadPoolExecutor
+    11	from collections import defaultdict
+    12	
+    13	HERE = os.path.dirname(os.path.abspath(__file__))
+    14	S3 = 'https://stpubdata.s3.amazonaws.com'
+    15	
+    16	
+    17	def fetch(kic, d):
+    18	    k = f'{int(kic):09d}'
+    19	    url = f'{S3}/?list-type=2&prefix=kepler/public/lightcurves/{k[:4]}/{k}/'
+    20	    for i in range(5):
+    21	        try:
+    22	            listing = urllib.request.urlopen(url, timeout=60).read().decode(); break
+    23	        except Exception:
+    24	            if i == 4:
+    25	                raise
+    26	            time.sleep(5 * (i + 1))
+    27	    keys = re.findall(r'<Key>([^<]+_slc\.fits)</Key>', listing)
+    28	    os.makedirs(d, exist_ok=True)
+    29	    for key in keys:
+    30	        out = os.path.join(d, os.path.basename(key))
+    31	        if not os.path.exists(out):
+    32	            for _ in range(3):
+    33	                if subprocess.run(['curl', '-fsS', '--retry', '5', '--retry-all-errors', '-o', out + '.part', f'{S3}/{key}']).returncode == 0:
+    34	                    os.replace(out + '.part', out); break
+    35	            else:
+    36	                raise RuntimeError(f'download failed: {key}')
+    37	    return len(keys)
+    38	
+    39	
+    40	def main():
+    41	    ap = argparse.ArgumentParser()
+    42	    ap.add_argument('det'); ap.add_argument('out')
+    43	    ap.add_argument('--fits', default='/tmp/scfits'); ap.add_argument('--jobs', type=int, default=4)
+    44	    ap.add_argument('--keep', action='store_true')
+    45	    a = ap.parse_args()
+    46	    by = defaultdict(list)
+    47	    for r in csv.DictReader(open(a.det)):
+    48	        # skip only detections matched to a known signal in period AND epoch (sc_report 'known' column);
+    49	        # a period-only match is vetted like any other row. Old files without the column: skip epoch-checked matches.
+    50	        if r.get('known', '') != '':
+    51	            if r['known'] == '1':
+    52	                continue
+    53	        elif r.get('match') and not r['match'].startswith('period-only'):
+    54	            continue
+    55	        r['mes'] = float(r['mes']); r['period'] = float(r['period'])
+    56	        for o in by[r['kic']]:
+    57	            if abs(o['period'] / r['period'] - 1) < 1e-3:
+    58	                if r['mes'] > o['mes']:
+    59	                    o.update(r)
+    60	                break
+    61	        else:
+    62	            by[r['kic']].append(r)
+    63	
+    64	    def one(kic):
+    65	        d = os.path.join(a.fits, kic)
+    66	        res = []
+    67	        try:
+    68	            try:
+    69	                fetch(kic, d)
+    70	            except Exception as e:
+    71	                print(f'{kic}: {e}', file=sys.stderr)
+    72	                return [dict(kic=kic, period=r['period'], epoch_bkjd=r['epoch_bkjd'], dur_h=r['dur_h'], mes=r['mes'],
+    73	                             npass=r['npass'], leak=r.get('leak', ''), flags=['fetch_failed']) for r in by[kic]]
+    74	            for r in by[kic]:
+    75	                p = subprocess.run([sys.executable, os.path.join(HERE, 'sc_vet.py'), d, kic, str(r['period']), r['epoch_bkjd'], r['dur_h'], '--json'],
+    76	                                   capture_output=True, text=True)
+    77	                v = json.loads(p.stdout) if p.returncode == 0 else {'flags': ['vet_failed']}
+    78	                v.update(mes=r['mes'], leak=r.get('leak', ''), npass=r['npass'], match=r.get('match', ''))
+    79	                if v.get('leak'):
+    80	                    v.setdefault('warnings', []).append('leak?')
+    81	                res.append(v)
+    82	        finally:
+    83	            if not a.keep:
+    84	                shutil.rmtree(d, ignore_errors=True)
+    85	        return res
+    86	
+    87	    rows = []
+    88	    with ThreadPoolExecutor(a.jobs) as ex:
+    89	        for res in ex.map(one, sorted(by)):
+    90	            rows += res
+    91	    cols = ['kic', 'period', 'epoch_bkjd', 'epoch_fit_bkjd', 'dur_h', 'dur_fit_h', 'duty', 'mes', 'npass', 'depth_ppm', 'depth_err_ppm',
+    92	            'snr_search', 'snr', 'beta', 'odd_even', 'secondary', 'sec_ppm', 'max_offtransit', 'offtransit_expect', 'sub_k', 'halves',
+    93	            'halves_frac', 'half_snr', 'shape', 'top_event', 'oot_chi2', 'oot_range_ppm', 'bic_box_minus_sine', 'n_events', 'nbins', 'match', 'leak', 'flags', 'warnings']
+    94	    with open(a.out, 'w', newline='') as f:
+    95	        w = csv.DictWriter(f, fieldnames=cols, extrasaction='ignore'); w.writeheader()
+    96	        for r in rows:
+    97	            r['flags'] = ';'.join(r.get('flags', []))
+    98	            r['warnings'] = ';'.join(r.get('warnings', []))
+    99	            w.writerow(r)
+   100	    clean = [r for r in rows if not r['flags']]
+   101	    print(f'vetted {len(rows)} detections on {len(by)} stars; no hard flag (look by eye): {len(clean)}')
+   102	    for r in sorted(clean, key=lambda r: -float(r.get('snr', 0))):
+   103	        print(f"  {r['kic']} P {float(r['period']):.6f} d dur {r['dur_fit_h']} h depth {float(r['depth_ppm']):.0f} ppm SNR {float(r['snr']):.1f} "
+   104	              f"MES {r['mes']:.1f} events {r['n_events']} | {r['warnings'] or 'no warning'}")
+   105	    return 0
+   106	
+   107	
+   108	if __name__ == '__main__':
+   109	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/season_scramble.py (47 lines) =====
+     1	"""KR_SCRAMBLE=1 for export_tps.py: season-preserving year scramble, for false-alarm runs.
+     2	
+     3	DR25 measured false alarms on inverted light curves and on light curves whose data were moved in
+     4	yearly blocks ("season scrambled"): a real planet's transits then no longer line up at one period,
+     5	while the spacecraft's systematics keep the season (CCD, roll angle, temperature) they came with.
+     6	This is the same idea, not DR25's exact block order: years Q1-Q4, Q5-Q8, Q9-Q12, Q13-Q16 are
+     7	reversed (year 1 <-> year 4, year 2 <-> year 3), each quarter landing in the slot of the quarter
+     8	with the same season. Q0 and Q17 stay where they are.
+     9	
+    10	Each source quarter's cadences (flux, uncertainty, gaps, quality) are copied, in order, into the
+    11	destination quarter's cadence slots, which keep their own timestamps and quarter label. When the
+    12	source is longer the end is dropped; when shorter, the remaining slots become gaps."""
+    13	import numpy as np
+    14	
+    15	
+    16	def dest_quarter(q):
+    17	    """Quarter whose slot receives quarter q's data."""
+    18	    q = int(q)
+    19	    if 1 <= q <= 16:
+    20	        y, s = divmod(q - 1, 4)
+    21	        return 4 * (3 - y) + s + 1
+    22	    return q
+    23	
+    24	
+    25	def scramble_cols(qtr, cols, gap_values):
+    26	    """cols: dict name -> per-cadence array. gap_values: dict name -> value for a slot with no source
+    27	    data (e.g. present=False, flux=nan). Returns new arrays; slots outside Q1-Q16 are unchanged."""
+    28	    qtr = np.asarray(qtr)
+    29	    out = {k: np.array(v, copy=True) for k, v in cols.items()}
+    30	    ranges = {}
+    31	    for q in np.unique(qtr[qtr >= 0]):
+    32	        c = np.flatnonzero(qtr == q)
+    33	        ranges[int(q)] = (c.min(), c.max() + 1)
+    34	    for qd in range(1, 17):            # every destination slot in Q1-Q16 is rewritten
+    35	        if qd not in ranges:
+    36	            continue
+    37	        d0, d1 = ranges[qd]
+    38	        for k in out:
+    39	            out[k][d0:d1] = gap_values[k]
+    40	        qs = dest_quarter(qd)            # the mapping is its own inverse
+    41	        if qs not in ranges:
+    42	            continue
+    43	        s0, s1 = ranges[qs]
+    44	        n = min(d1 - d0, s1 - s0)
+    45	        for k, v in cols.items():
+    46	            out[k][d0:d0 + n] = np.asarray(v)[s0:s0 + n]
+    47	    return out
+
+
+===== FILE: llm/facts/repo/tools/test_gpu_edges.cu (65 lines) =====
+     1	/* Small deterministic CPU-vs-GPU cases for the API edges the big benchmark never hits:
+     2	 * empty requests, out-of-range periods, histogram argument checks, all-gap data, nph < block size,
+     3	 * exact ties (lags must match exactly), and a unique extremum. Exit 0 = all pass. */
+     4	#include "../src/kfold.h"
+     5	#include "../src/kfold_cuda.h"
+     6	#include <math.h>
+     7	#include <stdio.h>
+     8	#include <string.h>
+     9	static int fails = 0;
+    10	#define CHECK(c, ...) do { if (!(c)) { fails++; printf("  FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
+    11	enum { N = 3000, NP = 5 };
+    12	static float corr[N], w2[N];
+    13	static void both(const char *name, const kf_q *P, int np, kf_q step, const kf_hist_spec *hs, int expect_rc)
+    14	{
+    15	    float m1[NP], n1[NP], e1[NP], v1[NP], m2[NP], n2[NP], e2[NP], v2[NP]; kf_q a1[NP], b1[NP], a2[NP], b2[NP];
+    16	    double h1[64] = {0}, h2[64] = {0};
+    17	    int r1 = kf_fold_periods(corr, w2, N, P, np, step, 3, m1, a1, n1, b1, e1, v1, hs, hs ? h1 : NULL);
+    18	    int r2 = kfg_fold_periods(corr, w2, N, P, np, step, 3, m2, a2, n2, b2, e2, v2, hs, hs ? h2 : NULL, NULL);
+    19	    CHECK(r1 == expect_rc && r2 == expect_rc, "%s: return codes cpu %d gpu %d, expected %d", name, r1, r2, expect_rc);
+    20	    if (r1 || r2) return;
+    21	    for (int i = 0; i < np; i++) {
+    22	        CHECK(fabsf(m1[i] - m2[i]) <= 1e-4f * fmaxf(1.f, fabsf(m1[i])) && fabsf(n1[i] - n2[i]) <= 1e-4f * fmaxf(1.f, fabsf(n1[i])),
+    23	              "%s p%d: MES cpu %g/%g gpu %g/%g", name, i, m1[i], n1[i], m2[i], n2[i]);
+    24	        CHECK(a1[i] == a2[i] && b1[i] == b2[i], "%s p%d: lags cpu %.4f/%.4f gpu %.4f/%.4f", name, i,
+    25	              kf_from_q(a1[i]), kf_from_q(b1[i]), kf_from_q(a2[i]), kf_from_q(b2[i]));
+    26	        CHECK(fabsf(v1[i] - v2[i]) < 1e-6f && fabsf(e1[i] - e2[i]) <= 1e-4f * fmaxf(1e-6f, fabsf(e1[i])),
+    27	              "%s p%d: valid %g/%g mean %g/%g", name, i, v1[i], v2[i], e1[i], e2[i]);
+    28	    }
+    29	    for (int b = 0; hs && b < hs->n_bins && b < 64; b++) CHECK(fabs(h1[b] - h2[b]) < 1e-9, "%s: hist bin %d %g vs %g", name, b, h1[b], h2[b]);
+    30	}
+    31	int main(void)
+    32	{
+    33	    kf_q step = kf_to_q(0.5), P[NP] = {kf_to_q(37.0), kf_to_q(100.0), kf_to_q(512.25), kf_to_q(7.5), kf_to_q(250.0)};
+    34	    kf_hist_spec hs = {-5, 20, 0.5, 40};
+    35	    /* unique extremum: one strong event every 100 samples on pseudo-random noise. (Values on a coarse
+    36	       grid such as multiples of 0.01 would make sums cancel exactly and create exact ties far more often
+    37	       than real data does; those are the documented float32 differences, not what this case tests.) */
+    38	    unsigned long long x = 88172645463325252ull;
+    39	    for (int i = 0; i < N; i++) {
+    40	        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    41	        float u = (float)((x >> 11) * (1.0 / 9007199254740992.0)) * 2.0f - 1.0f;
+    42	        w2[i] = 0.8f + 0.4f * fabsf(u); corr[i] = (i % 100 == 17 ? 8.0f : 0.0f) + 0.3f * u;
+    43	    }
+    44	    both("unique extremum", P, NP, step, &hs, 0);
+    45	    for (int i = 0; i < N; i++) corr[i] = 1.0f;                       /* exact ties everywhere: lags must both be 0 */
+    46	    both("exact ties", P, NP, step, &hs, 0);
+    47	    for (int i = 0; i < N; i++) { corr[i] = 0.0f; w2[i] = 0.0f; }     /* all gaps */
+    48	    both("all gaps", P, NP, step, &hs, 0);
+    49	    for (int i = 0; i < N; i++) { corr[i] = (i % 37 == 3) ? 5.0f : 0.1f + 1e-3f * (float)i / N; w2[i] = (i % 400 < 300) ? 1.0f : 0.0f; }
+    50	    kf_q mixed[NP] = {kf_to_q(37.0), 0, -kf_to_q(5.0), KF_MAX_PERIOD + 1, kf_to_q(3.0)};
+    51	    both("mixed valid/invalid periods", mixed, NP, step, &hs, 0);
+    52	    both("empty request", P, 0, step, &hs, 0);
+    53	    kf_hist_spec zero_bins = {-5, 20, 0.5, 0}, nan_min = {NAN, 20, 0.5, 40}, zero_width = {-5, 20, 0.0, 40};
+    54	    both("zero bins", P, NP, step, &zero_bins, -1);
+    55	    both("NaN hist_min", P, NP, step, &nan_min, -1);
+    56	    both("zero bin width", P, NP, step, &zero_width, -1);
+    57	    both("no histogram", P, NP, step, NULL, 0);
+    58	    both("zero step", P, NP, 0, &hs, -1);
+    59	    float m; kf_q l;
+    60	    CHECK(kfg_fold_periods(NULL, NULL, 100, NULL, 0, step, 3, &m, &l, 0, 0, 0, 0, NULL, NULL, NULL) == 0, "empty request must not touch the data");
+    61	    kf_hist_spec big = {-5, 20, 0.01, 1025}; double hb[1025];
+    62	    CHECK(kfg_fold_periods(corr, w2, N, P, 1, step, 3, &m, &l, 0, 0, 0, 0, &big, hb, NULL) == -1, "more than 1024 bins must be refused on the GPU");
+    63	    printf("GPU EDGE CASES: %s (%d failure%s)\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");
+    64	    return fails != 0;
+    65	}
+
+
+===== FILE: llm/facts/repo/tools/whiten_golden.c (240 lines) =====
+     1	/* whiten_golden.c - compare the C whitening port (src/whiten.c) with golden dumps of NASA's TPS
+     2	 * (compute_cdpp_time_series run under Octave, tests/octave/gate3b/dump_cdpp.m).
+     3	 *
+     4	 * usage: whiten_golden DIR [CADENCES_PER_HOUR]
+     5	 * DIR holds raw little-endian float64 files: in_qlabel, in_outind, in_outfill, flux_stitched,
+     6	 * flux_final, whitened_flux, pos_outliers, and per trial duration dNN_{extflux,wcoef,corrhr,normhr}
+     7	 * plus manifest.txt. Exit status 0 when every comparison is within tolerance.
+     8	 */
+     9	#define _POSIX_C_SOURCE 199309L
+    10	#include <math.h>
+    11	#include <stdio.h>
+    12	#include <stdlib.h>
+    13	#include <string.h>
+    14	#include <time.h>
+    15	
+    16	#include "../src/whiten.h"
+    17	
+    18	static double *read_f64(const char *dir, const char *name, long *n) {
+    19	  char path[4096];
+    20	  snprintf(path, sizeof path, "%s/%s", dir, name);
+    21	  FILE *f = fopen(path, "rb");
+    22	  if (!f) { *n = -1; return NULL; }
+    23	  fseek(f, 0, SEEK_END);
+    24	  long bytes = ftell(f);
+    25	  fseek(f, 0, SEEK_SET);
+    26	  *n = bytes / 8;
+    27	  double *x = malloc((size_t)(*n ? *n : 1) * sizeof(double));
+    28	  if (!x || fread(x, 8, (size_t)*n, f) != (size_t)*n) { fclose(f); free(x); *n = -1; return NULL; }
+    29	  fclose(f);
+    30	  return x;
+    31	}
+    32	
+    33	static double now(void) {
+    34	  struct timespec ts;
+    35	  clock_gettime(CLOCK_MONOTONIC, &ts);
+    36	  return ts.tv_sec + 1e-9 * ts.tv_nsec;
+    37	}
+    38	
+    39	/* max |a-b| / max |b|; worst element index in *iw */
+    40	static double nerr(const double *a, const double *b, long n, long *iw) {
+    41	  double mb = 0, md = 0;
+    42	  long w = 0;
+    43	  for (long i = 0; i < n; i++) {
+    44	    if (fabs(b[i]) > mb) mb = fabs(b[i]);
+    45	    double d = fabs(a[i] - b[i]);
+    46	    if (!(d <= md)) { md = d; w = i; }
+    47	  }
+    48	  if (iw) *iw = w;
+    49	  return mb > 0 ? md / mb : md;
+    50	}
+    51	
+    52	
+    53	static int cmpd(const void *a, const void *b) {
+    54	  double x = *(const double *)a, y = *(const double *)b;
+    55	  return (x > y) - (x < y);
+    56	}
+    57	/* median, 99.9th percentile and max of v[0..n) (sorts v) */
+    58	static void dist(double *v, long n, double *med, double *p999, double *mx) {
+    59	  if (n <= 0) { *med = *p999 = *mx = 0; return; }
+    60	  qsort(v, (size_t)n, sizeof(double), cmpd);
+    61	  *med = v[n / 2]; *p999 = v[(long)(0.999 * (n - 1))]; *mx = v[n - 1];
+    62	}
+    63	
+    64	static int fails = 0;
+    65	static void check(const char *what, double err, double tol) {
+    66	  int ok = err <= tol;
+    67	  if (!ok) fails++;
+    68	  printf("  %-34s %10.3e  (tol %.0e) %s\n", what, err, tol, ok ? "ok" : "FAIL");
+    69	}
+    70	
+    71	int main(int argc, char **argv) {
+    72	  if (argc < 2) { fprintf(stderr, "usage: %s DIR [cadencesPerHour]\n", argv[0]); return 2; }
+    73	  const char *dir = argv[1];
+    74	  int odd_fix = getenv("WH_ODD_FIX") != NULL;
+    75	  if (odd_fix) wh_set_median_odd_fix(1);   /* measure NASA bug 8's effect (checks then fail) */
+    76	  double cph = argc > 2 ? atof(argv[2]) : 2.0391251008976989;
+    77	  long n, nl, no, nf;
+    78	  double *qlab = read_f64(dir, "in_qlabel.f64", &nl);
+    79	  double *oind = read_f64(dir, "in_outind.f64", &no);
+    80	  double *ofill = read_f64(dir, "in_outfill.f64", &nf);
+    81	  double *flux0 = read_f64(dir, "flux_stitched.f64", &n);
+    82	  long n1, nw, np;
+    83	  double *flux1 = read_f64(dir, "flux_final.f64", &n1);
+    84	  double *wfl = read_f64(dir, "whitened_flux.f64", &nw);
+    85	  double *posg = read_f64(dir, "pos_outliers.f64", &np);
+    86	  if (!qlab || !oind || !flux0 || !flux1 || !wfl || nl != n || no != n || n1 != n || nw != n) {
+    87	    fprintf(stderr, "missing or inconsistent input files in %s\n", dir);
+    88	    return 2;
+    89	  }
+    90	  int *lab = malloc(n * sizeof(int));
+    91	  unsigned char *out = malloc(n);
+    92	  for (long i = 0; i < n; i++) { lab[i] = (int)qlab[i]; out[i] = oind[i] != 0; }
+    93	
+    94	  char mpath[4096];
+    95	  snprintf(mpath, sizeof mpath, "%s/manifest.txt", dir);
+    96	  FILE *mf = fopen(mpath, "r");
+    97	  if (!mf) { fprintf(stderr, "no manifest\n"); return 2; }
+    98	  char line[1024];
+    99	  wh_ctx *ctx = NULL;
+   100	  wh_star st0, st;
+   101	  int have = 0;
+   102	  double t_init = 0, t_w = 0, t_s = 0;
+   103	  double worst_ses = 0;
+   104	  int ndur = 0;
+   105	  while (fgets(line, sizeof line, mf)) {
+   106	    char tag[16];
+   107	    double dur, vwin;
+   108	    int F, nq, nb, ncad, nout, nfill;
+   109	    if (line[0] == '\n' || line[0] == '#') continue;
+   110	    if (sscanf(line, "%15s dur_h %lf L %d nQ %d nB %d nCad %d vwin %lf nOut %d nFill %d", tag, &dur, &F,
+   111	               &nq, &nb, &ncad, &vwin, &nout, &nfill) != 9) {
+   112	      printf("malformed manifest line: %s", line);
+   113	      fails++;
+   114	      continue;
+   115	    }
+   116	    ndur++;
+   117	    if (ncad != n) { printf("  %s: manifest says %d cadences, inputs have %ld\n", tag, ncad, n); fails++; continue; }
+   118	    int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, 7.0);
+   119	    printf("%s  %5.2f h  width %2d  vwin %3d (NASA %g)\n", tag, dur, width, vw, vwin);
+   120	    if (vw != (int)vwin) { printf("  variance window mismatch\n"); fails++; continue; }
+   121	    if (!have) {
+   122	      ctx = wh_ctx_new(F, wh_daub12, WH_FILTER_LEN);
+   123	      double t0 = now();
+   124	      if (!ctx || wh_star_init(&st, ctx, flux1, lab, (int)n, out, ofill, (int)nf) ||
+   125	          wh_star_init(&st0, ctx, flux0, lab, (int)n, out, ofill, (int)nf)) {
+   126	        fprintf(stderr, "init failed\n");
+   127	        return 2;
+   128	      }
+   129	      t_init = now() - t0;
+   130	      if (wh_ctx_nbands(ctx) != nb || st.lay.nq != nq) { printf("  layout mismatch\n"); return 1; }
+   131	      have = 1;
+   132	    }
+   133	    char nm[64];
+   134	    long ne, nwc, nc, nn;
+   135	    snprintf(nm, sizeof nm, "%s_extflux.f64", tag);
+   136	    double *ext = read_f64(dir, nm, &ne);
+   137	    snprintf(nm, sizeof nm, "%s_wcoef.f64", tag);
+   138	    double *wcg = read_f64(dir, nm, &nwc);
+   139	    snprintf(nm, sizeof nm, "%s_corrhr.f64", tag);
+   140	    double *chg = read_f64(dir, nm, &nc);
+   141	    snprintf(nm, sizeof nm, "%s_normhr.f64", tag);
+   142	    double *nhg = read_f64(dir, nm, &nn);
+   143	    if (ne != (long)F * nq || nwc != (long)F * nb * nq || nc != 3 * n || nn != 3 * n) {
+   144	      printf("  golden size mismatch\n");
+   145	      fails++;
+   146	      continue;
+   147	    }
+   148	    long iw;
+   149	    check("extended flux (max|d|/max)", nerr(st.ext, ext, ne, &iw), 1e-13);
+   150	    double *w = malloc(nwc * sizeof(double));
+   151	    double t0 = now();
+   152	    if (wh_whitening_coefficients(&st, vw, w)) { printf("  whitening failed\n"); fails++; continue; }
+   153	    t_w += now() - t0;
+   154	    /* per-column relative error of the whitening coefficients */
+   155	    double werr = 0;
+   156	    for (long i = 0; i < nwc; i++) {
+   157	      double e = (w[i] == wcg[i]) ? 0.0 : fabs(w[i] - wcg[i]) / fabs(wcg[i]);
+   158	      if (!(e <= werr)) { werr = e; iw = i; }
+   159	    }
+   160	    check("whitening coeffs (max rel)", werr, 1e-12);
+   161	    if (werr > 1e-12) {
+   162	      long q = iw / ((long)F * nb), b = (iw / F) % nb, k = iw % F;
+   163	      printf("    worst at quarter %ld band %ld k %ld: C %.17g NASA %.17g\n", q, b + 1, k, w[iw], wcg[iw]);
+   164	    }
+   165	    double *ch = malloc(3 * n * sizeof(double)), *nh = malloc(3 * n * sizeof(double));
+   166	    t0 = now();
+   167	    int hr = wh_hires(&st, w, width, ch, nh);
+   168	    if (hr < 0) { printf("  statistics failed\n"); fails++; free(ext); free(wcg); free(chg); free(nhg); free(w); free(ch); free(nh); continue; }
+   169	    if (hr > 0) printf("  note: non-finite statistics (NASA marks such a duration invalid)\n");
+   170	    t_s += now() - t0;
+   171	    check("corr hi-res (max|d|/max)", nerr(ch, chg, 3 * n, &iw), 1e-11);
+   172	    check("norm hi-res (max|d|/max)", nerr(nh, nhg, 3 * n, &iw), 1e-11);
+   173	    double se = 0;
+   174	    for (long i = 0; i < 3 * n; i++) {
+   175	      if (nhg[i] == 0 && nh[i] == 0) continue;
+   176	      double a = ch[i] / nh[i], b = chg[i] / nhg[i], d = fabs(a - b);
+   177	      if (!(d <= se)) se = d;
+   178	    }
+   179	    if (se > worst_ses) worst_ses = se;
+   180	    check("SES max |d| (sigma)", se, 1e-9);
+   181	    if (odd_fix) {   /* bug-8 effect: distributions over in-quarter samples */
+   182	      double *rn = malloc(3 * n * sizeof(double)), *rs = malloc(3 * n * sizeof(double)), m1, p1, x1, m2, p2, x2;
+   183	      double *a = malloc(3 * n * sizeof(double)), *bq = malloc(3 * n * sizeof(double));
+   184	      long k = 0;
+   185	      for (long i = 0; i < 3 * n; i++) if (nhg[i] > 0 && nh[i] > 0) {
+   186	        rn[k] = fabs(nh[i] - nhg[i]) / nhg[i]; rs[k] = fabs(ch[i] / nh[i] - chg[i] / nhg[i]);
+   187	        a[k] = nh[i]; bq[k] = nhg[i]; k++;
+   188	      }
+   189	      dist(rn, k, &m1, &p1, &x1); dist(rs, k, &m2, &p2, &x2);
+   190	      double ma, mb, d1, d2;
+   191	      dist(a, k, &ma, &d1, &d2); dist(bq, k, &mb, &d1, &d2);
+   192	      printf("    bug 8: |dnorm|/norm median %.2e p99.9 %.2e max %.2e; |dSES| median %.2e p99.9 %.2e max %.2e;"
+   193	             " median CDPP change %+.3f%%\n", m1, p1, x1, m2, p2, x2, 100 * (mb / ma - 1));
+   194	      free(rn); free(rs); free(a); free(bq);
+   195	    }
+   196	    if (!strcmp(tag, "d01")) {
+   197	      /* whitened flux of the final (post-haircut) flux, and the haircut's outlier search on the
+   198	       * stitched flux */
+   199	      double *wf = malloc(n * sizeof(double));
+   200	      double *w0 = malloc(nwc * sizeof(double)), *wf0 = malloc(n * sizeof(double));
+   201	      int *pos = malloc(n * sizeof(int));
+   202	      if (!wf || !w0 || !wf0 || !pos || wh_whitened_flux(&st, w, wf) ||
+   203	          wh_whitening_coefficients(&st0, vw, w0) || wh_whitened_flux(&st0, w0, wf0)) {
+   204	        printf("  whitened flux / haircut inputs failed\n");
+   205	        fails++;
+   206	        free(wf); free(w0); free(wf0); free(pos);
+   207	        free(ext); free(wcg); free(chg); free(nhg); free(w); free(ch); free(nh);
+   208	        continue;
+   209	      }
+   210	      check("whitened flux (max|d|/max)", nerr(wf, wfl, n, &iw), 1e-11);
+   211	      int npos = wh_positive_outliers(wf0, flux0, (int)n, 12.0, pos);
+   212	      if (npos < 0) { printf("  positive-outlier search failed\n"); fails++; npos = 0; }
+   213	      int same = npos == np;
+   214	      for (int i = 0; same && i < npos; i++) same = pos[i] + 1 == (int)posg[i];
+   215	      printf("  positive outliers on the stitched flux: C %d, NASA %ld  %s\n", npos, np, same ? "ok" : "FAIL");
+   216	      if (!same) fails++;
+   217	      int npos1 = wh_positive_outliers(wf, flux1, (int)n, 12.0, pos), fresh = 0;
+   218	      if (npos1 < 0) { printf("  positive-outlier search failed\n"); fails++; npos1 = 0; }
+   219	      for (int i = 0; i < npos1; i++) {
+   220	        int seen = 0;
+   221	        for (long k = 0; k < np && !seen; k++) seen = pos[i] + 1 == (int)posg[k];
+   222	        fresh += !seen;
+   223	      }
+   224	      printf("  new positive outliers after the haircut: %d (NASA: loop ended, so 0)  %s\n", fresh,
+   225	             fresh ? "FAIL" : "ok");
+   226	      if (fresh) fails++;
+   227	      free(wf); free(w0); free(wf0); free(pos);
+   228	    }
+   229	    free(ext); free(wcg); free(chg); free(nhg); free(w); free(ch); free(nh);
+   230	  }
+   231	  fclose(mf);
+   232	  if (ndur == 0) { printf("no trial durations in the manifest\n"); fails++; }
+   233	  printf("%d trial durations compared\n", ndur);
+   234	  printf("timing: star init %.3f s (x2 stars), whitening %.3f s, statistics %.3f s (all durations)\n",
+   235	         t_init, t_w, t_s);
+   236	  printf("worst SES difference %.3e sigma\n%s\n", worst_ses, fails ? "FAILED" : "ALL OK");
+   237	  if (have) { wh_star_free(&st); wh_star_free(&st0); }
+   238	  wh_ctx_free(ctx);
+   239	  return fails ? 1 : 0;
+   240	}
+
+
+===== FILE: llm/facts/repo/tools/whiten_units.c (134 lines) =====
+     1	/* whiten_units.c - compare pieces of the C whitening port with NASA's code on small inputs written
+     2	 * by tests/octave/whiten/whiten_units.m: moving_circular_mad (with NASA's median_filter mex),
+     3	 * fill_missing_quarters_via_reflection and set_trial_transit_pulse.
+     4	 * usage: whiten_units DIR    (exit 0 when all cases agree) */
+     5	#include <math.h>
+     6	#include <stdio.h>
+     7	#include <stdlib.h>
+     8	#include <string.h>
+     9	
+    10	#include "../src/whiten.h"
+    11	
+    12	/* raw little-endian float64 file -> array; *n = sample count, or -1 (and NULL) on any problem */
+    13	static double *rd(const char *dir, const char *name, long *n) {
+    14	  char p[4096];
+    15	  *n = -1;
+    16	  snprintf(p, sizeof p, "%s/%s", dir, name);
+    17	  FILE *f = fopen(p, "rb");
+    18	  if (!f) return NULL;
+    19	  long bytes = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
+    20	  if (bytes < 0 || bytes % 8 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    21	  double *x = malloc((size_t)(bytes ? bytes : 8));
+    22	  if (!x || fread(x, 8, (size_t)(bytes / 8), f) != (size_t)(bytes / 8)) { fclose(f); free(x); return NULL; }
+    23	  fclose(f);
+    24	  *n = bytes / 8;
+    25	  return x;
+    26	}
+    27	
+    28	int main(int argc, char **argv) {
+    29	  if (argc < 2) { fprintf(stderr, "usage: %s DIR\n", argv[0]); return 2; }
+    30	  const char *dir = argv[1];
+    31	  if (getenv("WH_ODD_FIX")) wh_set_median_odd_fix(1);   /* sensitivity check: must then fail */
+    32	  char p[4096], line[256];
+    33	  snprintf(p, sizeof p, "%s/manifest.txt", dir);
+    34	  FILE *m = fopen(p, "r");
+    35	  if (!m) { fprintf(stderr, "no manifest in %s\n", dir); return 2; }
+    36	  int nmm = 0, nrf = 0, npu = 0, now_ = 0, bad = 0;
+    37	  double emm = 0, erf = 0, epu = 0, eow = 0;
+    38	  while (fgets(line, sizeof line, m)) {
+    39	    char kind[16];
+    40	    int a, b, c, d;
+    41	    int nf = sscanf(line, "%15s %d %d %d %d", kind, &a, &b, &c, &d);
+    42	    if (!strcmp(kind, "movmad") && nf == 5) {          /* k n W sub */
+    43	      char nx[64], ny[64];
+    44	      long n1, n2;
+    45	      snprintf(nx, sizeof nx, "mm%03d_x.f64", a);
+    46	      snprintf(ny, sizeof ny, "mm%03d_y.f64", a);
+    47	      double *x = rd(dir, nx, &n1), *y = rd(dir, ny, &n2);
+    48	      double *o = (n1 == b && b > 0) ? malloc((size_t)b * 8) : NULL;
+    49	      if (!x || !y || !o || n1 != b || n2 != b || wh_moving_circular_mad(x, b, c, d, 1, o)) {
+    50	        printf("movmad case %d (n %d W %d sub %d): C failed\n", a, b, c, d);
+    51	        bad++;
+    52	      } else {
+    53	        double e = 0;
+    54	        for (long i = 0; i < n1; i++) {
+    55	          double r = (o[i] == y[i]) ? 0.0 : fabs(o[i] - y[i]) / fabs(y[i]);   /* y == 0: inf */
+    56	          if (!(r <= e)) e = r;
+    57	        }
+    58	        if (!(e == 0)) { printf("movmad case %d (n %d W %d sub %d): max rel diff %.3e\n", a, b, c, d, e); bad++; }
+    59	        if (e > emm) emm = e;
+    60	        nmm++;
+    61	      }
+    62	      free(x); free(y); free(o);
+    63	    } else if (!strcmp(kind, "reflect") && nf == 4) {   /* k F len */
+    64	      char nx[64], ny[64];
+    65	      long n1, n2;
+    66	      snprintf(nx, sizeof nx, "rf%03d_x.f64", a);
+    67	      snprintf(ny, sizeof ny, "rf%03d_y.f64", a);
+    68	      double *x = rd(dir, nx, &n1), *y = rd(dir, ny, &n2);
+    69	      if (!x || !y || n1 != b || n2 != b || wh_reflect_fill(x, c, b)) { printf("reflect case %d: C failed\n", a); bad++; }
+    70	      else {
+    71	        double e = 0, my = 0;
+    72	        for (long i = 0; i < n1; i++) { e = fmax(e, fabs(x[i] - y[i])); my = fmax(my, fabs(y[i])); }
+    73	        e /= my;
+    74	        if (e > 1e-15) { printf("reflect case %d (F %d len %d): max |d|/max %.3e\n", a, b, c, e); bad++; }
+    75	        if (e > erf) erf = e;
+    76	        nrf++;
+    77	      }
+    78	      free(x); free(y);
+    79	    } else if (!strcmp(kind, "owt") && nf == 4) {       /* k F nBands */
+    80	      char nx[64], ny[64];
+    81	      long n1, n2;
+    82	      snprintf(nx, sizeof nx, "ow%03d_x.f64", a);
+    83	      snprintf(ny, sizeof ny, "ow%03d_y.f64", a);
+    84	      double *x = rd(dir, nx, &n1), *y = rd(dir, ny, &n2);
+    85	      wh_ctx *ctx = wh_ctx_new(b, wh_daub12, WH_FILTER_LEN);
+    86	      double *o = (n2 > 0) ? malloc((size_t)n2 * 8) : NULL;
+    87	      if (!x || !y || !ctx || !o || n1 != b || n2 != (long)b * c || wh_ctx_nbands(ctx) != c || wh_owt(ctx, x, o)) {
+    88	        printf("owt case %d (F %d): C failed or shape mismatch\n", a, b);
+    89	        bad++;
+    90	      } else {
+    91	        double e = 0, my = 0;
+    92	        for (long i = 0; i < n2; i++) { e = fmax(e, fabs(o[i] - y[i])); my = fmax(my, fabs(y[i])); }
+    93	        e /= my;
+    94	        if (e > 1e-13) { printf("owt case %d (F %d): max |d|/max %.3e\n", a, b, e); bad++; }
+    95	        if (e > eow) eow = e;
+    96	        now_++;
+    97	      }
+    98	      free(x); free(y); free(o); wh_ctx_free(ctx);
+    99	    } else if (!strcmp(kind, "pulse") && nf == 4) {     /* width rows cols */
+   100	      char nx[64];
+   101	      long n1;
+   102	      snprintf(nx, sizeof nx, "pu%03d.f64", a);
+   103	      double *P = rd(dir, nx, &n1);
+   104	      double *q = (a > 0) ? malloc((size_t)3 * (a + 1) * 8) : NULL;
+   105	      int plen[3];
+   106	      if (!P || !q || n1 != (long)b * c || b != a + 1 || c != 3 || wh_trial_pulses(a, q, plen)) {
+   107	        printf("pulse %d: C failed or shape mismatch\n", a);
+   108	        bad++;
+   109	      } else {
+   110	        double e = 0;   /* NASA's column j is our pulse j; column 1 has a trailing 0 */
+   111	        for (int j = 0; j < 3; j++)
+   112	          for (int k = 0; k <= a; k++) {
+   113	            double ours = (k < plen[j]) ? q[j * (a + 1) + k] : 0.0;
+   114	            e = fmax(e, fabs(ours - P[j * b + k]));
+   115	          }
+   116	        if (e > 1e-13) { printf("pulse %d: max |d| %.3e\n", a, e); bad++; }
+   117	        if (e > epu) epu = e;
+   118	        npu++;
+   119	      }
+   120	      free(P); free(q);
+   121	    }
+   122	  }
+   123	  fclose(m);
+   124	  printf("moving_circular_mad: %d cases, max rel diff %.3e\n", nmm, emm);
+   125	  printf("reflection fill:     %d cases, max |d|/max %.3e\n", nrf, erf);
+   126	  printf("trial pulses:        %d widths, max |d| %.3e\n", npu, epu);
+   127	  printf("wavelet transform:   %d lengths, max |d|/max %.3e\n", now_, eow);
+   128	  if (nmm < 70 || nrf < 50 || npu < 40 || now_ < 4) {   /* a truncated manifest must not pass */
+   129	    printf("too few cases (expected >= 70 / 50 / 40 / 4)\n");
+   130	    bad++;
+   131	  }
+   132	  printf("%s\n", bad ? "FAILED" : "ALL OK");
+   133	  return bad ? 1 : 0;
+   134	}

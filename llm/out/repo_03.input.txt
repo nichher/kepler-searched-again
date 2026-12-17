@@ -1,0 +1,1117 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_03.txt (13 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	scripts/vast_gpu_test.sh  (branch origin/vet-v24)
+     3	scripts/vast_machine.sh  (branch origin/vast-run)
+     4	scripts/vet_live.sh  (branch origin/vet-v24)
+     5	scripts/vet_live_env.sh  (branch origin/vet-v24)
+     6	scripts/vet_pod_run.sh  (branch origin/vet-v24)
+     7	scripts/vet_push_local.sh  (branch origin/vast-run)
+     8	scripts/vultr_glow.sh  (branch origin/oracle-glow)
+     9	scripts/vultr_glow_vm.sh  (branch origin/oracle-glow)
+    10	scripts/vultr_gpu_probe.sh  (branch origin/kbonus-vast)
+    11	scripts/vultr_gpu_prof.sh  (branch origin/kbonus-vast)
+    12	scripts/vultr_gpu_prof_vm.sh  (branch origin/kbonus-vast)
+    13	scripts/vultr_nasa.sh  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/scripts/vast_gpu_test.sh (35 lines) =====
+     1	#!/bin/bash
+     2	# Rent one Vast.ai machine of GPU type $1, run scripts/gpu_test.sh on it over SSH, print its output,
+     3	# destroy the machine (trap; plus the machine's own self-destroy guard after 1 hour).
+     4	set -u -o pipefail
+     5	GPU=$1; RANK=${2:-0}; LABEL="${KLAB:-kepler}-gputest-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+     6	log() { echo "[$LABEL] $*"; }
+     7	offer=$(vastai search offers "num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-8} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=30 dph_total<=${MAX_RATE:-0.45} verified=true rentable=true" -o 'dph_total' --raw | jq -c "[.[] | select((.public_ipaddr // \"\") as \$ip | (\"${SKIP_IPS:-137.175.22.196 38.34.175.110}\" | split(\" \") | index(\$ip)) | not)] | .[$RANK] // empty")
+     8	[ -n "$offer" ] || { log "no offer"; exit 2; }
+     9	oid=$(echo "$offer" | jq -r .id); log "offer $oid \$$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000')/h"
+    10	guard="(sleep 10800; curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+    11	iid=$(vastai create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 30 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw | jq -r '.new_contract // empty')
+    12	[ -n "$iid" ] || { log "create failed"; exit 2; }
+    13	trap 'log "destroying $iid"; vastai destroy instance "$iid" -y >/dev/null 2>&1 || vastai destroy instance "$iid" >/dev/null 2>&1' EXIT
+    14	S=""
+    15	for i in $(seq 150); do
+    16	  st=$(vastai show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+    17	  if [ "$st" = running ]; then
+    18	    [ "${attached:-}" ] || { vastai attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+    19	    url=$(vastai ssh-url "$iid" 2>/dev/null | tail -1); h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+    20	    ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null && { S=$h; P=$p; break; }
+    21	  fi
+    22	  sleep 10
+    23	done
+    24	[ -n "$S" ] || { log "never reachable (status ${st:-?}; $(vastai ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
+    25	git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
+    26	for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && break; sleep 20; done
+    27	# run detached on the machine; poll with short connections so a dropped SSH session does not lose the run
+    28	SSHQ="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=20 -o ServerAliveInterval=15 -p $P $S"
+    29	$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || log "start failed"
+    30	for i in $(seq 190); do
+    31	  sleep 60
+    32	  $SSHQ "test -f /root/test.done" 2>/dev/null && break
+    33	done
+    34	for t in 1 2 3 4 5; do $SSHQ "cat /root/test.log" 2>/dev/null > /tmp/$LABEL.out && break; sleep 20; done
+    35	sed "s/^/[$LABEL] /" /tmp/$LABEL.out
+
+
+===== FILE: llm/facts/repo/scripts/vast_machine.sh (25 lines) =====
+     1	#!/bin/bash
+     2	# One share of a stage's star list, with replacement: run scripts/vast_bench.sh and, if the machine never
+     3	# got going (exit 2: no offer or create failed; exit 3: never reachable, upload failed or runner did not
+     4	# start; in all of these nothing was searched), rent another one, first the same GPU type at a later offer
+     5	# rank, then the types in FALLBACK_GPUS. main05 (2026-12-15) lost 6 of 12 shares this way: 4 machines never
+     6	# answered SSH and 2 types had no offer. A share whose machine ran (exit 0) is never retried here.
+     7	# Usage: vast_machine.sh GPU STARLIST RANK    env: as vast_bench.sh, plus FALLBACK_GPUS, MACHINE_TRIES (default 3; each failed try costs up to
+     8	# ~15 min of waiting for SSH, so keep RUN_MIN <= 180 with 3 tries inside the 360-min job)
+     9	set -u
+    10	GPU=$1; LIST=$2; RANK=$3
+    11	tries=${MACHINE_TRIES:-3}
+    12	cands=("$GPU:$RANK" "$GPU:$((RANK + 6))")
+    13	for f in ${FALLBACK_GPUS:-RTX_4080 RTX_4070_Ti RTX_3090}; do cands+=("$f:$RANK"); done
+    14	for ((k = 0; k < tries && k < ${#cands[@]}; k++)); do
+    15	  g=${cands[$k]%%:*}; r=${cands[$k]##*:}
+    16	  [ "$k" -eq 0 ] || echo "[replace] share $(basename "$LIST"): try $((k + 1)) of $tries with $g (offer rank $r)"
+    17	  bash scripts/vast_bench.sh "$g" "$LIST" "$r"
+    18	  rc=$?
+    19	  case $rc in
+    20	    2|3) sleep 15; continue;;
+    21	    *) exit $rc;;
+    22	  esac
+    23	done
+    24	echo "[replace] share $(basename "$LIST"): no machine came up after $tries tries; its stars go to the retry list"
+    25	exit 4
+
+
+===== FILE: llm/facts/repo/scripts/vet_live.sh (191 lines) =====
+     1	#!/bin/bash
+     2	# Vet search results as they land: scripts/vet_live.sh WORKER_NAME PROCS STOP_EPOCH
+     3	#
+     4	# Until STOP_EPOCH (unix seconds) this loop looks at branch pilot-results for result batches
+     5	# (results/<stage>/<pod>/batches/bNNNN.tgz) of the stages in VL_STAGES and vets each one once, shared with
+     6	# any number of other workers through branch vet-live (an orphan results branch):
+     7	#   claims/<stage>/<pod>/bNNNN       "worker epoch time": being vetted; older than VL_STALE_MIN (90) minutes
+     8	#                                    without a result counts as abandoned and may be taken over
+     9	#   out/<stage>/<pod>/bNNNN.csv      vet_periodic.py metrics of the batch's robust candidates (header only if none)
+    10	# A claim is a commit pushed to vet-live; a rejected push means someone else moved first, so we fetch and pick
+    11	# again. Results are pushed the same way (fetch, reset to the remote tip, re-apply, push): paths are unique per
+    12	# batch, so concurrent workers never conflict. Per batch: tools/analysis/batch_candidates.py (the rows
+    13	# pilot_report.py would give), robust == 1 rows only, vet_periodic.py in PROCS processes; plots are dropped
+    14	# (too big for git) and the batch's light curves are deleted afterwards (each star is in one batch only, and
+    15	# a hosted runner's disk would fill up in a few hours).
+    16	#
+    17	# Runs inside a checkout of this repo (git commands use its remote "origin" and its credentials).
+    18	# Environment (all optional):
+    19	#   VL_STAGES   stages to vet (default: vetlive.conf's VL_STAGES)    VET_ARGS  vet_periodic.py options (vetlive.conf)
+    20	#   VL_STATE    work dir (default ${RUNNER_TEMP:-/tmp}/vetlive)      VL_CACHE  light-curve cache (default $VL_STATE/lc)
+    21	#   PY          python with numpy/scipy/astropy/matplotlib (python3) VL_NICE   nice level of the vetting (0)
+    22	#   VL_IDLE_S   sleep when nothing is waiting (240)                  VL_STALE_MIN  claim timeout, minutes (90)
+    23	set -uo pipefail
+    24	WORKER=$1; PROCS=$2; STOP=$3
+    25	ROOT=$(cd "$(dirname "$0")/.." && pwd); cd "$ROOT"
+    26	# vetlive.conf gives the defaults; VL_STAGES / VET_ARGS already in the environment win
+    27	env_stages=${VL_STAGES:-}; env_args=${VET_ARGS-unset}
+    28	[ -f vetlive.conf ] && source vetlive.conf
+    29	VL_STAGES=${env_stages:-${VL_STAGES:-}}; [ "$env_args" = unset ] || VET_ARGS=$env_args
+    30	VL_STATE=${VL_STATE:-${RUNNER_TEMP:-/tmp}/vetlive}; VL_CACHE=${VL_CACHE:-$VL_STATE/lc}
+    31	PY=${PY:-python3}; VL_NICE=${VL_NICE:-0}; VL_IDLE_S=${VL_IDLE_S:-240}; VL_STALE_MIN=${VL_STALE_MIN:-90}
+    32	VL_STAGES=${VL_STAGES:?no stages}; VET_ARGS=${VET_ARGS:-}
+    33	LIVE=$VL_STATE/live                       # worktree of vet-live (shares this repo's remote and credentials)
+    34	mkdir -p "$VL_STATE" "$VL_CACHE"
+    35	# PROCS processes of one thread each: numpy's BLAS threads would only fight over the same cores
+    36	export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+    37	log() { echo "[$(date -u +%H:%M:%S) $WORKER] $*" >&2; }
+    38	git config user.name >/dev/null || git config user.name "kepler-rewrite bot"
+    39	git config user.email >/dev/null || git config user.email "actions@users.noreply.github.com"
+    40	
+    41	# --- git plumbing -------------------------------------------------------------------------------
+    42	# pilot-results is ~1 GB of tarballs: fetch its tree only (blobs on demand, partial clone), newest commit only
+    43	fetch_results() { git fetch -q --filter=blob:none --depth=1 origin +pilot-results:refs/vl/res; }
+    44	# vet-live: newest commit only; every write starts from the remote tip, so no history is needed
+    45	fetch_live() {
+    46	  if git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null; then return 0; fi
+    47	  git ls-remote --exit-code -q origin refs/heads/vet-live >/dev/null 2>&1 && return 1    # a network error
+    48	  # first worker ever: create the orphan branch (a concurrent creator wins the push race, we retry)
+    49	  local t; t=$(printf 'Live vetting of search batches (scripts/vet_live.sh): claims/ = in progress, out/ = vet_periodic.py metrics.\n' |
+    50	               git hash-object -w --stdin)
+    51	  t=$(printf '100644 blob %s\tREADME.md\n' "$t" | git mktree)
+    52	  git push -q origin "$(git commit-tree "$t" -m 'vet-live: start')":refs/heads/vet-live 2>/dev/null
+    53	  git fetch -q --depth=1 origin +vet-live:refs/vl/live
+    54	}
+    55	# live_commit MSG CMD...: run CMD in the vet-live worktree reset to the remote tip, commit, push; retried on
+    56	# rejection by redoing CMD on the new tip. CMD returns 3 when there is nothing to do any more (gives 3).
+    57	live_commit() {
+    58	  local msg=$1 i rc; shift
+    59	  for i in 1 2 3 4 5 6 7 8; do
+    60	    fetch_live || { sleep $((i * 5)); continue; }
+    61	    git -C "$LIVE" checkout -q -f --detach refs/vl/live && git -C "$LIVE" clean -qfdx
+    62	    ( cd "$LIVE" && "$@" ); rc=$?
+    63	    [ $rc = 3 ] && return 3; [ $rc = 0 ] || return 1
+    64	    git -C "$LIVE" add -A . && git -C "$LIVE" commit -qm "$msg" || return 1
+    65	    git -C "$LIVE" push -q origin HEAD:refs/heads/vet-live 2>/dev/null && return 0
+    66	    sleep $((RANDOM % (3 * i) + 1))
+    67	  done
+    68	  return 1
+    69	}
+    70	
+    71	# --- claims and results (run inside the vet-live worktree by live_commit) -----------------------------------
+    72	do_claim() {   # KEY: claim it unless done or claimed (fresh) by someone else since we looked
+    73	  [ -e "out/$1.csv" ] && return 3
+    74	  if [ -e "claims/$1" ] && [ $(( $(date +%s) - $(awk '{print $2}' "claims/$1") )) -lt $((VL_STALE_MIN * 60)) ]; then return 3; fi
+    75	  mkdir -p "claims/$(dirname "$1")"; echo "$WORKER $(date +%s) $(date -u +%FT%TZ)" > "claims/$1"
+    76	}
+    77	do_result() { # KEY CSV: add the result (unless someone else's is there already) and drop the claim
+    78	  [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }
+    79	  git rm -q --ignore-unmatch "claims/$1" >/dev/null
+    80	}
+    81	do_release() { # KEY: drop our claim after a failure, so another worker tries it
+    82	  [ -e "claims/$1" ] && [ "$(awk '{print $1}' "claims/$1")" = "$WORKER" ] || return 3
+    83	  git rm -q "claims/$1" >/dev/null
+    84	}
+    85	
+    86	# --- one batch ---------------------------------------------------------------------------------------
+    87	# vet_batch KEY OUTCSV: KEY = stage/pod/bNNNN; writes the metrics CSV; prints "n pass seconds"
+    88	vet_batch() {
+    89	  local key=$1 out=$2 w=$VL_STATE/work stage pod b t0 n i
+    90	  stage=${key%%/*}; b=${key##*/}; pod=${key#*/}; pod=${pod%/*}
+    91	  rm -rf "$w"; mkdir -p "$w/stage/$pod/batches" "$w/vet"
+    92	  t0=$(date +%s)
+    93	  git cat-file blob "refs/vl/res:results/$stage/$pod/batches/$b.tgz" > "$w/stage/$pod/batches/$b.tgz" || return 1
+    94	  # integrity: the pod's batches.txt lists each batch's sha256 (absent line: not listed yet, go on)
+    95	  local want; want=$(git cat-file blob "refs/vl/res:results/$stage/$pod/batches.txt" 2>/dev/null | awk -v b="$b" '$1 == b {print $3}')
+    96	  if [ -n "$want" ] && [ "$want" != "$(sha256sum < "$w/stage/$pod/batches/$b.tgz" | cut -d' ' -f1)" ]; then log "$key: sha256 mismatch"; return 1; fi
+    97	  bash tools/analysis/unpack_results.sh "$w/stage" "$w/un" > /dev/null || return 1
+    98	  $PY tools/analysis/batch_candidates.py "$w/un" --tce "$VL_STATE/tce.csv" --koi "$VL_STATE/koi.csv" --out "$w/cands.csv" || return 1
+    99	  # robust rows only, dealt round-robin to PROCS input files
+   100	  awk -F, -v p="$PROCS" -v d="$w/vet" 'NR == 1 { h = $0; for (i = 1; i <= NF; i++) if ($i == "robust") c = i; next }
+   101	    $c == 1 { f = d "/in" (n % p) ".csv"; if (!(f in seen)) { print h > f; seen[f] = 1 }; print >> f; n++ }
+   102	    END { print n + 0 > d "/n" }' "$w/cands.csv"
+   103	  n=$(cat "$w/vet/n")
+   104	  # false-alarm stages: vet the light curve the search saw (vet_periodic.py VET_TRANSFORM; FREEZE 2026-12-16)
+   105	  case "$stage" in fainv*) export VET_TRANSFORM=invert ;; fascr*) export VET_TRANSFORM=scramble ;; *) unset VET_TRANSFORM ;; esac
+   106	  if [ "$n" -gt 0 ]; then
+   107	    ls "$w"/vet/in*.csv | sed 's/.*in\([0-9]*\)\.csv/\1/' | nice -n "$VL_NICE" xargs -P "$PROCS" -I{} sh -c \
+   108	      "$PY tools/analysis/vet_periodic.py '$w/vet/in{}.csv' --outdir '$w/vet/o{}' --cache '$VL_CACHE' $VET_ARGS > '$w/vet/log{}' 2>&1 || tail -3 '$w/vet/log{}'"
+   109	  fi
+   110	  # merge the shards (union of columns; a fixed header when nothing was vetted) and refuse a batch where most rows
+   111	  # failed with an error (a MAST outage, a broken environment): that would publish noise as a result
+   112	  $PY - "$w/vet" "$out" "$n" <<'EOF' || return 1
+   113	import collections, csv, glob, sys
+   114	d, out, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+   115	rows, keys = [], []
+   116	for f in sorted(glob.glob(f'{d}/o*/metrics.csv')):
+   117	    for r in csv.DictReader(open(f)):
+   118	        rows.append(r); keys += [k for k in r if k not in keys]
+   119	err = sum(r.get('fails', '').startswith('error') for r in rows)
+   120	if len(rows) != n or (n and err > n / 2):
+   121	    top = collections.Counter(r['fails'] for r in rows if r.get('fails', '').startswith('error')).most_common(1)
+   122	    sys.exit(f'{len(rows)} of {n} rows vetted, {err} errors ({top[0][0] if top else "-"}): not published')
+   123	with open(out, 'w', newline='') as f:
+   124	    w = csv.DictWriter(f, fieldnames=keys or ['kic', 'period_d', 'pass', 'fails', 'warn', 'vet_cfg']); w.writeheader(); w.writerows(rows)
+   125	print(n, sum(r.get('pass') == '1' for r in rows))
+   126	EOF
+   127	  # drop this batch's light curves: every star is searched (so vetted) in one batch only
+   128	  for i in $(awk '{print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$i")"; done
+   129	  echo "$(( $(date +%s) - t0 ))" > "$w/secs"
+   130	}
+   131	
+   132	# --- main loop -------------------------------------------------------------------------------------
+   133	# Local mode (VL_LOCAL_OUT=DIR, e.g. on a rented Vast CPU machine that holds no GitHub token): branch vet-live is
+   134	# only read (to skip batches already vetted); claims and results go to DIR/claims and DIR/out, shared by the
+   135	# workers on this machine under a lock; scripts/vet_push_local.sh (run where pushing is allowed) publishes DIR/out.
+   136	if [ -n "${VL_LOCAL_OUT:-}" ]; then
+   137	  mkdir -p "$VL_LOCAL_OUT/out" "$VL_LOCAL_OUT/claims"
+   138	  fetch_live() { git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null || git rev-parse -q --verify refs/vl/live >/dev/null || return 0; }
+   139	  live_commit() { local msg=$1; shift; ( flock 9; cd "$VL_LOCAL_OUT" && "$@" ) 9> "$VL_LOCAL_OUT/.lock"; }
+   140	  do_result() { [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }; rm -f "claims/$1"; }
+   141	  do_release() { [ -e "claims/$1" ] && [ "$(awk '{print $1}' "claims/$1")" = "$WORKER" ] || return 3; rm -f "claims/$1"; }
+   142	  live_done() { { git rev-parse -q --verify refs/vl/live >/dev/null && git ls-tree -r --name-only refs/vl/live -- out/
+   143	                  ( cd "$VL_LOCAL_OUT" && find out -name '*.csv' ); } | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
+   144	                ( cd "$VL_LOCAL_OUT" && find claims -type f ) | while read -r p; do
+   145	                  t=$(awk '{print $2}' "$VL_LOCAL_OUT/$p"); [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done; }
+   146	else
+   147	  live_done() { git ls-tree -r --name-only refs/vl/live -- out/ | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
+   148	                git ls-tree -r refs/vl/live -- claims/ | while read -r _ _ sha p; do
+   149	                  t=$(git cat-file blob "$sha" | awk '{print $2}')
+   150	                  [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done; }
+   151	fi
+   152	
+   153	fetch_results && fetch_live || { log "cannot fetch pilot-results / vet-live"; exit 1; }
+   154	# a fresh worktree each start (a self-hosted runner may keep a stale one from an earlier job)
+   155	if [ -z "${VL_LOCAL_OUT:-}" ]; then
+   156	  git worktree remove -f "$LIVE" 2>/dev/null; rm -rf "$LIVE"; git worktree prune
+   157	  git worktree add -q --detach "$LIVE" refs/vl/live || exit 1
+   158	fi
+   159	git fetch -q --filter=blob:none --depth=1 origin +data:refs/vl/data &&
+   160	  git cat-file blob refs/vl/data:data/dr25_tce.csv > "$VL_STATE/tce.csv" &&
+   161	  git cat-file blob refs/vl/data:data/dr25_koi.csv > "$VL_STATE/koi.csv" || { log "cannot read DR25 lists from branch data"; exit 1; }
+   162	declare -A failed=()                                     # batches that failed here: not retried by this worker
+   163	log "stages: $VL_STAGES; $PROCS processes; stop at $(date -u -d @"$STOP" +%FT%TZ)"
+   164	while [ "$(date +%s)" -lt "$STOP" ]; do
+   165	  fetch_results && fetch_live || { sleep 30; continue; }
+   166	  now=$(date +%s)
+   167	  waiting=$(
+   168	    { for s in $VL_STAGES; do git ls-tree -r --name-only refs/vl/res -- "results/$s/"; done |
+   169	        sed -nE 's#^results/(.+)/batches/(b[0-9]+)\.tgz$#\1/\2 all#p'
+   170	      live_done
+   171	    } | awk '{ s[$1] = s[$1] " " $2 } END { for (k in s) if (s[k] == " all") print k }')
+   172	  for k in "${!failed[@]}"; do waiting=$(grep -vxF "$k" <<< "$waiting"); done
+   173	  if [ -z "$waiting" ]; then log "nothing waiting; sleep $VL_IDLE_S s"; sleep "$VL_IDLE_S"; continue; fi
+   174	  key=$(shuf -n1 <<< "$waiting")                          # random pick: concurrent workers rarely collide
+   175	  live_commit "claim $key by $WORKER" do_claim "$key"; rc=$?
+   176	  [ $rc = 0 ] || { [ $rc = 1 ] && log "claim $key: push failed"; continue; }
+   177	  log "vetting $key ($(wc -l <<< "$waiting") waiting)"
+   178	  res=$VL_STATE/result.csv; rm -f "$res"
+   179	  np=$(vet_batch "$key" "$res" 2> "$VL_STATE/err" | tail -1); ok=$?; cat "$VL_STATE/err" >&2
+   180	  if [ $ok = 0 ] && [ -s "$res" ]; then
+   181	    set -- $np; secs=$(cat "$VL_STATE/work/secs")
+   182	    msg="vetted $key n=$1 pass=$2 s=$secs procs=$PROCS worker=$WORKER"
+   183	    if live_commit "$msg" do_result "$key" "$res"; then log "$msg"; else log "push of $key failed: claim goes stale"; fi
+   184	  else
+   185	    # the reason goes into the commit message: job logs are not readable until a job ends
+   186	    why=$(grep -v '^ *$' "$VL_STATE/err" 2>/dev/null | tail -1 | tr -cd '[:print:]' | cut -c1-150)
+   187	    failed[$key]=1; log "$key failed ($why); claim released"
+   188	    live_commit "release $key by $WORKER: $why" do_release "$key"
+   189	  fi
+   190	done
+   191	log "stop time reached"
+
+
+===== FILE: llm/facts/repo/scripts/vet_live_env.sh (15 lines) =====
+     1	#!/bin/bash
+     2	# Python for scripts/vet_live.sh in a GitHub Actions job: a venv in the runner tool cache (kept between jobs on the
+     3	# self-hosted runners; the same venv vet-oracle.yml makes), else a user-site install when python3-venv is missing.
+     4	# Nothing system-wide. Appends PY=... to $GITHUB_ENV.
+     5	set -eu
+     6	V=$RUNNER_TOOL_CACHE/kr-vet-venv
+     7	python3 --version
+     8	# a venv counts only if it imports numpy (a failed "python3 -m venv" leaves a broken one behind)
+     9	if "$V/bin/python" -c 'import numpy' 2>/dev/null || { rm -rf "$V"; python3 -m venv "$V" 2>/dev/null; }; then P=$V/bin/python; U=
+    10	else echo "no venv module: user-site install"; P=python3; U="--user --break-system-packages"
+    11	     python3 -m pip --version || { curl -sSfo /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py && python3 /tmp/get-pip.py --user --break-system-packages -q; }; fi
+    12	# pandas: vet_periodic.py imports it for some rows (without it every row is an error)
+    13	$P -c 'import numpy, scipy, pandas, astropy, matplotlib' 2>/dev/null || $P -m pip install --quiet $U numpy scipy pandas astropy matplotlib
+    14	$P -c "import numpy, scipy, pandas, astropy, matplotlib; print('deps ok', numpy.__version__)"
+    15	echo "PY=$P" >> "$GITHUB_ENV"
+
+
+===== FILE: llm/facts/repo/scripts/vet_pod_run.sh (22 lines) =====
+     1	#!/bin/bash
+     2	# Runs on a rented pod: NASA's full TPS (Octave) on several Kepler stars in parallel, one per core.
+     3	# Started by .github/workflows/runpod-vet.yml; results collected by the same workflow's collect mode.
+     4	# Usage: vet_pod_run.sh "KIC1 KIC2 ..."
+     5	cd /root/kepler
+     6	export DEBIAN_FRONTEND=noninteractive
+     7	echo "start $(date -u)"; nproc
+     8	apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl ca-certificates \
+     9	  octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy >/dev/null 2>&1
+    10	octave-cli --version | head -1
+    11	scripts/get_nasa_code.sh >/dev/null   # includes PDC/DV helpers
+    12	make mex >/dev/null 2>&1; ls build/mex
+    13	# apply the fill_outliers fix once, before the parallel runs (each run re-checks it)
+    14	FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+    15	grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+    16	# All stars at once, one thread each: the pod's CPU quota is far below what nproc reports (a secure
+    17	# A5000 pod showed 96 CPUs but a 7.65-CPU cgroup quota), and nproc itself honours OMP_NUM_THREADS,
+    18	# so it cannot size the pool. Identical O(n log n) median_filter (src/mex/median_filter_fast.c).
+    19	NJOBS=$(echo "$1" | wc -w)
+    20	export KR_FAST_MEX=1 OMP_NUM_THREADS=1
+    21	echo "$1" | tr ' ' '\n' | grep . | xargs -P "$NJOBS" -I{} sh -c 'mkdir -p build/gate3b/{} && scripts/gate3b_nasa_tps.sh {} > build/gate3b/{}/log.txt 2>&1; echo "{} exit $?" >> build/gate3b/status.txt'
+    22	echo "end $(date -u)"; touch /root/done
+
+
+===== FILE: llm/facts/repo/scripts/vet_push_local.sh (23 lines) =====
+     1	#!/bin/bash
+     2	# Push vet results made off-GitHub (scripts/vet_live.sh with VL_LOCAL_OUT, e.g. on a Vast CPU machine) to branch
+     3	# vet-live: each SRC/<stage>/<pod>/bNNNN.csv becomes out/<stage>/<pod>/bNNNN.csv unless a result is already there.
+     4	# Usage: vet_push_local.sh SRC MESSAGE   (run in a checkout whose origin can be pushed)
+     5	set -uo pipefail
+     6	SRC=$1 MSG=$2 W=/tmp/vetlive-push
+     7	git config user.name >/dev/null || git config user.name "kepler-rewrite bot"
+     8	git config user.email >/dev/null || git config user.email "actions@users.noreply.github.com"
+     9	for i in 1 2 3 4 5 6; do
+    10	  git fetch -q --depth=1 origin +vet-live:refs/vp/live || { sleep $((i * 5)); continue; }
+    11	  git worktree remove -f "$W" 2>/dev/null; rm -rf "$W"; git worktree prune
+    12	  git worktree add -q --detach "$W" refs/vp/live || return 1 2>/dev/null || exit 1
+    13	  n=0
+    14	  while IFS= read -r f; do
+    15	    k=${f#"$SRC"/}; [ -e "$W/out/$k" ] && continue
+    16	    mkdir -p "$W/out/$(dirname "$k")"; cp "$f" "$W/out/$k"; n=$((n + 1))
+    17	  done < <(find "$SRC" -name 'b*.csv')
+    18	  [ $n -gt 0 ] || { echo "vet-live: nothing new"; exit 0; }
+    19	  git -C "$W" add out && git -C "$W" commit -qm "$MSG: $n batches" && git -C "$W" push -q origin HEAD:refs/heads/vet-live \
+    20	    && { echo "vet-live: pushed $n batches"; exit 0; }
+    21	  sleep $((RANDOM % (5 * i) + 2))
+    22	done
+    23	echo "vet-live: push failed" >&2; exit 1
+
+
+===== FILE: llm/facts/repo/scripts/vultr_glow.sh (92 lines) =====
+     1	#!/bin/bash
+     2	# Runner side of .github/workflows/vultr.yml, ACTION=glow: rent ONE Vultr CPU VM, run the glow search on one
+     3	# shard of the star list there (scripts/vultr_glow_vm.sh), bring the results back, ALWAYS destroy the VM.
+     4	# Reuses scripts/vultr_nasa.sh (API, create, destroy, leftover checks) with the label prefix kr-glow, so it
+     5	# never touches the kr-nasa-* instances of the NASA-path job (and that job's cleanup never touches these).
+     6	# Usage: scripts/vultr_glow.sh settings|cleanup|create|start|poll|fetch|destroy. docs/glow_full_run.md.
+     7	set -uo pipefail
+     8	KR_PREFIX=kr-glow KR_LIB=1 source "$(dirname "$0")/vultr_nasa.sh"
+     9	
+    10	conf() {   # the GLOW_* settings of vultr.conf, mapped onto the names the shared functions use
+    11	  [ -f vultr.conf ] || die "vultr.conf missing"
+    12	  source vultr.conf
+    13	  PLAN=${GLOW_PLAN:-voc-c-32c-64gb-500s-amd}; RUN_MIN=${GLOW_RUN_MIN:-270}; MAX_USD=${GLOW_MAX_USD:-6}
+    14	  STAGE=${GLOW_STAGE:-}; LIST=${GLOW_LIST:-}; REGION=${GLOW_REGION:-}; NJOBS=${GLOW_WORKERS:-}
+    15	  [[ "$STAGE" =~ ^[A-Za-z0-9._-]+$ ]] || die "GLOW_STAGE must be set (letters, digits, . _ -)"
+    16	  [[ "$LIST" =~ ^data/[A-Za-z0-9._/-]+$ ]] && [ -f "$LIST" ] || die "GLOW_LIST must be a file under data/ ($LIST)"
+    17	  [[ "${GLOW_START:-}" =~ ^[0-9]+$ ]] && [ "$GLOW_START" -ge 1 ] || die "GLOW_START must be a line number >= 1"
+    18	  [[ "${GLOW_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$GLOW_COUNT" -ge 1 ] || die "GLOW_COUNT must be >= 1"
+    19	  [[ "$RUN_MIN" =~ ^[0-9]+$ ]] && [ "$RUN_MIN" -ge 10 ] && [ "$RUN_MIN" -le 270 ] \
+    20	    || die "GLOW_RUN_MIN must be 10..270 (setup 30 + search + poll/fetch/destroy must end well inside 350 min)"
+    21	  [ -z "$NJOBS" ] || [[ "$NJOBS" =~ ^[0-9]+$ ]] || die "GLOW_WORKERS must be a number"
+    22	  [ -z "${GLOW_FETCH_THREADS:-}" ] || [[ "$GLOW_FETCH_THREADS" =~ ^[0-9]+$ ]] || die "GLOW_FETCH_THREADS must be a number"
+    23	  [[ "$MAX_USD" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "GLOW_MAX_USD must be a number"
+    24	  [[ "$PLAN" =~ ^[a-z0-9-]+$ ]] || die "bad GLOW_PLAN"
+    25	  [[ "${GLOW_MIN_CREDIT:-30}" =~ ^[0-9]+$ ]] || die "GLOW_MIN_CREDIT must be a number"
+    26	}
+    27	
+    28	cmd_glowsettings() {   # settings + credit check: the account's free credit must cover this shard with room left
+    29	  local acct credit others
+    30	  cmd_settings || exit 1
+    31	  # one VM at a time on this account: any instance that is not a kr-glow-* leftover (cleanup removes those)
+    32	  # means another job is using the account (e.g. the NASA-path VM): do not start
+    33	  others=$(api GET "instances?per_page=500" | jq -r '.instances[]? | select(.label | startswith("kr-glow-") | not) | "\(.label) \(.plan) \(.status)"') \
+    34	    || die "could not list instances"
+    35	  [ -z "$others" ] || die "other instances are on the account ($(echo $others)): one VM at a time, not starting"
+    36	  acct=$(api GET account) || die "could not read the account"
+    37	  credit=$(jq -r '(-(.account.balance) - .account.pending_charges)' <<< "$acct")
+    38	  awk -v c="$credit" -v p="$PRICE" -v m="$RUN_MIN" -v k="${GLOW_MIN_CREDIT:-30}" 'BEGIN { exit !(c - p * (m + 60) / 60 >= k) }' \
+    39	    || die "free credit left (\$$credit) minus this shard's worst case is under \$${GLOW_MIN_CREDIT:-30}: not starting"
+    40	  echo "free credit left: \$$credit; shard lines $GLOW_START + $GLOW_COUNT of $LIST"
+    41	  setenv GLOW_START "$GLOW_START"; setenv GLOW_COUNT "$GLOW_COUNT"
+    42	}
+    43	
+    44	cmd_start() {
+    45	  [ -n "${VM_IP:-}" ] || die "no VM"
+    46	  scp -q "${SSHO[@]}" scripts/vultr_glow_vm.sh "root@$VM_IP:/root/kr_vm.sh" || die "scp failed"
+    47	  ssh "${SSHO[@]}" "root@$VM_IP" "setsid nohup bash /root/kr_vm.sh https://github.com/$GITHUB_REPOSITORY.git $GITHUB_REF_NAME $GITHUB_SHA $DEADLINE > /root/kr_vm.log 2>&1 < /dev/null & sleep 3; cat /root/kr_phase" \
+    48	    || die "could not start the run on the VM"
+    49	}
+    50	
+    51	cmd_poll() {   # every 60 s until the VM says done; an ssh drop only costs one line
+    52	  local stop=$(( DEADLINE + 240 )) line last="" miss=0
+    53	  while [ "$(date +%s)" -lt "$stop" ]; do
+    54	    line=$(ssh "${SSHO[@]}" "root@$VM_IP" "cat /root/kr_phase 2>/dev/null; echo '|'; cat /root/out/*/status.txt 2>/dev/null | wc -l; echo '|'; tail -n 1 /root/out/*/batch.log 2>/dev/null | cut -c1-160; echo '|'; cut -d' ' -f1-3 /proc/loadavg; df -h /root | awk 'NR == 2 { print \"disk\", \$5 }'" 2> /dev/null | tr '\n' ' ')
+    55	    if [ -z "$line" ]; then miss=$((miss + 1)); echo "$(date -u +%T) no answer over ssh ($miss)"
+    56	    else
+    57	      miss=0
+    58	      IFS='|' read -r ph done_n bl load <<< "$line"
+    59	      echo "$(date -u +%T) $(echo $ph) | stars done $(echo $done_n)/$GLOW_COUNT | load $(echo $load) | $(echo $bl)"
+    60	      case "$ph" in
+    61	        "done search-finished"*) echo "VM finished: $(echo $ph)"; return 0;;
+    62	        done*) echo "ERROR: VM stopped: $(echo $ph) (results and log are fetched, the VM destroyed)" >&2; exit 1;;
+    63	      esac
+    64	      if [ "$ph" != "$last" ]; then
+    65	        ssh "${SSHO[@]}" "root@$VM_IP" "tail -n 5 /root/kr_vm.log" 2> /dev/null | sed 's/^/  vm: /'; last=$ph
+    66	      fi
+    67	    fi
+    68	    sleep 60
+    69	  done
+    70	  echo "ERROR: past the deadline without a done marker; fetching what there is" >&2; exit 1
+    71	}
+    72	
+    73	cmd_fetch() {   # results back as $RUNNER_TEMP/out/<STAGE>/ (artifact vultr-glow-results)
+    74	  local O=$T/out/$STAGE
+    75	  [ -n "${VM_IP:-}" ] || { echo "no VM, nothing to fetch"; return 0; }
+    76	  mkdir -p "$O"
+    77	  ssh "${SSHO[@]}" "root@$VM_IP" "test -d /root/out && tar -C /root/out -czf - ." | tar -xzf - -C "$T/out" \
+    78	    || echo "WARNING: result transfer incomplete"
+    79	  ssh "${SSHO[@]}" "root@$VM_IP" "cat /root/kr_vm.log; echo == apt; tail -n 30 /root/apt.log" > "$O/vultr_vm.log" 2> /dev/null || true
+    80	  echo "== VM log (tail)"; tail -n 25 "$O/vultr_vm.log"
+    81	  [ -f "$O/status.txt" ] || { echo "ERROR: no status.txt: the run did not reach the search" >&2; exit 1; }
+    82	  echo "== stars by status"; awk '{ s = $2; sub(/:.*/, "", s); n[s]++ } END { for (k in n) print n[k], k }' "$O/status.txt"
+    83	  echo "== candidate rows: $(( $(wc -l < "$O/candidates.csv") - 1 )), passing: $(tr -d '\r' < "$O/candidates.csv" | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "pass") c = i; next } $c == 1' | wc -l)"
+    84	  cat "$O/batch_summary.json" 2> /dev/null; echo
+    85	  gzip -f "$O/candidates.csv"
+    86	}
+    87	
+    88	case "${1:-}" in
+    89	  settings) cmd_glowsettings;;
+    90	  cleanup|create|start|poll|fetch|destroy) "cmd_$1";;
+    91	  *) die "usage: $0 settings|cleanup|create|start|poll|fetch|destroy";;
+    92	esac
+
+
+===== FILE: llm/facts/repo/scripts/vultr_glow_vm.sh (55 lines) =====
+     1	#!/bin/bash
+     2	# Runs ON the rented Vultr VM as root (copied there by scripts/vultr_glow.sh start, started detached).
+     3	# Glow (BEER phase-curve) search over lines GLOW_START .. GLOW_START+GLOW_COUNT-1 of GLOW_LIST:
+     4	# tools/analysis/glow_batch.py downloads each star's long-cadence light curves from the public MAST S3 mirror,
+     5	# runs glow_search on it and deletes the files. Settings from vultr.conf of the commit. docs/glow_full_run.md.
+     6	# Usage: vultr_glow_vm.sh REPO_URL BRANCH SHA DEADLINE_EPOCH
+     7	# Progress for the poller: /root/kr_phase (setup | clone | search N | done REASON); results in
+     8	# /root/out/<GLOW_STAGE>/ (candidates.csv, status.txt, batch_summary.json, vm_run.txt).
+     9	# No credentials of any kind are used or needed here (public repo over https, public light curves).
+    10	set -uo pipefail
+    11	REPO=$1 BRANCH=$2 SHA=$3 DEADLINE=$4
+    12	phase() { echo "$1" > /root/kr_phase.tmp && mv -f /root/kr_phase.tmp /root/kr_phase; echo "== $(date -u +%FT%TZ) $1"; }
+    13	end() { phase "done $1"; exit 0; }
+    14	phase setup
+    15	export DEBIAN_FRONTEND=noninteractive
+    16	timeout 600 cloud-init status --wait > /dev/null 2>&1 || true
+    17	A=(apt-get -q -o DPkg::Lock::Timeout=900)
+    18	timeout 1200 "${A[@]}" update > /root/apt.log 2>&1 || end apt-update-failed
+    19	timeout 1500 "${A[@]}" install -y --no-install-recommends git ca-certificates python3 python3-numpy python3-astropy \
+    20	  python3-scipy >> /root/apt.log 2>&1 || { tail -20 /root/apt.log; end apt-install-failed; }
+    21	python3 -c 'import numpy, astropy; from astropy.timeseries import LombScargle; print("numpy", numpy.__version__, "astropy", astropy.__version__)' \
+    22	  || end python-deps-missing
+    23	phase clone
+    24	git clone -q --depth 1 -b "$BRANCH" "$REPO" /root/kr || end clone-failed
+    25	cd /root/kr || end clone-failed
+    26	if [ "$(git rev-parse HEAD)" != "$SHA" ]; then   # the branch moved on since this run was pushed
+    27	  git fetch -q --depth 1 origin "$SHA" && git checkout -q --detach FETCH_HEAD || end checkout-failed
+    28	fi
+    29	[ "$(git rev-parse HEAD)" = "$SHA" ] || end wrong-commit
+    30	echo "commit $(git rev-parse HEAD)"
+    31	source vultr.conf
+    32	OUT=/root/out/$GLOW_STAGE; TMP=/root/glowtmp
+    33	rm -rf "$OUT" "$TMP"; mkdir -p "$OUT" "$TMP"
+    34	NCPU=$(nproc --all)   # before OMP_NUM_THREADS is set: GNU nproc honours it (the first smoke run got 1 worker)
+    35	export LC_ALL=C OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONWARNINGS=ignore
+    36	# workers: 1.5 per vCPU (each star waits ~1 s on S3 between CPU bursts), at most one per 1.2 GB of free RAM
+    37	memjobs=$(awk '/MemAvailable/ { print int(($2 / 1024 - 4000) / 1200) }' /proc/meminfo)
+    38	n=${GLOW_WORKERS:-$(( NCPU * 3 / 2 ))}; [ "$n" -gt "$memjobs" ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
+    39	# no new star after RUN_MIN minutes or 3 min before the job's deadline; the stars in flight then finish (< 1 min)
+    40	now=$(date +%s); stop=$(( now + ${GLOW_RUN_MIN:-270} * 60 )); [ "$stop" -gt $(( DEADLINE - 180 )) ] && stop=$(( DEADLINE - 180 ))
+    41	[ $(( stop - now )) -ge 300 ] || end no-time-left
+    42	echo "lines $GLOW_START + $GLOW_COUNT of $GLOW_LIST, $n workers, no new star after $(date -u -d "@$stop" +%FT%TZ) ($NCPU vCPU, $(free -g | awk '/Mem:/ { print $2 }') GB)"
+    43	phase "search $n"
+    44	start=$(date +%s)
+    45	timeout -k 60 $(( stop - now + 600 )) python3 -I tools/analysis/glow_batch.py --list "$GLOW_LIST" --start "$GLOW_START" \
+    46	  --count "$GLOW_COUNT" --out "$OUT" --tmp "$TMP" --known data/known/dr25_koi_ephem.csv --workers "$n" \
+    47	  --fetch-threads "${GLOW_FETCH_THREADS:-6}" --deadline "$stop" > "$OUT/batch.log" 2>&1
+    48	rc=$?
+    49	el=$(( $(date +%s) - start ))
+    50	{ echo "vultr_glow stage $GLOW_STAGE commit $SHA nproc $NCPU workers $n wall_s $el rc $rc start $GLOW_START count $GLOW_COUNT"
+    51	  echo "python $(python3 -c 'import sys, numpy, astropy; print(sys.version.split()[0], "numpy", numpy.__version__, "astropy", astropy.__version__)')"
+    52	  echo "kernel $(uname -r)"; lscpu | grep -m1 'Model name'; } > "$OUT/vm_run.txt"
+    53	cat "$OUT/vm_run.txt"; tail -n 3 "$OUT/batch.log"
+    54	[ "$rc" = 0 ] || end "search-error-rc$rc"
+    55	end search-finished
+
+
+===== FILE: llm/facts/repo/scripts/vultr_gpu_probe.sh (63 lines) =====
+     1	#!/bin/bash
+     2	# ACTION=gpuprobe (.github/workflows/vultr.yml): what Cloud GPU can this Vultr account rent right now?
+     3	# 1. every GPU plan type the API lists (vcg; also any plan whose id or gpu_type names a GPU), with price,
+     4	#    the regions it is offered in and the regions where it is in stock (/regions/<r>/availability);
+     5	# (PROBE_PLAN picks the plan to test; default the cheapest in stock)
+     6	# 2. account limits Vultr reports; 3. if PROBE_CREATE=1: create the cheapest in-stock GPU plan once,
+     7	#    print Vultr's exact answer (quota, stock or ok), and destroy it at once (trap; label kr-gpuprobe-<run>).
+     8	# The key goes to api.vultr.com on curl's stdin only, never printed.
+     9	set -uo pipefail
+    10	T=${RUNNER_TEMP:-/tmp}; LABEL=kr-gpuprobe-${GITHUB_RUN_ID:-local}; ID=""
+    11	api() {   # api METHOD PATH [JSON] -> body on stdout; prints HTTP code and Vultr's error on failure
+    12	  local m=$1 p=$2 d=${3:-} code args
+    13	  args=(-sS --max-time 60 -X "$m" -o "$T/b" -w '%{http_code}' -H @-)
+    14	  [ -n "$d" ] && args+=(-H 'Content-Type: application/json' --data "$d")
+    15	  code=$(printf 'Authorization: Bearer %s\n' "$VULTR_API_KEY" | curl "${args[@]}" "https://api.vultr.com/v2/$p") || code=000
+    16	  if [ "${code:0:1}" = 2 ]; then cat "$T/b"; rm -f "$T/b"; return 0; fi
+    17	  echo "HTTP $code from $m $p: $(jq -r '.error? // empty' "$T/b" 2>/dev/null | head -c 400)" >&2; rm -f "$T/b"; return 1
+    18	}
+    19	# destroy: retries for up to 5 min (a fresh instance is "locked" while it installs and refuses DELETE with 409)
+    20	del_inst() { local i; for i in $(seq 1 20); do api DELETE "instances/$1" > /dev/null && { echo "destroyed $1"; return 0; }; sleep 15; done
+    21	             echo "DESTROY FAILED for $1: destroy it in the console" >&2; return 1; }
+    22	destroy() { [ -n "$ID" ] && del_inst "$ID"; ID=""; }
+    23	trap destroy EXIT
+    24	# leftovers from earlier probes (label kr-gpuprobe-<run id>); never touches other instances
+    25	for old in $(api GET "instances?per_page=500" | jq -r '.instances[]? | select(.label | startswith("kr-gpuprobe-")) | .id'); do echo "leftover probe instance $old"; del_inst "$old"; done
+    26	echo "== account"; api GET account | jq '{balance: .account.balance, pending_charges: .account.pending_charges}'
+    27	echo "== instances on the account now (each counts toward Vultr's monthly fee limit at its monthly price)"
+    28	api GET "plans?type=all&per_page=500" | jq -r '.plans[] | "\(.id) \(.monthly_cost)"' > "$T/allplans.txt" || true
+    29	api GET "instances?per_page=500" | jq -r '.instances[]? | "\(.id) \(.label) \(.plan) \(.status) \(.region)"' | while read -r id l p st r; do
+    30	  m=$(grep -m1 "^$p " "$T/allplans.txt" | cut -d' ' -f2); echo "$id $l $p $st $r monthly \$${m:-?}"; done
+    31	echo "== all plans that look like GPU plans (any type)"
+    32	for t in vcg all; do api GET "plans?type=$t&per_page=500" || true; done | jq -s -r '
+    33	  [.[].plans[]? | select((.type // "") == "vcg" or ((.id // "") | test("gpu|vcg|a16|a40|l40|a100|h100"; "i")) or (.gpu_type != null))]
+    34	  | unique_by(.id) | sort_by(.monthly_cost)[]
+    35	  | "\(.id)  type \(.type)  \(.gpu_type // "-") \(.gpu_vram_gb // "-")GB  vcpu \(.vcpu_count)  $\(.monthly_cost / 730 | . * 1000 | round / 1000)/h  offered in: \(.locations | join(" "))"' | tee "$T/gpu_plans.txt"
+    36	echo "(count: $(grep -c . "$T/gpu_plans.txt"))"
+    37	echo "== in stock now, per region (GPU plans only)"
+    38	regions=$(api GET "regions?per_page=500" | jq -r '.regions[].id')
+    39	: > "$T/instock.txt"
+    40	for r in $regions; do
+    41	  a=$(api GET "regions/$r/availability" 2>/dev/null | jq -r '[.available_plans // [] | .[] | select(startswith("vcg-"))] | join(" ")')
+    42	  [ -n "$a" ] && { echo "$r: $a"; for p in $a; do echo "$p $r" >> "$T/instock.txt"; done; }
+    43	done
+    44	[ -s "$T/instock.txt" ] || echo "(no region reports any GPU plan in stock for this account)"
+    45	if [ "${PROBE_CREATE:-0}" = 1 ] && [ -s "$T/instock.txt" ]; then
+    46	  if [ -n "${PROBE_PLAN:-}" ]; then read -r plan region < <(grep -m1 "^$PROBE_PLAN " "$T/instock.txt"); fi
+    47	  [ -n "${plan:-}" ] || read -r plan region < <(while read -r p r; do c=$(grep -m1 "^$p " "$T/gpu_plans.txt" | grep -oE '\$[0-9.]+/h' | tr -d '$/h'); echo "${c:-999} $p $r"; done < "$T/instock.txt" | sort -n | head -1 | cut -d' ' -f2-)
+    48	  os=$(api GET "os?per_page=500" | jq -r '[.os[] | select(.name | startswith("Ubuntu 24.04")) | select(.arch == "x64")][0].id')
+    49	  if [ "${PROBE_TINY:-0}" = 1 ]; then
+    50	    echo "== headroom test: smallest CPU plan vc2-1c-1gb (\$5/month) in $region, destroyed at once"
+    51	    tb=$(jq -nc --arg r "$region" --argjson o "$os" --arg l "$LABEL" '{region: $r, plan: "vc2-1c-1gb", os_id: $o, label: $l, tags: ["kr-auto"], backups: "disabled"}')
+    52	    if tout=$(api POST instances "$tb"); then ID=$(echo "$tout" | jq -r '.instance.id // empty'); echo "TINY CREATE OK ($ID): some room is left under the limit"; sleep 10; destroy
+    53	    else echo "TINY CREATE REFUSED: no room at all under the limit"; fi
+    54	  fi
+    55	  echo "== test create: $plan in $region (destroyed at once)"
+    56	  body=$(jq -nc --arg r "$region" --arg p "$plan" --argjson o "$os" --arg l "$LABEL" '{region: $r, plan: $p, os_id: $o, label: $l, tags: ["kr-auto"], backups: "disabled"}')
+    57	  if out=$(api POST instances "$body"); then ID=$(echo "$out" | jq -r '.instance.id // empty'); echo "CREATE OK: instance $ID ($plan, $region): this plan can be rented"
+    58	  else echo "CREATE REFUSED (Vultr's answer above)"; fi
+    59	  sleep 20; destroy
+    60	elif [ "${PROBE_CREATE:-0}" = 1 ]; then
+    61	  echo "== test create skipped: nothing in stock"
+    62	fi
+    63	echo "== instances labelled kr-gpuprobe now:"; api GET "instances?per_page=500" | jq -r --arg l "$LABEL" '.instances[]? | select(.label == $l) | "\(.id) \(.status)"' ; echo "(end)"
+
+
+===== FILE: llm/facts/repo/scripts/vultr_gpu_prof.sh (212 lines) =====
+     1	#!/bin/bash
+     2	# Runner side of .github/workflows/kbonus-vultr.yml, ACTION=prof: rent ONE Vultr GPU VM (A40 first: same GA102 chip
+     3	# as the RTX 3090; A16 if the A40 is refused, e.g. by the account's monthly fee limit), profile the fold kernels with
+     4	# Nsight Compute there (scripts/vultr_gpu_prof_vm.sh), bring the reports back, ALWAYS destroy the VM and its key.
+     5	# Adapted from scripts/vultr_nasa.sh (same key handling: curl stdin only, never printed, never sent to the VM).
+     6	# Usage: scripts/vultr_gpu_prof.sh settings|cleanup|create|start|poll|fetch|destroy
+     7	set -uo pipefail
+     8	T=${RUNNER_TEMP:-/tmp}
+     9	LABEL=kr-gpuprobe-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}   # instance label = ssh key name; scheduled reaper covers kr-gpuprobe-*
+    10	TAG=kr-auto
+    11	KEYF=$T/kr_vm_key
+    12	SSHO=(-i "$KEYF" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$T/kr_known_hosts"
+    13	      -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
+    14	setenv() { echo "$1=$2" >> "${GITHUB_ENV:-/dev/null}"; export "$1=$2"; }
+    15	# the key stays a shell variable: not exported to curl, jq, ssh or anything else this script starts
+    16	export -n VULTR_API_KEY 2>/dev/null || true
+    17	die() { echo "ERROR: $*" >&2; exit 1; }
+    18	
+    19	# api METHOD PATH [JSON]: body on stdout; HTTP >= 300 -> only Vultr's error text on stderr, return 1;
+    20	# the last HTTP code is in $T/api.code (000 = no answer). The response body file is removed (a create
+    21	# reply holds the VM's root password, which is never needed: we log in with our own key).
+    22	# Retries: GET and DELETE on network errors, 429 and 5xx; POST only on 429, because a POST whose answer
+    23	# was lost may have created something (callers then look it up by label instead of posting again).
+    24	# API_TRIES / API_MAX_TIME shorten this in the destroy step, which runs against a deadline.
+    25	api() {
+    26	  local m=$1 p=$2 d=${3:-} code try args
+    27	  [ -n "${VULTR_API_KEY:-}" ] || die "VULTR_API_KEY is not set"
+    28	  for try in $(seq 1 "${API_TRIES:-5}"); do
+    29	    args=(-sS --max-time "${API_MAX_TIME:-60}" -X "$m" -o "$T/api.body" -w '%{http_code}' -H @-)
+    30	    [ -n "$d" ] && args+=(-H 'Content-Type: application/json' --data "$d")
+    31	    code=$(printf 'Authorization: Bearer %s\n' "$VULTR_API_KEY" | curl "${args[@]}" "https://api.vultr.com/v2/$p") || code=000
+    32	    echo "$code" > "$T/api.code"
+    33	    case "$code" in
+    34	      2??) cat "$T/api.body" 2>/dev/null; rm -f "$T/api.body"; return 0;;
+    35	      429) sleep $(( try * 5 ));;
+    36	      000|5??) [ "$m" = POST ] && break; sleep $(( try * 5 ));;
+    37	      *) break;;
+    38	    esac
+    39	  done
+    40	  echo "api $m $p: HTTP $code $(jq -r '.error? // empty' "$T/api.body" 2>/dev/null | head -c 300)" >&2
+    41	  rm -f "$T/api.body"; return 1
+    42	}
+    43	lastcode() { cat "$T/api.code" 2>/dev/null || echo 000; }
+    44	balance() { api GET account | jq -r '"account: balance \(.account.balance) (negative = credit left), pending charges \(.account.pending_charges)"' || true; }
+    45	ours() {     # instances of this automation: tag kr-auto and label kr-gpuprobe-*; "id label status created"
+    46	  api GET "instances?per_page=500" | jq -r --arg t "$TAG" \
+    47	    '.instances[]? | select(((.tags // []) | index($t)) and (.label | startswith("kr-gpuprobe-"))) | "\(.id) \(.label) \(.status) \(.date_created)"'
+    48	}
+    49	destroy_id() {   # destroy one instance, retrying while it is still being built (locked)
+    50	  local id=$1 i
+    51	  for i in $(seq 1 15); do
+    52	    api DELETE "instances/$id" > /dev/null && { echo "destroyed instance $id"; return 0; }
+    53	    if ! api GET "instances/$id" > /dev/null 2>&1 && [ "$(lastcode)" = 404 ]; then echo "instance $id is gone"; return 0; fi
+    54	    sleep 20
+    55	  done
+    56	  echo "could not destroy instance $id" >&2; return 1
+    57	}
+    58	conf() {
+    59	  [ -f kbonus-vultr.conf ] && source kbonus-vultr.conf
+    60	  PLANS=${PLANS:-"vcg-a40-24c-120g-48vram vcg-a16-6c-60g-16vram"}; VM_MIN=${VM_MIN:-60}; MAX_USD=${MAX_USD:-4}
+    61	  [[ "$VM_MIN" =~ ^[0-9]+$ ]] && [ "$VM_MIN" -ge 20 ] && [ "$VM_MIN" -le 120 ] || die "VM_MIN must be 20..120"
+    62	  [[ "$MAX_USD" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "MAX_USD must be a number"
+    63	  for p in $PLANS; do [[ "$p" =~ ^[a-z0-9-]+$ ]] || die "bad plan $p"; done
+    64	}
+    65	
+    66	cmd_settings() {   # every (plan, region) in stock now, in PLANS order, with its price; all must fit MAX_USD
+    67	  conf
+    68	  local p price est r os n=0
+    69	  setenv JOB_START "$(date +%s)"; setenv LABEL "$LABEL"; setenv VM_MIN "$VM_MIN"
+    70	  balance
+    71	  api GET "plans?type=all&per_page=500" > "$T/plans.json" || die "plan list failed"
+    72	  : > "$T/candidates.keep"
+    73	  for p in $PLANS; do
+    74	    price=$(jq -r --arg p "$p" '[.plans[] | select(.id == $p)][0] | if (.hourly_cost // 0) > 0 then .hourly_cost elif (.monthly_cost // 0) > 0 then .monthly_cost / 730 else empty end' "$T/plans.json")
+    75	    [ -n "$price" ] || { echo "plan $p: not listed"; continue; }
+    76	    est=$(awk -v h="$price" -v m="$VM_MIN" 'BEGIN { printf "%.2f", h * (m + 15) / 60 }')
+    77	    awk -v e="$est" -v m="$MAX_USD" 'BEGIN { exit !(e <= m) }' || { echo "plan $p: ~\$$est above MAX_USD=$MAX_USD, skipped"; continue; }
+    78	    for r in $(jq -r --arg p "$p" '[.plans[] | select(.id == $p)][0].locations[]' "$T/plans.json"); do
+    79	      api GET "regions/$r/availability" | jq -e --arg p "$p" '.available_plans | index($p)' > /dev/null 2>&1 || continue
+    80	      echo "$p $r $price" >> "$T/candidates.keep"; n=$((n + 1))
+    81	      echo "in stock: $p in $r at \$$(printf '%.3f' "$price")/h (VM_MIN $VM_MIN -> at most ~\$$est)"
+    82	    done
+    83	  done
+    84	  [ "$n" -gt 0 ] || die "none of PLANS ($PLANS) is in stock within MAX_USD"
+    85	  os=$(api GET "os?per_page=500" | jq -r '[.os[] | select(.arch == "x64" and (.name | test("^Ubuntu 24\\.04")))][0].id // empty')
+    86	  [ -n "$os" ] || die "Ubuntu 24.04 x64 not in Vultr's OS list"
+    87	  echo "OS: Ubuntu 24.04 x64 (id $os)"; setenv OS_ID "$os"
+    88	}
+    89	
+    90	cmd_cleanup() {   # leftovers of earlier crashed runs of this job (never this run's)
+    91	  local id label rest n=0 bad=0 key
+    92	  while read -r id label rest; do
+    93	    [ -n "$id" ] || continue
+    94	    [ "$id" = LISTFAIL ] && die "could not list instances: not creating a VM without checking for leftovers"
+    95	    [ "$label" = "$LABEL" ] && continue
+    96	    echo "leftover instance from an earlier run: $label ($id, $rest)"
+    97	    destroy_id "$id" && n=$((n + 1)) || bad=$((bad + 1))
+    98	  done < <(ours || echo "LISTFAIL")
+    99	  for key in $(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '.ssh_keys[]? | select((.name | startswith("kr-gpuprobe-")) and .name != $l) | .id'); do
+   100	    api DELETE "ssh-keys/$key" > /dev/null && echo "deleted leftover ssh key $key"
+   101	  done
+   102	  echo "cleanup: destroyed $n leftover instance(s)"
+   103	  [ "$bad" = 0 ] || die "$bad leftover instance(s) could not be destroyed: not creating another VM"
+   104	}
+   105	
+   106	cmd_create() {   # try each in-stock (plan, region) in order until one is accepted
+   107	  local key body id st ip i ids="" p r price
+   108	  rm -f "$KEYF" "$KEYF.pub"
+   109	  ssh-keygen -q -t ed25519 -N '' -C "$LABEL" -f "$KEYF" || die "ssh-keygen failed"
+   110	  key=$(api POST ssh-keys "$(jq -nc --arg n "$LABEL" --arg k "$(cat "$KEYF.pub")" '{name: $n, ssh_key: $k}')" | jq -r '.ssh_key.id // empty')
+   111	  if [ -z "$key" ]; then
+   112	    sleep 10; key=$(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '[.ssh_keys[]? | select(.name == $l) | .id] | if length == 1 then .[0] else empty end')
+   113	  fi
+   114	  [ -n "$key" ] || die "could not register the ssh key"
+   115	  setenv KEY_ID "$key"; echo "ssh key $key registered"
+   116	  id=""
+   117	  while read -r p r price; do
+   118	    body=$(jq -nc --arg r "$r" --arg p "$p" --argjson o "$OS_ID" --arg l "$LABEL" --arg t "$TAG" --arg k "$key" \
+   119	      '{region: $r, plan: $p, os_id: $o, label: $l, hostname: $l, tags: [$t], sshkey_id: [$k], backups: "disabled", enable_ipv6: false}')
+   120	    echo "create: $p in $r"
+   121	    id=$(api POST instances "$body" | jq -r '.instance.id // empty')
+   122	    if [ -z "$id" ] && [[ "$(lastcode)" != 4* ]]; then   # no answer or 5xx: it may exist; never POST twice
+   123	      for i in 1 2 3 4 5 6; do sleep 20; ids=$(ours | awk -v l="$LABEL" '$2 == l { print $1 }'); [ -n "$ids" ] && break; done
+   124	      [ "$(echo "$ids" | grep -c .)" -le 1 ] || die "more than one instance labelled $LABEL (destroy step removes all)"
+   125	      id=$ids; [ -n "$id" ] && echo "create answer was lost; adopted instance $id by its label"
+   126	    fi
+   127	    [ -n "$id" ] && { setenv PLAN "$p"; setenv REGION "$r"; setenv PRICE "$price"; break; }
+   128	    echo "  refused (HTTP $(lastcode)); trying the next option"
+   129	  done < "$T/candidates.keep"
+   130	  [ -n "$id" ] || die "every option was refused (see Vultr's answers above)"
+   131	  setenv VM_ID "$id"; setenv VM_START "$(date +%s)"; setenv DEADLINE $(( $(date +%s) + VM_MIN * 60 ))
+   132	  echo "instance $id ($LABEL) created: $PLAN in $REGION, \$$(printf '%.3f' "$PRICE")/h"
+   133	  for i in $(seq 1 60); do
+   134	    read -r st ip < <(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status) \(.instance.main_ip)"')
+   135	    [ "${st%%/*}" = active ] && [ -n "$ip" ] && [ "$ip" != 0.0.0.0 ] && break
+   136	    sleep 20
+   137	  done
+   138	  [ "${st%%/*}" = active ] && [ "$ip" != 0.0.0.0 ] || die "instance not active after 20 min ($st)"
+   139	  setenv VM_IP "$ip"; echo "active: $st, address $ip"
+   140	  for i in $(seq 1 40); do
+   141	    ssh "${SSHO[@]}" "root@$ip" true 2> /dev/null && { echo "ssh answers"; return 0; }
+   142	    sleep 20
+   143	  done
+   144	  die "ssh does not answer"
+   145	}
+   146	
+   147	cmd_start() {
+   148	  [ -n "${VM_IP:-}" ] || die "no VM"
+   149	  git archive --format=tar -o "$T/src.tar" HEAD && gzip -nf "$T/src.tar" || die "archive failed"
+   150	  ssh "${SSHO[@]}" "root@$VM_IP" 'mkdir -p /root/kr' && scp -q "${SSHO[@]}" "$T/src.tar.gz" "root@$VM_IP:/root/kr/src.tgz" \
+   151	    && scp -q "${SSHO[@]}" scripts/vultr_gpu_prof_vm.sh "root@$VM_IP:/root/kr_vm.sh" || die "upload failed"
+   152	  ssh "${SSHO[@]}" "root@$VM_IP" "setsid nohup bash /root/kr_vm.sh $DEADLINE > /root/kr_vm.log 2>&1 < /dev/null & sleep 3; cat /root/kr_phase" \
+   153	    || die "could not start the run on the VM"
+   154	}
+   155	
+   156	cmd_poll() {
+   157	  local stop=$(( DEADLINE + 120 )) ph last="" miss=0
+   158	  while [ "$(date +%s)" -lt "$stop" ]; do
+   159	    ph=$(timeout 60 ssh "${SSHO[@]}" "root@$VM_IP" "cat /root/kr_phase 2>/dev/null" 2> /dev/null)
+   160	    if [ -z "$ph" ]; then miss=$((miss + 1)); echo "$(date -u +%T) no answer over ssh ($miss)"; [ "$miss" -ge 10 ] && break
+   161	    else
+   162	      miss=0
+   163	      [ "$ph" != "$last" ] && { echo "$(date -u +%T) phase: $ph"; timeout 60 ssh "${SSHO[@]}" "root@$VM_IP" "tail -n 6 /root/kr_vm.log" 2> /dev/null | sed 's/^/  vm: /'; last=$ph; }
+   164	      case "$ph" in done*) echo "VM finished: $ph"; return 0;; esac
+   165	    fi
+   166	    sleep 30
+   167	  done
+   168	  echo "ERROR: no done marker by the deadline; fetching what there is" >&2; exit 1
+   169	}
+   170	
+   171	cmd_fetch() {
+   172	  local O=$T/out
+   173	  [ -n "${VM_IP:-}" ] || { echo "no VM, nothing to fetch"; return 0; }
+   174	  mkdir -p "$O"
+   175	  timeout 600 ssh "${SSHO[@]}" "root@$VM_IP" "tar -C /root -czf - prof kr_vm.log apt.log kr_phase 2>/dev/null" | tar -xzf - -C "$O" \
+   176	    || echo "WARNING: transfer incomplete"
+   177	  echo "plan ${PLAN:-?} region ${REGION:-?} price ${PRICE:-?}/h" > "$O/vm.txt"
+   178	  echo "== VM log (tail)"; tail -n 40 "$O/kr_vm.log" 2> /dev/null
+   179	  echo "== timing"; cat "$O/prof/timing.txt" 2> /dev/null
+   180	  echo "== counters probe"; head -20 "$O/prof/ncu_probe.txt" 2> /dev/null
+   181	  echo "== ncu summary"; head -60 "$O/prof/ncu_summary.txt" 2> /dev/null
+   182	}
+   183	
+   184	cmd_destroy() {
+   185	  local id rest rc=0 left i
+   186	  API_TRIES=3 API_MAX_TIME=20
+   187	  rm -f "$KEYF" "$KEYF.pub" "$T/kr_known_hosts"
+   188	  if [ -n "${VM_ID:-}" ]; then destroy_id "$VM_ID" || rc=1; fi
+   189	  while read -r id rest; do
+   190	    [ -n "$id" ] && [ "$id" != "${VM_ID:-}" ] && { echo "also destroying $id ($rest)"; destroy_id "$id" || rc=1; }
+   191	  done < <(ours | awk -v l="$LABEL" '$2 == l')
+   192	  for id in $({ echo "${KEY_ID:-}"; api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '.ssh_keys[]? | select(.name == $l) | .id'; } | sort -u); do
+   193	    api DELETE "ssh-keys/$id" > /dev/null && echo "deleted ssh key $id"
+   194	  done
+   195	  for i in 1 2 3 4 5 6; do
+   196	    sleep 10
+   197	    left=$(ours | awk -v l="$LABEL" '$2 == l') || { echo "ERROR: could not list instances to check" >&2; exit 1; }
+   198	    [ -z "$left" ] && break
+   199	  done
+   200	  echo "== this run's instances now:"; [ -n "$left" ] && echo "$left" || echo "(none)"
+   201	  if [ -n "${VM_START:-}" ] && [ -n "${PRICE:-}" ]; then
+   202	    awk -v s="$VM_START" -v n="$(date +%s)" -v p="$PRICE" 'BEGIN { h = (n - s) / 3600; printf "VM ran %.2f h: about $%.2f\n", h, h * p }'
+   203	  fi
+   204	  balance
+   205	  [ -z "$left" ] || { echo "ERROR: instance $LABEL remains: destroy it in the Vultr console (the reaper also will)" >&2; exit 1; }
+   206	  exit $rc
+   207	}
+   208	
+   209	case "${1:-}" in
+   210	  settings|cleanup|create|start|poll|fetch|destroy) "cmd_$1";;
+   211	  *) die "usage: $0 settings|cleanup|create|start|poll|fetch|destroy";;
+   212	esac
+
+
+===== FILE: llm/facts/repo/scripts/vultr_gpu_prof_vm.sh (77 lines) =====
+     1	#!/bin/bash
+     2	# VM side of scripts/vultr_gpu_prof.sh: on a fresh Vultr GPU VM (Ubuntu 24.04, root, our own NVIDIA driver), build
+     3	# tools/kr_search.cu and profile the fold kernels with Nsight Compute, which Vast containers refuse
+     4	# (ERR_NVGPUCTRPERM: the host driver restricts counters). Inputs: /root/kr/src.tgz (git archive + stitch dumps in
+     5	# prof_dumps/<pid>/). Output: /root/prof (logs, ncu report, CSV pages). Markers: /root/kr_phase.
+     6	# Usage: vultr_gpu_prof_vm.sh DEADLINE_EPOCH
+     7	set -uo pipefail
+     8	DEADLINE=${1:?deadline}
+     9	P=/root/prof; mkdir -p "$P"
+    10	phase() { echo "$*" > /root/kr_phase; echo "== $(date -u +%T) $*"; }
+    11	left() { echo $(( DEADLINE - $(date +%s) )); }
+    12	trap 'rc=$?; [ -f /root/kr_done ] || { echo "done exit-$rc" > /root/kr_phase; touch /root/kr_done; }' EXIT
+    13	export DEBIAN_FRONTEND=noninteractive
+    14	phase setup
+    15	cd /root/kr && tar xzf src.tgz || { phase "done untar-failed"; exit 1; }
+    16	for a in 1 2 3 4; do apt-get update -q > /root/apt.log 2>&1 && break; sleep $((15 * a)); done
+    17	apt-get install -y -q --no-install-recommends build-essential libfftw3-dev pciutils wget ca-certificates >> /root/apt.log 2>&1 \
+    18	  || { phase "done apt-failed"; exit 1; }
+    19	lspci | grep -i nvidia | tee "$P/lspci.txt"
+    20	if ! nvidia-smi > /dev/null 2>&1; then
+    21	  phase driver
+    22	  apt-get install -y -q nvidia-driver-570-server nvidia-utils-570-server >> /root/apt.log 2>&1 \
+    23	    || apt-get install -y -q nvidia-driver-550-server nvidia-utils-550-server >> /root/apt.log 2>&1 \
+    24	    || { phase "done driver-install-failed"; exit 1; }
+    25	  modprobe nvidia 2>> /root/apt.log || true
+    26	  nvidia-smi > /dev/null 2>&1 || { phase "done driver-not-loaded"; tail -20 /root/apt.log; exit 1; }
+    27	fi
+    28	nvidia-smi | tee "$P/nvidia-smi.txt"
+    29	nvidia-smi -q | grep -iE 'virtualization|vgpu|host vgpu|product name|driver version' | tee -a "$P/nvidia-smi.txt"
+    30	phase cuda
+    31	if ! command -v nvcc > /dev/null && [ ! -x /usr/local/cuda/bin/nvcc ]; then
+    32	  wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -O /root/ck.deb \
+    33	    && dpkg -i /root/ck.deb >> /root/apt.log 2>&1 && apt-get update -q >> /root/apt.log 2>&1 \
+    34	    && apt-get install -y -q --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6 cuda-nsight-compute-12-6 cuda-nsight-systems-12-6 >> /root/apt.log 2>&1 \
+    35	    || { phase "done cuda-install-failed"; tail -20 /root/apt.log; exit 1; }
+    36	fi
+    37	export PATH=/usr/local/cuda/bin:/usr/local/cuda-12.6/bin:$PATH
+    38	NCU=$(command -v ncu || ls /opt/nvidia/nsight-compute/*/ncu /usr/local/cuda*/bin/ncu 2>/dev/null | head -1)
+    39	echo "nvcc: $(nvcc --version | tail -1); ncu: ${NCU:-missing}" | tee "$P/tools.txt"
+    40	phase build
+    41	mkdir -p build
+    42	gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o > "$P/build.log" 2>&1 \
+    43	  && gcc -O3 -march=native -ffp-contract=off -c src/whiten.c -o build/whiten.o >> "$P/build.log" 2>&1 \
+    44	  && nvcc -O3 -std=c++17 -arch=native -lineinfo -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu \
+    45	       build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 >> "$P/build.log" 2>&1 \
+    46	  || { phase "done build-failed"; tail -30 "$P/build.log"; exit 1; }
+    47	nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke >> "$P/build.log" 2>&1 && ./build/cuda_smoke | tee "$P/cuda_smoke.txt"
+    48	export KR_GPU_LOCK_DIR=none KR_MAX_PERIOD=30 KR_PASSES=3 OMP_NUM_THREADS=1   # KBonus search settings, one process
+    49	phase timing
+    50	for d in prof_dumps/*/; do
+    51	  pid=$(basename "$d")
+    52	  /usr/bin/time -f "%e s wall, %M kB" -o "$P/time_$pid.txt" ./build/kr_search "$d" > "$P/fold_$pid.txt" 2> "$P/fold_$pid.err"
+    53	  echo "$pid: $(cat "$P/time_$pid.txt"); $(grep '^star ' "$P/fold_$pid.txt" | cut -c1-200)"
+    54	done | tee "$P/timing.txt"
+    55	phase counters
+    56	"$NCU" --target-processes all -k regex:cuda_smoke --launch-count 1 --metrics sm__cycles_elapsed.avg ./build/cuda_smoke > "$P/ncu_probe.txt" 2>&1
+    57	"$NCU" --target-processes all --launch-count 1 --metrics sm__cycles_elapsed.avg ./build/cuda_smoke >> "$P/ncu_probe.txt" 2>&1
+    58	if grep -q 'ERR_NVGPUCTRPERM\|ERR_NVGPU\|not supported\|No kernels were profiled' "$P/ncu_probe.txt" && ! grep -q 'sm__cycles_elapsed' "$P/ncu_probe.txt"; then
+    59	  phase "done no-counters"; cat "$P/ncu_probe.txt"; touch /root/kr_done; exit 0
+    60	fi
+    61	phase ncu
+    62	pid=$(ls prof_dumps | head -1)
+    63	[ "$(left)" -gt 900 ] || { phase "done no-time-for-ncu"; touch /root/kr_done; exit 0; }
+    64	timeout $(( $(left) - 300 )) "$NCU" --target-processes all --import-source yes --set full \
+    65	  -k regex:'screen_kernel|refine_dense_kernel|refine_sparse_kernel' --launch-skip 0 --launch-count 18 \
+    66	  -o "$P/fold_$pid" ./build/kr_search "prof_dumps/$pid/" > "$P/ncu_run.log" 2>&1
+    67	echo "ncu exit $?"; tail -5 "$P/ncu_run.log"
+    68	if [ -f "$P/fold_$pid.ncu-rep" ]; then
+    69	  "$NCU" --import "$P/fold_$pid.ncu-rep" --page details --csv > "$P/ncu_details.csv" 2> /dev/null
+    70	  "$NCU" --import "$P/fold_$pid.ncu-rep" --page details > "$P/ncu_details.txt" 2> /dev/null
+    71	  "$NCU" --import "$P/fold_$pid.ncu-rep" --print-summary per-kernel > "$P/ncu_summary.txt" 2> /dev/null
+    72	  "$NCU" --import "$P/fold_$pid.ncu-rep" --page source --csv --print-source sass,cuda > "$P/ncu_source.csv" 2> /dev/null || true
+    73	  phase "done ok"
+    74	else
+    75	  phase "done ncu-no-report"
+    76	fi
+    77	touch /root/kr_done
+
+
+===== FILE: llm/facts/repo/scripts/vultr_nasa.sh (243 lines) =====
+     1	#!/bin/bash
+     2	# Runner side of .github/workflows/vultr.yml, ACTION=nasa: rent ONE Vultr CPU VM, run NASA's TPS there
+     3	# (scripts/vultr_nasa_vm.sh), bring the results back, ALWAYS destroy the VM. docs/vultr_nasa.md.
+     4	# Usage: scripts/vultr_nasa.sh settings|cleanup|create|start|poll|fetch|destroy
+     5	# VULTR_API_KEY is read only by the API steps (settings, cleanup, create, destroy). It is sent to
+     6	# api.vultr.com on curl's stdin (never on a command line), never printed, never sent to the VM.
+     7	# State between steps: $GITHUB_ENV (VM_ID, KEY_ID, VM_IP, ...) and $RUNNER_TEMP.
+     8	set -uo pipefail
+     9	T=${RUNNER_TEMP:-/tmp}
+    10	LABEL=kr-nasa-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}   # instance label = ssh key name
+    11	TAG=kr-auto
+    12	KEYF=$T/kr_vm_key
+    13	SSHO=(-i "$KEYF" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$T/kr_known_hosts"
+    14	      -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o LogLevel=ERROR)
+    15	setenv() { echo "$1=$2" >> "${GITHUB_ENV:-/dev/null}"; export "$1=$2"; }
+    16	# the key stays a shell variable: not exported to curl, jq, ssh or anything else this script starts
+    17	export -n VULTR_API_KEY 2>/dev/null || true
+    18	die() { echo "ERROR: $*" >&2; exit 1; }
+    19	
+    20	# api METHOD PATH [JSON]: body on stdout; HTTP >= 300 -> only Vultr's error text on stderr, return 1;
+    21	# the last HTTP code is in $T/api.code (000 = no answer). The response body file is removed (a create
+    22	# reply holds the VM's root password, which is never needed: we log in with our own key).
+    23	# Retries: GET and DELETE on network errors, 429 and 5xx; POST only on 429, because a POST whose answer
+    24	# was lost may have created something (callers then look it up by label instead of posting again).
+    25	# API_TRIES / API_MAX_TIME shorten this in the destroy step, which runs against a deadline.
+    26	api() {
+    27	  local m=$1 p=$2 d=${3:-} code try args
+    28	  [ -n "${VULTR_API_KEY:-}" ] || die "VULTR_API_KEY is not set"
+    29	  for try in $(seq 1 "${API_TRIES:-5}"); do
+    30	    args=(-sS --max-time "${API_MAX_TIME:-60}" -X "$m" -o "$T/api.body" -w '%{http_code}' -H @-)
+    31	    [ -n "$d" ] && args+=(-H 'Content-Type: application/json' --data "$d")
+    32	    code=$(printf 'Authorization: Bearer %s\n' "$VULTR_API_KEY" | curl "${args[@]}" "https://api.vultr.com/v2/$p") || code=000
+    33	    echo "$code" > "$T/api.code"
+    34	    case "$code" in
+    35	      2??) cat "$T/api.body" 2>/dev/null; rm -f "$T/api.body"; return 0;;
+    36	      429) sleep $(( try * 5 ));;
+    37	      000|5??) [ "$m" = POST ] && break; sleep $(( try * 5 ));;
+    38	      *) break;;
+    39	    esac
+    40	  done
+    41	  echo "api $m $p: HTTP $code $(jq -r '.error? // empty' "$T/api.body" 2>/dev/null | head -c 300)" >&2
+    42	  rm -f "$T/api.body"; return 1
+    43	}
+    44	lastcode() { cat "$T/api.code" 2>/dev/null || echo 000; }
+    45	balance() { api GET account | jq -r '"account: balance \(.account.balance) (negative = credit left), pending charges \(.account.pending_charges)"' || true; }
+    46	ours() {     # instances of this automation: tag kr-auto and label kr-nasa-*; "id label status created"
+    47	  api GET "instances?per_page=500" | jq -r --arg t "$TAG" \
+    48	    '.instances[]? | select(((.tags // []) | index($t)) and (.label | startswith("kr-nasa-"))) | "\(.id) \(.label) \(.status) \(.date_created)"'
+    49	}
+    50	destroy_id() {   # destroy one instance, retrying while it is still being built (locked)
+    51	  local id=$1 i
+    52	  for i in $(seq 1 15); do
+    53	    api DELETE "instances/$id" > /dev/null && { echo "destroyed instance $id"; return 0; }
+    54	    if ! api GET "instances/$id" > /dev/null 2>&1 && [ "$(lastcode)" = 404 ]; then echo "instance $id is gone"; return 0; fi
+    55	    sleep 20
+    56	  done
+    57	  echo "could not destroy instance $id" >&2; return 1
+    58	}
+    59	conf() {
+    60	  [ -f vultr.conf ] || die "vultr.conf missing"
+    61	  source vultr.conf
+    62	  PLAN=${PLAN:-voc-g-32c-128gb-640s-amd}; RUN_MIN=${RUN_MIN:-270}; MAX_USD=${MAX_USD:-8}
+    63	  [[ "${STAGE:-}" =~ ^[A-Za-z0-9._-]+$ ]] || die "STAGE must be set (letters, digits, . _ -)"
+    64	  [[ "${LIST:-}" =~ ^data/[A-Za-z0-9._/-]+$ ]] && [ -f "$LIST" ] || die "LIST must be a file under data/ ($LIST)"
+    65	  [[ "$RUN_MIN" =~ ^[0-9]+$ ]] && [ "$RUN_MIN" -ge 10 ] && [ "$RUN_MIN" -le 270 ] \
+    66	    || die "RUN_MIN must be 10..270 (setup 30 + search + poll/fetch/destroy must end well inside 350 min)"
+    67	  [ -z "${NJOBS:-}" ] || [[ "$NJOBS" =~ ^[0-9]+$ ]] || die "NJOBS must be a number"
+    68	  [[ "$MAX_USD" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "MAX_USD must be a number"
+    69	  [[ "$PLAN" =~ ^[a-z0-9-]+$ ]] || die "bad PLAN"
+    70	}
+    71	
+    72	cmd_settings() {
+    73	  conf
+    74	  local plan price est os region r prefer locs
+    75	  setenv JOB_START "$(date +%s)"
+    76	  # the VM's search must end by then: setup (<= 30 min) + RUN_MIN, leaving ~25 min for fetch and destroy
+    77	  setenv DEADLINE $(( JOB_START + (RUN_MIN + 30) * 60 ))
+    78	  setenv STAGE "$STAGE"; setenv LIST "$LIST"; setenv PLAN "$PLAN"; setenv RUN_MIN "$RUN_MIN"; setenv LABEL "$LABEL"
+    79	  balance
+    80	  plan=$(for t in voc vc2 vhf vhp; do api GET "plans?type=$t&per_page=500"; done | jq -s -c --arg p "$PLAN" '[.[].plans[]? | select(.id == $p)][0] // empty')
+    81	  [ -n "$plan" ] || die "plan $PLAN not found"
+    82	  price=$(jq -r 'if (.hourly_cost | type) == "number" and .hourly_cost > 0 then .hourly_cost
+    83	                  elif (.monthly_cost | type) == "number" and .monthly_cost > 0 then .monthly_cost / 730
+    84	                  else empty end' <<< "$plan")
+    85	  [[ "$price" =~ ^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$ ]] && awk -v h="$price" 'BEGIN { exit !(h > 0) }' \
+    86	    || die "no usable price for plan $PLAN ('$price'): not starting"
+    87	  # billed time: setup (30) + RUN_MIN + poll, fetch and destroy (30): the job's 350-minute limit at most
+    88	  est=$(awk -v h="$price" -v m="$RUN_MIN" 'BEGIN { printf "%.2f", h * (m + 60) / 60 }')
+    89	  echo "plan $PLAN: $(jq -r '"\(.vcpu_count) vCPU, \(.ram) MB RAM"' <<< "$plan"), \$$(printf '%.3f' "$price")/h; RUN_MIN $RUN_MIN -> at most ~\$$est (MAX_USD $MAX_USD)"
+    90	  awk -v e="$est" -v m="$MAX_USD" 'BEGIN { exit !(e <= m) }' || die "estimated \$$est is above MAX_USD=$MAX_USD: not starting"
+    91	  setenv PRICE "$price"
+    92	  os=$(api GET "os?per_page=500" | jq -r '[.os[] | select(.arch == "x64" and (.name | test("^Ubuntu 24\\.04")))][0].id // empty')
+    93	  [ -n "$os" ] || die "Ubuntu 24.04 x64 not in Vultr's OS list"
+    94	  echo "OS: Ubuntu 24.04 x64 (id $os)"; setenv OS_ID "$os"
+    95	  # region: REGION from vultr.conf, else the first of the plan's locations (US east first: the light curves
+    96	  # come from STScI's S3 bucket in us-east-1) that reports the plan as available now
+    97	  locs=$(jq -r '.locations[]' <<< "$plan")
+    98	  prefer="${REGION:-} ewr atl mia ord dfw sjc lax sea $locs"
+    99	  region=""
+   100	  for r in $prefer; do
+   101	    grep -qx "$r" <<< "$locs" || continue
+   102	    if api GET "regions/$r/availability" | jq -e --arg p "$PLAN" '.available_plans | index($p)' > /dev/null; then region=$r; break; fi
+   103	  done
+   104	  [ -n "$region" ] || die "plan $PLAN is not available in any of its regions now ($(echo $locs))"
+   105	  echo "region: $region"; setenv REGION "$region"
+   106	  echo "list: $LIST ($(grep -c '^[0-9]' "$LIST") stars), stage $STAGE, NJOBS ${NJOBS:-auto}, OCT_TIMEOUT ${OCT_TIMEOUT:-9000}"
+   107	  echo "search ends by $(date -u -d "@$DEADLINE" +%FT%TZ) at the latest"
+   108	}
+   109	
+   110	cmd_cleanup() {   # leftovers of earlier crashed runs (never this run's)
+   111	  local id label rest n=0 bad=0 key
+   112	  while read -r id label rest; do
+   113	    [ -n "$id" ] || continue
+   114	    [ "$id" = LISTFAIL ] && die "could not list instances: not creating a VM without checking for leftovers"
+   115	    [ "$label" = "$LABEL" ] && continue
+   116	    echo "leftover instance from an earlier run: $label ($id, $rest)"
+   117	    destroy_id "$id" && n=$((n + 1)) || bad=$((bad + 1))
+   118	  done < <(ours || echo "LISTFAIL")
+   119	  for key in $(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '.ssh_keys[]? | select((.name | startswith("kr-nasa-")) and .name != $l) | .id'); do
+   120	    api DELETE "ssh-keys/$key" > /dev/null && echo "deleted leftover ssh key $key"
+   121	  done
+   122	  echo "cleanup: destroyed $n leftover instance(s)"
+   123	  [ "$bad" = 0 ] || die "$bad leftover instance(s) could not be destroyed: not creating another VM"
+   124	}
+   125	
+   126	cmd_create() {
+   127	  local key body id st ip i ids=""
+   128	  rm -f "$KEYF" "$KEYF.pub"
+   129	  ssh-keygen -q -t ed25519 -N '' -C "$LABEL" -f "$KEYF" || die "ssh-keygen failed"
+   130	  key=$(api POST ssh-keys "$(jq -nc --arg n "$LABEL" --arg k "$(cat "$KEYF.pub")" '{name: $n, ssh_key: $k}')" | jq -r '.ssh_key.id // empty')
+   131	  if [ -z "$key" ]; then   # the answer may have been lost after Vultr registered it: look it up by name
+   132	    sleep 10; key=$(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '[.ssh_keys[]? | select(.name == $l) | .id] | if length == 1 then .[0] else empty end')
+   133	  fi
+   134	  [ -n "$key" ] || die "could not register the ssh key"
+   135	  setenv KEY_ID "$key"; echo "ssh key $key registered"
+   136	  body=$(jq -nc --arg r "$REGION" --arg p "$PLAN" --argjson o "$OS_ID" --arg l "$LABEL" --arg t "$TAG" --arg k "$key" \
+   137	    '{region: $r, plan: $p, os_id: $o, label: $l, hostname: $l, tags: [$t], sshkey_id: [$k], backups: "disabled", enable_ipv6: false}')
+   138	  id=$(api POST instances "$body" | jq -r '.instance.id // empty')
+   139	  if [ -z "$id" ] && [[ "$(lastcode)" != 4* ]]; then   # no answer or 5xx: it may exist; never POST twice
+   140	    for i in 1 2 3 4 5 6; do
+   141	      sleep 20; ids=$(ours | awk -v l="$LABEL" '$2 == l { print $1 }')
+   142	      [ -n "$ids" ] && break
+   143	    done
+   144	    [ "$(echo "$ids" | grep -c .)" -le 1 ] || die "more than one instance labelled $LABEL (destroy step removes all)"
+   145	    id=$ids; [ -n "$id" ] && echo "create answer was lost; adopted instance $id by its label"
+   146	  fi
+   147	  [ -n "$id" ] || die "could not create the instance"
+   148	  setenv VM_ID "$id"; setenv VM_START "$(date +%s)"
+   149	  echo "instance $id ($LABEL) created: $PLAN in $REGION"
+   150	  for i in $(seq 1 60); do   # up to 20 min to become active with an address
+   151	    read -r st ip < <(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status) \(.instance.main_ip)"')
+   152	    [ "${st%%/*}" = active ] && [ -n "$ip" ] && [ "$ip" != 0.0.0.0 ] && break
+   153	    sleep 20
+   154	  done
+   155	  [ "${st%%/*}" = active ] && [ "$ip" != 0.0.0.0 ] || die "instance not active after 20 min ($st)"
+   156	  setenv VM_IP "$ip"; echo "active: $st, address $ip"
+   157	  for i in $(seq 1 40); do   # up to ~15 min for sshd
+   158	    ssh "${SSHO[@]}" "root@$ip" true 2> /dev/null && { echo "ssh answers"; return 0; }
+   159	    sleep 20
+   160	  done
+   161	  die "ssh does not answer"
+   162	}
+   163	
+   164	cmd_start() {
+   165	  [ -n "${VM_IP:-}" ] || die "no VM"
+   166	  scp -q "${SSHO[@]}" scripts/vultr_nasa_vm.sh "root@$VM_IP:/root/kr_vm.sh" || die "scp failed"
+   167	  ssh "${SSHO[@]}" "root@$VM_IP" "setsid nohup bash /root/kr_vm.sh https://github.com/$GITHUB_REPOSITORY.git $GITHUB_REF_NAME $GITHUB_SHA $DEADLINE > /root/kr_vm.log 2>&1 < /dev/null & sleep 3; cat /root/kr_phase" \
+   168	    || die "could not start the run on the VM"
+   169	}
+   170	
+   171	cmd_poll() {   # every 60 s until the VM says done; an ssh drop only costs one line
+   172	  local stop=$(( DEADLINE + 240 )) line last="" miss=0 n
+   173	  n=$(grep -c '^[0-9]' "$LIST")
+   174	  while [ "$(date +%s)" -lt "$stop" ]; do
+   175	    line=$(ssh "${SSHO[@]}" "root@$VM_IP" "cat /root/kr_phase 2>/dev/null; echo '|'; ls /root/out/*/stars 2>/dev/null | wc -l; echo '|'; head -qn1 /root/out/*/stars/*.txt 2>/dev/null | awk '{ print \$3 }' | sort | uniq -c | tr -s ' \n' ' '; echo '|'; cut -d' ' -f1-3 /proc/loadavg" 2> /dev/null | tr '\n' ' ')
+   176	    if [ -z "$line" ]; then miss=$((miss + 1)); echo "$(date -u +%T) no answer over ssh ($miss)"
+   177	    else
+   178	      miss=0
+   179	      IFS='|' read -r ph done_n st load <<< "$line"
+   180	      echo "$(date -u +%T) $(echo $ph) | stars done $(echo $done_n)/$n | $(echo $st) | load $(echo $load)"
+   181	      case "$ph" in
+   182	        "done search-finished"*|"done search-time-limit"*) echo "VM finished: $(echo $ph)"; return 0;;
+   183	        done*) echo "ERROR: VM stopped: $(echo $ph) (results and log are fetched, the VM destroyed)" >&2; exit 1;;
+   184	      esac
+   185	      if [ "$ph" != "$last" ]; then
+   186	        ssh "${SSHO[@]}" "root@$VM_IP" "tail -n 5 /root/kr_vm.log" 2> /dev/null | sed 's/^/  vm: /'; last=$ph
+   187	      fi
+   188	    fi
+   189	    sleep 60
+   190	  done
+   191	  echo "ERROR: past the deadline without a done marker; fetching what there is" >&2; exit 1
+   192	}
+   193	
+   194	cmd_fetch() {   # results back in oracle.yml's artifact layout: $RUNNER_TEMP/out/<STAGE>/stars/*.txt
+   195	  local O=$T/out/$STAGE el nj np ns nl
+   196	  [ -n "${VM_IP:-}" ] || { echo "no VM, nothing to fetch"; return 0; }
+   197	  mkdir -p "$O"
+   198	  ssh "${SSHO[@]}" "root@$VM_IP" "test -d /root/out && tar -C /root/out --exclude='./*/locks' --exclude='./*/tmp' -czf - ." \
+   199	    | tar -xzf - -C "$T/out" || echo "WARNING: result transfer incomplete"
+   200	  ssh "${SSHO[@]}" "root@$VM_IP" "cat /root/kr_vm.log; echo == apt; tail -n 30 /root/apt.log; echo == build; tail -n 30 /root/build.log" > "$O/vultr_vm.log" 2> /dev/null || true
+   201	  echo "== VM log (tail)"; tail -n 25 "$O/vultr_vm.log"
+   202	  [ -d "$O/stars" ] || { echo "ERROR: no stars directory: the run did not reach the search" >&2; exit 1; }
+   203	  read -r el nj np < <(awk '/^vultr_run/ { for (i = 1; i < NF; i++) { if ($i == "wall_s") w = $(i+1); if ($i == "njobs") j = $(i+1); if ($i == "nproc") p = $(i+1) } } END { print w + 0, j + 0, p + 0 }' "$O/vultr_run.txt" 2> /dev/null || echo "0 0 0")
+   204	  ns=$(ls "$O/stars" | wc -l); nl=$(grep -c '^[0-9]' "$LIST")
+   205	  echo "== wall $el s for $ns stars with $nj parallel ($np threads)"
+   206	  head -qn1 "$O"/stars/*.txt 2> /dev/null | awk '{ print $3 }' | sort | uniq -c
+   207	  head -qn1 "$O"/stars/*.txt 2> /dev/null
+   208	  grep -h '^nasatce ' "$O"/stars/*.txt 2> /dev/null || true
+   209	  echo "stars/day at this rate: $(( ns * 86400 / (el > 0 ? el : 1) ))"
+   210	  echo "not finished (time limit or never started): $(( nl - ns )) of $nl"
+   211	}
+   212	
+   213	cmd_destroy() {   # if: always(); destroys by id and by label, deletes the key, then proves nothing is left
+   214	  local id rest rc=0 left i keys
+   215	  API_TRIES=3 API_MAX_TIME=20   # each call at most ~1.5 min; the step has 15 min (the scheduled reaper is the backstop)
+   216	  rm -f "$KEYF" "$KEYF.pub" "$T/kr_known_hosts"
+   217	  if [ -n "${VM_ID:-}" ]; then destroy_id "$VM_ID" || rc=1; fi
+   218	  while read -r id rest; do   # a create that answered after the step died, or any other copy of this run
+   219	    [ -n "$id" ] && [ "$id" != "${VM_ID:-}" ] && { echo "also destroying $id ($rest)"; destroy_id "$id" || rc=1; }
+   220	  done < <(ours | awk -v l="$LABEL" '$2 == l')
+   221	  for id in $({ echo "${KEY_ID:-}"; api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '.ssh_keys[]? | select(.name == $l) | .id'; } | sort -u); do
+   222	    api DELETE "ssh-keys/$id" > /dev/null && echo "deleted ssh key $id"
+   223	  done
+   224	  keys=$(api GET "ssh-keys?per_page=500" | jq -r --arg l "$LABEL" '.ssh_keys[]? | select(.name == $l) | .id') || keys="?"
+   225	  [ -z "$keys" ] || { echo "WARNING: ssh key $LABEL still registered ($keys): the next run or the reaper deletes it" >&2; }
+   226	  for i in 1 2 3 4 5 6; do   # a destroyed instance can take a moment to leave the list
+   227	    sleep 10
+   228	    left=$(ours) || { echo "ERROR: could not list instances to check" >&2; exit 1; }
+   229	    [ -z "$left" ] && break
+   230	  done
+   231	  echo "== instances with tag $TAG now:"; [ -n "$left" ] && echo "$left" || echo "(none)"
+   232	  if [ -n "${VM_START:-}" ] && [ -n "${PRICE:-}" ]; then
+   233	    awk -v s="$VM_START" -v n="$(date +%s)" -v p="$PRICE" 'BEGIN { h = (n - s) / 3600; printf "VM ran %.2f h: about $%.2f\n", h, h * p }'
+   234	  fi
+   235	  balance
+   236	  [ -z "$left" ] || { echo "ERROR: instances with tag $TAG remain: destroy them in the Vultr console" >&2; exit 1; }
+   237	  exit $rc
+   238	}
+   239	
+   240	case "${1:-}" in
+   241	  settings|cleanup|create|start|poll|fetch|destroy) "cmd_$1";;
+   242	  *) die "usage: $0 settings|cleanup|create|start|poll|fetch|destroy";;
+   243	esac

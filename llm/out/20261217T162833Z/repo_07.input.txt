@@ -1,0 +1,1881 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_07.txt (11 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	src/whiten.h  (branch origin/vet-v24)
+     3	src/wt_slide.c  (branch origin/followup-ports)
+     4	src/wt_slide.h  (branch origin/followup-ports)
+     5	src/wt_slide_cuda.cu  (branch origin/followup-ports)
+     6	src/wt_slide_cuda.h  (branch origin/followup-ports)
+     7	tests/asan/asan_overflow_demo.c  (branch origin/vet-v24)
+     8	tests/c/synth.h  (branch origin/vet-v24)
+     9	tests/c/test_api_edges.c  (branch origin/vet-v24)
+    10	tests/c/test_kernel_equiv.c  (branch origin/vet-v24)
+    11	tests/c/test_regression_phase_count.c  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/src/whiten.h (126 lines) =====
+     1	/* whiten.h - C port of NASA Kepler TPS noise whitening and single-event statistics.
+     2	 *
+     3	 * Mirrors kepler-pipeline (commit f58b21d) for the DR25 TPS configuration:
+     4	 *   noiseEstimationByQuarterEnabled = true, useOutlierFreeFlux = true,
+     5	 *   waveletFamily = daub, waveletFilterLength = 12, varianceWindowLengthMultiplier = 7,
+     6	 *   superResolutionFactor = 3, usePolyFitTransitModel = true.
+     7	 *
+     8	 * NASA sources, all under source-code/matlab:
+     9	 *   common/mfiles/wavelet/@waveletClass/  set_filter_banks, set_outlier_vectors,
+    10	 *       set_extended_flux, private/extend_flux, private/remove_outliers,
+    11	 *       overcomplete_wavelet_transform, set_whitening_coefficients,
+    12	 *       compute_statistics_time_series, apply_whitening_to_time_series,
+    13	 *       reconstruct_time_series_from_wavelets, private/extract_flux
+    14	 *   common/mfiles/stat_dsp/               moving_circular_mad, circfilt
+    15	 *   tps/search/mex/median_filter.c        (window handling as compiled: see wh_set_median_odd_fix)
+    16	 *   tps/search/mfiles/                    fill_missing_quarters_via_reflection, get_quarter_lengths,
+    17	 *       load_master_pulse_polyfit, @superResolutionClass/set_trial_transit_pulse,
+    18	 *       set_statistics_time_series_shift_length, set_hires_statistics_time_series,
+    19	 *       @tpsClass/compute_cdpp_time_series (identify_positive_outliers)
+    20	 *
+    21	 * Arrays are column-major as in MATLAB: quarter q of an extended series starts at q*F, and band b
+    22	 * of quarter q of a coefficient array starts at (q*nb + b)*F. Quarter and band numbers are 0-based
+    23	 * here (NASA's iBand = b + 1). All functions return 0 on success and -1 on bad input.
+    24	 */
+    25	#ifndef KR_WHITEN_H
+    26	#define KR_WHITEN_H
+    27	
+    28	#ifdef __cplusplus
+    29	extern "C" {
+    30	#endif
+    31	
+    32	#define WH_SUPERRES 3          /* superResolutionFactor */
+    33	#define WH_FILTER_LEN 12       /* Daubechies-12 */
+    34	#define WH_POLYFIT_LEN 103     /* load_master_pulse_polyfit */
+    35	#define WH_MEDFILT_LIMIT 9000  /* MEDFILT1_BLKSZ_LIMIT in moving_circular_mad */
+    36	
+    37	extern const double wh_daub12[WH_FILTER_LEN];     /* daubcqf(12, 'min') as used by TPS */
+    38	extern const double wh_master_pulse[WH_POLYFIT_LEN];
+    39	
+    40	/* Filter banks and FFT plans for one extended length F (a power of two >= the filter length).
+    41	 * Shared and read-only once built; build contexts from one thread (FFTW's planner is not
+    42	 * thread-safe), then use them from any number of threads. */
+    43	typedef struct wh_ctx wh_ctx;
+    44	wh_ctx *wh_ctx_new(int F, const double *h0, int filter_len);
+    45	void    wh_ctx_free(wh_ctx *c);
+    46	int     wh_ctx_nbands(const wh_ctx *c);
+    47	
+    48	/* Quarter layout from per-cadence quarter labels (get_intra_quarter_cadence_labels; -1 = none). */
+    49	typedef struct {
+    50	  int n_cad;   /* cadences */
+    51	  int nq;      /* observed quarters (labels != -1), ascending label */
+    52	  int F;       /* 2^nextpow2(longest quarter) */
+    53	  int *label;  /* [nq] */
+    54	  int *len;    /* [nq] cadences per quarter */
+    55	  int *off;    /* [nq + 1] offsets into idx */
+    56	  int *idx;    /* cadence indices of each quarter, ascending */
+    57	} wh_layout;
+    58	int  wh_layout_init(wh_layout *lay, const int *qlabel, int n_cad);
+    59	void wh_layout_free(wh_layout *lay);
+    60	
+    61	/* One star after set_outlier_vectors + set_extended_flux, with both wavelet transforms
+    62	 * (they do not depend on the trial pulse duration). */
+    63	typedef struct {
+    64	  const wh_ctx *ctx;
+    65	  wh_layout lay;
+    66	  int nb;
+    67	  double *ext;          /* F*nq extended flux, outliers kept (correlation input) */
+    68	  double *ext_clean;    /* F*nq outliers replaced by fill values (whitening input) */
+    69	  double *xc;           /* F*nb*nq OWT of ext */
+    70	  double *xw;           /* F*nb*nq OWT of ext_clean */
+    71	  int *rank_abs;        /* F*nb*nq rank of |xw| within its (quarter, band) column */
+    72	  double *sorted_abs;   /* F*nb*nq |xw| sorted ascending per column */
+    73	  double *gmad_last;    /* [nq] median(|x - median(x)|) of the last band (whole column) */
+    74	  unsigned char *outlier; /* n_cad outlier indicators after set_extended_flux */
+    75	  double *fill;         /* n_cad: fill value at outlier cadences, 0 elsewhere */
+    76	} wh_star;
+    77	
+    78	/* flux: n_cad samples; outlier: n_cad indicators; fill_values: one per outlier, in cadence
+    79	 * order (n_fill must equal the number of outliers). */
+    80	int  wh_star_init(wh_star *s, const wh_ctx *ctx, const double *flux, const int *qlabel, int n_cad,
+    81	                  const unsigned char *outlier, const double *fill_values, int n_fill);
+    82	void wh_star_free(wh_star *s);
+    83	
+    84	/* set_whitening_coefficients(varianceWindowCadences): w is F*nb*nq. */
+    85	int wh_whitening_coefficients(const wh_star *s, int variance_window, double *w);
+    86	
+    87	/* set_trial_transit_pulse (polyfit model, factor 3): p holds 3 pulses of stride width + 1. */
+    88	int wh_trial_pulses(int width, double *p, int *plen);
+    89	
+    90	/* compute_statistics_time_series for one pulse; corr and norm have n_cad entries. Returns 1 when an
+    91	 * output is not finite (a normalization sum below zero: MATLAB's sqrt would turn it complex and
+    92	 * compute_cdpp_time_series would mark the duration invalid), so callers should do the same. */
+    93	int wh_statistics(const wh_star *s, const double *w, const double *pulse, int plen, int shift,
+    94	                  double *corr, double *norm);
+    95	
+    96	/* set_hires_statistics_time_series for pulse width `width` (cadences): corr_hr and norm_hr have
+    97	 * 3*n_cad entries, interleaved as NASA's (cadence-major). Returns 1 on non-finite output, as above. */
+    98	int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, double *norm_hr);
+    99	
+   100	/* apply_whitening_to_time_series on the star's extended flux; out has n_cad entries. */
+   101	int wh_whitened_flux(const wh_star *s, const double *w, double *out);
+   102	
+   103	/* identify_positive_outliers; idx_out (capacity n_cad) gets 0-based cadence indices, ascending.
+   104	 * Returns the count (0 for empty input), or -1. */
+   105	int wh_positive_outliers(const double *whitened, const double *flux, int n_cad, double threshold,
+   106	                         int *idx_out);
+   107	
+   108	/* Pulse width and variance window of compute_cdpp_time_series for a trial duration in hours. */
+   109	int wh_pulse_width(double cadences_per_hour, double duration_hours);
+   110	int wh_variance_window(int pulse_width, double multiplier);
+   111	
+   112	/* Test hooks. moving_circular_mad(x, navg, 1, subtract, scale) on any vector (out has n entries);
+   113	 * fill_missing_quarters_via_reflection of col[len..F-1] (overwritten) from col[0..len-1]. */
+   114	int wh_moving_circular_mad(const double *x, int n, int navg, int subtract, int scale, double *out);
+   115	int wh_owt(const wh_ctx *c, const double *x, double *out);   /* overcomplete_wavelet_transform, F*nb */
+   116	int wh_reflect_fill(double *col, int len, int F);
+   117	
+   118	/* NASA's median_filter.c intends to make even windows odd (`windowSize = windowSize--;`), but that
+   119	 * statement is undefined behaviour and gcc/clang leave the window unchanged. 0 (default) reproduces
+   120	 * the compiled behaviour; 1 applies the intended fix (for measuring the bug's effect). */
+   121	void wh_set_median_odd_fix(int on);
+   122	
+   123	#ifdef __cplusplus
+   124	}
+   125	#endif
+   126	#endif
+
+
+===== FILE: llm/facts/repo/src/wt_slide.c (667 lines) =====
+     1	/* wt_slide.c - C99 + OpenMP port of wotan 2.1.2 sliding time-window robust detrenders.
+     2	 *
+     3	 * Ported from wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke):
+     4	 *   wotan/flatten.py, wotan/slider.py, wotan/location_estimates.py,
+     5	 *   wotan/gaps.py, wotan/constants.py.
+     6	 */
+     7	#include "wt_slide.h"
+     8	
+     9	#include <math.h>
+    10	#include <stddef.h>
+    11	#include <stdint.h>
+    12	#include <stdlib.h>
+    13	#include <string.h>
+    14	
+    15	#ifdef _OPENMP
+    16	#include <omp.h>
+    17	#endif
+    18	
+    19	#define WT_PI 3.141592653589793238462643383279502884
+    20	
+    21	/* ---------- Parameter helpers ---------- */
+    22	
+    23	int wt_method_valid(int method) {
+    24	  switch (method) {
+    25	    case WT_METHOD_BIWEIGHT:
+    26	    case WT_METHOD_ANDREWSINEWAVE:
+    27	    case WT_METHOD_WELSCH:
+    28	    case WT_METHOD_MEDIAN:
+    29	    case WT_METHOD_MEAN:
+    30	    case WT_METHOD_HAMPELFILT:
+    31	    case WT_METHOD_HUBER_PSI:
+    32	      return 1;
+    33	    default:
+    34	      return 0;
+    35	  }
+    36	}
+    37	
+    38	double wt_default_cval(int method) {
+    39	  switch (method) {
+    40	    case WT_METHOD_BIWEIGHT:       return 5.0;
+    41	    case WT_METHOD_ANDREWSINEWAVE: return 1.339;
+    42	    case WT_METHOD_WELSCH:         return 2.11;
+    43	    case WT_METHOD_HAMPELFILT:     return 3.0;
+    44	    case WT_METHOD_HUBER_PSI:      return 1.28;
+    45	    default:                       return 0.0;
+    46	  }
+    47	}
+    48	
+    49	int wt_resolve_params(double window_length, double edge_cutoff, double break_tolerance,
+    50	                      double cval, int method, double *bt_out, double *cval_out) {
+    51	  if (!wt_method_valid(method)) return WT_ERR_METHOD;
+    52	  if (!isfinite(window_length) || window_length <= 0.0) return WT_ERR_ARG;
+    53	  if (!isfinite(edge_cutoff)) return WT_ERR_ARG;
+    54	  if (isnan(break_tolerance)) return WT_ERR_ARG;
+    55	  if (isnan(cval) || isinf(cval)) return WT_ERR_ARG;
+    56	
+    57	  if (break_tolerance < 0.0) {
+    58	    *bt_out = window_length * 0.5;
+    59	  } else if (break_tolerance == 0.0) {
+    60	    *bt_out = (double)INFINITY;
+    61	  } else {
+    62	    *bt_out = break_tolerance;
+    63	  }
+    64	
+    65	  *cval_out = (cval <= 0.0) ? wt_default_cval(method) : cval;
+    66	  return WT_OK;
+    67	}
+    68	
+    69	/* ---------- Stable merge sort (indices by key) ---------- */
+    70	
+    71	static void merge_sort_idx(const double *key, size_t *idx, size_t *tmp, size_t n) {
+    72	  for (size_t width = 1; width < n; width <<= 1) {
+    73	    for (size_t i = 0; i < n; i += 2 * width) {
+    74	      size_t mid = i + width;
+    75	      if (mid > n) mid = n;
+    76	      size_t end = i + 2 * width;
+    77	      if (end > n) end = n;
+    78	      size_t a = i, b = mid, k = i;
+    79	      while (a < mid && b < end) {
+    80	        if (key[idx[a]] <= key[idx[b]]) {
+    81	          tmp[k++] = idx[a++];
+    82	        } else {
+    83	          tmp[k++] = idx[b++];
+    84	        }
+    85	      }
+    86	      while (a < mid) tmp[k++] = idx[a++];
+    87	      while (b < end) tmp[k++] = idx[b++];
+    88	    }
+    89	    memcpy(idx, tmp, n * sizeof(size_t));
+    90	  }
+    91	}
+    92	
+    93	/* Iterative heapsort for sorting initial window buffers in-place (O(w log w) worst case). */
+    94	static void heapsort_double(double *a, size_t n) {
+    95	  if (n < 2) return;
+    96	  for (size_t start = n / 2; start > 0; ) {
+    97	    start--;
+    98	    size_t root = start;
+    99	    double val = a[root];
+   100	    for (;;) {
+   101	      size_t child = 2 * root + 1;
+   102	      if (child >= n) break;
+   103	      if (child + 1 < n && a[child] < a[child + 1]) child++;
+   104	      if (val >= a[child]) break;
+   105	      a[root] = a[child];
+   106	      root = child;
+   107	    }
+   108	    a[root] = val;
+   109	  }
+   110	  for (size_t end = n - 1; end > 0; end--) {
+   111	    double val = a[end];
+   112	    a[end] = a[0];
+   113	    size_t root = 0;
+   114	    for (;;) {
+   115	      size_t child = 2 * root + 1;
+   116	      if (child >= end) break;
+   117	      if (child + 1 < end && a[child] < a[child + 1]) child++;
+   118	      if (val >= a[child]) break;
+   119	      a[root] = a[child];
+   120	      root = child;
+   121	    }
+   122	    a[root] = val;
+   123	  }
+   124	}
+   125	
+   126	/* ---------- Preprocessing: NaN removal, stable sort, gap splitting ---------- */
+   127	
+   128	void wt_prepared_free(wt_prepared *p) {
+   129	  if (!p) return;
+   130	  free(p->time);
+   131	  free(p->flux);
+   132	  free(p->mask);
+   133	  free(p->orig_idx);
+   134	  free(p->seg_off);
+   135	  memset(p, 0, sizeof(*p));
+   136	}
+   137	
+   138	int wt_prepare(const double *time, const double *flux, const unsigned char *mask,
+   139	               size_t n, double break_tolerance, wt_prepared *out) {
+   140	  memset(out, 0, sizeof(*out));
+   141	  out->n_in = n;
+   142	
+   143	  size_t n_valid = 0;
+   144	  for (size_t i = 0; i < n; i++) {
+   145	    if (isfinite(time[i]) && isfinite(flux[i])) n_valid++;
+   146	  }
+   147	  out->n_valid = n_valid;
+   148	  if (n_valid == 0) return WT_OK;
+   149	
+   150	  double *vt = (double *)malloc(n_valid * sizeof(double));
+   151	  double *vf = (double *)malloc(n_valid * sizeof(double));
+   152	  unsigned char *vm = (unsigned char *)malloc(n_valid * sizeof(unsigned char));
+   153	  size_t *oidx = (size_t *)malloc(n_valid * sizeof(size_t));
+   154	  if (!vt || !vf || !vm || !oidx) {
+   155	    free(vt); free(vf); free(vm); free(oidx);
+   156	    return WT_ERR_MEM;
+   157	  }
+   158	
+   159	  size_t k = 0;
+   160	  int unsorted = 0;
+   161	  for (size_t i = 0; i < n; i++) {
+   162	    if (isfinite(time[i]) && isfinite(flux[i])) {
+   163	      if (k > 0 && time[i] < vt[k - 1]) unsorted = 1;
+   164	      vt[k] = time[i];
+   165	      vf[k] = flux[i];
+   166	      vm[k] = mask ? (mask[i] ? 1 : 0) : 1;
+   167	      oidx[k] = i;
+   168	      k++;
+   169	    }
+   170	  }
+   171	
+   172	  if (unsorted) {
+   173	    size_t *perm = (size_t *)malloc(n_valid * sizeof(size_t));
+   174	    size_t *tmp = (size_t *)malloc(n_valid * sizeof(size_t));
+   175	    double *st = (double *)malloc(n_valid * sizeof(double));
+   176	    double *sf = (double *)malloc(n_valid * sizeof(double));
+   177	    unsigned char *sm = (unsigned char *)malloc(n_valid * sizeof(unsigned char));
+   178	    size_t *so = (size_t *)malloc(n_valid * sizeof(size_t));
+   179	    if (!perm || !tmp || !st || !sf || !sm || !so) {
+   180	      free(perm); free(tmp); free(st); free(sf); free(sm); free(so);
+   181	      free(vt); free(vf); free(vm); free(oidx);
+   182	      return WT_ERR_MEM;
+   183	    }
+   184	    for (size_t i = 0; i < n_valid; i++) perm[i] = i;
+   185	    merge_sort_idx(vt, perm, tmp, n_valid);
+   186	    for (size_t i = 0; i < n_valid; i++) {
+   187	      size_t p = perm[i];
+   188	      st[i] = vt[p];
+   189	      sf[i] = vf[p];
+   190	      sm[i] = vm[p];
+   191	      so[i] = oidx[p];
+   192	    }
+   193	    free(perm); free(tmp);
+   194	    free(vt); free(vf); free(vm); free(oidx);
+   195	    vt = st; vf = sf; vm = sm; oidx = so;
+   196	  }
+   197	
+   198	  /* Gap splitting: matches wotan.gaps.get_gaps_indexes (diff(time) > break_tolerance). */
+   199	  size_t n_seg = 1;
+   200	  for (size_t i = 1; i < n_valid; i++) {
+   201	    if (vt[i] - vt[i - 1] > break_tolerance) n_seg++;
+   202	  }
+   203	  size_t *seg_off = (size_t *)malloc((n_seg + 1) * sizeof(size_t));
+   204	  if (!seg_off) {
+   205	    free(vt); free(vf); free(vm); free(oidx);
+   206	    return WT_ERR_MEM;
+   207	  }
+   208	  size_t s = 0;
+   209	  seg_off[s++] = 0;
+   210	  for (size_t i = 1; i < n_valid; i++) {
+   211	    if (vt[i] - vt[i - 1] > break_tolerance) seg_off[s++] = i;
+   212	  }
+   213	  seg_off[s] = n_valid;
+   214	
+   215	  out->n_seg = n_seg;
+   216	  out->time = vt;
+   217	  out->flux = vf;
+   218	  out->mask = vm;
+   219	  out->orig_idx = oidx;
+   220	  out->seg_off = seg_off;
+   221	  return WT_OK;
+   222	}
+   223	
+   224	/* ---------- Sorted sliding-window primitives (wotan/slider.py) ---------- */
+   225	
+   226	static size_t lower_bound_double(const double *buf, size_t n, double val) {
+   227	  size_t lo = 0, hi = n;
+   228	  while (lo < hi) {
+   229	    size_t mid = lo + ((hi - lo) >> 1);
+   230	    if (buf[mid] < val) lo = mid + 1;
+   231	    else hi = mid;
+   232	  }
+   233	  return lo;
+   234	}
+   235	
+   236	static size_t buf_insert(double *buf, size_t n, double val) {
+   237	  size_t pos = lower_bound_double(buf, n, val);
+   238	  if (pos < n) memmove(buf + pos + 1, buf + pos, (n - pos) * sizeof(double));
+   239	  buf[pos] = val;
+   240	  return n + 1;
+   241	}
+   242	
+   243	static size_t buf_remove(double *buf, size_t n, double val) {
+   244	  size_t pos = lower_bound_double(buf, n, val);
+   245	  if (pos + 1 < n) memmove(buf + pos, buf + pos + 1, (n - pos - 1) * sizeof(double));
+   246	  return n - 1;
+   247	}
+   248	
+   249	static void buf_replace(double *buf, size_t n, double old_val, double new_val) {
+   250	  size_t k = lower_bound_double(buf, n, old_val);
+   251	  if (new_val >= old_val) {
+   252	    while (k + 1 < n && buf[k + 1] < new_val) {
+   253	      buf[k] = buf[k + 1];
+   254	      k++;
+   255	    }
+   256	  } else {
+   257	    while (k > 0 && buf[k - 1] > new_val) {
+   258	      buf[k] = buf[k - 1];
+   259	      k--;
+   260	    }
+   261	  }
+   262	  buf[k] = new_val;
+   263	}
+   264	
+   265	/* Exact port of wotan.slider._median_mad_sorted: O(log n) median and MAD of sorted s[0..n-1]. */
+   266	static void median_mad_sorted(const double *s, size_t n, double *med_out, double *mad_out) {
+   267	  double med = (n & 1u) ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
+   268	  *med_out = med;
+   269	
+   270	  int64_t r = (int64_t)lower_bound_double(s, n, med);
+   271	  int64_t ni = (int64_t)n;
+   272	  int64_t na = r;
+   273	  int64_t nb = ni - r;
+   274	  int64_t K = (ni - 1) / 2 + 1;
+   275	  int64_t lo = (K - nb > 0) ? (K - nb) : 0;
+   276	  int64_t hi = (K < na) ? K : na;
+   277	  const double inf = (double)INFINITY;
+   278	  double v1 = 0.0, v2 = 0.0;
+   279	
+   280	  while (lo <= hi) {
+   281	    int64_t i = lo + ((hi - lo) >> 1);
+   282	    int64_t j = K - i;
+   283	    double a_left  = (i > 0)  ? (med - s[r - i])     : -inf;
+   284	    double a_right = (i < na) ? (med - s[r - 1 - i]) :  inf;
+   285	    double b_left  = (j > 0)  ? (s[r + j - 1] - med) : -inf;
+   286	    double b_right = (j < nb) ? (s[r + j] - med)     :  inf;
+   287	    if (a_left > b_right) {
+   288	      hi = i - 1;
+   289	    } else if (b_left > a_right) {
+   290	      lo = i + 1;
+   291	    } else {
+   292	      v1 = (a_left > b_left) ? a_left : b_left;
+   293	      v2 = ((n & 1u) == 0u) ? ((a_right < b_right) ? a_right : b_right) : v1;
+   294	      break;
+   295	    }
+   296	  }
+   297	  *mad_out = 0.5 * (v1 + v2);
+   298	}
+   299	
+   300	/* ---------- Location estimators (wotan/location_estimates.py) ---------- */
+   301	
+   302	static double irls_step(const double *data, size_t n, double center, double cmad, int method) {
+   303	  double sum_dw = 0.0;
+   304	  double sum_w = 0.0;
+   305	  if (method == WT_METHOD_BIWEIGHT) {
+   306	    for (size_t j = 0; j < n; j++) {
+   307	      double distance = data[j] - center;
+   308	      double dmad = distance * cmad;
+   309	      if (fabs(dmad) >= 1.0) continue;
+   310	      double t = 1.0 - dmad * dmad;
+   311	      double weight = t * t;
+   312	      sum_dw += distance * weight;
+   313	      sum_w += weight;
+   314	    }
+   315	  } else if (method == WT_METHOD_ANDREWSINEWAVE) {
+   316	    for (size_t j = 0; j < n; j++) {
+   317	      double distance = data[j] - center;
+   318	      double dmad = distance * cmad;
+   319	      if (dmad == 0.0) dmad = 1e-10;  /* avoid 0/0, matching wotan */
+   320	      if (fabs(dmad) >= WT_PI) continue;
+   321	      double weight = sin(dmad) / dmad;
+   322	      sum_dw += distance * weight;
+   323	      sum_w += weight;
+   324	    }
+   325	  } else { /* WT_METHOD_WELSCH */
+   326	    for (size_t j = 0; j < n; j++) {
+   327	      double distance = data[j] - center;
+   328	      double dmad = distance * cmad;
+   329	      if (fabs(dmad) >= 1.0) continue;
+   330	      double weight = exp(-0.5 * dmad * dmad);
+   331	      sum_dw += distance * weight;
+   332	      sum_w += weight;
+   333	    }
+   334	  }
+   335	  return center + sum_dw / sum_w;
+   336	}
+   337	
+   338	static double location_iter_core(const double *data, size_t n, double med, double mad,
+   339	                                 double cval, int method) {
+   340	  double center = med;
+   341	  if (mad == 0.0) return center;
+   342	
+   343	  double cmad = 1.0 / (cval * mad);
+   344	  double tol = WT_FTOL * mad;
+   345	  int n_iter = 0;
+   346	
+   347	  while (n_iter < WT_MAX_ITER) {
+   348	    double c1 = irls_step(data, n, center, cmad, method);
+   349	    n_iter++;
+   350	    if (fabs(c1 - center) <= tol || n_iter >= WT_MAX_ITER) return c1;
+   351	
+   352	    double c2 = irls_step(data, n, c1, cmad, method);
+   353	    n_iter++;
+   354	    if (fabs(c2 - c1) <= tol) return c2;
+   355	
+   356	    double step1 = c1 - center;
+   357	    double step2 = c2 - c1;
+   358	    center = c2;
+   359	    /* Aitken extrapolation for biweight only (wotan location_iter_core). */
+   360	    if (method == WT_METHOD_BIWEIGHT && step1 != 0.0) {
+   361	      double rate = step2 / step1;
+   362	      if (rate > 0.0 && rate < 0.9) {
+   363	        center = c2 + step2 * rate / (1.0 - rate);
+   364	      }
+   365	    }
+   366	  }
+   367	  return center;
+   368	}
+   369	
+   370	static double eval_hampelfilt(const double *data, size_t n, double med, double mad, double cval) {
+   371	  double thresh = cval * mad;
+   372	  double sum = 0.0;
+   373	  for (size_t j = 0; j < n; j++) {
+   374	    sum += (fabs(data[j] - med) >= thresh) ? med : data[j];
+   375	  }
+   376	  return sum / (double)n;
+   377	}
+   378	
+   379	static double eval_huber_psi(const double *data, size_t n, double med, double mad, double cval) {
+   380	  if (mad == 0.0) return med;
+   381	  double inv_mad = 1.0 / mad;
+   382	  double a = 0.0;
+   383	  size_t b = 0;
+   384	  for (size_t j = 0; j < n; j++) {
+   385	    double y = (data[j] - med) * inv_mad;
+   386	    if (fabs(y) <= cval) b++;
+   387	    if (y > cval) y = cval;
+   388	    else if (y < -cval) y = -cval;
+   389	    a += y;
+   390	  }
+   391	  if (b == 0) return med;
+   392	  return med + mad * a / (double)b;
+   393	}
+   394	
+   395	/* ---------- Segment slider (wotan/slider.py) ---------- */
+   396	
+   397	static void compute_window_bounds(const double *time, size_t size, double half_window,
+   398	                                  size_t *idx_start, size_t *idx_end) {
+   399	  size_t lo = 0, hi = 0;
+   400	  for (size_t i = 0; i < size; i++) {
+   401	    double t_lo = time[i] - half_window;
+   402	    double t_hi = time[i] + half_window;
+   403	    while (lo < size && time[lo] < t_lo) lo++;
+   404	    while (hi < size && time[hi] < t_hi) hi++;
+   405	    idx_start[i] = lo;
+   406	    idx_end[i] = hi;
+   407	  }
+   408	}
+   409	
+   410	static void sliding_chunk(const double *time, const double *flux, const unsigned char *mask,
+   411	                          const size_t *idx_start, const size_t *idx_end,
+   412	                          size_t i0, size_t i1, double low_t, double hi_t,
+   413	                          double cval, int method, double *buf, double *out) {
+   414	  size_t n = 0;
+   415	  int have_buf = 0;
+   416	  size_t cur_lo = 0, cur_hi = 0;
+   417	
+   418	  for (size_t i = i0; i < i1; i++) {
+   419	    if (!(time[i] >= low_t && time[i] <= hi_t)) continue;
+   420	    size_t lo = idx_start[i];
+   421	    size_t hi = idx_end[i];
+   422	    if (!have_buf || lo >= cur_hi) {
+   423	      n = 0;
+   424	      for (size_t j = lo; j < hi; j++) {
+   425	        if (mask[j]) buf[n++] = flux[j];
+   426	      }
+   427	      heapsort_double(buf, n);
+   428	      have_buf = 1;
+   429	    } else {
+   430	      size_t j_out = cur_lo;
+   431	      size_t j_in = cur_hi;
+   432	      for (;;) {
+   433	        while (j_out < lo && !mask[j_out]) j_out++;
+   434	        while (j_in < hi && !mask[j_in]) j_in++;
+   435	        if (j_out < lo && j_in < hi) {
+   436	          buf_replace(buf, n, flux[j_out], flux[j_in]);
+   437	          j_out++;
+   438	          j_in++;
+   439	        } else if (j_out < lo) {
+   440	          n = buf_remove(buf, n, flux[j_out]);
+   441	          j_out++;
+   442	        } else if (j_in < hi) {
+   443	          n = buf_insert(buf, n, flux[j_in]);
+   444	          j_in++;
+   445	        } else {
+   446	          break;
+   447	        }
+   448	      }
+   449	    }
+   450	    cur_lo = lo;
+   451	    cur_hi = hi;
+   452	
+   453	    if (n == 0) continue; /* stays NAN */
+   454	    if (method == WT_METHOD_MEDIAN) {
+   455	      out[i] = (n & 1u) ? buf[n / 2] : 0.5 * (buf[n / 2 - 1] + buf[n / 2]);
+   456	      continue;
+   457	    }
+   458	    double med, mad;
+   459	    median_mad_sorted(buf, n, &med, &mad);
+   460	    if (method == WT_METHOD_HAMPELFILT) {
+   461	      out[i] = eval_hampelfilt(buf, n, med, mad, cval);
+   462	    } else if (method == WT_METHOD_HUBER_PSI) {
+   463	      out[i] = eval_huber_psi(buf, n, med, mad, cval);
+   464	    } else if (mad == 0.0) {
+   465	      out[i] = med;
+   466	    } else {
+   467	      out[i] = location_iter_core(buf, n, med, mad, cval, method);
+   468	    }
+   469	  }
+   470	}
+   471	
+   472	static int run_segment(const double *time, const double *flux, const unsigned char *mask,
+   473	                       size_t size, double window_length, double edge_cutoff,
+   474	                       double cval, int method, int allow_omp, double *out) {
+   475	  for (size_t i = 0; i < size; i++) out[i] = (double)NAN;
+   476	  if (size == 0) return WT_OK;
+   477	
+   478	  double half_window = window_length * 0.5;
+   479	  double ec = (edge_cutoff > half_window) ? half_window : edge_cutoff;
+   480	  double low_t = time[0] + ec;
+   481	  double hi_t = time[size - 1] - ec;
+   482	  if (low_t > hi_t) return WT_OK;
+   483	
+   484	  size_t *idx_start = (size_t *)malloc(size * sizeof(size_t));
+   485	  size_t *idx_end = (size_t *)malloc(size * sizeof(size_t));
+   486	  if (!idx_start || !idx_end) {
+   487	    free(idx_start);
+   488	    free(idx_end);
+   489	    return WT_ERR_MEM;
+   490	  }
+   491	  compute_window_bounds(time, size, half_window, idx_start, idx_end);
+   492	
+   493	  if (method == WT_METHOD_MEAN) {
+   494	    /* Prefix sums relative to flux[0] for O(1) per point with low round-off. */
+   495	    double ref = flux[0];
+   496	    double *csum = (double *)malloc((size + 1) * sizeof(double));
+   497	    size_t *ccount = (size_t *)malloc((size + 1) * sizeof(size_t));
+   498	    if (!csum || !ccount) {
+   499	      free(csum); free(ccount);
+   500	      free(idx_start); free(idx_end);
+   501	      return WT_ERR_MEM;
+   502	    }
+   503	    csum[0] = 0.0;
+   504	    ccount[0] = 0;
+   505	    for (size_t j = 0; j < size; j++) {
+   506	      if (mask[j]) {
+   507	        csum[j + 1] = csum[j] + (flux[j] - ref);
+   508	        ccount[j + 1] = ccount[j] + 1;
+   509	      } else {
+   510	        csum[j + 1] = csum[j];
+   511	        ccount[j + 1] = ccount[j];
+   512	      }
+   513	    }
+   514	    for (size_t i = 0; i < size; i++) {
+   515	      if (time[i] >= low_t && time[i] <= hi_t) {
+   516	        size_t count = ccount[idx_end[i]] - ccount[idx_start[i]];
+   517	        if (count > 0) {
+   518	          out[i] = ref + (csum[idx_end[i]] - csum[idx_start[i]]) / (double)count;
+   519	        }
+   520	      }
+   521	    }
+   522	    free(csum);
+   523	    free(ccount);
+   524	    free(idx_start);
+   525	    free(idx_end);
+   526	    return WT_OK;
+   527	  }
+   528	
+   529	  size_t max_window = 1;
+   530	  for (size_t i = 0; i < size; i++) {
+   531	    size_t w = idx_end[i] - idx_start[i];
+   532	    if (w > max_window) max_window = w;
+   533	  }
+   534	
+   535	  size_t n_chunks = size / (4 * max_window);
+   536	  if (n_chunks < 1) n_chunks = 1;
+   537	  if (n_chunks > 256) n_chunks = 256;
+   538	
+   539	  int err = WT_OK;
+   540	#ifdef _OPENMP
+   541	  if (allow_omp && n_chunks > 1 && !omp_in_parallel()) {
+   542	    #pragma omp parallel for schedule(dynamic)
+   543	    for (size_t c = 0; c < n_chunks; c++) {
+   544	      double *buf = (double *)malloc(max_window * sizeof(double));
+   545	      if (!buf) {
+   546	        #pragma omp atomic write
+   547	        err = WT_ERR_MEM;
+   548	        continue;
+   549	      }
+   550	      size_t i0 = (c * size) / n_chunks;
+   551	      size_t i1 = ((c + 1) * size) / n_chunks;
+   552	      sliding_chunk(time, flux, mask, idx_start, idx_end, i0, i1, low_t, hi_t,
+   553	                    cval, method, buf, out);
+   554	      free(buf);
+   555	    }
+   556	  } else
+   557	#else
+   558	  (void)allow_omp;
+   559	#endif
+   560	  {
+   561	    double *buf = (double *)malloc(max_window * sizeof(double));
+   562	    if (!buf) {
+   563	      err = WT_ERR_MEM;
+   564	    } else {
+   565	      sliding_chunk(time, flux, mask, idx_start, idx_end, 0, size, low_t, hi_t,
+   566	                    cval, method, buf, out);
+   567	      free(buf);
+   568	    }
+   569	  }
+   570	
+   571	  free(idx_start);
+   572	  free(idx_end);
+   573	  return err;
+   574	}
+   575	
+   576	/* ---------- Public API ---------- */
+   577	
+   578	static int flatten_one(const double *time, const double *flux, const unsigned char *mask,
+   579	                       size_t n, double window_length, double edge_cutoff,
+   580	                       double bt, double cval, int method, int allow_omp, double *trend) {
+   581	  for (size_t i = 0; i < n; i++) trend[i] = (double)NAN;
+   582	
+   583	  wt_prepared prep;
+   584	  int rc = wt_prepare(time, flux, mask, n, bt, &prep);
+   585	  if (rc != WT_OK) return rc;
+   586	  if (prep.n_valid == 0) {
+   587	    wt_prepared_free(&prep);
+   588	    return WT_OK;
+   589	  }
+   590	
+   591	  double *seg_trend = (double *)malloc(prep.n_valid * sizeof(double));
+   592	  if (!seg_trend) {
+   593	    wt_prepared_free(&prep);
+   594	    return WT_ERR_MEM;
+   595	  }
+   596	
+   597	  for (size_t s = 0; s < prep.n_seg; s++) {
+   598	    size_t s0 = prep.seg_off[s];
+   599	    size_t s1 = prep.seg_off[s + 1];
+   600	    rc = run_segment(prep.time + s0, prep.flux + s0, prep.mask + s0, s1 - s0,
+   601	                     window_length, edge_cutoff, cval, method, allow_omp, seg_trend + s0);
+   602	    if (rc != WT_OK) {
+   603	      free(seg_trend);
+   604	      wt_prepared_free(&prep);
+   605	      return rc;
+   606	    }
+   607	  }
+   608	
+   609	  /* Scatter back to input order; wotan.flatten turns exact 0.0 trends into NaN. */
+   610	  for (size_t i = 0; i < prep.n_valid; i++) {
+   611	    double v = seg_trend[i];
+   612	    trend[prep.orig_idx[i]] = (v == 0.0) ? (double)NAN : v;
+   613	  }
+   614	
+   615	  free(seg_trend);
+   616	  wt_prepared_free(&prep);
+   617	  return WT_OK;
+   618	}
+   619	
+   620	int wt_flatten(const double *time, const double *flux, const unsigned char *mask, size_t n,
+   621	               double window_length, double edge_cutoff, double break_tolerance,
+   622	               double cval, int method, double *trend) {
+   623	  if (!time || !flux || !trend || n == 0) return WT_ERR_ARG;
+   624	  double bt = 0.0, eff_cval = 0.0;
+   625	  int rc = wt_resolve_params(window_length, edge_cutoff, break_tolerance, cval, method,
+   626	                             &bt, &eff_cval);
+   627	  if (rc != WT_OK) return rc;
+   628	  return flatten_one(time, flux, mask, n, window_length, edge_cutoff, bt, eff_cval,
+   629	                     method, 1, trend);
+   630	}
+   631	
+   632	int wt_flatten_batch(const double *time, const double *flux, const unsigned char *mask,
+   633	                     size_t nstar, const size_t *offset,
+   634	                     double window_length, double edge_cutoff, double break_tolerance,
+   635	                     double cval, int method, double *trend) {
+   636	  if (!time || !flux || !trend || !offset || nstar == 0) return WT_ERR_ARG;
+   637	  if (offset[0] != 0) return WT_ERR_ARG;
+   638	  for (size_t s = 0; s < nstar; s++) {
+   639	    if (offset[s + 1] < offset[s]) return WT_ERR_ARG;
+   640	  }
+   641	
+   642	  double bt = 0.0, eff_cval = 0.0;
+   643	  int rc = wt_resolve_params(window_length, edge_cutoff, break_tolerance, cval, method,
+   644	                             &bt, &eff_cval);
+   645	  if (rc != WT_OK) return rc;
+   646	
+   647	  int first_err = WT_OK;
+   648	#ifdef _OPENMP
+   649	  #pragma omp parallel for schedule(dynamic)
+   650	#endif
+   651	  for (size_t s = 0; s < nstar; s++) {
+   652	    size_t a = offset[s];
+   653	    size_t b = offset[s + 1];
+   654	    if (b == a) continue;
+   655	    int r = flatten_one(time + a, flux + a, mask ? (mask + a) : NULL, b - a,
+   656	                        window_length, edge_cutoff, bt, eff_cval, method, 0, trend + a);
+   657	    if (r != WT_OK) {
+   658	#ifdef _OPENMP
+   659	      #pragma omp critical
+   660	#endif
+   661	      {
+   662	        if (first_err == WT_OK) first_err = r;
+   663	      }
+   664	    }
+   665	  }
+   666	  return first_err;
+   667	}
+
+
+===== FILE: llm/facts/repo/src/wt_slide.h (104 lines) =====
+     1	/* wt_slide.h - C99 + OpenMP port of wotan 2.1.2 sliding time-window robust detrenders.
+     2	 *
+     3	 * Ported from wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke):
+     4	 *   wotan/flatten.py, wotan/slider.py, wotan/location_estimates.py,
+     5	 *   wotan/gaps.py, wotan/constants.py.
+     6	 *
+     7	 * Supported methods (wotan integer codes):
+     8	 *   1  WT_METHOD_BIWEIGHT        Tukey's biweight (default cval = 5.0)
+     9	 *   2  WT_METHOD_ANDREWSINEWAVE  Andrews' sine wave (default cval = 1.339)
+    10	 *   3  WT_METHOD_WELSCH          Welsch (default cval = 2.11)
+    11	 *   5  WT_METHOD_MEDIAN          Sliding median
+    12	 *   6  WT_METHOD_MEAN            Sliding mean (prefix sums)
+    13	 *   9  WT_METHOD_HAMPELFILT      Hampel filter (default cval = 3.0)
+    14	 *   10 WT_METHOD_HUBER_PSI       One-step Huber psi M-estimator (default cval = 1.28)
+    15	 *
+    16	 * Mask semantics (matching wotan's running_segment):
+    17	 *   mask == NULL: all points are usable.
+    18	 *   mask[i] != 0: usable sample (included in window fits).
+    19	 *   mask[i] == 0: masked sample (excluded from window fits; trend is still evaluated at i).
+    20	 *   Note: Python wotan.flatten(..., mask=...) takes the boolean inverse (True = masked).
+    21	 *
+    22	 * Return codes:
+    23	 *   0               WT_OK          Success.
+    24	 *  -1               WT_ERR_ARG     Invalid argument (NULL pointer, n == 0, non-finite/non-positive
+    25	 *                                  window_length, non-finite edge_cutoff/break_tolerance/cval,
+    26	 *                                  or non-monotonic batch offsets).
+    27	 *  -2               WT_ERR_METHOD  Unsupported method code.
+    28	 *  -3               WT_ERR_MEM     Host memory allocation failure.
+    29	 *  -10              WT_ERR_CUDA    CUDA runtime or kernel error (used by wt_slide_cuda).
+    30	 */
+    31	#ifndef KR_WT_SLIDE_H
+    32	#define KR_WT_SLIDE_H
+    33	
+    34	#include <stddef.h>
+    35	
+    36	#ifdef __cplusplus
+    37	extern "C" {
+    38	#endif
+    39	
+    40	#define WT_OK          0
+    41	#define WT_ERR_ARG    -1
+    42	#define WT_ERR_METHOD -2
+    43	#define WT_ERR_MEM    -3
+    44	#define WT_ERR_CUDA  -10
+    45	
+    46	#define WT_METHOD_BIWEIGHT        1
+    47	#define WT_METHOD_ANDREWSINEWAVE  2
+    48	#define WT_METHOD_WELSCH          3
+    49	#define WT_METHOD_MEDIAN          5
+    50	#define WT_METHOD_MEAN            6
+    51	#define WT_METHOD_HAMPELFILT      9
+    52	#define WT_METHOD_HUBER_PSI      10
+    53	
+    54	#define WT_FTOL          1e-6  /* wotan.constants.FTOL */
+    55	#define WT_MAX_ITER      1000  /* IRLS iteration cap in location_iter_core */
+    56	
+    57	/* Return wotan's default cval for a method code (0.0 for median/mean/unknown). */
+    58	double wt_default_cval(int method);
+    59	
+    60	/* Return 1 if method is one of the supported codes above, 0 otherwise. */
+    61	int wt_method_valid(int method);
+    62	
+    63	/* Validate common arguments and resolve effective break_tolerance and cval.
+    64	 * break_tolerance < 0 -> window_length / 2; break_tolerance == 0 -> INFINITY.
+    65	 * cval <= 0 -> wt_default_cval(method). */
+    66	int wt_resolve_params(double window_length, double edge_cutoff, double break_tolerance,
+    67	                      double cval, int method, double *bt_out, double *cval_out);
+    68	
+    69	/* Preprocessed light curve: finite (time, flux) points, stably sorted by ascending time,
+    70	 * split into gap-separated segments. Exposed so wt_slide_cuda can share host bookkeeping. */
+    71	typedef struct {
+    72	  size_t n_in;          /* original input length */
+    73	  size_t n_valid;       /* number of finite (time, flux) points */
+    74	  size_t n_seg;         /* number of gap-separated segments */
+    75	  double *time;         /* [n_valid] sorted finite times */
+    76	  double *flux;         /* [n_valid] corresponding finite fluxes */
+    77	  unsigned char *mask;  /* [n_valid] 1 = usable, 0 = masked */
+    78	  size_t *orig_idx;     /* [n_valid] index in original input array */
+    79	  size_t *seg_off;      /* [n_seg + 1] segment boundaries in [0, n_valid] */
+    80	} wt_prepared;
+    81	
+    82	int  wt_prepare(const double *time, const double *flux, const unsigned char *mask,
+    83	                size_t n, double break_tolerance, wt_prepared *out);
+    84	void wt_prepared_free(wt_prepared *p);
+    85	
+    86	/* Compute the sliding time-window trend for a single light curve of length n.
+    87	 * Writes trend[0..n-1] in input order. Non-finite inputs and points with no usable window
+    88	 * samples (or outside edge_cutoff, or with trend == 0) receive NAN. */
+    89	int wt_flatten(const double *time, const double *flux, const unsigned char *mask, size_t n,
+    90	               double window_length, double edge_cutoff, double break_tolerance,
+    91	               double cval, int method, double *trend);
+    92	
+    93	/* Compute trends for nstar concatenated light curves (star s occupies [offset[s], offset[s+1])).
+    94	 * offset has length nstar + 1 with offset[0] == 0 and offset[s] <= offset[s+1].
+    95	 * Parallelized over stars with OpenMP when compiled with -fopenmp. */
+    96	int wt_flatten_batch(const double *time, const double *flux, const unsigned char *mask,
+    97	                     size_t nstar, const size_t *offset,
+    98	                     double window_length, double edge_cutoff, double break_tolerance,
+    99	                     double cval, int method, double *trend);
+   100	
+   101	#ifdef __cplusplus
+   102	}
+   103	#endif
+   104	#endif
+
+
+===== FILE: llm/facts/repo/src/wt_slide_cuda.cu (486 lines) =====
+     1	/* wt_slide_cuda.cu - CUDA (FP64) port of wotan 2.1.2 sliding time-window robust detrenders.
+     2	 *
+     3	 * Ported from wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke):
+     4	 *   wotan/flatten.py, wotan/slider.py, wotan/location_estimates.py,
+     5	 *   wotan/gaps.py, wotan/constants.py.
+     6	 */
+     7	#include "wt_slide_cuda.h"
+     8	
+     9	#include <cuda_runtime.h>
+    10	#include <math.h>
+    11	#include <stddef.h>
+    12	#include <stdint.h>
+    13	#include <stdlib.h>
+    14	#include <string.h>
+    15	
+    16	#define WT_CUDA_PI 3.141592653589793238462643383279502884
+    17	
+    18	/* ---------- Device helpers ---------- */
+    19	
+    20	__device__ static size_t d_lower_bound(const double *arr, size_t lo, size_t hi, double val) {
+    21	  while (lo < hi) {
+    22	    size_t mid = lo + ((hi - lo) >> 1);
+    23	    if (arr[mid] < val) lo = mid + 1;
+    24	    else hi = mid;
+    25	  }
+    26	  return lo;
+    27	}
+    28	
+    29	/* Iterative 3-way quickselect with median-of-three pivot.
+    30	 * Places the k-th smallest element at a[k], with all a[0..k-1] <= a[k] and a[k+1..n-1] >= a[k].
+    31	 * O(n) average and O(n) on constant or sorted inputs; zero recursion. */
+    32	__device__ static double d_quickselect(double *a, size_t n, size_t k, size_t *lt_out) {
+    33	  size_t lo = 0;
+    34	  size_t hi = n - 1;
+    35	  while (lo < hi) {
+    36	    size_t mid = lo + ((hi - lo) >> 1);
+    37	    double x = a[lo], y = a[mid], z = a[hi];
+    38	    double pivot;
+    39	    if ((x <= y && y <= z) || (z <= y && y <= x)) pivot = y;
+    40	    else if ((y <= x && x <= z) || (z <= x && x <= y)) pivot = x;
+    41	    else pivot = z;
+    42	
+    43	    /* 3-way partition: a[lo..lt-1] < pivot, a[lt..gt] == pivot, a[gt+1..hi] > pivot */
+    44	    size_t lt = lo;
+    45	    size_t i = lo;
+    46	    size_t gt = hi;
+    47	    while (i <= gt) {
+    48	      double v = a[i];
+    49	      if (v < pivot) {
+    50	        a[i] = a[lt];
+    51	        a[lt] = v;
+    52	        lt++;
+    53	        i++;
+    54	      } else if (v > pivot) {
+    55	        a[i] = a[gt];
+    56	        a[gt] = v;
+    57	        if (gt == 0) break;
+    58	        gt--;
+    59	      } else {
+    60	        i++;
+    61	      }
+    62	    }
+    63	    if (k < lt) {
+    64	      hi = lt - 1;
+    65	    } else if (k > gt) {
+    66	      lo = gt + 1;
+    67	    } else {
+    68	      *lt_out = lt;
+    69	      return a[k];
+    70	    }
+    71	  }
+    72	  *lt_out = lo;
+    73	  return a[k];
+    74	}
+    75	
+    76	__device__ static double d_median_inplace(double *a, size_t n) {
+    77	  size_t k = n / 2;
+    78	  size_t lt = 0;
+    79	  double hi_mid = d_quickselect(a, n, k, &lt);
+    80	  if (n & 1u) return hi_mid;
+    81	  /* For even n, the (k-1)-th smallest is max(a[0..k-1]); if k > lt, a[k-1] == hi_mid. */
+    82	  if (k > lt) return hi_mid;
+    83	  double lo_mid = a[0];
+    84	  for (size_t i = 1; i < k; i++) {
+    85	    if (a[i] > lo_mid) lo_mid = a[i];
+    86	  }
+    87	  return 0.5 * (lo_mid + hi_mid);
+    88	}
+    89	
+    90	__device__ static double d_irls_step(const double *data, size_t n, double center,
+    91	                                     double cmad, int method) {
+    92	  double sum_dw = 0.0;
+    93	  double sum_w = 0.0;
+    94	  if (method == WT_METHOD_BIWEIGHT) {
+    95	    for (size_t j = 0; j < n; j++) {
+    96	      double distance = data[j] - center;
+    97	      double dmad = distance * cmad;
+    98	      if (fabs(dmad) >= 1.0) continue;
+    99	      double t = 1.0 - dmad * dmad;
+   100	      double weight = t * t;
+   101	      sum_dw += distance * weight;
+   102	      sum_w += weight;
+   103	    }
+   104	  } else if (method == WT_METHOD_ANDREWSINEWAVE) {
+   105	    for (size_t j = 0; j < n; j++) {
+   106	      double distance = data[j] - center;
+   107	      double dmad = distance * cmad;
+   108	      if (dmad == 0.0) dmad = 1e-10;
+   109	      if (fabs(dmad) >= WT_CUDA_PI) continue;
+   110	      double weight = sin(dmad) / dmad;
+   111	      sum_dw += distance * weight;
+   112	      sum_w += weight;
+   113	    }
+   114	  } else { /* WT_METHOD_WELSCH */
+   115	    for (size_t j = 0; j < n; j++) {
+   116	      double distance = data[j] - center;
+   117	      double dmad = distance * cmad;
+   118	      if (fabs(dmad) >= 1.0) continue;
+   119	      double weight = exp(-0.5 * dmad * dmad);
+   120	      sum_dw += distance * weight;
+   121	      sum_w += weight;
+   122	    }
+   123	  }
+   124	  return center + sum_dw / sum_w;
+   125	}
+   126	
+   127	__device__ static double d_location_iter_core(const double *data, size_t n, double med,
+   128	                                              double mad, double cval, int method) {
+   129	  double center = med;
+   130	  if (mad == 0.0) return center;
+   131	
+   132	  double cmad = 1.0 / (cval * mad);
+   133	  double tol = WT_FTOL * mad;
+   134	  int n_iter = 0;
+   135	
+   136	  while (n_iter < WT_MAX_ITER) {
+   137	    double c1 = d_irls_step(data, n, center, cmad, method);
+   138	    n_iter++;
+   139	    if (fabs(c1 - center) <= tol || n_iter >= WT_MAX_ITER) return c1;
+   140	
+   141	    double c2 = d_irls_step(data, n, c1, cmad, method);
+   142	    n_iter++;
+   143	    if (fabs(c2 - c1) <= tol) return c2;
+   144	
+   145	    double step1 = c1 - center;
+   146	    double step2 = c2 - c1;
+   147	    center = c2;
+   148	    if (method == WT_METHOD_BIWEIGHT && step1 != 0.0) {
+   149	      double rate = step2 / step1;
+   150	      if (rate > 0.0 && rate < 0.9) {
+   151	        center = c2 + step2 * rate / (1.0 - rate);
+   152	      }
+   153	    }
+   154	  }
+   155	  return center;
+   156	}
+   157	
+   158	/* ---------- Kernel ---------- */
+   159	
+   160	__global__ static void wt_slide_kernel(
+   161	    const double *__restrict__ time,
+   162	    const double *__restrict__ flux,
+   163	    const unsigned char *__restrict__ mask,
+   164	    const size_t *__restrict__ seg_start,
+   165	    const size_t *__restrict__ seg_end,
+   166	    const size_t *__restrict__ eval_idx,
+   167	    const size_t *__restrict__ eval_seg,
+   168	    size_t n_eval,
+   169	    double half_window,
+   170	    double cval,
+   171	    int method,
+   172	    double *__restrict__ scratch,
+   173	    size_t max_win,
+   174	    double *__restrict__ out) {
+   175	  size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+   176	  size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+   177	
+   178	  double *buf = (scratch && max_win > 0) ? (scratch + tid * (2 * max_win)) : NULL;
+   179	  double *dev = buf ? (buf + max_win) : NULL;
+   180	
+   181	  for (size_t e = tid; e < n_eval; e += stride) {
+   182	    size_t idx = eval_idx[e];
+   183	    size_t seg = eval_seg[e];
+   184	    size_t s0 = seg_start[seg];
+   185	    size_t s1 = seg_end[seg];
+   186	    double ti = time[idx];
+   187	
+   188	    size_t lo = d_lower_bound(time, s0, s1, ti - half_window);
+   189	    size_t hi = d_lower_bound(time, s0, s1, ti + half_window);
+   190	
+   191	    if (method == WT_METHOD_MEAN) {
+   192	      double ref = flux[s0];
+   193	      double sum = 0.0;
+   194	      size_t cnt = 0;
+   195	      for (size_t j = lo; j < hi; j++) {
+   196	        if (mask[j]) {
+   197	          sum += flux[j] - ref;
+   198	          cnt++;
+   199	        }
+   200	      }
+   201	      double res = (cnt > 0) ? (ref + sum / (double)cnt) : (double)NAN;
+   202	      out[e] = (res == 0.0) ? (double)NAN : res;
+   203	      continue;
+   204	    }
+   205	
+   206	    size_t nw = 0;
+   207	    for (size_t j = lo; j < hi; j++) {
+   208	      if (mask[j]) buf[nw++] = flux[j];
+   209	    }
+   210	    if (nw == 0) {
+   211	      out[e] = (double)NAN;
+   212	      continue;
+   213	    }
+   214	
+   215	    double med = d_median_inplace(buf, nw);
+   216	    double res;
+   217	    if (method == WT_METHOD_MEDIAN) {
+   218	      res = med;
+   219	    } else {
+   220	      for (size_t j = 0; j < nw; j++) dev[j] = fabs(buf[j] - med);
+   221	      double mad = d_median_inplace(dev, nw);
+   222	      if (method == WT_METHOD_HAMPELFILT) {
+   223	        double thresh = cval * mad;
+   224	        double sum = 0.0;
+   225	        for (size_t j = 0; j < nw; j++) {
+   226	          sum += (fabs(buf[j] - med) >= thresh) ? med : buf[j];
+   227	        }
+   228	        res = sum / (double)nw;
+   229	      } else if (method == WT_METHOD_HUBER_PSI) {
+   230	        if (mad == 0.0) {
+   231	          res = med;
+   232	        } else {
+   233	          double inv_mad = 1.0 / mad;
+   234	          double a = 0.0;
+   235	          size_t b = 0;
+   236	          for (size_t j = 0; j < nw; j++) {
+   237	            double y = (buf[j] - med) * inv_mad;
+   238	            if (fabs(y) <= cval) b++;
+   239	            if (y > cval) y = cval;
+   240	            else if (y < -cval) y = -cval;
+   241	            a += y;
+   242	          }
+   243	          res = (b == 0) ? med : (med + mad * a / (double)b);
+   244	        }
+   245	      } else {
+   246	        res = (mad == 0.0) ? med : d_location_iter_core(buf, nw, med, mad, cval, method);
+   247	      }
+   248	    }
+   249	    out[e] = (res == 0.0) ? (double)NAN : res;
+   250	  }
+   251	}
+   252	
+   253	/* ---------- Host driver ---------- */
+   254	
+   255	#define CUDA_CHECK(call) do { \
+   256	  if ((call) != cudaSuccess) { rc = WT_ERR_CUDA; goto cleanup; } \
+   257	} while (0)
+   258	
+   259	extern "C" int wt_flatten_batch_cuda(
+   260	    const double *time, const double *flux, const unsigned char *mask,
+   261	    size_t nstar, const size_t *offset,
+   262	    double window_length, double edge_cutoff, double break_tolerance,
+   263	    double cval, int method, double *trend) {
+   264	  if (!time || !flux || !trend || !offset || nstar == 0) return WT_ERR_ARG;
+   265	  if (offset[0] != 0) return WT_ERR_ARG;
+   266	  for (size_t s = 0; s < nstar; s++) {
+   267	    if (offset[s + 1] < offset[s]) return WT_ERR_ARG;
+   268	  }
+   269	
+   270	  double bt = 0.0, eff_cval = 0.0;
+   271	  int rc = wt_resolve_params(window_length, edge_cutoff, break_tolerance, cval, method,
+   272	                             &bt, &eff_cval);
+   273	  if (rc != WT_OK) return rc;
+   274	
+   275	  /* Initialize all trend outputs to NAN. */
+   276	  size_t total_in = offset[nstar];
+   277	  for (size_t i = 0; i < total_in; i++) trend[i] = (double)NAN;
+   278	
+   279	  /* Host-side preprocessing per star (reusing wt_prepare). */
+   280	  wt_prepared *preps = (wt_prepared *)calloc(nstar, sizeof(wt_prepared));
+   281	  double *h_time = NULL, *h_flux = NULL, *h_out = NULL;
+   282	  unsigned char *h_mask = NULL;
+   283	  size_t *h_seg_start = NULL, *h_seg_end = NULL;
+   284	  size_t *h_eval_idx = NULL, *h_eval_seg = NULL, *h_eval_out_pos = NULL;
+   285	
+   286	  double *d_time = NULL, *d_flux = NULL, *d_out = NULL, *d_scratch = NULL;
+   287	  unsigned char *d_mask = NULL;
+   288	  size_t *d_seg_start = NULL, *d_seg_end = NULL, *d_eval_idx = NULL, *d_eval_seg = NULL;
+   289	
+   290	  if (!preps) return WT_ERR_MEM;
+   291	
+   292	  size_t total_valid = 0;
+   293	  size_t total_segs = 0;
+   294	  for (size_t s = 0; s < nstar; s++) {
+   295	    size_t a = offset[s], b = offset[s + 1];
+   296	    if (b == a) continue;
+   297	    rc = wt_prepare(time + a, flux + a, mask ? (mask + a) : NULL, b - a, bt, &preps[s]);
+   298	    if (rc != WT_OK) goto cleanup;
+   299	    total_valid += preps[s].n_valid;
+   300	    total_segs += preps[s].n_seg;
+   301	  }
+   302	
+   303	  if (total_valid == 0 || total_segs == 0) {
+   304	    rc = WT_OK;
+   305	    goto cleanup;
+   306	  }
+   307	
+   308	  h_time = (double *)malloc(total_valid * sizeof(double));
+   309	  h_flux = (double *)malloc(total_valid * sizeof(double));
+   310	  h_mask = (unsigned char *)malloc(total_valid * sizeof(unsigned char));
+   311	  h_seg_start = (size_t *)malloc(total_segs * sizeof(size_t));
+   312	  h_seg_end = (size_t *)malloc(total_segs * sizeof(size_t));
+   313	  h_eval_idx = (size_t *)malloc(total_valid * sizeof(size_t));
+   314	  h_eval_seg = (size_t *)malloc(total_valid * sizeof(size_t));
+   315	  h_eval_out_pos = (size_t *)malloc(total_valid * sizeof(size_t));
+   316	  if (!h_time || !h_flux || !h_mask || !h_seg_start || !h_seg_end ||
+   317	      !h_eval_idx || !h_eval_seg || !h_eval_out_pos) {
+   318	    rc = WT_ERR_MEM;
+   319	    goto cleanup;
+   320	  }
+   321	
+   322	  { /* scope for the variables below, see the note before cleanup: */
+   323	  double half_win = window_length * 0.5;
+   324	  double ec = (edge_cutoff > half_win) ? half_win : edge_cutoff;
+   325	
+   326	  size_t v_cur = 0;
+   327	  size_t seg_cur = 0;
+   328	  size_t n_eval = 0;
+   329	  size_t max_win = 1;
+   330	
+   331	  for (size_t s = 0; s < nstar; s++) {
+   332	    wt_prepared *p = &preps[s];
+   333	    if (p->n_valid == 0) continue;
+   334	    size_t star_base = offset[s];
+   335	
+   336	    memcpy(h_time + v_cur, p->time, p->n_valid * sizeof(double));
+   337	    memcpy(h_flux + v_cur, p->flux, p->n_valid * sizeof(double));
+   338	    memcpy(h_mask + v_cur, p->mask, p->n_valid * sizeof(unsigned char));
+   339	
+   340	    for (size_t g = 0; g < p->n_seg; g++) {
+   341	      size_t g0 = p->seg_off[g];
+   342	      size_t g1 = p->seg_off[g + 1];
+   343	      size_t glen = g1 - g0;
+   344	      size_t abs0 = v_cur + g0;
+   345	      size_t abs1 = v_cur + g1;
+   346	      h_seg_start[seg_cur] = abs0;
+   347	      h_seg_end[seg_cur] = abs1;
+   348	
+   349	      const double *st = p->time + g0;
+   350	      double low_t = st[0] + ec;
+   351	      double hi_t = st[glen - 1] - ec;
+   352	      if (low_t <= hi_t) {
+   353	        /* Linear sweep to find exact max window size for scratch allocation. */
+   354	        size_t lo = 0, hi = 0;
+   355	        for (size_t i = 0; i < glen; i++) {
+   356	          double t_lo = st[i] - half_win;
+   357	          double t_hi = st[i] + half_win;
+   358	          while (lo < glen && st[lo] < t_lo) lo++;
+   359	          while (hi < glen && st[hi] < t_hi) hi++;
+   360	          if (st[i] >= low_t && st[i] <= hi_t) {
+   361	            size_t w = hi - lo;
+   362	            if (w > max_win) max_win = w;
+   363	            h_eval_idx[n_eval] = abs0 + i;
+   364	            h_eval_seg[n_eval] = seg_cur;
+   365	            h_eval_out_pos[n_eval] = star_base + p->orig_idx[g0 + i];
+   366	            n_eval++;
+   367	          }
+   368	        }
+   369	      }
+   370	      seg_cur++;
+   371	    }
+   372	    v_cur += p->n_valid;
+   373	  }
+   374	
+   375	  if (n_eval == 0) {
+   376	    rc = WT_OK;
+   377	    goto cleanup;
+   378	  }
+   379	
+   380	  h_out = (double *)malloc(n_eval * sizeof(double));
+   381	  if (!h_out) {
+   382	    rc = WT_ERR_MEM;
+   383	    goto cleanup;
+   384	  }
+   385	
+   386	  /* Allocate device input/output buffers. */
+   387	  CUDA_CHECK(cudaMalloc((void **)&d_time, total_valid * sizeof(double)));
+   388	  CUDA_CHECK(cudaMalloc((void **)&d_flux, total_valid * sizeof(double)));
+   389	  CUDA_CHECK(cudaMalloc((void **)&d_mask, total_valid * sizeof(unsigned char)));
+   390	  CUDA_CHECK(cudaMalloc((void **)&d_seg_start, total_segs * sizeof(size_t)));
+   391	  CUDA_CHECK(cudaMalloc((void **)&d_seg_end, total_segs * sizeof(size_t)));
+   392	  CUDA_CHECK(cudaMalloc((void **)&d_eval_idx, n_eval * sizeof(size_t)));
+   393	  CUDA_CHECK(cudaMalloc((void **)&d_eval_seg, n_eval * sizeof(size_t)));
+   394	  CUDA_CHECK(cudaMalloc((void **)&d_out, n_eval * sizeof(double)));
+   395	
+   396	  CUDA_CHECK(cudaMemcpy(d_time, h_time, total_valid * sizeof(double), cudaMemcpyHostToDevice));
+   397	  CUDA_CHECK(cudaMemcpy(d_flux, h_flux, total_valid * sizeof(double), cudaMemcpyHostToDevice));
+   398	  CUDA_CHECK(cudaMemcpy(d_mask, h_mask, total_valid * sizeof(unsigned char), cudaMemcpyHostToDevice));
+   399	  CUDA_CHECK(cudaMemcpy(d_seg_start, h_seg_start, total_segs * sizeof(size_t), cudaMemcpyHostToDevice));
+   400	  CUDA_CHECK(cudaMemcpy(d_seg_end, h_seg_end, total_segs * sizeof(size_t), cudaMemcpyHostToDevice));
+   401	  CUDA_CHECK(cudaMemcpy(d_eval_idx, h_eval_idx, n_eval * sizeof(size_t), cudaMemcpyHostToDevice));
+   402	  CUDA_CHECK(cudaMemcpy(d_eval_seg, h_eval_seg, n_eval * sizeof(size_t), cudaMemcpyHostToDevice));
+   403	
+   404	  /* Launch geometry and dynamically sized per-thread scratch buffer. */
+   405	  const unsigned int block_size = 128;
+   406	  size_t n_workers = n_eval;
+   407	  if (method != WT_METHOD_MEAN) {
+   408	    size_t free_mem = 0, total_mem = 0;
+   409	    CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+   410	    size_t bytes_per_thread = 2 * max_win * sizeof(double);
+   411	    /* Use up to half of free VRAM (capped at 512 MiB) so large batches never OOM. */
+   412	    size_t budget = free_mem / 2;
+   413	    size_t cap = (size_t)512 * 1024 * 1024;
+   414	    if (budget > cap) budget = cap;
+   415	    size_t max_workers = budget / bytes_per_thread;
+   416	    if (max_workers == 0) {
+   417	      /* Try at least 1 thread if the window is very large but fits in free memory. */
+   418	      if (bytes_per_thread <= free_mem) max_workers = 1;
+   419	      else { rc = WT_ERR_CUDA; goto cleanup; }
+   420	    }
+   421	    if (n_workers > max_workers) n_workers = max_workers;
+   422	  }
+   423	
+   424	  size_t grid_sz = (n_workers + block_size - 1) / block_size;
+   425	  if (method != WT_METHOD_MEAN) {
+   426	    /* Ensure scratch covers every launched thread (grid_sz * block_size). */
+   427	    size_t launched = grid_sz * (size_t)block_size;
+   428	    size_t free_mem = 0, total_mem = 0;
+   429	    CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
+   430	    while (grid_sz > 1 && launched * 2 * max_win * sizeof(double) > free_mem / 2) {
+   431	      grid_sz--;
+   432	      launched = grid_sz * (size_t)block_size;
+   433	    }
+   434	    unsigned int launch_block = (launched * 2 * max_win * sizeof(double) <= free_mem)
+   435	                                    ? block_size
+   436	                                    : (unsigned int)(free_mem / (2 * max_win * sizeof(double)));
+   437	    if (launch_block == 0) { rc = WT_ERR_CUDA; goto cleanup; }
+   438	    size_t scratch_elems = grid_sz * (size_t)launch_block * 2 * max_win;
+   439	    CUDA_CHECK(cudaMalloc((void **)&d_scratch, scratch_elems * sizeof(double)));
+   440	    wt_slide_kernel<<<(unsigned int)grid_sz, launch_block>>>(
+   441	        d_time, d_flux, d_mask, d_seg_start, d_seg_end,
+   442	        d_eval_idx, d_eval_seg, n_eval, half_win, eff_cval, method,
+   443	        d_scratch, max_win, d_out);
+   444	  } else {
+   445	    wt_slide_kernel<<<(unsigned int)grid_sz, block_size>>>(
+   446	        d_time, d_flux, d_mask, d_seg_start, d_seg_end,
+   447	        d_eval_idx, d_eval_seg, n_eval, half_win, eff_cval, method,
+   448	        NULL, 0, d_out);
+   449	  }
+   450	
+   451	  CUDA_CHECK(cudaGetLastError());
+   452	  CUDA_CHECK(cudaDeviceSynchronize());
+   453	  CUDA_CHECK(cudaMemcpy(h_out, d_out, n_eval * sizeof(double), cudaMemcpyDeviceToHost));
+   454	
+   455	  for (size_t e = 0; e < n_eval; e++) {
+   456	    trend[h_eval_out_pos[e]] = h_out[e];
+   457	  }
+   458	  rc = WT_OK;
+   459	
+   460	  } /* end of the block opened above: keeps goto cleanup from jumping over initialisations (C++ rule) */
+   461	cleanup:
+   462	  if (d_scratch) cudaFree(d_scratch);
+   463	  if (d_out) cudaFree(d_out);
+   464	  if (d_eval_seg) cudaFree(d_eval_seg);
+   465	  if (d_eval_idx) cudaFree(d_eval_idx);
+   466	  if (d_seg_end) cudaFree(d_seg_end);
+   467	  if (d_seg_start) cudaFree(d_seg_start);
+   468	  if (d_mask) cudaFree(d_mask);
+   469	  if (d_flux) cudaFree(d_flux);
+   470	  if (d_time) cudaFree(d_time);
+   471	
+   472	  free(h_out);
+   473	  free(h_eval_out_pos);
+   474	  free(h_eval_seg);
+   475	  free(h_eval_idx);
+   476	  free(h_seg_end);
+   477	  free(h_seg_start);
+   478	  free(h_mask);
+   479	  free(h_flux);
+   480	  free(h_time);
+   481	  if (preps) {
+   482	    for (size_t s = 0; s < nstar; s++) wt_prepared_free(&preps[s]);
+   483	    free(preps);
+   484	  }
+   485	  return rc;
+   486	}
+
+
+===== FILE: llm/facts/repo/src/wt_slide_cuda.h (34 lines) =====
+     1	/* wt_slide_cuda.h - CUDA (FP64) port of wotan 2.1.2 sliding time-window robust detrenders.
+     2	 *
+     3	 * Ported from wotan 2.1.2 (MIT License, Copyright (c) 2019 Michael Hippke):
+     4	 *   wotan/flatten.py, wotan/slider.py, wotan/location_estimates.py,
+     5	 *   wotan/gaps.py, wotan/constants.py.
+     6	 *
+     7	 * Host code performs NaN removal, stable time sorting, gap splitting, and edge-cutoff
+     8	 * bookkeeping (reusing wt_prepare from wt_slide.h); the GPU kernel computes the per-point
+     9	 * window location estimate in FP64 with dynamically sized per-thread global scratch memory.
+    10	 *
+    11	 * Return codes: WT_OK (0), WT_ERR_ARG (-1), WT_ERR_METHOD (-2), WT_ERR_MEM (-3),
+    12	 * WT_ERR_CUDA (-10).
+    13	 */
+    14	#ifndef KR_WT_SLIDE_CUDA_H
+    15	#define KR_WT_SLIDE_CUDA_H
+    16	
+    17	#include "wt_slide.h"
+    18	
+    19	#ifdef __cplusplus
+    20	extern "C" {
+    21	#endif
+    22	
+    23	/* CUDA version of wt_flatten_batch for nstar concatenated light curves (FP64).
+    24	 * Same arguments, mask semantics, and error codes as wt_flatten_batch in wt_slide.h,
+    25	 * plus WT_ERR_CUDA (-10) on any CUDA runtime or kernel error. */
+    26	int wt_flatten_batch_cuda(const double *time, const double *flux, const unsigned char *mask,
+    27	                          size_t nstar, const size_t *offset,
+    28	                          double window_length, double edge_cutoff, double break_tolerance,
+    29	                          double cval, int method, double *trend);
+    30	
+    31	#ifdef __cplusplus
+    32	}
+    33	#endif
+    34	#endif
+
+
+===== FILE: llm/facts/repo/tests/asan/asan_overflow_demo.c (27 lines) =====
+     1	/* ASan demo: reproduce the fold_phases.c buffer overflow using NASA's unmodified
+     2	 * fold_time_series_algorithm.h, compiled the same way fold_phases.c does. */
+     3	#include <stdio.h>
+     4	#include <stdlib.h>
+     5	#include <math.h>
+     6	#include "fold_time_series.h"
+     7	#define FOLD_ONE_PERIOD_ALL_PHASES
+     8	#include "fold_time_series_algorithm.h"
+     9	
+    10	int main(void) {
+    11	    double P = 95.583997561967408;   /* trial period from the DR25-style grid (2.5 h pulse) */
+    12	    double s = 0.76467198049574003;  /* phase step for 2.5 h pulse, rho = 0.95, superres 3 */
+    13	    int nCad = 3 * 71427;
+    14	    double *corr = calloc(nCad, sizeof *corr), *norm = calloc(nCad, sizeof *norm);
+    15	    for (int i = 0; i < nCad; i++) { corr[i] = 0.01 * (i % 7); norm[i] = 1.0; }
+    16	
+    17	    /* exactly what fold_phases.c allocates for its two outputs */
+    18	    int nOut = (int)ceil(P / s);
+    19	    double *mes = malloc(nOut * sizeof *mes), *lag = malloc(nOut * sizeof *lag);
+    20	    printf("fold_phases.c allocates %d elements per output\n", nOut);
+    21	
+    22	    fold_time_series(corr, norm, nCad, &P, 1, s, 3, 0, 0, 0, 0,
+    23	                     mes, NULL, NULL, NULL, NULL, lag,
+    24	                     NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    25	    printf("returned without detection\n");
+    26	    return 0;
+    27	}
+
+
+===== FILE: llm/facts/repo/tests/c/synth.h (97 lines) =====
+     1	/* Synthetic TPS fold inputs and DR25-style period grids, shared by the C tests.
+     2	 * The fold inputs are the correlation and squared-normalization time series that
+     3	 * TPS hands to its folding kernels, at 3x super-resolution. SES = corr / sqrt(norm2)
+     4	 * is unit-variance noise, with de-emphasized stretches (both arrays zero) and a few
+     5	 * injected transits.                                                             */
+     6	#ifndef SYNTH_H
+     7	#define SYNTH_H
+     8	#include <math.h>
+     9	#include <stdint.h>
+    10	#include <stdio.h>
+    11	#include <stdlib.h>
+    12	
+    13	#define SY_CAD_MIN   29.4243814          /* Kepler long cadence, minutes */
+    14	#define SY_SUPERRES  3
+    15	#define SY_N_LC      71427               /* ~Q1-Q17 long cadences */
+    16	
+    17	static inline double sy_cph(void) { return 60.0 / SY_CAD_MIN; }
+    18	static inline double sy_cpd(void) { return sy_cph() * 24.0; }
+    19	
+    20	static uint64_t sy_state = 88172645463325252ULL;
+    21	static inline double sy_uniform(void) {                 /* xorshift64*, deterministic */
+    22	    sy_state ^= sy_state >> 12; sy_state ^= sy_state << 25; sy_state ^= sy_state >> 27;
+    23	    return ((sy_state * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0);
+    24	}
+    25	static inline double sy_gauss(void) {
+    26	    double u = sy_uniform() + 1e-300, v = sy_uniform();
+    27	    return sqrt(-2.0 * log(u)) * cos(2.0 * M_PI * v);
+    28	}
+    29	
+    30	typedef struct {
+    31	    int32_t n;
+    32	    double *corr, *norm2;                 /* as NASA receives them (double) */
+    33	    float  *corrf, *norm2f;               /* float32 copies for kfold */
+    34	    double *corr_fd, *norm2_fd;           /* the float32 values promoted back to double */
+    35	} sy_data;
+    36	
+    37	/* seed: changes the noise; planets: injected (period days, epoch days, SES per transit) */
+    38	static inline sy_data sy_make(uint64_t seed, int n_planets, const double (*planets)[3])
+    39	{
+    40	    sy_data d; int32_t n = SY_N_LC * SY_SUPERRES; d.n = n;
+    41	    sy_state = seed ? seed : 88172645463325252ULL;
+    42	    d.corr = malloc(n * sizeof(double)); d.norm2 = malloc(n * sizeof(double));
+    43	    d.corrf = malloc(n * sizeof(float)); d.norm2f = malloc(n * sizeof(float));
+    44	    d.corr_fd = malloc(n * sizeof(double)); d.norm2_fd = malloc(n * sizeof(double));
+    45	    for (int32_t i = 0; i < n; i++) {
+    46	        double s = 0.8 + 0.3 * sin(i / 7000.0) + 0.1 * sin(i / 613.0);     /* noise level drifts */
+    47	        d.norm2[i] = s * s;
+    48	        d.corr[i] = sy_gauss() * s;
+    49	    }
+    50	    /* de-emphasized stretches: quarter gaps, monthly downlinks, scattered single cadences */
+    51	    for (int q = 0; q < 17; q++) { int32_t g = q * (n / 17); for (int32_t i = g; i < g + 1800 && i < n; i++) d.corr[i] = d.norm2[i] = 0; }
+    52	    for (int m = 0; m < 50; m++) { int32_t g = (int32_t)(m * (n / 50.0)) + 900; for (int32_t i = g; i < g + 270 && i < n; i++) d.corr[i] = d.norm2[i] = 0; }
+    53	    for (int r = 0; r < 400; r++) { int32_t i = (int32_t)(sy_uniform() * n); d.corr[i] = d.norm2[i] = 0; }
+    54	    for (int p = 0; p < n_planets; p++) {
+    55	        double P = planets[p][0] * sy_cpd() * SY_SUPERRES, t0 = planets[p][1] * sy_cpd() * SY_SUPERRES;
+    56	        for (double t = t0; t < n; t += P) {
+    57	            int32_t k = (int32_t)floor(t + 0.5);
+    58	            for (int32_t j = k - 2; j <= k + 2; j++)                        /* SES bump ~5 samples wide */
+    59	                if (j >= 0 && j < n && d.norm2[j] > 0) d.corr[j] += planets[p][2] * sqrt(d.norm2[j]) * exp(-0.5 * (j - t) * (j - t) / 1.5);
+    60	        }
+    61	    }
+    62	    for (int32_t i = 0; i < n; i++) {
+    63	        d.corrf[i] = (float)d.corr[i]; d.norm2f[i] = (float)d.norm2[i];
+    64	        d.corr_fd[i] = d.corrf[i]; d.norm2_fd[i] = d.norm2f[i];
+    65	    }
+    66	    return d;
+    67	}
+    68	
+    69	static inline void sy_free(sy_data *d) { free(d->corr); free(d->norm2); free(d->corrf); free(d->norm2f); free(d->corr_fd); free(d->norm2_fd); }
+    70	
+    71	/* DR25 (SOC 9.3) TPS parameters: superResolutionFactor 3, searchPeriodStepControlFactor 0.95,
+    72	 * minSesInMesCount 3, maxDutyCycle 0.16, maxPeriodParameter 0.01696, minimumSearchPeriodInDays 0.5. */
+    73	typedef struct { double dur_h, step, *periods; int32_t n; } sy_grid;
+    74	
+    75	/* Builds the full grid the way compute_search_periods.m does (same floating-point order),
+    76	 * in super-resolution cadences. */
+    77	static inline sy_grid sy_dr25_grid(double dur_h, int32_t n_superres)
+    78	{
+    79	    const double rho = 0.95, cph = sy_cph(), cpd = sy_cpd(), sr = SY_SUPERRES;
+    80	    double dur_cad = dur_h * cph * sr;
+    81	    double minP_days = fmax((dur_h / 24.0) / 0.16, 0.5);
+    82	    double maxP_days_param = pow((dur_h / 24.0) / 0.01696, 3);
+    83	    double maxP_days_data = (ceil(SY_N_LC / (3.0 - 1.0)) - 1.0) / cpd;   /* minSes = 3 */
+    84	    double minP = minP_days * cpd * sr, maxP = fmin(maxP_days_param, maxP_days_data) * cpd * sr;
+    85	    double maxSep = 4.0 * (1.0 - rho) * dur_cad;
+    86	    sy_grid g; g.dur_h = dur_h; g.step = fmin((1.0 - rho) * dur_cad, 1.0);
+    87	    int32_t cap = 1 << 20; g.periods = malloc(cap * sizeof(double)); g.n = 0;
+    88	    for (double P = minP; P <= maxP && g.n < cap;) {
+    89	        g.periods[g.n++] = P;
+    90	        double nT = ceil((double)n_superres / P), dP = fmin(maxSep / nT, 1.0);
+    91	        if (dP == 1.0 && P < ceil(P)) P = ceil(P); else P += dP;
+    92	        if (g.n == cap && P <= maxP) { fprintf(stderr, "sy_dr25_grid: period cap %d reached for %.1f h\n", cap, dur_h); exit(2); }
+    93	    }
+    94	    return g;
+    95	}
+    96	
+    97	#endif
+
+
+===== FILE: llm/facts/repo/tests/c/test_api_edges.c (64 lines) =====
+     1	/* API edge cases for kfold: bad parameters must be rejected without hanging or touching
+     2	 * memory out of bounds; all-gap data must give a zero (not NaN) histogram. Run under ASan. */
+     3	#include "../../src/kfold.h"
+     4	#include <math.h>
+     5	#include <stdio.h>
+     6	#include <string.h>
+     7	
+     8	static int failures = 0;
+     9	#define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
+    10	
+    11	int main(void)
+    12	{
+    13	    enum { N = 1000 };
+    14	    static float corr[N], norm2[N];
+    15	    for (int i = 0; i < N; i++) { norm2[i] = 1.0f; corr[i] = (i % 100 == 7) ? 5.0f : 0.1f; }
+    16	    int32_t idx[64]; float ses[64]; double mes;
+    17	    kf_q one = KF_ONE, P = kf_to_q(100.0), step = kf_to_q(0.5);
+    18	
+    19	    /* find_ses: the reviewer's infinite loop / negative index cases */
+    20	    CHECK(kf_find_ses(corr, norm2, N, 0, 0, idx, ses, 64, &mes) == -1, "find_ses period 0 not rejected");
+    21	    CHECK(kf_find_ses(corr, norm2, N, -P, 0, idx, ses, 64, &mes) == -1, "find_ses negative period not rejected");
+    22	    CHECK(kf_find_ses(corr, norm2, N, P, -one, idx, ses, 64, &mes) == -1, "find_ses negative lag not rejected");
+    23	    CHECK(kf_find_ses(corr, norm2, 0, P, 0, idx, ses, 64, &mes) == -1, "find_ses n=0 not rejected");
+    24	    CHECK(kf_find_ses(corr, norm2, KF_MAX_N + 1, P, 0, idx, ses, 64, &mes) == -1, "find_ses n over limit not rejected");
+    25	    CHECK(kf_find_ses(corr, norm2, N, P, kf_to_q(7.0), idx, ses, 64, &mes) == 10, "find_ses normal case count");
+    26	    CHECK(fabs(mes - 50.0 / sqrt(10.0)) < 1e-4, "find_ses normal MES %.6f", mes);
+    27	
+    28	    /* fold_phases */
+    29	    float m[512]; kf_q l[512];
+    30	    CHECK(kf_fold_phases(corr, norm2, N, 0, step, 3, m, l, 512) == -1, "fold_phases period 0 not rejected");
+    31	    CHECK(kf_fold_phases(corr, norm2, N, P, 0, 3, m, l, 512) == -1, "fold_phases step 0 not rejected");
+    32	    CHECK(kf_fold_phases(corr, norm2, N, P, step, 3, m, l, 10) == -1, "fold_phases cap not enforced");
+    33	    CHECK(kf_fold_phases(corr, norm2, N, P, step, 3, m, l, 512) == 200, "fold_phases normal count");
+    34	
+    35	    /* fold_periods: bad histogram specs and bad step */
+    36	    kf_q pers[3] = { P, 0, -P };
+    37	    float mx[3], mn[3], me[3], vf[3]; kf_q lx[3], ln[3]; double h[10];
+    38	    kf_hist_spec bad_bins = {0, 10, 1, -1}, bad_width = {0, 10, 0, 10}, ok = {-10, 40, 5, 10};
+    39	    CHECK(kf_fold_periods(corr, norm2, N, pers, 3, step, 3, mx, lx, mn, ln, me, vf, &bad_bins, h) == -1, "negative n_bins accepted");
+    40	    CHECK(kf_fold_periods(corr, norm2, N, pers, 3, step, 3, mx, lx, mn, ln, me, vf, &bad_width, h) == -1, "zero bin width accepted");
+    41	    CHECK(kf_fold_periods(corr, norm2, N, pers, 3, 0, 3, mx, lx, mn, ln, me, vf, &ok, h) == -1, "zero step accepted");
+    42	    CHECK(kf_fold_periods(corr, norm2, N, pers, 3, step, 3, mx, lx, mn, ln, me, vf, &ok, h) == 0, "normal fold_periods failed");
+    43	    CHECK(fabs(mx[0] - (50.0 + 0.0) / sqrt(10.0)) < 0.5 || mx[0] > 10.0, "best MES at P=100 looks wrong (%.3f)", mx[0]);
+    44	    CHECK(lx[1] == -1 && lx[2] == -1 && vf[1] == -1.0f && mx[1] == 0.0f, "invalid periods not skipped cleanly");
+    45	
+    46	    /* all-gap data: every MES is zero -> histogram must be zeros, not NaN */
+    47	    static float z[N];
+    48	    CHECK(kf_fold_periods(z, z, N, pers, 1, step, 3, mx, lx, mn, ln, me, vf, &ok, h) == 0, "all-gap fold failed");
+    49	    int nan_seen = 0; for (int b = 0; b < 10; b++) nan_seen |= (h[b] != h[b]) || h[b] != 0.0;
+    50	    CHECK(!nan_seen, "all-gap histogram is not all zeros");
+    51	    CHECK(mx[0] == 0.0f && vf[0] == 0.0f, "all-gap max MES %.3g / valid fraction %.3g", mx[0], vf[0]);
+    52	
+    53	    /* huge MES (|MES| > 1e7, the reviewer's sentinel case) */
+    54	    static float big[N]; for (int i = 0; i < N; i++) big[i] = (i % 100 == 7) ? 1e9f : 0.0f;
+    55	    static float bn[N]; for (int i = 0; i < N; i++) bn[i] = (i % 100 == 7) ? 1.0f : 0.0f;
+    56	    CHECK(kf_fold_periods(big, bn, N, pers, 1, step, 3, mx, lx, mn, ln, me, vf, NULL, NULL) == 0, "big fold failed");
+    57	    CHECK(mx[0] > 1e8f && ((lx[0] + KF_HALF) >> KF_SHIFT) == 7, "MES above 1e7 lost (max %.3g, lag %.3f)", mx[0], kf_from_q(lx[0]));
+    58	
+    59	    /* kf_to_q must not invoke undefined llround behaviour */
+    60	    CHECK(kf_to_q(1e300) > 0 && kf_to_q(-1e300) < 0 && kf_to_q(NAN) == 0, "kf_to_q out-of-range handling");
+    61	
+    62	    printf("%s (%d failure%s)\n", failures ? "API EDGES: FAIL" : "API EDGES: PASS", failures, failures == 1 ? "" : "s");
+    63	    return failures != 0;
+    64	}
+
+
+===== FILE: llm/facts/repo/tests/c/test_kernel_equiv.c (173 lines) =====
+     1	/* Kernel equivalence: kfold vs NASA's unmodified fold kernel, all three modes.
+     2	 *
+     3	 * Two comparisons per pulse duration:
+     4	 *   logic     NASA fed the float32 values (promoted to double), so both see identical
+     5	 *             inputs; differences can only come from logic or float32 output rounding.
+     6	 *   precision NASA fed its original doubles, kfold its float32 copies.
+     7	 * Every mismatch in best period/phase is classified; only unexplained ones fail.
+     8	 * Usage: test_kernel_equiv [stride]   (stride 1 = full DR25 grids; default 60)        */
+     9	#include <stdio.h>
+    10	#include <string.h>
+    11	#include <time.h>
+    12	#include "../../src/kfold.h"
+    13	#include "../../ref/nasa_ref.h"
+    14	#include "synth.h"
+    15	
+    16	static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+    17	static int failures = 0;
+    18	#define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("    FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
+    19	
+    20	/* Does NASA's running-sum lag `lag_d` select different samples than the exact lag? */
+    21	static int rounding_edge(double lag_d, double P_d, kf_q lag_q, kf_q P_q, int32_t n)
+    22	{
+    23	    double c = lag_d; kf_q q = lag_q, last = (kf_q)(n - 1) << KF_SHIFT;
+    24	    for (; c <= n - 1 && q <= last; c += P_d, q += P_q)
+    25	        if ((int)(c + 0.5) != (int)((q + KF_HALF) >> KF_SHIFT)) return 1;
+    26	    return (c <= n - 1) != (q <= last);
+    27	}
+    28	
+    29	typedef struct { int periods, ties, edges, nasa_extra, unexplained; double max_dmes; double t_nasa, t_kf; } stats;
+    30	
+    31	/* NASA's phase count: its loop is for (lag = 0; lag < P; lag += step), in double */
+    32	static int64_t nasa_phase_count(double P, double step)
+    33	{
+    34	    int64_t c = 0; for (double lag = 0.0; lag < P; lag += step) c++;
+    35	    return c;
+    36	}
+    37	
+    38	static stats compare_all(const sy_data *d, const sy_grid *g, const int32_t *sel, int ns, int logic)
+    39	{
+    40	    stats s = {0};
+    41	    double *per = malloc(ns * sizeof(double)); kf_q *perq = malloc(ns * sizeof(kf_q));
+    42	    for (int i = 0; i < ns; i++) { per[i] = g->periods[sel[i]]; perq[i] = kf_to_q(per[i]); }
+    43	    double *mx = calloc(ns, 8), *mn = calloc(ns, 8), *lx = calloc(ns, 8), *ln = calloc(ns, 8), *me = calloc(ns, 8), *vf = calloc(ns, 8), *h = calloc(300, 8);
+    44	    double t0 = now();
+    45	    nasa_fold_all(logic ? d->corr_fd : d->corr, logic ? d->norm2_fd : d->norm2, d->n, per, ns, g->step, 3, -10, 20, 0.1, 300,
+    46	                  NULL, mx, mn, lx, ln, NULL, NULL, NULL, NULL, NULL, me, vf, h);
+    47	    s.t_nasa = now() - t0;
+    48	    float *kmx = calloc(ns, 4), *kmn = calloc(ns, 4), *kme = calloc(ns, 4), *kvf = calloc(ns, 4);
+    49	    kf_q *klx = calloc(ns, 8), *kln = calloc(ns, 8); double *kh = calloc(300, 8);
+    50	    kf_hist_spec hs = {-10, 20, 0.1, 300};
+    51	    kf_q stepq = kf_to_q(g->step);
+    52	    t0 = now();
+    53	    CHECK(kf_fold_periods(d->corrf, d->norm2f, d->n, perq, ns, stepq, 3, kmx, klx, kmn, kln, kme, kvf, &hs, kh) == 0,
+    54	          "kf_fold_periods returned an error");
+    55	    s.t_kf = now() - t0;
+    56	    s.periods = ns;
+    57	    /* secondary outputs: min lag, mean MES estimate, valid fraction. NASA's phase count can be
+    58	       off by one (drift in its running-sum lag), so those periods are compared on max/min only. */
+    59	    int min_lag_bad = 0, vf_bad = 0; double me_rel = 0;
+    60	    for (int i = 0; i < ns; i++) {
+    61	        int64_t nph = kf_num_phases(perq[i], stepq);
+    62	        int knife = nasa_phase_count(per[i], g->step) != nph;   /* NASA ran a different number of phases */
+    63	        if (fabs(kf_from_q(kln[i]) - ln[i]) >= 1e-6 && fabs(kmn[i] - mn[i]) >= 1e-5
+    64	            && !rounding_edge(ln[i], per[i], kf_to_q(ln[i]), perq[i], d->n)
+    65	            && !(ln[i] >= kf_from_q((nph - 1) * stepq) + 0.5 * g->step)) min_lag_bad++;
+    66	        if (knife) continue;
+    67	        if (me[i] != 0) { double r = fabs(kme[i] - me[i]) / fabs(me[i]); if (r > me_rel) me_rel = r;
+    68	            if (r > 1e-5) printf("    mean-MES diff P=%.6f rel %.3g vf nasa %.8f kfold %.8f nph %lld\n", per[i], r, vf[i], kvf[i], (long long)nph); }
+    69	        else if (kme[i] != 0) me_rel = 1;
+    70	        if (fabs(kvf[i] - vf[i]) > 1e-6) { vf_bad++; printf("    vf diff P=%.6f nasa %.8f kfold %.8f (%.2f phases)\n", per[i], vf[i], kvf[i], (kvf[i]-vf[i])*nph); }
+    71	    }
+    72	    CHECK(min_lag_bad == 0, "%d unexplained min-MES lag mismatches", min_lag_bad);
+    73	    CHECK(me_rel < (logic ? 1e-5 : 1e-4), "mean MES estimate differs by relative %.3g", me_rel);
+    74	    CHECK(vf_bad == 0, "%d valid-fraction mismatches where NASA ran the same phases", vf_bad);
+    75	    for (int i = 0; i < ns; i++) {
+    76	        double dm = fabs(kmx[i] - mx[i]); if (dm > s.max_dmes) s.max_dmes = dm;
+    77	        double dn = fabs(kmn[i] - mn[i]); if (dn > s.max_dmes) s.max_dmes = dn;
+    78	        int same_lag = fabs(kf_from_q(klx[i]) - lx[i]) < 1e-6;
+    79	        if (!same_lag) {
+    80	            int64_t nph = kf_num_phases(perq[i], stepq);
+    81	            if (lx[i] >= kf_from_q((nph - 1) * stepq) + 0.5 * g->step) s.nasa_extra++;    /* NASA's drift added a phase */
+    82	            else if (dm < 1e-5) s.ties++;
+    83	            else if (rounding_edge(lx[i], per[i], kf_to_q(lx[i]), perq[i], d->n)) s.edges++;
+    84	            else { s.unexplained++; if (s.unexplained <= 3) printf("    unexplained: P=%.6f nasa lag %.6f mes %.6f | kfold lag %.6f mes %.6f\n", per[i], lx[i], mx[i], kf_from_q(klx[i]), kmx[i]); }
+    85	        }
+    86	    }
+    87	    double tol = logic ? 1e-5 : 1e-4, hd = 0; for (int b = 0; b < 300; b++) if (fabs(kh[b] - h[b]) > hd) hd = fabs(kh[b] - h[b]);
+    88	    CHECK(s.max_dmes <= tol, "max |dMES| %.3g > %.0e", s.max_dmes, tol);
+    89	    CHECK(s.unexplained == 0, "%d unexplained best-phase mismatches", s.unexplained);
+    90	    if (logic) CHECK(hd < 1e-6, "MES histogram differs by %.3g", hd);
+    91	    free(per); free(perq); free(mx); free(mn); free(lx); free(ln); free(me); free(vf); free(h);
+    92	    free(kmx); free(kmn); free(kme); free(kvf); free(klx); free(kln); free(kh);
+    93	    return s;
+    94	}
+    95	
+    96	/* fold_phases and find_ses on a handful of periods, logic comparison */
+    97	static void compare_phases_and_ses(const sy_data *d, const sy_grid *g, int *n_overflow, int *n_under)
+    98	{
+    99	    int np = 24; double *pp = malloc(np * sizeof(double));
+   100	    for (int i = 0; i < 24; i++) pp[i] = g->periods[(int64_t)i * (g->n - 1) / 23];   /* includes the shortest and longest */
+   101	    kf_q stepq = kf_to_q(g->step);
+   102	    for (int i = 0; i < np; i++) {
+   103	        double P = pp[i]; kf_q Pq = kf_to_q(P);
+   104	        int64_t nph = kf_num_phases(Pq, stepq); size_t cap = (size_t)(nph > 0 ? nph : 0) + 8;
+   105	        double *nm = malloc(cap * 8), *nl = malloc(cap * 8);
+   106	        for (size_t j = 0; j < cap; j++) nm[j] = nl[j] = NAN;
+   107	        nasa_fold_phases(d->corr_fd, d->norm2_fd, d->n, &P, 1, g->step, 3, 0, 0, 0, 0, nm, NULL, NULL, NULL, NULL, nl, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+   108	        int64_t nasa_written = 0; while ((size_t)nasa_written < cap && !isnan(nl[nasa_written])) nasa_written++;
+   109	        float *km = malloc(cap * 4); kf_q *kl = malloc(cap * 8);
+   110	        int64_t kn = kf_fold_phases(d->corrf, d->norm2f, d->n, Pq, stepq, 3, km, kl, cap);
+   111	        CHECK(kn == nph, "kf_fold_phases count %lld != ceil(P/step) %lld", (long long)kn, (long long)nph);
+   112	        if (nasa_written != kn) {
+   113	            double ratio = P / g->step, edge = fabs(ratio - floor(ratio + 0.5));
+   114	            int knife = edge < 1e-9;                      /* P/step sits on an integer: rounding decides */
+   115	            if (nasa_written > kn) (*n_overflow)++; else (*n_under)++;
+   116	            printf("    note: NASA wrote %lld phases where exactly %lld exist (P=%.15g, P/step=%.12f) -- %s\n",
+   117	                   (long long)nasa_written, (long long)nph, P, ratio,
+   118	                   nasa_written > kn ? "writes past its buffer" : "skips the last phase");
+   119	            CHECK(knife, "NASA phase-count mismatch away from an integer P/step (unexplained)");
+   120	        }
+   121	        int64_t best = 0; double maxd = 0;
+   122	        for (int64_t j = 0; j < kn && j < nasa_written; j++) {
+   123	            double dd = fabs(km[j] - nm[j]); if (dd > maxd) maxd = dd;
+   124	            if (km[j] > km[best]) best = j;
+   125	        }
+   126	        CHECK(maxd < 1e-5, "fold_phases max |dMES| %.3g at P=%.6f", maxd, P);
+   127	        /* find_ses at kfold's best lag, NASA at the same lag */
+   128	        double lag = kf_from_q(kl[best]), nmes = 0; int nt = 0, nsm = 0;
+   129	        nasa_fold_one(d->corr_fd, d->norm2_fd, d->n, &P, 1, lag, 0, 0, 0, 0, 0, &nmes, NULL, NULL, NULL, NULL, NULL, &nt, &nsm, NULL, NULL, NULL, NULL, NULL);
+   130	        double *nidx = malloc((nt + 1) * 8), *nses = malloc((nt + 1) * 8);
+   131	        nasa_fold_one(d->corr_fd, d->norm2_fd, d->n, &P, 1, lag, 0, 0, 0, 0, 0, &nmes, NULL, NULL, NULL, NULL, NULL, &nt, &nsm, nidx, nses, NULL, NULL, NULL);
+   132	        int32_t *kidx = malloc((nt + 4) * 4); float *kses = malloc((nt + 4) * 4); double kmes;
+   133	        int64_t kt = kf_find_ses(d->corrf, d->norm2f, d->n, Pq, kl[best], kidx, kses, nt + 4, &kmes);
+   134	        CHECK(kt == nt, "find_ses transit count %lld vs NASA %d (P=%.6f)", (long long)kt, nt, P);
+   135	        int idx_bad = 0; double sesd = 0;
+   136	        for (int j = 0; j < nt && j < kt; j++) { if (kidx[j] != (int32_t)nidx[j]) idx_bad++; if (fabs(kses[j] - nses[j]) > sesd) sesd = fabs(kses[j] - nses[j]); }
+   137	        CHECK(idx_bad == 0, "find_ses: %d sample indices differ (P=%.6f)", idx_bad, P);
+   138	        CHECK(sesd < 1e-5 && fabs(kmes - nmes) < 1e-5, "find_ses values differ: ses %.3g mes %.3g", sesd, fabs(kmes - nmes));
+   139	        free(nm); free(nl); free(km); free(kl); free(nidx); free(nses); free(kidx); free(kses);
+   140	    }
+   141	    free(pp);
+   142	}
+   143	
+   144	int main(int argc, char **argv)
+   145	{
+   146	    int stride = argc > 1 ? atoi(argv[1]) : 60;
+   147	    const double planets[3][3] = {{37.123, 12.3, 2.0}, {3.71, 0.9, 1.2}, {211.0, 140.0, 4.0}};
+   148	    sy_data d = sy_make(20261212, 3, planets);
+   149	    int64_t bad = kf_check_inputs(d.corrf, d.norm2f, d.n);
+   150	    CHECK(bad == 0, "synthetic inputs violate kfold input rules at %lld", (long long)bad);
+   151	    const double durs[] = {1.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 6.0, 7.5, 9.0, 10.5, 12.0, 12.5, 15.0};   /* DR25 trial pulses */
+   152	    const int n_durs = (int)(sizeof durs / sizeof *durs);
+   153	    printf("kernel equivalence, %d super-res samples, grid stride %d\n", d.n, stride);
+   154	    printf("%-6s %-9s %8s %10s %5s %6s %10s %12s %8s %8s\n", "dur h", "mode", "periods", "max|dMES|", "ties", "edges", "NASA+phase", "unexplained", "NASA s", "kfold s");
+   155	    int total_overflow = 0, total_under = 0;
+   156	    for (int di = 0; di < n_durs; di++) {
+   157	        sy_grid g = sy_dr25_grid(durs[di], d.n);
+   158	        int32_t *sel = malloc(g.n * sizeof(int32_t)); int ns = 0;
+   159	        for (int32_t i = 0; i < g.n; i++) if (i % stride == 0 || i < 100 || i >= g.n - 100) sel[ns++] = i;
+   160	        for (int logic = 1; logic >= 0; logic--) {
+   161	            stats s = compare_all(&d, &g, sel, ns, logic);
+   162	            printf("%-6.1f %-9s %8d %10.2e %5d %6d %10d %12d %8.2f %8.2f\n", durs[di], logic ? "logic" : "precision",
+   163	                   s.periods, s.max_dmes, s.ties, s.edges, s.nasa_extra, s.unexplained, s.t_nasa, s.t_kf);
+   164	        }
+   165	        compare_phases_and_ses(&d, &g, &total_overflow, &total_under);
+   166	        free(sel); free(g.periods);
+   167	    }
+   168	    printf("\nNASA fold_phases: %d overrun(s), %d skipped last phase(s); all must sit on an integer P/step\n", total_overflow, total_under);
+   169	    CHECK(total_overflow >= 1, "the known overflow (2.5 h pulse, shortest period) did not reproduce");
+   170	    sy_free(&d);
+   171	    printf("%s (%d failure%s)\n", failures ? "KERNEL EQUIVALENCE: FAIL" : "KERNEL EQUIVALENCE: PASS", failures, failures == 1 ? "" : "s");
+   172	    return failures != 0;
+   173	}
+
+
+===== FILE: llm/facts/repo/tests/c/test_regression_phase_count.c (47 lines) =====
+     1	/* Regression 1: phase-loop count (NASA bug: fold_phases buffer overrun / skipped phase).
+     2	 *
+     3	 * For every period of every full DR25 grid whose phase step is below one cadence
+     4	 * (pulses 1.5-3.0 h; at step == 1.0 NASA's running sum is exact), compare:
+     5	 *   allocated   ceil(P / step), as fold_phases.c sizes its output
+     6	 *   NASA        iterations of `for (lag = 0; lag < P; lag += step)` in double
+     7	 *   kfold       kf_num_phases(P, step)
+     8	 * Expected: NASA disagrees with the allocation somewhere (bug present in the original);
+     9	 * kfold never does. Exit status 0 means kfold passes and the original's bug reproduced. */
+    10	#include <stdio.h>
+    11	#include "../../src/kfold.h"
+    12	#include "synth.h"
+    13	
+    14	static int64_t nasa_phase_count(double P, double step)
+    15	{
+    16	    int64_t k = 0;
+    17	    for (double lag = 0.0; lag < P; lag += step) k++;
+    18	    return k;
+    19	}
+    20	
+    21	int main(void)
+    22	{
+    23	    const double durs[] = {1.5, 2.0, 2.5, 3.0};
+    24	    int32_t n = SY_N_LC * SY_SUPERRES;
+    25	    int64_t total = 0, nasa_over = 0, nasa_under = 0, kf_bad = 0;
+    26	    for (int di = 0; di < 4; di++) {
+    27	        sy_grid g = sy_dr25_grid(durs[di], n);
+    28	        kf_q sq = kf_to_q(g.step);
+    29	        int64_t over = 0, under = 0;
+    30	        for (int32_t i = 0; i < g.n; i++) {
+    31	            double P = g.periods[i];
+    32	            int64_t alloc = (int64_t)ceil(P / g.step);
+    33	            int64_t nasa = nasa_phase_count(P, g.step);
+    34	            int64_t kf = kf_num_phases(kf_to_q(P), sq);
+    35	            if (nasa > alloc) { over++; if (over <= 3) printf("  %.1f h: NASA overruns at P=%.15g (allocated %lld, writes %lld)\n", durs[di], P, (long long)alloc, (long long)nasa); }
+    36	            if (nasa < alloc) { under++; if (under <= 3) printf("  %.1f h: NASA skips a phase at P=%.15g (allocated %lld, writes %lld)\n", durs[di], P, (long long)alloc, (long long)nasa); }
+    37	            if (kf != alloc && fabs(P / g.step - floor(P / g.step + 0.5)) > 1e-9) kf_bad++;   /* kfold exact; may differ from double ceil only on a knife edge */
+    38	        }
+    39	        printf("%.1f h pulse: %d periods, NASA overruns %lld, skips %lld\n", durs[di], g.n, (long long)over, (long long)under);
+    40	        total += g.n; nasa_over += over; nasa_under += under;
+    41	        free(g.periods);
+    42	    }
+    43	    printf("\noriginal: %lld overrun(s) and %lld skipped phase(s) in %lld periods -> %s\n", (long long)nasa_over, (long long)nasa_under,
+    44	           (long long)total, (nasa_over + nasa_under) ? "FAIL (bug reproduced, expected)" : "no bug seen");
+    45	    printf("kfold:    %lld count error(s) -> %s\n", (long long)kf_bad, kf_bad ? "FAIL" : "PASS");
+    46	    return (kf_bad == 0 && nasa_over > 0) ? 0 : 1;
+    47	}

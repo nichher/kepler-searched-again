@@ -1,0 +1,1128 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_02.txt (18 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	scripts/launch.sh  (branch origin/vet-v24)
+     3	scripts/nasa_star.sh  (branch origin/vet-v24)
+     4	scripts/pilot_pod_run.sh  (branch origin/vet-v24)
+     5	scripts/pilot_star.sh  (branch origin/vet-v24)
+     6	scripts/pod_batch.sh  (branch origin/vet-v24)
+     7	scripts/profile_tps.sh  (branch origin/debug-stitch)
+     8	scripts/res_git.sh  (branch origin/vet-v24)
+     9	scripts/rockpro64_apt_helper.sh  (branch origin/vet-v24)
+    10	scripts/rockpro64_runner.sh  (branch origin/vet-v24)
+    11	scripts/run_tests.sh  (branch origin/vet-v24)
+    12	scripts/runpod_lib.sh  (branch origin/vet-v24)
+    13	scripts/sc_star.sh  (branch origin/sc-dev)
+    14	scripts/search_star.sh  (branch origin/vet-v24)
+    15	scripts/setup_laptop_runner.sh  (branch origin/vet-v24)
+    16	scripts/star_common.sh  (branch origin/vet-v24)
+    17	scripts/vast_bench.sh  (branch origin/vet-v24)
+    18	scripts/vast_cpu.sh  (branch origin/vast-run)
+
+
+===== FILE: llm/facts/repo/scripts/launch.sh (76 lines) =====
+     1	#!/bin/bash
+     2	# Launcher for a stage (GitHub Actions; KEY and API in the environment; settings in pilot.conf).
+     3	# Splits LIST (canonical decimal KICs, each once) over PODS pods named kepler-pilot-STAGE-k and
+     4	# starts scripts/pilot_pod_run.sh on each. Guards:
+     5	#   - refuses a STAGE that already has pods (no double launch of a shard);
+     6	#   - hourly price at most MAX_RATE; every started pod is reserved at rate x HOURS in res/ledger.csv
+     7	#     (branch pilot-results) and no pod is created once the reservations under BUDGET_TAG would
+     8	#     exceed BUDGET (stopAt makes rate x HOURS the most a pod can cost);
+     9	#   - a pod counts as launched only when it answered, CUDA works on it, the code + its shard arrived intact
+    10	#     (sha256) and the runner wrote /root/started; otherwise it is deleted and the next offer tried;
+    11	#   - stopAt = now + HOURS, restarts NEVER; no star is started in the last STOP_MARGIN_MIN minutes;
+    12	#     the pod's main process releases it 2 h after a successful run, 30 min after a failed one,
+    13	#     and 30 min after start when the runner never started.
+    14	set -u -o pipefail
+    15	source pilot.conf; source scripts/runpod_lib.sh; source scripts/res_git.sh
+    16	MAX_RATE=${MAX_RATE:-0.40}; BUDGET=${BUDGET:-200}; BUDGET_TAG=${BUDGET_TAG:-main}; STOP_MARGIN_MIN=${STOP_MARGIN_MIN:-60}
+    17	echo "Runpod: $(rp_balance)"
+    18	existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
+    19	[ -z "$existing" ] || { echo "stage $STAGE already has pods; collect or delete them, or use a new STAGE:"; echo "$existing"; exit 1; }
+    20	res_setup
+    21	LEDGER=res/ledger.csv
+    22	[ -f "$LEDGER" ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > "$LEDGER"
+    23	reserved() { awk -F, -v t="$BUDGET_TAG" 'NR > 1 && $9 == t { s += $8 } END { printf "%.2f", s + 0 }' "$LEDGER"; }
+    24	git archive --format=tar -o base.tar HEAD
+    25	mkdir -p shards; rm -f shards/*
+    26	grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
+    27	CMD='s=$(date +%s); while [ ! -f /root/collected ]; do now=$(date +%s); if [ ! -f /root/started ] && [ $((now - s)) -gt 1800 ]; then break; fi; if [ -f /root/done ]; then lim=7200; [ "$(cat /root/exit_status 2>/dev/null)" = 0 ] || lim=1800; [ $((now - $(stat -c %Y /root/done))) -gt $lim ] && break; fi; sleep 60; done'
+    28	ARGS=$(jq -cn --arg c "$CMD" '{entrypoint:["/bin/bash","-c"], cmd:[$c]}')
+    29	# offers in order of preference: the fold is GPU-bound, so the most GPU per dollar first
+    30	SPECS=("COMMUNITY|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA GeForce RTX 4090" "COMMUNITY|NVIDIA RTX A5000"
+    31	       "COMMUNITY|NVIDIA RTX A4500" "SECURE|NVIDIA GeForce RTX 3090" "SECURE|NVIDIA RTX A5000"
+    32	       "COMMUNITY|NVIDIA RTX A4000" "SECURE|NVIDIA RTX A4000")
+    33	launched=0
+    34	for k in $(seq 0 $((PODS - 1))); do
+    35	  [ -s "shards/$k" ] || continue
+    36	  name="kepler-pilot-$STAGE-$k"; ok=0
+    37	  printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > pod.env
+    38	  cp base.tar pod.tar && tar rf pod.tar --transform 's,.*,stars.txt,' "shards/$k" && tar rf pod.tar pod.env && gzip -nf pod.tar || exit 1
+    39	  for vc in $MIN_VCPU 8; do
+    40	    for spec in "${SPECS[@]}"; do
+    41	      IFS='|' read -r cloud gpu <<< "$spec"
+    42	      if [ "$(echo "$(reserved) + $MAX_RATE * $HOURS > $BUDGET" | bc)" = 1 ]; then
+    43	        echo "budget: \$$(reserved) of \$$BUDGET reserved under '$BUDGET_TAG'; not launching $name"; break 3
+    44	      fi
+    45	      stop=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ); stop_new=$(( $(date -d "$stop" +%s) - STOP_MARGIN_MIN * 60 ))
+    46	      body=$(jq -n --arg n "$name" --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg a "$ARGS" --argjson vc "$vc" \
+    47	        '{name:$n, cloud:$cl, gpu:{id:$g, count:1, minVcpuCountPerGpu:$vc, minRamPerGpu:32}, image:"nvidia/cuda:12.6.3-devel-ubuntu24.04",
+    48	          args:$a, disk:40, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+    49	      pod=$(curl -s -m 60 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods")
+    50	      id=$(echo "$pod" | jq -r '.id // empty' 2>/dev/null)
+    51	      [ -n "$id" ] || { echo "  $cloud $gpu (>= $vc vCPU): $(echo "$pod" | jq -r '.detail // .message // .' 2>/dev/null | head -c 160)"; continue; }
+    52	      rate=$(echo "$pod" | jq -r '.costPerHr // .cost // empty')
+    53	      vcpu=$(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // 0')
+    54	      echo "pod $name = $id ($cloud $gpu) \$${rate:-?}/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
+    55	      if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
+    56	        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
+    57	      fi
+    58	      ledger() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
+    59	                 res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
+    60	      started=0
+    61	      if rp_ready "$id"; then   # answers, and a CUDA allocation works
+    62	        rp_ex "$id" 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
+    63	        if rp_upload "$id" pod.tar.gz; then
+    64	          r=$(rp_ex "$id" "cd /root/kepler && wc -l < stars.txt && (nohup bash scripts/pilot_pod_run.sh stars.txt $MODE ${PIPELINE:-v1} $stop_new $vcpu > /root/run.log 2>&1 &); sleep 5; test -f /root/started && echo started")
+    65	          echo "$r" | jq -r .stdout; echo "$r" | jq -r .stdout | grep -qx started && started=1
+    66	        else echo "  upload failed"; fi
+    67	      else echo "  pod never answered, or CUDA does not work on it"; fi
+    68	      if [ "$started" = 1 ]; then ledger "$HOURS"; ok=1; launched=$((launched + 1)); break 2; fi
+    69	      echo "  not started: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"
+    70	      ledger 0.25   # what a pod that never started may have cost (a quarter hour at most)
+    71	    done
+    72	  done
+    73	  [ "$ok" = 1 ] || echo "pod $name: not launched"
+    74	done
+    75	echo "$launched of $(ls shards | wc -l) pods launched; reserved \$$(reserved) of \$$BUDGET under '$BUDGET_TAG'"
+    76	[ "$launched" -gt 0 ]
+
+
+===== FILE: llm/facts/repo/scripts/nasa_star.sh (82 lines) =====
+     1	#!/bin/bash
+     2	# One star, pipeline "nasa": NASA's full TPS (unmodified m-files under Octave, with its vetoes, feature
+     3	# removal and candidate loop) with the fold on the GPU (src/mex/fold_periods_gpu.c, KR_GPU_FOLD=1) and the
+     4	# fast shims (tests/octave/fast_shims, KR_FAST_TPS=1: same results, Octave's slow loops replaced).
+     5	# Light curves -> tools/export_tps.py (KR_INVERT honoured) -> make_tps_input + run_nasa_tps
+     6	# -> $OUT/stars/KIC.txt (format: scripts/star_common.sh), search lines:
+     7	#   nasa <kic> <dur_h> <max_mes> <period_d> <epoch_mjd> <candidate 0|1> <rs> <chi2> <chigof> <n_transits> <max_ses>
+     8	#   nasatce <kic> <dur_h> <mes> <period_d> <epoch_mjd>   (TPS's detection: the candidate duration with the
+     9	#                                                          largest MES; none if no duration is a candidate)
+    10	#   star <kic> ok|partial search_s <s> folds <n> gpu_fold_s <s> fallbacks <n>
+    11	# Status "ok" only when every expected duration has exactly one line with finite MES/period/epoch and the
+    12	# Octave log has "TPS: done"; a run with a skipped duration (NASA's -1 sentinel) or a missing field is
+    13	# "partial" (output kept, never counted as a clean search). Expected durations: the 14 of DR25, or the
+    14	# list in KR_TPS_DURATIONS (diagnostics only: the status then says "durations-subset").
+    15	# First search pass only (DV's later-planet passes: to add). Usage: scripts/nasa_star.sh KIC OUTDIR
+    16	KIC=$1; OUT=$2
+    17	export LC_ALL=C   # decimal points everywhere (Octave, awk, bc, Python)
+    18	source "$(dirname "$0")/star_common.sh"
+    19	NASA=$(realpath "${KEPLER_PIPELINE:-third_party/kepler-pipeline}")
+    20	# NASA bug #7 must be patched (scripts/get_nasa_code.sh does it); unpatched, every star dies after its first detection
+    21	grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$NASA/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m" \
+    22	  || fail nasa-code-unpatched-run-get_nasa_code.sh
+    23	t0=$(now)
+    24	download
+    25	t1=$(now)
+    26	python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/export.log" 2>&1 || fail export
+    27	rm -rf "$W/fits"
+    28	cat > "$W/run.m" <<M
+    29	1;  % script file: functions must be defined before they are used
+    30	function n = ntran(s)   % transits combined into the MES (NASA: nnz of sesCombinedToYieldMes)
+    31	  if isfield(s, 'sesCombinedToYieldMes') && ~isempty(s.sesCombinedToYieldMes), n = nnz(s.sesCombinedToYieldMes); else, n = NaN; end
+    32	end
+    33	function v = fieldnum(s, f)
+    34	  if isfield(s, f) && ~isempty(s.(f)) && (isnumeric(s.(f)) || islogical(s.(f))), v = double(s.(f)(1)); else, v = NaN; end
+    35	end
+    36	addpath('$PWD/tests/octave/gate3b');
+    37	setenv('KEPLER_PIPELINE', '$NASA');
+    38	pkg load statistics
+    39	s = make_tps_input('$W/table.txt', '$NASA/parameters/tps_dv/Q01-to-Q17_TPS_PID_12605_pipeline_report.txt', $KIC);
+    40	save('-binary', '$W/input.mat', 's');
+    41	t = tic; out = run_nasa_tps('$W/input.mat'); ts = toc(t);
+    42	r = out.tpsResults;
+    43	fid = fopen('$W/fold.txt', 'w');
+    44	best = 0; bmes = -Inf;
+    45	for i = 1:numel(r)
+    46	  fprintf(fid, 'nasa %d %.2f %.4f %.8f %.6f %g %.4f %.4f %.4f %g %.4f\n', $KIC, r(i).trialTransitPulseInHours, ...
+    47	    r(i).maxMultipleEventStatistic, r(i).detectedOrbitalPeriodInDays, r(i).timeOfFirstTransitInMjd, ...
+    48	    fieldnum(r(i), 'isPlanetACandidate'), fieldnum(r(i), 'robustStatistic'), fieldnum(r(i), 'chiSquare2'), ...
+    49	    fieldnum(r(i), 'chiSquareGof'), ntran(r(i)), fieldnum(r(i), 'maxSingleEventStatistic'));
+    50	  if isequal(fieldnum(r(i), 'isPlanetACandidate'), 1) && r(i).maxMultipleEventStatistic > bmes, bmes = r(i).maxMultipleEventStatistic; best = i; end
+    51	end
+    52	if best > 0
+    53	  fprintf(fid, 'nasatce %d %.2f %.4f %.8f %.6f\n', $KIC, r(best).trialTransitPulseInHours, ...
+    54	    r(best).maxMultipleEventStatistic, r(best).detectedOrbitalPeriodInDays, r(best).timeOfFirstTransitInMjd);
+    55	end
+    56	fprintf(fid, 'search_s %.1f\n', ts);
+    57	fclose(fid);
+    58	M
+    59	TIMECMD=(); [ -x /usr/bin/time ] && TIMECMD=(/usr/bin/time -f "rss_kb %M" -o "$W/octave.rss")   # absent on some hosts
+    60	timeout -k 30 "${OCT_TIMEOUT:-5400}" "${TIMECMD[@]}" octave-cli -q "$W/run.m" \
+    61	  > "$W/octave.log" 2>&1 || fail octave
+    62	t2=$(now)
+    63	grep -q '^nasa ' "$W/fold.txt" 2>/dev/null || fail octave-output
+    64	grep -q '^search_s ' "$W/fold.txt" || fail octave-output-truncated
+    65	ss=$(awk '$1 == "search_s" { print $2 }' "$W/fold.txt"); sed -i '/^search_s /d' "$W/fold.txt"
+    66	# Completeness: one line per expected duration, finite MES/period/epoch/candidate, no -1 sentinel.
+    67	if [ -n "${KR_TPS_DURATIONS:-}" ]; then nexp=$(echo "$KR_TPS_DURATIONS" | tr ',;' '  ' | wc -w); why=durations-subset
+    68	else nexp=14; why=""; fi
+    69	bad=$(awk -v n="$nexp" '$1 == "nasa" { d[$3]++; nd++
+    70	        for (i = 4; i <= 7; i++) if ($i !~ /^-?[0-9.eE+-]+$/) bad = "nonfinite-field"
+    71	        if ($4 + 0 == -1 && $5 + 0 == -1) bad = "skipped-duration" }
+    72	      END { if (!bad && length(d) != n) bad = "durations-" length(d) "-of-" n
+    73	            for (k in d) if (d[k] > 1) bad = "duplicate-duration"; print bad }' "$W/fold.txt")
+    74	grep -q '^TPS: done' "$W/octave.log" || bad="${bad:+$bad,}no-done-marker"
+    75	[ -n "$why" ] && bad="${bad:+$bad,}$why"
+    76	state=ok; [ -n "$bad" ] && state=partial
+    77	nf=$(grep -c 'fold_periods_gpu: n ' "$W/octave.log"); nfb=$(grep -c 'NASA fold_periods' "$W/octave.log")
+    78	gs=$(grep -o 'fold [0-9.]* s rc' "$W/octave.log" | awk '{ s += $2 } END { printf "%.2f", s }')
+    79	echo "star $KIC $state search_s ${ss:-?} folds $nf gpu_fold_s ${gs:-0} fallbacks $nfb" >> "$W/fold.txt"
+    80	grep 'gapfill-check\|astro-check' "$W/octave.log" > "$W/check.txt"
+    81	finish "$(printf '%s download %.1f tps %.1f | folds %s fallbacks %s | files %s rss_mb octave %s%s' "$state" \
+    82	  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$nf" "$nfb" "$NFILES" "$(rss_mb "$W/octave.rss")" "${bad:+ | why $bad}")"
+
+
+===== FILE: llm/facts/repo/scripts/pilot_pod_run.sh (109 lines) =====
+     1	#!/bin/bash
+     2	# Runs on a rented GPU pod (started by .github/workflows/runpod-pilot.yml): sets up Octave + NASA's
+     3	# code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
+     4	# stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
+     5	# (cgroup quota).
+     6	# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
+     7	#   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
+     8	#   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
+     9	#   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
+    10	#   can be collected before the pod's stopAt. Stars not started get no result file: the collector
+    11	#   lists them as missing (the retry list).
+    12	# Markers: /root/started at once; /root/done plus /root/exit_status whenever this script ends, with
+    13	# success or not (the pod's main process then releases the pod after a grace period).
+    14	# Results: one file per star, /root/out/stars/KIC.txt, written whole (rename), first line
+    15	# "status KIC ok|fail|fallback ...". scripts/pod_batch.sh packs them for the collector.
+    16	set -o pipefail
+    17	trap 'rc=$?; echo "$rc" > /root/exit_status; echo "exit $rc $(date -u)"; touch /root/done' EXIT
+    18	touch /root/started
+    19	cd /root/kepler || exit 1
+    20	LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; VCPU=${5:-0}; OUT=/root/out
+    21	# pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
+    22	[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
+    23	mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
+    24	export DEBIAN_FRONTEND=noninteractive
+    25	echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
+    26	nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+    27	apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc time \
+    28	  ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
+    29	  libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
+    30	octave-cli --version | head -1
+    31	update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep 'link currently'
+    32	scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
+    33	FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+    34	grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+    35	make mex gapfill-mex prefold-shims build/whiten.o > /root/build.log 2>&1 || { echo "build failed"; tail -20 /root/build.log; exit 1; }
+    36	ls build/mex build/mex_fast build/mex_gapfill
+    37	gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o || { echo "kfold build failed"; exit 1; }
+    38	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_star.cu src/kfold_cuda.cu build/kfold.o -o build/fold_star -lgomp \
+    39	  || { echo "fold_star build failed"; exit 1; }
+    40	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
+    41	  || { echo "kr_search build failed"; exit 1; }
+    42	nvcc -O2 -arch=native tools/cuda_smoke.cu -o build/cuda_smoke && ./build/cuda_smoke || { echo "CUDA does not work on this pod"; exit 3; }
+    43	nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp \
+    44	  && OMP_NUM_THREADS=4 ./build/fold_gpu_check || { echo "GPU fold differs from the CPU reference on this pod"; exit 3; }
+    45	if [ "$PIPE" = nasa ]; then   # NASA's full TPS with the GPU fold and the fast shims (scripts/nasa_star.sh)
+    46	  make mex-gpu >> /root/build.log 2>&1 || { echo "mex-gpu build failed"; tail -20 /root/build.log; exit 1; }
+    47	  ln -sfn "$PWD/third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private" \
+    48	    tests/octave/fast_shims/@waveletClass/private
+    49	  ls build/mex_gpu
+    50	fi
+    51	# gate: the C port must match the m-files bit for bit on this machine's BLAS / FFTW
+    52	OMP_NUM_THREADS=1 timeout 900 octave-cli -q --eval "addpath('tests/octave/gapfill'); exit(test_gapfill_units('all') > 0);" > /root/unit.log 2>&1
+    53	urc=$?
+    54	grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
+    55	echo "unit check exit $urc"
+    56	[ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
+    57	# one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
+    58	Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
+    59	[ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+    60	[ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
+    61	# pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
+    62	if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
+    63	NJOBS=${NJOBS:-$Q}
+    64	# canonical decimal KICs, each once
+    65	grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' > /root/stars_canon.txt
+    66	echo "CPU allowance $Q (cgroup $(cat /sys/fs/cgroup/cpu.max 2>/dev/null), pod vCPU $VCPU, nproc $(nproc)) -> $NJOBS parallel stars; $(wc -l < /root/stars_canon.txt) stars; mode $MODE; pipeline $PIPE"
+    67	free -g | head -2
+    68	export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    69	# at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context); 1:
+    70	# two folds at once ran 3.8x slower each on an A4000 (its 4 MB L2 holds one star's arrays, not two)
+    71	export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
+    72	export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+    73	[ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+    74	if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+    75	  STAR=scripts/kbonus_star.sh
+    76	  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+    77	  export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+    78	  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+    79	  echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+    80	  KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+    81	  if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
+    82	fi
+    83	[ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
+    84	one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
+    85	  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
+    86	  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
+    87	  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
+    88	                                  rm -rf "/root/work/$1"; }
+    89	  return 0
+    90	}
+    91	export -f one
+    92	xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+    93	echo "xargs exit $?"
+    94	echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+    95	if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
+    96	  echo "vetting start $(date -u)"
+    97	  mkdir -p "$OUT/vetres"
+    98	  # star results stay usable whatever happens here, so the pod still exits 0; a failed vet leaves vetres/VET_FAILED
+    99	  rm -f "$OUT/vetres/VET_FAILED"
+   100	  if python3 tools/kbonus/pilot_summary.py "${KB_LIST:-data/lists/kbonus_pilot.txt}" "$OUT" --out "$OUT/vetres/cands.csv" > "$OUT/vetres/summary.txt" 2>&1; then
+   101	    cat "$OUT/vetres/summary.txt"
+   102	    if VET_JOBS=$NJOBS KB_LIST=${KB_LIST:-data/lists/kbonus_pilot.txt} bash tools/kbonus/vet_pilot.sh "$OUT/vetres/cands.csv" "$OUT/vetres" \
+   103	         $([ "${KR_INVERT:-0}" = 1 ] && echo invert) > "$OUT/vetres/driver.log" 2>&1; then
+   104	      echo "vetting end $(date -u): $(grep -c ' PASS$' "$OUT/vetres/vet.log") pass of $(($(wc -l < "$OUT/vetres/tovet.csv") - 1)), $(wc -l < "$OUT/vetres/fetch_failed.txt") sources not fetched"
+   105	    else echo "vet_pilot failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED $(date -u)"; tail -20 "$OUT/vetres/driver.log"; fi
+   106	  else echo "pilot_summary failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED (summary) $(date -u)"; tail -20 "$OUT/vetres/summary.txt"; fi
+   107	fi
+   108	echo "end $(date -u)"
+   109	exit 0
+
+
+===== FILE: llm/facts/repo/scripts/pilot_star.sh (24 lines) =====
+     1	#!/bin/bash
+     2	# One star, pipeline v1: MAST light curves -> NASA TPS up to the fold inputs (Octave, with the C
+     3	# gap-filling mex; tests/octave/pilot/prefold_dump.m) -> GPU fold (tools/fold_star.cu)
+     4	# -> $OUT/stars/KIC.txt (format: scripts/star_common.sh).
+     5	# Usage: scripts/pilot_star.sh KIC OUTDIR   (env: KR_GAPFILL_MODE c|check|m, STOP_NEW, OCT_TIMEOUT)
+     6	KIC=$1; OUT=$2
+     7	source "$(dirname "$0")/star_common.sh"
+     8	t0=$(now)
+     9	download
+    10	t1=$(now)
+    11	python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/export.log" 2>&1 || fail export
+    12	rm -rf "$W/fits"
+    13	timeout -k 30 "${OCT_TIMEOUT:-5400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.rss" octave-cli -q --eval \
+    14	  "addpath('$PWD/tests/octave/pilot'); prefold_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 || fail octave
+    15	[ -f "$W/dump/meta.txt" ] || fail octave-output
+    16	t2=$(now)
+    17	timeout -k 30 1800 ./build/fold_star "$W/dump" > "$W/fold.txt" 2> "$W/fold.err" || fail fold
+    18	t3=$(now)
+    19	grep 'gapfill-check\|astro-check\|fill_short_gaps.mex\|identify_astrophysical_events.mex' "$W/octave.log" > "$W/check.txt"
+    20	nchk=$(grep -c 'gapfill-check' "$W/octave.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/octave.log")
+    21	secs=$(grep '^seconds' "$W/dump/meta.txt" | cut -d' ' -f2-)
+    22	finish "$(printf 'ok download %.1f prefold %.1f fold %.1f | %s | gapfill calls %s bad %s | files %s rss_mb octave %s' \
+    23	  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$t3 - $t2" | bc)" "$secs" "$nchk" "$nbad" \
+    24	  "$NFILES" "$(rss_mb "$W/octave.rss")")"
+
+
+===== FILE: llm/facts/repo/scripts/pod_batch.sh (23 lines) =====
+     1	#!/bin/bash
+     2	# Runs on a pod, called by scripts/collect.sh: packs every result file of /root/out/stars that is in
+     3	# no earlier batch into a new batch /root/out/batches/bNNNN.tgz (with the failure logs of those
+     4	# stars), listed in bNNNN.lst. Batches never change once written; the .lst is written last, so a
+     5	# batch without its .lst is redone on the next call. Prints "batch size sha256" for every batch.
+     6	set -o pipefail
+     7	cd "${POD_OUT:-/root/out}" 2>/dev/null || exit 3
+     8	mkdir -p batches
+     9	ls stars | sort > /tmp/pb_all.lst
+    10	cat batches/*.lst 2>/dev/null | sort > /tmp/pb_old.lst
+    11	comm -23 /tmp/pb_all.lst /tmp/pb_old.lst > /tmp/pb_new.lst
+    12	n=$(ls batches/*.lst 2>/dev/null | wc -l); b=$(printf 'b%04d' "$n")
+    13	if [ -s /tmp/pb_new.lst ]; then
+    14	  { sed 's,^,stars/,' /tmp/pb_new.lst
+    15	    sed 's,\.txt$,,' /tmp/pb_new.lst | while read -r k; do
+    16	      for f in fail/$k.log fail/$k.search.err; do [ -f "$f" ] && echo "$f"; done; done; } > /tmp/pb_files.lst
+    17	  tar czf "batches/$b.tgz.tmp" -T /tmp/pb_files.lst && mv -f "batches/$b.tgz.tmp" "batches/$b.tgz" \
+    18	    && cp /tmp/pb_new.lst "batches/$b.lst.tmp" && mv -f "batches/$b.lst.tmp" "batches/$b.lst" || exit 4
+    19	fi
+    20	for f in batches/*.lst; do
+    21	  [ -e "$f" ] || continue
+    22	  t=${f%.lst}.tgz; echo "$(basename "$t" .tgz) $(stat -c %s "$t") $(sha256sum < "$t" | cut -c1-64) $(wc -l < "$f")"
+    23	done
+
+
+===== FILE: llm/facts/repo/scripts/profile_tps.sh (26 lines) =====
+     1	#!/usr/bin/env bash
+     2	# NASA's TPS under Octave on one star and a few trial durations, with per-phase profiles.
+     3	# Usage: scripts/profile_tps.sh <kepler id> "<durations in hours>" [fits dir]
+     4	set -euo pipefail
+     5	cd "$(dirname "$0")/.."
+     6	KIC=${1:?kepler id}; DUR=${2:-15}; KICP=$(printf '%09d' "$KIC")
+     7	OUT=build/profile/$KIC; mkdir -p "$OUT"
+     8	DIR=${3:-$OUT/fits}
+     9	if [ ! -d "$DIR" ] || [ -z "$(ls "$DIR"/*_llc.fits 2>/dev/null)" ]; then
+    10	  mkdir -p "$DIR"
+    11	  url=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+    12	  for f in $(curl -fsSL "$url" | grep -o "kplr${KICP}-[0-9]*_llc.fits" | sort -u); do curl -fsSL -o "$DIR/$f" "$url$f"; done
+    13	fi
+    14	NASA=$(realpath "${KEPLER_PIPELINE:-third_party/kepler-pipeline}"); export KEPLER_PIPELINE=$NASA
+    15	FO="$NASA/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"   # bug 7 fix
+    16	grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || \
+    17	  sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+    18	python3 tools/export_tps.py "$DIR" "$OUT/table.txt" 1105 72531
+    19	cat > "$OUT/run.m" <<M
+    20	addpath('$PWD/tests/octave/gate3b'); addpath('$PWD/tests/octave/debug');
+    21	pkg load statistics
+    22	s = make_tps_input('$OUT/table.txt', '$NASA/parameters/tps_dv/Q01-to-Q17_TPS_PID_12605_pipeline_report.txt', $KIC);
+    23	save('-binary', '$OUT/input.mat', 's');
+    24	profile_tps('$OUT/input.mat', [$DUR]);
+    25	M
+    26	octave-cli -q "$OUT/run.m" 2>&1 | grep --line-buffered -v -E '^warning|shadows a core|^    /usr|load_packages|pkg at line|called from|^$'
+
+
+===== FILE: llm/facts/repo/scripts/res_git.sh (45 lines) =====
+     1	# Worktree of branch pilot-results in ./res (source it in a GitHub Actions job after checkout).
+     2	#   res_setup         -> ./res checked out at origin/pilot-results (created if missing)
+     3	#   res_push MESSAGE  -> commit everything under ./res and push; 0 when pushed or nothing to push
+     4	res_setup() {
+     5	  git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+     6	  if git fetch -q origin pilot-results 2>/dev/null; then git worktree add -q -B pilot-results res origin/pilot-results
+     7	  else git worktree add -q --detach res && (cd res && git checkout -q --orphan pilot-results && git rm -rqf . >/dev/null 2>&1; true); fi
+     8	}
+     9	res_push() {
+    10	  ( cd res && git add -A . && { git diff --cached --quiet && echo "nothing new to commit" && exit 0
+    11	      git commit -qm "$1" || exit 1
+    12	      for i in 1 2 3 4; do
+    13	        git push -q origin HEAD:pilot-results && exit 0
+    14	        sleep $((i * 5)); git fetch -q origin pilot-results || continue
+    15	        if ! git rebase -q origin/pilot-results; then
+    16	          # resolve only a real conflict stop; any other rebase failure: report and give up
+    17	          if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+    18	            res_resolve || { git status --short | head -20 >&2; git rebase --abort; exit 1; }
+    19	          else git status --short | head -20 >&2; exit 1; fi
+    20	        fi
+    21	      done; exit 1; } )
+    22	}
+    23	# Rebase conflicts: append-only CSV logs (ledger.csv, ...) take the union of both sides' rows, header
+    24	# first, CR/trailing blanks normalized, exact duplicates dropped; both sides must exist and have the same
+    25	# header (else it stays a conflict: no silent mixing of schemas). Results folders never overlap between
+    26	# runs (folder names carry the run id). Anything else stays a conflict and the push gives up (the
+    27	# workflow then keeps the results as an artifact).
+    28	res_resolve() {
+    29	  local f n=0 gd; gd=$(git rev-parse --git-dir)
+    30	  while [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; do
+    31	    for f in $(git diff --name-only --diff-filter=U); do
+    32	      case "$f" in
+    33	        *.csv)
+    34	          git show :2:"$f" > "$gd/res_a" 2>/dev/null && git show :3:"$f" > "$gd/res_b" 2>/dev/null \
+    35	            || { echo "res_resolve: $f deleted on one side" >&2; return 1; }
+    36	          sed -i 's/\r$//; s/[ \t]*$//' "$gd/res_a" "$gd/res_b"
+    37	          [ "$(head -1 "$gd/res_a")" = "$(head -1 "$gd/res_b")" ] || { echo "res_resolve: $f headers differ" >&2; return 1; }
+    38	          { cat "$gd/res_a"; tail -n +2 "$gd/res_b"; } | awk 'NF && !seen[$0]++' > "$f" && git add "$f" ;;
+    39	        *) echo "res_resolve: cannot resolve $f" >&2; return 1 ;;
+    40	      esac
+    41	    done
+    42	    GIT_EDITOR=true git rebase --continue >/dev/null 2>&1 || { n=$((n + 1)); [ "$n" -gt 20 ] && return 1; }
+    43	  done
+    44	  return 0
+    45	}
+
+
+===== FILE: llm/facts/repo/scripts/rockpro64_apt_helper.sh (29 lines) =====
+     1	#!/bin/sh
+     2	# Run once as root on the RockPro64 (Batocera), e.g. from the laptop:
+     3	#   ssh root@192.168.4.34 sh -s < scripts/rockpro64_apt_helper.sh
+     4	# Lets the GitHub runner (user "runner" in the Ubuntu chroot /userdata/ubuntu) install packages from
+     5	# Ubuntu's signed archive by name, through one root-owned helper and nothing else: no other command
+     6	# as root, no apt options, no local .deb files. Undo:
+     7	#   rm /userdata/ubuntu/etc/sudoers.d/kr-apt /userdata/ubuntu/usr/local/sbin/kr-apt-install
+     8	set -eu
+     9	umask 022
+    10	R=/userdata/ubuntu
+    11	[ -x "$R/usr/bin/sudo" ] || { echo "sudo is not installed in $R"; exit 1; }
+    12	mkdir -p "$R/usr/local/sbin" "$R/etc/sudoers.d"
+    13	cat > "$R/usr/local/sbin/kr-apt-install" <<'HELPER'
+    14	#!/bin/sh
+    15	# kr-apt-install PKG...: apt-get install of Ubuntu archive packages, names only (see rockpro64_apt_helper.sh)
+    16	set -eu
+    17	[ $# -ge 1 ] || { echo "usage: kr-apt-install package..."; exit 2; }
+    18	for p in "$@"; do
+    19	  case "$p" in -*|*[!a-z0-9.+:-]*) echo "refused: $p (package names only)"; exit 2;; esac
+    20	done
+    21	export DEBIAN_FRONTEND=noninteractive PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    22	apt-get update -q
+    23	apt-get install -y -q --no-install-recommends "$@"
+    24	HELPER
+    25	chown root:root "$R/usr/local/sbin/kr-apt-install"; chmod 755 "$R/usr/local/sbin/kr-apt-install"
+    26	echo 'runner ALL=(root) NOPASSWD: /usr/local/sbin/kr-apt-install' > "$R/etc/sudoers.d/kr-apt"
+    27	chown root:root "$R/etc/sudoers.d/kr-apt"; chmod 440 "$R/etc/sudoers.d/kr-apt"
+    28	chroot "$R" /usr/sbin/visudo -cf /etc/sudoers.d/kr-apt || { rm -f "$R/etc/sudoers.d/kr-apt"; echo "sudoers check failed; removed"; exit 1; }
+    29	echo "OK: runner may now run: sudo -n /usr/local/sbin/kr-apt-install <package>"
+
+
+===== FILE: llm/facts/repo/scripts/rockpro64_runner.sh (111 lines) =====
+     1	#!/bin/bash
+     2	# Turn a Batocera RockPro64 into an ARM64 GitHub Actions runner WITHOUT touching Batocera:
+     3	# an Ubuntu 24.04 arm64 root filesystem lives in /userdata/ubuntu and the runner runs inside it.
+     4	# Undo: rm -rf /userdata/ubuntu and remove the kepler block from /userdata/system/custom.sh.
+     5	#
+     6	# Run from the laptop (WSL), with a runner registration token from GitHub
+     7	# (repo Settings -> Actions -> Runners -> New self-hosted runner; valid ~1 hour):
+     8	#   ssh root@192.168.4.34 "RUNNER_TOKEN=<token> bash -s" < rockpro64_runner.sh
+     9	set -euo pipefail
+    10	umask 022                      # Batocera's SSH sessions default to 077: files would be root-only
+    11	REPO_URL=https://github.com/nichher/kepler-tps-rewrite
+    12	ROOT=/userdata/ubuntu
+    13	say() { printf '\n== %s\n' "$*"; }
+    14	[ -n "${RUNNER_TOKEN:-}" ] || { echo "RUNNER_TOKEN not set"; exit 1; }
+    15	[ "$(uname -m)" = aarch64 ] || { echo "not aarch64"; exit 1; }
+    16	for t in curl tar xz sha256sum chroot awk grep; do command -v $t >/dev/null || { echo "missing tool on the board: $t"; exit 1; }; done
+    17	avail_mb=$(df -m /userdata | awk 'NR==2{print $4}')
+    18	[ "$avail_mb" -gt 6000 ] || { echo "need 6 GB free on /userdata, have ${avail_mb} MB"; exit 1; }
+    19	
+    20	for c in /sys/devices/system/cpu/cpu[0-5]/online; do [ -w "$c" ] && echo 1 > "$c" 2>/dev/null || true; done
+    21	echo "cpus online: $(cat /sys/devices/system/cpu/online)"
+    22	say "1/5 Ubuntu 24.04 arm64 root filesystem -> $ROOT"
+    23	if [ ! -x "$ROOT/usr/bin/apt-get" ]; then
+    24	  base=https://images.linuxcontainers.org/images/ubuntu/noble/arm64/default
+    25	  build=$(curl -fsSL "$base/" | grep -o '20[0-9]\{6\}_[0-9][0-9]:[0-9][0-9]/' | sort -u | tail -1)
+    26	  [ -n "$build" ] || { echo "could not find an image build at $base"; exit 1; }
+    27	  echo "image build: $build"
+    28	  mkdir -p "$ROOT"
+    29	  curl -fL "$base/$build/rootfs.tar.xz" -o /userdata/ubuntu-rootfs.tar.xz
+    30	  curl -fsSL "$base/$build/SHA256SUMS" -o /userdata/ubuntu-SHA256SUMS
+    31	  want=$(awk '$2=="rootfs.tar.xz"{print $1}' /userdata/ubuntu-SHA256SUMS)
+    32	  have=$(sha256sum /userdata/ubuntu-rootfs.tar.xz | awk '{print $1}')
+    33	  [ -n "$want" ] && [ "$want" = "$have" ] || { echo "checksum mismatch ($have vs $want)"; exit 1; }
+    34	  tar -xJf /userdata/ubuntu-rootfs.tar.xz -C "$ROOT"
+    35	  rm -f /userdata/ubuntu-rootfs.tar.xz /userdata/ubuntu-SHA256SUMS
+    36	else
+    37	  echo "already present"
+    38	fi
+    39	
+    40	say "2/5 mounts for the chroot"
+    41	cat > /userdata/ubuntu-mounts.sh <<'EOF'
+    42	#!/bin/bash
+    43	umask 022
+    44	R=/userdata/ubuntu
+    45	for d in proc sys dev dev/pts; do
+    46	  grep -q " $R/$d " /proc/mounts && continue
+    47	  mkdir -p "$R/$d"
+    48	  case $d in proc) mount -t proc proc "$R/proc";; sys) mount -t sysfs sys "$R/sys";;
+    49	             dev) mount --bind /dev "$R/dev";; dev/pts) mount -t devpts devpts "$R/dev/pts";; esac
+    50	done
+    51	# Batocera's resolver can point at a local address; give the chroot real servers.
+    52	gw=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
+    53	rm -f "$R/etc/resolv.conf"
+    54	{ [ -n "$gw" ] && echo "nameserver $gw"; echo "nameserver 1.1.1.1"; echo "nameserver 8.8.8.8"; } > "$R/etc/resolv.conf"
+    55	mkdir -p "$R/etc/apt/apt.conf.d"
+    56	# The board has no IPv6 route but DNS returns IPv6 first: force apt onto IPv4.
+    57	echo 'Acquire::Retries "8"; Acquire::http::Timeout "30"; Acquire::ForceIPv4 "true";' > "$R/etc/apt/apt.conf.d/80-retries"
+    58	# apt's download helper drops to the _apt user; inside a chroot that often hangs silently.
+    59	echo 'APT::Sandbox::User "root";' > "$R/etc/apt/apt.conf.d/81-no-sandbox"
+    60	chmod 644 "$R/etc/resolv.conf" "$R/etc/apt/apt.conf.d/80-retries" "$R/etc/apt/apt.conf.d/81-no-sandbox"
+    61	EOF
+    62	chmod +x /userdata/ubuntu-mounts.sh
+    63	/userdata/ubuntu-mounts.sh
+    64	IN() { chroot "$ROOT" /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive "$@"; }
+    65	
+    66	say "3/5 build tools, Octave, runner dependencies (several minutes)"
+    67	# stop apt processes left hanging by an earlier run (they hold apt's lock)
+    68	stale=$(ps | grep -E '[a]pt-get|[/]usr/lib/apt/methods|[d]pkg' | awk '{print $1}' || true)
+    69	[ -n "$stale" ] && { echo "stopping stale apt: $stale"; kill $stale 2>/dev/null; sleep 3; kill -9 $stale 2>/dev/null || true; }
+    70	rm -f "$ROOT/var/lib/apt/lists/lock" "$ROOT/var/lib/dpkg/lock" "$ROOT/var/lib/dpkg/lock-frontend" "$ROOT/var/cache/apt/archives/lock"
+    71	IN dpkg --configure -a || true
+    72	IN apt-get update -q
+    73	for try in 1 2 3; do
+    74	  IN apt-get install -y -q --fix-missing --no-install-recommends build-essential git curl ca-certificates sudo \
+    75	   octave octave-dev octave-statistics octave-signal libicu74 libkrb5-3 zlib1g liblttng-ust1t64 && break
+    76	  [ $try = 3 ] && { echo "apt install failed 3 times"; exit 1; }
+    77	  echo "apt install failed (try $try); retrying in 20 s"; sleep 20; IN apt-get update -q || true
+    78	done
+    79	IN bash -c 'id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner'
+    80	
+    81	say "4/5 GitHub Actions runner"
+    82	ver=$(curl -4 -fsSL https://api.github.com/repos/actions/runner/releases/latest | grep -o '"tag_name": *"v[0-9.]*"' | grep -o '[0-9.]*[0-9]' || true)
+    83	[ -n "$ver" ] || { echo "could not read runner version"; exit 1; }
+    84	echo "runner $ver"
+    85	IN su - runner -c "getent hosts github.com >/dev/null" || { echo "runner user cannot resolve github.com"; ls -l "$ROOT/etc/resolv.conf"; exit 1; }
+    86	IN su - runner -c "set -e; mkdir -p actions-runner; cd actions-runner
+    87	  [ -x ./config.sh ] || { curl -4 -fsSL -o r.tgz https://github.com/actions/runner/releases/download/v$ver/actions-runner-linux-arm64-$ver.tar.gz && tar xzf r.tgz && rm r.tgz; }
+    88	  ./config.sh --unattended --replace --url $REPO_URL --token $RUNNER_TOKEN --name rockpro64 --labels rockpro64,arm64 --work _work"
+    89	
+    90	say "5/5 start now and at every boot"
+    91	cat > /userdata/ubuntu-runner-start.sh <<'EOF'
+    92	#!/bin/bash
+    93	umask 022
+    94	# Batocera leaves the four Cortex-A53 cores offline; bring all six online for builds and tests.
+    95	for c in /sys/devices/system/cpu/cpu[0-5]/online; do [ -w "$c" ] && echo 1 > "$c" 2>/dev/null; done
+    96	/userdata/ubuntu-mounts.sh
+    97	ps | grep -v grep | grep -q 'Runner.Listener' && exit 0
+    98	chroot /userdata/ubuntu /usr/bin/env -i HOME=/home/runner PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+    99	  su - runner -c 'cd actions-runner && nohup ./run.sh >> runner.log 2>&1 &'
+   100	EOF
+   101	chmod +x /userdata/ubuntu-runner-start.sh
+   102	C=/userdata/system/custom.sh
+   103	touch "$C"; chmod +x "$C"
+   104	if ! grep -q 'kepler-runner' "$C"; then
+   105	  [ -s "$C" ] && cp "$C" "$C.before-kepler"
+   106	  printf '\n# kepler-runner: start the GitHub Actions runner (remove these 2 lines to disable)\n[ "$1" = start ] && /userdata/ubuntu-runner-start.sh &\n' >> "$C"
+   107	fi
+   108	/userdata/ubuntu-runner-start.sh
+   109	sleep 8
+   110	tail -n 5 "$ROOT/home/runner/actions-runner/runner.log" || true
+   111	echo; echo "DONE. The runner 'rockpro64' should now show as Idle on GitHub."
+
+
+===== FILE: llm/facts/repo/scripts/run_tests.sh (45 lines) =====
+     1	#!/usr/bin/env bash
+     2	# One command for gates 1-2: kernel equivalence, regression tests (C + Octave), ASan demo,
+     3	# and the whitening-port unit checks against NASA's code.
+     4	# The tests are independent, so they run at the same time; results print in a fixed order.
+     5	# Env: KEPLER_PIPELINE (NASA checkout), STRIDE (grid stride for equivalence; 1 = full grids),
+     6	#      OMP_NUM_THREADS (threads for the equivalence test; default: all cores), SERIAL=1 (one at a time).
+     7	set -uo pipefail
+     8	cd "$(dirname "$0")/.."
+     9	B=build; STRIDE="${STRIDE:-60}"; LOG="$B/test-logs"; mkdir -p "$LOG"; rm -f "$LOG"/*.res
+    10	NCPU=$(nproc 2>/dev/null || echo 2)
+    11	declare -a NAMES EXPECT PIDS
+    12	start() {  # name, expected (pass|fail), command...  [MUST_MATCH=regex: a fail only counts if the log matches]
+    13	  local name="$1" expect="$2"; shift 2
+    14	  NAMES+=("$name"); EXPECT+=("$expect")
+    15	  (
+    16	    t0=$(date +%s)
+    17	    if "$@" >"$LOG/$name.log" 2>&1; then got=pass; else got=fail; fi
+    18	    if [ "$got" = fail ] && [ -n "${MUST_MATCH:-}" ] && ! grep -Eq "$MUST_MATCH" "$LOG/$name.log"; then got="fail-for-another-reason"; fi
+    19	    echo "$got $(( $(date +%s) - t0 ))" > "$LOG/$name.res"
+    20	  ) &
+    21	  PIDS+=($!)
+    22	  [ "${SERIAL:-0}" = 1 ] && wait $!
+    23	}
+    24	echo "Kepler TPS rewrite tests -- $(date -u +%Y-%m-%dT%H:%MZ), stride $STRIDE, $NCPU cores"
+    25	start octave_regressions      pass octave-cli -q tests/octave/run_all.m                     # longest single-threaded job first
+    26	start regression_phase_count  pass "$B/test_regression_phase_count"
+    27	start api_edges               pass env ASAN_OPTIONS=detect_leaks=0 timeout 60 "$B/test_api_edges"
+    28	MUST_MATCH='heap-buffer-overflow.*' start asan_nasa_overflow_demo fail env ASAN_OPTIONS=detect_leaks=0 "$B/asan_overflow_demo"
+    29	start kernel_equivalence      pass env OMP_NUM_THREADS="${OMP_NUM_THREADS:-$NCPU}" "$B/test_kernel_equiv" "$STRIDE"
+    30	start whiten_units            pass bash -c "octave-cli -q tests/octave/whiten/whiten_units.m $B/whiten-units && $B/whiten_units $B/whiten-units"
+    31	start median_filter_fast      pass octave-cli -q tests/octave/whiten/test_median_filter_fast.m
+    32	wait "${PIDS[@]}"
+    33	bad=0
+    34	for i in "${!NAMES[@]}"; do
+    35	  name=${NAMES[$i]}; expect=${EXPECT[$i]}; read -r got secs < "$LOG/$name.res" 2>/dev/null || { got=missing; secs=?; }
+    36	  res=OK; [ "$got" = "$expect" ] || res=PROBLEM
+    37	  if [ "$name" = asan_nasa_overflow_demo ] && ! grep -q 'fold_time_series_algorithm.h:190' "$LOG/$name.log"; then
+    38	    res=PROBLEM; got="$got (overflow not at the expected NASA line)"
+    39	  fi
+    40	  printf '%-34s %-6s (expected %s) %-7s %5ss\n' "$name" "$got" "$expect" "$res" "$secs"
+    41	  [ $res = OK ] || bad=$((bad+1))
+    42	done
+    43	echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
+    44	echo; [ $bad -eq 0 ] && echo "ALL GATE 1-2 TESTS: OK" || echo "PROBLEMS: $bad (logs in $LOG)"
+    45	exit $bad
+
+
+===== FILE: llm/facts/repo/scripts/runpod_lib.sh (76 lines) =====
+     1	# Shared Runpod helpers for the GitHub Actions jobs (source it). Needs KEY and API in the environment.
+     2	rp_ex()  { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+     3	             -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" "$API/pods/$1/exec"; }
+     4	# rp_del ID -> 0 only when the API confirms the deletion (2xx)
+     5	rp_del() {
+     6	  local c; c=$(curl -s -m 60 -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: Bearer $KEY" "$API/pods/$1")
+     7	  echo "deleted $1: HTTP $c"; case "$c" in 2*) return 0;; *) return 1;; esac
+     8	}
+     9	# rp_pods -> one line per pod: ID NAME COST_PER_HR STATUS
+    10	rp_pods() {
+    11	  curl -s -m 60 -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '(if type == "array" then .[] else (.pods // [])[] end)
+    12	    | "\(.id) \(.name) \(.costPerHr // .cost // "?") \(.desiredStatus // "?")"'
+    13	}
+    14	# rp_balance -> "balance $X spend/hr $Y" (GraphQL; empty when unavailable)
+    15	rp_balance() {
+    16	  local q='{"query":"query { myself { clientBalance currentSpendPerHr } }"}' r
+    17	  r=$(curl -s -m 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" -d "$q" https://api.runpod.io/graphql)
+    18	  echo "$r" | jq -e '.data.myself' >/dev/null 2>&1 \
+    19	    || r=$(curl -s -m 30 -H 'Content-Type: application/json' -d "$q" "https://api.runpod.io/graphql?api_key=$KEY")
+    20	  echo "$r" | jq -r '.data.myself // empty | "balance $\(.clientBalance) spend/hr $\(.currentSpendPerHr)"' 2>/dev/null
+    21	}
+    22	# rp_get ID REMOTE LOCAL -> 0 when LOCAL is a verified copy of REMOTE (base64 chunks of 60 kB through
+    23	# exec, each checked for its exit status and length, then sha256 of the whole file)
+    24	rp_get() {
+    25	  local id=$1 rem=$2 loc=$3 r out size want off=0 n tries
+    26	  r=$(rp_ex "$id" "base64 -w0 '$rem' > '$rem.b64' && stat -c %s '$rem.b64' && sha256sum < '$rem' | cut -c1-64")
+    27	  [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" = 0 ] || return 1
+    28	  out=$(echo "$r" | jq -r .stdout); size=$(echo "$out" | sed -n 1p); want=$(echo "$out" | sed -n 2p)
+    29	  case "$size" in ''|*[!0-9]*) return 1;; esac
+    30	  : > "$loc.b64"
+    31	  while [ "$off" -lt "$size" ]; do
+    32	    n=$(( size - off < 60000 ? size - off : 60000 )); tries=0
+    33	    while :; do
+    34	      r=$(rp_ex "$id" "tail -c +$((off + 1)) '$rem.b64' | head -c $n")
+    35	      if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" = 0 ] && [ "$(echo "$r" | jq -j .stdout | wc -c)" = "$n" ]; then
+    36	        echo "$r" | jq -j .stdout >> "$loc.b64"; break
+    37	      fi
+    38	      tries=$((tries + 1)); [ "$tries" -lt 4 ] || { rm -f "$loc.b64"; return 1; }; sleep 3
+    39	    done
+    40	    off=$((off + n))
+    41	  done
+    42	  base64 -d "$loc.b64" > "$loc" 2>/dev/null && [ "$(sha256sum < "$loc" | cut -c1-64)" = "$want" ] || { rm -f "$loc" "$loc.b64"; return 1; }
+    43	  rm -f "$loc.b64"; rp_ex "$id" "rm -f '$rem.b64'" > /dev/null
+    44	}
+    45	# rp_create CLOUD GPU_ID [old] -> prints pod JSON; pod stops by itself after 40 min and never restarts
+    46	rp_create() {
+    47	  local stop; stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
+    48	  local body; body=$(jq -n --arg g "$2" --arg s "$stop" --arg cl "$1" --arg cf "${3:-any}" '{name:"kepler-gpu", cloud:$cl,
+    49	     gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
+    50	     image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 2400\"]}",
+    51	     disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+    52	  curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods"
+    53	}
+    54	# rp_ready ID -> 0 when the container answers and a CUDA allocation works
+    55	rp_ready() {
+    56	  local i r; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+    57	  [ "$i" -lt 60 ] || return 1
+    58	  printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > /tmp/hc.cu
+    59	  r=$(rp_ex "$1" "echo $(base64 -w0 /tmp/hc.cu) | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc")
+    60	  echo "$r" | jq -r .stdout; echo "$r" | jq -e '.exitCode == 0' >/dev/null
+    61	}
+    62	# rp_upload ID FILE.tgz -> 0 when the archive arrived intact and was unpacked in /root/kepler
+    63	rp_upload() {
+    64	  local want; want=$(sha256sum "$2" | cut -d' ' -f1)
+    65	  rp_ex "$1" 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
+    66	  base64 -w0 "$2" | fold -w 3800 > /tmp/chunks.txt
+    67	  while read -r ch || [ -n "$ch" ]; do rp_ex "$1" "printf %s '$ch' >> /root/src.b64" >/dev/null; done < /tmp/chunks.txt
+    68	  rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz" | jq -r .stdout | grep -q "$want"
+    69	}
+    70	# rp_run ID CMD MAXSEC -> runs CMD detached, waits for it, prints its log
+    71	rp_run() {
+    72	  rp_ex "$1" "rm -f /root/done; nohup sh -c '$2; touch /root/done' > /root/run.log 2>&1 &" >/dev/null
+    73	  local t=0; while [ $t -lt "$3" ]; do sleep 15; t=$((t + 15))
+    74	    rp_ex "$1" 'test -f /root/done' | jq -e '.exitCode == 0' >/dev/null && break; done
+    75	  rp_ex "$1" 'cat /root/run.log' | jq -r .stdout
+    76	}
+
+
+===== FILE: llm/facts/repo/scripts/sc_star.sh (52 lines) =====
+     1	#!/bin/bash
+     2	# One star, short cadence (docs/short_cadence.md): MAST 1-minute light curves (kplr<KIC>-*_slc.fits)
+     3	# -> tools/sc/sc_dump.py (per-month normalisation and slow-trend removal, 2-minute bins, gaps filled and
+     4	# de-emphasised; months split into blocks at long gaps) -> tools/kr_search.cu on each block, with the
+     5	# short-period settings from the environment (KR_MIN_PERIOD, KR_MAX_PERIOD, KR_DUTY_MAX, KR_DURATIONS,
+     6	# KR_PASSES) -> $OUT/stars/KIC.txt (format: scripts/star_common.sh). Each block's search output follows a
+     7	# line "block bNN months NCAD SPAN_D T0_BKJD QUARTERS".
+     8	# Usage: scripts/sc_star.sh KIC OUTDIR   (env: SC_BIN, SC_MAX_GAP_D, SC_MAX_SPAN_D, SEARCH_TIMEOUT, KR_THRESH)
+     9	KIC=$1; OUT=$2
+    10	source "$(dirname "$0")/star_common.sh"
+    11	download() {   # short-cadence files of $KIC into $W/fits (S3 mirror of MAST; MAST fallback)
+    12	  local s3=https://stpubdata.s3.amazonaws.com mast=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+    13	  local pre=kepler/public/lightcurves/${KICP:0:4}/$KICP/ files="" f
+    14	  DLSRC=s3
+    15	  if curl -fsSL --retry 4 --retry-delay 3 --max-time 60 -o "$W/listing.xml" "$s3/?list-type=2&prefix=$pre" \
+    16	     && grep -q '<IsTruncated>false</IsTruncated>' "$W/listing.xml"; then
+    17	    files=$(grep -o "<Key>${pre}kplr${KICP}-[0-9]*_slc.fits</Key>" "$W/listing.xml" | sed -E 's#</?Key>##g; s#.*/##' | sort -u)
+    18	  fi
+    19	  if [ -z "$files" ]; then
+    20	    DLSRC=mast
+    21	    curl -fsSL --retry 5 --retry-delay 5 --max-time 120 -o "$W/listing.html" "$mast" || fail download-list
+    22	    files=$(grep -o "kplr${KICP}-[0-9]*_slc.fits" "$W/listing.html" | sort -u)
+    23	  fi
+    24	  [ -n "$files" ] || fail download-list-empty
+    25	  NFILES=0; local tdl=$(date +%s)
+    26	  for f in $files; do
+    27	    curl -fsSL --retry 5 --retry-delay 3 --max-time 300 -o "$W/fits/$f" "$s3/$pre$f" \
+    28	      || curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    29	    NFILES=$((NFILES + 1))
+    30	    [ $(( $(date +%s) - tdl )) -lt "${DL_TIMEOUT:-1800}" ] || fail download-slow
+    31	  done
+    32	}
+    33	t0=$(now)
+    34	download
+    35	t1=$(now)
+    36	python3 tools/sc/sc_dump.py "$W/fits" "$W/dump" "$KIC" > "$W/export.log" 2>&1 || fail sc-dump
+    37	rm -rf "$W/fits"
+    38	t2=$(now)
+    39	: > "$W/fold.txt"; nb=0; nok=0
+    40	while read -r b months ncad span rest; do
+    41	  nb=$((nb + 1))
+    42	  echo "block $b $months $ncad $span $rest" >> "$W/fold.txt"
+    43	  timeout -k 30 "${SEARCH_TIMEOUT:-3600}" ./build/kr_search "$W/dump/$b" ${KR_THRESH:+"$KR_THRESH"} > "$W/fold_$b.txt" 2>> "$W/fold.err"
+    44	  cat "$W/fold_$b.txt" >> "$W/fold.txt"
+    45	  grep -q "^star $KIC ok" "$W/fold_$b.txt" && nok=$((nok + 1))
+    46	done < "$W/dump/blocks.txt"
+    47	t3=$(now)
+    48	[ "$nb" -gt 0 ] || fail sc-no-blocks
+    49	res=ok; [ "$nok" = "$nb" ] || { res="partial blocks_ok $nok of $nb"; cp "$W/fold.err" "$OUT/fail/$KIC.search.err" 2>/dev/null; }
+    50	[ "$nok" = 0 ] && fail search
+    51	finish "$(printf '%s download %.1f dump %.1f search %.1f | blocks %s | files %s' "$res" \
+    52	  "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$t3 - $t2" | bc)" "$nb" "$NFILES")"
+
+
+===== FILE: llm/facts/repo/scripts/search_star.sh (35 lines) =====
+     1	#!/bin/bash
+     2	# One star, pipeline v2: MAST light curves -> NASA TPS through quarter stitching and the first
+     3	# duration's positive-outlier haircut (Octave + the C gap-filling mex; tests/octave/pilot/stitch_dump.m)
+     4	# -> C whitening, dropout check, de-emphasis, GPU fold and the multiple-planet search passes
+     5	# (tools/kr_search.cu) -> $OUT/stars/KIC.txt (format: scripts/star_common.sh).
+     6	# Usage: scripts/search_star.sh KIC OUTDIR   (env: KR_GAPFILL_MODE c|check|m, STOP_NEW, OCT_TIMEOUT, SEARCH_TIMEOUT, KR_THRESH = detection threshold, default 7.1)
+     7	KIC=$1; OUT=$2
+     8	# KR_THRESH, when set, must be a plain positive decimal number (kr_search also refuses anything else)
+     9	if [ -n "${KR_THRESH:-}" ] && ! [[ "$KR_THRESH" =~ ^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$ && ! "$KR_THRESH" =~ ^[0.]+([eE].*)?$ ]]; then
+    10	  echo "search_star.sh: KR_THRESH must be a number > 0, got '$KR_THRESH'" >&2; exit 2
+    11	fi
+    12	source "$(dirname "$0")/star_common.sh"
+    13	t0=$(now)
+    14	download
+    15	t1=$(now)
+    16	python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/export.log" 2>&1 || fail export
+    17	rm -rf "$W/fits"
+    18	timeout -k 30 "${OCT_TIMEOUT:-2400}" /usr/bin/time -f "rss_kb %M" -o "$W/octave.rss" octave-cli -q --eval \
+    19	  "addpath('$PWD/tests/octave/pilot'); stitch_dump('$W/table.txt', $KIC, '$W/dump');" > "$W/octave.log" 2>&1 || fail octave
+    20	[ -f "$W/dump/meta.txt" ] || fail octave-output
+    21	t2=$(now)
+    22	# injection runs: kr_search also reports each injection's expected (whitened) and measured MES (injmes lines)
+    23	INJF=""; [ -s "$W/table.txt.inject" ] && INJF="$W/table.txt.inject"
+    24	KR_INJ_FILE="$INJF" timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search.rss" ./build/kr_search "$W/dump" ${KR_THRESH:+"$KR_THRESH"} \
+    25	  > "$W/fold.txt" 2> "$W/fold.err" || fail search
+    26	[ -s "$W/table.txt.inject" ] && cat "$W/table.txt.inject" >> "$W/fold.txt"   # injection tests: "inj kic P t0 depth dur"
+    27	t3=$(now)
+    28	st=$(awk -v k="$KIC" '$1 == "star" && $2 == k { print $3 }' "$W/fold.txt")
+    29	grep 'gapfill-check\|astro-check\|fill_short_gaps.mex\|identify_astrophysical_events.mex' "$W/octave.log" > "$W/check.txt"
+    30	nchk=$(grep -c 'gapfill-check' "$W/octave.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/octave.log")
+    31	secs=$(grep '^seconds' "$W/dump/meta.txt" | cut -d' ' -f2-)
+    32	res=ok; [ "$st" = ok ] || { res="fallback ${st:-no-star-line}"; cp "$W/fold.err" "$OUT/fail/$KIC.search.err" 2>/dev/null; }
+    33	finish "$(printf '%s download %.1f stitch %.1f search %.1f | %s | gapfill calls %s bad %s | files %s rss_mb octave %s search %s' \
+    34	  "$res" "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$t3 - $t2" | bc)" "$secs" "$nchk" "$nbad" \
+    35	  "$NFILES" "$(rss_mb "$W/octave.rss")" "$(rss_mb "$W/search.rss")")"
+
+
+===== FILE: llm/facts/repo/scripts/setup_laptop_runner.sh (49 lines) =====
+     1	#!/usr/bin/env bash
+     2	# Sets up this Ubuntu machine (WSL on the laptop, or a cloud VM) as a self-hosted GitHub Actions runner
+     3	# for nichher/kepler-tps-rewrite, running as a systemd service so it survives restarts.
+     4	# Laptop:      bash setup_laptop_runner.sh                     (labels laptop,wsl,cpu)
+     5	# Oracle VM:   RUNNER_LABELS=oracle,cpu bash setup_laptop_runner.sh
+     6	# It will ask for the registration token: copy it from
+     7	#   GitHub repo -> Settings -> Actions -> Runners -> New self-hosted runner
+     8	# (the long string after --token). Paste it only into this terminal, never into chat.
+     9	set -euo pipefail
+    10	RUNNER_LABELS=${RUNNER_LABELS:-laptop,wsl,cpu}
+    11	REPO_URL=https://github.com/nichher/kepler-tps-rewrite
+    12	DIR="$HOME/actions-runner"
+    13	
+    14	echo "== 1/5 systemd check"
+    15	if [ "$(ps -p 1 -o comm=)" != systemd ]; then
+    16	  echo "systemd is off in this WSL. Enabling it; then run in PowerShell:  wsl --shutdown"
+    17	  echo "and run this script again."
+    18	  printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf >/dev/null
+    19	  exit 1
+    20	fi
+    21	
+    22	echo "== 2/5 packages (Octave, compilers, Python libs)"
+    23	sudo apt-get update -qq
+    24	OCTDEV=octave-dev; apt-cache show octave-dev >/dev/null 2>&1 || OCTDEV=liboctave-dev   # name differs by Ubuntu version
+    25	sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    26	  git curl jq bc build-essential octave $OCTDEV octave-statistics octave-signal \
+    27	  python3 python3-numpy python3-astropy python3-scipy
+    28	
+    29	echo "== 3/5 download the runner"
+    30	mkdir -p "$DIR" && cd "$DIR"
+    31	if [ ! -x ./config.sh ]; then
+    32	  V=$(curl -fsSL https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name | sed 's/^v//')
+    33	  curl -fsSLo runner.tgz "https://github.com/actions/runner/releases/download/v$V/actions-runner-linux-x64-$V.tar.gz"
+    34	  tar xzf runner.tgz && rm runner.tgz
+    35	fi
+    36	
+    37	echo "== 4/5 register (paste the token from the GitHub 'New self-hosted runner' page)"
+    38	read -rsp "Registration token: " TOKEN; echo
+    39	./config.sh --unattended --url "$REPO_URL" --token "$TOKEN" \
+    40	  --name "${RUNNER_LABELS%%,*}-$(hostname)" --labels "${RUNNER_LABELS:-laptop,wsl,cpu}" --work _work --replace
+    41	unset TOKEN
+    42	
+    43	echo "== 5/5 install as a service"
+    44	sudo ./svc.sh install "$USER"
+    45	sudo ./svc.sh start
+    46	sudo ./svc.sh status | head -5
+    47	echo
+    48	echo "Done. Cores: $(nproc), RAM: $(free -g | awk '/Mem/{print $2}') GB."
+    49	echo "Check GitHub -> Settings -> Actions -> Runners: '${RUNNER_LABELS%%,*}-$(hostname)' should show Idle."
+
+
+===== FILE: llm/facts/repo/scripts/star_common.sh (69 lines) =====
+     1	# Shared by scripts/search_star.sh (pipeline v2) and scripts/pilot_star.sh (v1); source it with
+     2	# KIC and OUT set. Every star ends in exactly one result file, $OUT/stars/KIC.txt, written in
+     3	# $OUT/tmp and renamed into place, so a file that exists is complete:
+     4	#   status KIC ok|fail|fallback ...     (first line)
+     5	#   fold / peak / tce / best / star     (the search's output; kept for fallback, dropped for fail)
+     6	#   check ...                           (gap-filling check lines from the Octave log)
+     7	# Exit 99 (no file) = not started because STOP_NEW has passed.
+     8	set -o pipefail
+     9	case "$KIC" in ''|*[!0-9]*) echo "bad KIC '$KIC'" >&2; exit 2;; esac
+    10	KIC=$((10#$KIC))
+    11	[ "${STOP_NEW:-0}" -gt 0 ] && [ "$(date +%s)" -ge "$STOP_NEW" ] && exit 99
+    12	KICP=$(printf '%09d' "$KIC")
+    13	mkdir -p "$OUT/stars" "$OUT/tmp" "$OUT/fail" "$OUT/locks"
+    14	# One run per KIC at a time (two runs would share the work folder and result names): hold a lock for the
+    15	# whole script; a second run of the same KIC exits 3 without touching anything.
+    16	exec 9>"$OUT/locks/$KIC.lock"
+    17	flock -n 9 || { echo "$KIC: already running in another process" >&2; exit 3; }
+    18	# A finished ok/partial result is kept: a rerun (diagnostics) must set FORCE=1 to replace it.
+    19	if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$KIC.txt" ] && head -1 "$OUT/stars/$KIC.txt" | grep -qE '^status [0-9]+ (ok|partial)'; then
+    20	  echo "$KIC: result exists (FORCE=1 to rerun)" >&2; exit 0
+    21	fi
+    22	W=${WORK_ROOT:-/root/work}/$KIC
+    23	rm -rf "$W"; mkdir -p "$W/fits"
+    24	now() { date +%s.%N; }
+    25	finish() {   # finish "STATUS ...": write the result file whole, then clean up
+    26	  { echo "status $KIC $1"; [ -s "$W/fold.txt" ] && cat "$W/fold.txt"
+    27	    [ -s "$W/check.txt" ] && sed 's/^/check /' "$W/check.txt"; true; } > "$OUT/tmp/$KIC.txt" \
+    28	    && mv -f "$OUT/tmp/$KIC.txt" "$OUT/stars/$KIC.txt" || { echo "$KIC: cannot write the result file" >&2; exit 1; }
+    29	  rm -rf "$W"
+    30	}
+    31	fail() {     # fail STAGE: keep a log, record the failure, no search output
+    32	  { echo "== $KIC failed at $1 (pid $$, $(date -u +%FT%TZ))"; tail -n 60 "$W/octave.log" 2>/dev/null; cat "$W/fold.err" "$W/export.log" 2>/dev/null; } > "$OUT/fail/$KIC.log"
+    33	  rm -f "$W/fold.txt" "$W/check.txt"
+    34	  finish "fail $1"; exit 1
+    35	}
+    36	download() { # long-cadence light curves of $KIC into $W/fits; sets NFILES and DLSRC
+    37	  # Primary: STScI's public AWS mirror of MAST (s3://stpubdata, same files, built for bulk access);
+    38	  # fallback: MAST's web archive. The file list is all kplr<KIC>-<stamp>_llc.fits of the star.
+    39	  local s3=https://stpubdata.s3.amazonaws.com mast=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
+    40	  local pre=kepler/public/lightcurves/${KICP:0:4}/$KICP/ files="" f base
+    41	  DLSRC=s3
+    42	  if curl -fsSL --retry 4 --retry-delay 3 --max-time 60 -o "$W/listing.xml" "$s3/?list-type=2&prefix=$pre" \
+    43	     && grep -q '<IsTruncated>false</IsTruncated>' "$W/listing.xml"; then
+    44	    files=$(grep -o "<Key>${pre}kplr${KICP}-[0-9]*_llc.fits</Key>" "$W/listing.xml" | sed -E 's#</?Key>##g; s#.*/##' | sort -u)
+    45	  fi
+    46	  if [ -z "$files" ]; then
+    47	    DLSRC=mast
+    48	    curl -fsSL --retry 5 --retry-delay 5 --max-time 120 -o "$W/listing.html" "$mast" || fail download-list
+    49	    grep -qi '</html>' "$W/listing.html" || fail download-list-truncated
+    50	    files=$(grep -o "kplr${KICP}-[0-9]*_llc.fits" "$W/listing.html" | sort -u)
+    51	  fi
+    52	  [ -n "$files" ] || fail download-list-empty
+    53	  NFILES=0; local tdl=$(date +%s)
+    54	  for f in $files; do
+    55	    if [ "$DLSRC" = s3 ]; then
+    56	      curl -fsSL --retry 5 --retry-delay 3 --max-time 300 -o "$W/fits/$f" "$s3/$pre$f" \
+    57	        || curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    58	    else
+    59	      curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f" || fail download
+    60	    fi
+    61	    NFILES=$((NFILES + 1))
+    62	    [ $(( $(date +%s) - tdl )) -lt "${DL_TIMEOUT:-1800}" ] || fail download-slow
+    63	  done
+    64	}
+    65	rss_mb() { [ -s "$1" ] && awk '/^rss_kb/ { printf "%.0f", $2 / 1024 }' "$1" || echo "?"; }
+    66	# Other light-curve sources (opt-in): KR_DOWNLOAD_HOOK names a file that redefines download() with the same
+    67	# contract (quarter files shaped like Kepler llc files in $W/fits; sets NFILES and DLSRC), e.g.
+    68	# scripts/kbonus_download.sh for KBonus background sources. Unset: MAST Kepler light curves as above.
+    69	if [ -n "${KR_DOWNLOAD_HOOK:-}" ]; then source "$KR_DOWNLOAD_HOOK" || fail download-hook; fi
+
+
+===== FILE: llm/facts/repo/scripts/vast_bench.sh (77 lines) =====
+     1	#!/bin/bash
+     2	# One Vast.ai machine end to end, for benchmarks and small stages (GitHub Actions; vastai CLI set up
+     3	# with the API key; an SSH key registered; run from the repo root with branch pilot-results in ./res):
+     4	#   rent the cheapest offer of GPU type $1 (Vast query syntax, e.g. RTX_3090) that has >= MIN_CPU
+     5	#   effective CPUs, costs <= MAX_RATE $/h and declares CUDA >= 12.6; upload the code and the star list
+     6	#   $2 over SSH; run scripts/pilot_pod_run.sh (same gates as on Runpod) for at most RUN_MIN minutes of
+     7	#   searching; copy the results back (pod_batch.sh batches, run log) into res/results/$STAGE/<label>-<id>/
+     8	#   and destroy the machine. Guards: the machine destroys itself after HOURS (onstart, with its own
+     9	#   container key), and this script destroys it on every exit path (trap).
+    10	# Usage: vast_bench.sh GPU STARLIST [RANK]    env: STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV
+    11	set -u -o pipefail
+    12	GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+    13	V() { vastai "$@"; }
+    14	log() { echo "[$LABEL] $*"; }
+    15	q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+    16	# hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+    17	SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+    18	offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+    19	  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+    20	# Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+    21	# by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+    22	# most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+    23	[ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
+    24	oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+    25	log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
+    26	# The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
+    27	# or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
+    28	st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
+    29	need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 ))
+    30	if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
+    31	  log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
+    32	  HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
+    33	fi
+    34	guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+    35	r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
+    36	iid=$(echo "$r" | jq -r '.new_contract // empty')
+    37	[ -n "$iid" ] || { log "create failed: $r"; exit 2; }
+    38	trap 'log "destroying $iid"; V destroy instance "$iid" -y >/dev/null 2>&1 || V destroy instance "$iid" >/dev/null 2>&1' EXIT
+    39	echo "$(date -u +%FT%TZ),$STAGE,$LABEL,$iid,$GPU,$rate,${HOURS:-2},$(echo "$rate * ${HOURS:-2}" | bc -l | xargs printf %.3f),${BUDGET_TAG:-main},${GITHUB_SHA:-unknown},vast" >> res/ledger.csv
+    40	log "instance $iid; waiting for SSH"
+    41	S=""
+    42	for i in $(seq 90); do
+    43	  st=$(V show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+    44	  if [ "$st" = running ]; then
+    45	    [ "${attached:-}" ] || { V attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+    46	    url=$(V ssh-url "$iid" 2>/dev/null | tail -1)          # ssh://root@HOST:PORT
+    47	    h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+    48	    if [ -n "$h" ] && ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null; then S="$h"; P=$p; break; fi
+    49	  fi
+    50	  sleep 10
+    51	done
+    52	[ -n "$S" ] || { log "never reachable (status ${st:-?}; $(V ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
+    53	SSH() { ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }
+    54	log "up at $S:$P after $((i * 10)) s"
+    55	git archive --format=tar -o /tmp/$LABEL.tar HEAD && cp "$LIST" /tmp/$LABEL.stars && tar rf /tmp/$LABEL.tar --transform 's,.*,stars.txt,' /tmp/$LABEL.stars
+    56	printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > /tmp/pod.env && tar rf /tmp/$LABEL.tar -C /tmp pod.env && gzip -nf /tmp/$LABEL.tar
+    57	SSH 'mkdir -p /root/kepler' && scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tar.gz "$S:/root/src.tgz" && SSH 'cd /root/kepler && tar xzf /root/src.tgz' \
+    58	  || { log "upload failed"; exit 3; }
+    59	stop_new=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-30} * 60 ))   # ~15 min of setup, then RUN_MIN of searching
+    60	SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c} ${PIPELINE:-v2} $stop_new $cpus > /root/run.log 2>&1 &); sleep 3; test -f /root/started" \
+    61	  || { log "runner did not start"; exit 3; }
+    62	t0=$(date +%s)
+    63	while ! SSH 'test -f /root/done' 2>/dev/null; do
+    64	  [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
+    65	  sleep 60
+    66	done
+    67	SSH 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
+    68	d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/batches"
+    69	SSH 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
+    70	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+    71	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/run.log" "$d/run.log" || true
+    72	scp -q -o StrictHostKeyChecking=no -P "$P" "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+    73	while read -r b size sha n; do                                   # verify every copied batch
+    74	  [ -n "$b" ] || continue
+    75	  [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
+    76	done < "$d/batches.txt"
+    77	log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min"
+
+
+===== FILE: llm/facts/repo/scripts/vast_cpu.sh (116 lines) =====
+     1	#!/bin/bash
+     2	# One Vast.ai machine used for its CPUs (Nick, 2026-12-16: "Stop running stuff on slow stuff"): glow shards and
+     3	# vetting that otherwise queue on Vultr, the RockPro64 or the laptop. Run from vast.yml (ACTION=cpu) with the
+     4	# vastai CLI, an SSH key and branch pilot-results in ./res, like scripts/vast_bench.sh.
+     5	#   KIND=glow: tools/analysis/glow_batch.py on lines GLOW_START + GLOW_COUNT of GLOW_LIST; results go to
+     6	#              pilot-results results/glow/$STAGE/ (scripts/glow_commit_results.sh), every COLLECT_MIN minutes.
+     7	#   KIND=vet:  scripts/vet_live.sh in local mode (VL_LOCAL_OUT) on VET_STAGES, VET_WORKERS workers; the machine
+     8	#              only reads the public repo; this job copies its out/*.csv back and pushes them to branch vet-live.
+     9	# The machine holds no GitHub token. Guards as in vast_bench.sh: onstart self-destroy after HOURS, trap destroy.
+    10	# env: KIND STAGE MIN_CPU MAX_RATE RUN_MIN HOURS COLLECT_MIN (+ GLOW_* or VET_STAGES VET_WORKERS VET_HOURS) KLAB
+    11	set -u -o pipefail
+    12	LABEL="${KLAB:-kepler}-$STAGE-cpu-${RANK:-0}"
+    13	V() { vastai "$@"; }
+    14	log() { echo "[$LABEL] $*"; }
+    15	REPO_URL=https://github.com/${GITHUB_REPOSITORY:-nichher/kepler-tps-rewrite}.git
+    16	q="cpu_cores_effective>=${MIN_CPU:-64} reliability>0.97 inet_down>=500 disk_space>=60 dph_total<=${MAX_RATE:-0.60} verified=true rentable=true"
+    17	SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+    18	# most CPUs per dollar among the offers under MAX_RATE (not mainland China: no GitHub / apt there, main08); US/CA hosts
+    19	# only unless CPU_ANY_GEO=1 (the light curves are on S3 us-east-1; distant hosts ran glow at 700-4,000 stars/h)
+    20	offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "${RANK:-0}" --arg skip "$SKIP_IPS" \
+    21	  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
+    22	       | select((.geolocation // "") | test(", (CN)$") | not)
+    23	       | select(env.CPU_ANY_GEO == "1" or ((.geolocation // "") | test(", (US|CA)$")))] | sort_by(-(.cpu_cores_effective / .dph_total)) | .[$r] // empty')
+    24	[ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
+    25	oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+    26	log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r '.inet_down | floor') Mb/s, $(echo "$offer" | jq -r .geolocation)"
+    27	need_min=$(( 15 + ${RUN_MIN:-240} + 30 ))
+    28	[ "$(echo "${HOURS:-5} * 60 < $need_min" | bc -l)" = 1 ] && HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
+    29	guard="(sleep $(printf %.0f "$(echo "${HOURS:-5} * 3600" | bc -l)"); curl -s -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/) > /root/guard.log 2>&1 &"
+    30	r=$(V create instance "$oid" --image ubuntu:24.04 --disk 60 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
+    31	iid=$(echo "$r" | jq -r '.new_contract // empty')
+    32	[ -n "$iid" ] || { log "create failed: $r"; exit 2; }
+    33	trap 'log "destroying $iid"; V destroy instance "$iid" -y >/dev/null 2>&1 || V destroy instance "$iid" >/dev/null 2>&1' EXIT
+    34	echo "$(date -u +%FT%TZ),$STAGE,$LABEL,$iid,cpu$cpus,$rate,${HOURS:-5},$(echo "$rate * ${HOURS:-5}" | bc -l | xargs printf %.3f),${BUDGET_TAG:-research},${GITHUB_SHA:-unknown},vast" >> res/ledger.csv
+    35	log "instance $iid; waiting for SSH"
+    36	S=""
+    37	for i in $(seq 90); do
+    38	  st=$(V show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+    39	  if [ "$st" = running ]; then
+    40	    [ "${attached:-}" ] || { V attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+    41	    url=$(V ssh-url "$iid" 2>/dev/null | tail -1)
+    42	    h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+    43	    if [ -n "$h" ] && ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null; then S="$h"; P=$p; break; fi
+    44	  fi
+    45	  sleep 10
+    46	done
+    47	[ -n "$S" ] || { log "never reachable (status ${st:-?})"; exit 3; }
+    48	SSH() { ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o BatchMode=yes -p "$P" "$S" "$@"; }
+    49	log "up at $S:$P after $((i * 10)) s; $(SSH nproc) CPUs seen"
+    50	git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
+    51	SSH 'mkdir -p /root/kepler /root/out' && scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" \
+    52	  && SSH 'cd /root/kepler && tar xzf /root/src.tgz' || { log "upload failed"; exit 3; }
+    53	stop=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-240} * 60 ))
+    54	cat > /tmp/$LABEL.run <<RUN
+    55	set -u
+    56	end() { echo "\$1" > /root/exit_status; touch /root/done; exit 0; }
+    57	export DEBIAN_FRONTEND=noninteractive
+    58	# public resolvers: glowv2f/h hosts failed most S3 lookups ("Temporary failure in name resolution") on the host's DNS
+    59	cp /etc/resolv.conf /root/resolv.conf.host 2>/dev/null; printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions attempts:3 timeout:2\n' > /etc/resolv.conf
+    60	timeout 1200 apt-get -q -o DPkg::Lock::Timeout=600 update > /root/apt.log 2>&1 || end apt-update-failed
+    61	timeout 1200 apt-get -q -y -o DPkg::Lock::Timeout=600 install --no-install-recommends git ca-certificates curl gawk \
+    62	  python3 python3-numpy python3-scipy python3-astropy python3-matplotlib >> /root/apt.log 2>&1 || end apt-install-failed
+    63	python3 -c "import numpy, scipy, astropy, matplotlib" >> /root/apt.log 2>&1 || end python-imports-failed
+    64	# one thread per worker process: OpenBLAS/OpenMP otherwise start a thread per HOST cpu in every worker (a 64-core
+    65	# rental on a 128-thread host ran glow 12x slower than Vultr, 1,200 vs 14,359 stars/h; vultr_glow_vm.sh sets the same)
+    66	export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONWARNINGS=ignore
+    67	cd /root/kepler; touch /root/started
+    68	if [ "$KIND" = glow ]; then
+    69	  # the glow code and lists are on branch GLOW_CODE_BRANCH (default vultr-run), cloned read-only from the public repo
+    70	  git clone -q --depth 1 --branch ${GLOW_CODE_BRANCH:-vultr-run} $REPO_URL /root/gk || end clone-failed
+    71	  cd /root/gk; mkdir -p /root/out/$STAGE /root/tmp
+    72	  python3 -I tools/analysis/glow_batch.py --list "${GLOW_LIST}" --start ${GLOW_START} --count ${GLOW_COUNT} \
+    73	    --out /root/out/$STAGE --tmp /root/tmp --known data/known/dr25_koi_ephem.csv --workers $cpus \
+    74	    --fetch-threads ${GLOW_FETCH_THREADS:-6} --deadline $stop > /root/out/$STAGE/batch.log 2>&1
+    75	  rc=\$?; echo "vast $iid $cpus CPUs $rate per h exit \$rc" > /root/out/$STAGE/vm_run.txt; end \$rc
+    76	else
+    77	  # the vetting code is branch VET_CODE_BRANCH (default vet-live-code), cloned read-only from the public repo
+    78	  git clone -q --filter=blob:none --branch ${VET_CODE_BRANCH:-vet-live-code} $REPO_URL /root/vk || end clone-failed
+    79	  cd /root/vk
+    80	  n=$cpus; w=${VET_WORKERS:-8}; p=\$(( n / w )); [ \$p -ge 1 ] || p=1
+    81	  for k in \$(seq \$w); do
+    82	    VL_STAGES="${VET_STAGES}" VL_LOCAL_OUT=/root/out/vet VL_STATE=/root/vl\$k VL_IDLE_S=120 \
+    83	      bash scripts/vet_live.sh "vast$iid-\$k" \$p $stop > /root/vl\$k.log 2>&1 &
+    84	    sleep 5
+    85	  done
+    86	  wait; end 0
+    87	fi
+    88	RUN
+    89	scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.run "$S:/root/run.sh" && SSH '(nohup bash /root/run.sh > /root/run.log 2>&1 &); sleep 2' \
+    90	  || { log "runner did not start"; exit 3; }
+    91	t0=$(date +%s); last=$t0
+    92	collect() {   # copy /root/out back and push it; $1 = periodic | final
+    93	  rm -rf /tmp/$LABEL-out; mkdir -p /tmp/$LABEL-out
+    94	  # copy a snapshot: tar of files still being written exits 1 ("file changed as we read it"), which under
+    95	  # pipefail made every copy fail once the shard's files grew (glowv2d lost its last 9,000 stars this way)
+    96	  SSH 'rm -rf /root/snap && cp -a /root/out /root/snap && cd /root/snap && tar czf - .' 2>/dev/null | tar xzf - -C /tmp/$LABEL-out || { log "copy failed ($1)"; return 1; }
+    97	  if [ "$KIND" = glow ]; then
+    98	    [ -f /tmp/$LABEL-out/$STAGE/status.txt ] || { log "no status.txt yet"; return 0; }
+    99	    log "$1: $(wc -l < /tmp/$LABEL-out/$STAGE/status.txt) stars done"
+   100	    ( flock 9; bash scripts/glow_commit_results.sh /tmp/$LABEL-out "$PWD/res" ) 9> /tmp/res.lock
+   101	  else
+   102	    [ -d /tmp/$LABEL-out/vet/out ] || { log "no vetted batches yet"; return 0; }
+   103	    log "$1: $(find /tmp/$LABEL-out/vet/out -name '*.csv' | wc -l) batches vetted"
+   104	    bash scripts/vet_push_local.sh /tmp/$LABEL-out/vet/out "vast $LABEL $1"
+   105	  fi
+   106	}
+   107	deadline=$(( t0 + (need_min - 10) * 60 ))
+   108	[ -z "${JOB_DEADLINE:-}" ] || [ $(( JOB_DEADLINE - 15 * 60 )) -ge "$deadline" ] || deadline=$(( JOB_DEADLINE - 15 * 60 ))
+   109	while ! SSH 'test -f /root/done' 2>/dev/null; do
+   110	  [ "$(date +%s)" -lt "$deadline" ] || { log "deadline; collecting what is done"; break; }
+   111	  if [ $(( $(date +%s) - last )) -ge $(( ${COLLECT_MIN:-15} * 60 )) ]; then collect periodic; last=$(date +%s); fi
+   112	  sleep 60
+   113	done
+   114	SSH 'tail -n 5 /root/run.log; cat /root/exit_status; tail -n 3 /root/vl1.log /root/out/*/batch.log 2>/dev/null' || true
+   115	for k in 1 2 3; do collect final && break; sleep 30; done
+   116	log "done after $(( ($(date +%s) - t0) / 60 )) min"

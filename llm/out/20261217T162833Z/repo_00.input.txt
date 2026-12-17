@@ -1,0 +1,1800 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_00.txt (46 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	candidates/k512/blend_tests.py  (branch origin/vet-v24)
+     3	candidates/k512/ephemeris_fine.py  (branch origin/vet-v24)
+     4	candidates/k512/onsky_centroid_v24.py  (branch origin/kbonus-cands)
+     5	candidates/k512/ttv_ephemeris.py  (branch origin/vet-v24)
+     6	data/revet/heldout/make_heldout.py  (branch origin/vet-v24-run)
+     7	llm/run.sh  (branch origin/vet-v24)
+     8	llm/vision_triage.py  (branch origin/llm-run)
+     9	ref/nasa_fold_all.c  (branch origin/vet-v24)
+    10	ref/nasa_fold_one.c  (branch origin/vet-v24)
+    11	ref/nasa_fold_phases.c  (branch origin/vet-v24)
+    12	ref/nasa_ref.h  (branch origin/vet-v24)
+    13	scripts/analysis/archive_s20k_passes.sh  (branch origin/analysis-run)
+    14	scripts/analysis/check_12166755.sh  (branch origin/vet-v24)
+    15	scripts/analysis/check_12166755b.sh  (branch origin/vet-v24)
+    16	scripts/analysis/check_12166755c.sh  (branch origin/vet-v24)
+    17	scripts/analysis/cuda_inspect.sh  (branch origin/analysis-run)
+    18	scripts/analysis/diffimg_10284655.sh  (branch origin/vet-v24)
+    19	scripts/analysis/dr25_known_issues.sh  (branch origin/analysis-run)
+    20	scripts/analysis/eb_and_stellar.sh  (branch origin/vet-v24)
+    21	scripts/analysis/exominer_nt3.sh  (branch origin/analysis-run)
+    22	scripts/analysis/exominer_scores.sh  (branch origin/analysis-run)
+    23	scripts/analysis/fit_12166755.sh  (branch origin/vet-v24)
+    24	scripts/analysis/fit_7287677.sh  (branch origin/analysis-run)
+    25	scripts/analysis/fit_transit.py  (branch origin/vet-v24)
+    26	scripts/analysis/fp_rescue3.sh  (branch origin/analysis-run)
+    27	scripts/analysis/fpp_7287677.sh  (branch origin/analysis-run)
+    28	scripts/analysis/fpp_7287677_oracle.sh  (branch origin/vet-oracle-run)
+    29	scripts/analysis/gaia_cone.sh  (branch origin/analysis-run)
+    30	scripts/analysis/gaia_dr4_k512.sh  (branch origin/analysis-run)
+    31	scripts/analysis/gaia_dr4_probe.sh  (branch origin/analysis-run)
+    32	scripts/analysis/gaia_null_v22.sh  (branch origin/analysis-run)
+    33	scripts/analysis/glowfu5.sh  (branch origin/analysis-run)
+    34	scripts/analysis/glowfu5_oracle.sh  (branch origin/vet-oracle-run)
+    35	scripts/analysis/k07968_events.sh  (branch origin/vet-oracle-run)
+    36	scripts/analysis/known_signals_all.sh  (branch origin/vet-v24)
+    37	scripts/analysis/lc_local_depth.py  (branch origin/vet-v24)
+    38	scripts/analysis/pdiff_12166755.sh  (branch origin/vet-v24)
+    39	scripts/analysis/pdiff_v22_top.sh  (branch origin/analysis-run)
+    40	scripts/analysis/peak_windows.py  (branch origin/vet-v24)
+    41	scripts/analysis/rot_12166755.sh  (branch origin/vet-v24)
+    42	scripts/analysis/rot_scan.py  (branch origin/vet-v24)
+    43	scripts/analysis/rotation_check.py  (branch origin/vet-v24)
+    44	scripts/analysis/stellar_revet_passes.sh  (branch origin/analysis-run)
+    45	scripts/analysis/vet_null.py  (branch origin/vet-v24)
+    46	scripts/analysis/vet_v22_side.sh  (branch origin/vet-oracle-run)
+
+
+===== FILE: llm/facts/repo/candidates/k512/blend_tests.py (120 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Kepler-512 18.52 d signal: depth by season vs the neighbour's aperture share, and a two-source
+     3	fit of the stacked difference image (target vs the G=18.56 Gaia source 1.50" W, 0.59" S).
+     4	Gaussian PRF with the width fitted to each group's star image (no Kepler PRF files reachable here)."""
+     5	import json, sys
+     6	import numpy as np
+     7	sys.path.insert(0, '/home/claude/kepler-tps-rewrite/tools/analysis')
+     8	import gp_depth as G
+     9	import diff_image_periodic as D
+    10	from vet_events import BKJD_TO_MJD
+    11	
+    12	KIC, P, EP, T14 = 11259686, 18.52384015, 54980.599162, 1.5
+    13	NB_E, NB_N, DMAG = -1.50, -0.59, 5.95
+    14	R = 10 ** (-0.4 * DMAG)
+    15	f2 = json.load(open('/home/claude/work/k512/f2.json'))
+    16	theta = np.array(f2['fit']['theta'])
+    17	MASK = ['34.4359387,55025.538,5.82,2.0']
+    18	out = {}
+    19	
+    20	# --- A: depth per season, PDCSAP, GP hyperparameters fixed at the global fit ---
+    21	files, _ = G.fetch(KIC, '/home/claude/work/k512/cache')
+    22	raw = G.load_pdcsap(files)
+    23	cen = G.transit_centres(raw['t'].min(), raw['t'].max(), P, EP)
+    24	lc, _ = G.apply_masks(raw, MASK)
+    25	wins = G.extract_windows(lc, cen, T14)
+    26	seas = {}
+    27	for w in wins:
+    28	    q = int(np.bincount(w.quarter[w.template > 0.1]).argmax())
+    29	    seas.setdefault(q % 4, []).append((q, w))
+    30	A = {}
+    31	for s in sorted(seas):
+    32	    d, e = G.depth_at_hyper([w for _, w in seas[s]], theta)
+    33	    A[s] = dict(quarters=sorted({q for q, _ in seas[s]}), depth_ppm=round(float(d), 1),
+    34	                err_ppm=round(float(e), 1), n_transits=len(seas[s]))
+    35	dall, eall = G.depth_at_hyper(wins, theta)
+    36	out['season_depth'] = A
+    37	out['all_depth'] = (round(float(dall), 1), round(float(eall), 1))
+    38	
+    39	# --- B: neighbour share of aperture light per quarter, and C: two-source difference-image fit ---
+    40	epoch_bk = EP - BKJD_TO_MJD
+    41	qs = [r for r in (D.quarter_rows(p, P, epoch_bk, T14 / 24) for p in
+    42	                  D.all_tpfs(KIC, '/home/claude/work/pdiff/cache')) if r is not None]
+    43	
+    44	def nb_pix(q):
+    45	    ra0, dec0 = q['radec']
+    46	    ra = ra0 + NB_E / 3600 / np.cos(np.radians(dec0)); dec = dec0 + NB_N / 3600
+    47	    return np.array(q['wcs'].all_world2pix([[ra, dec]], 0))[0]
+    48	
+    49	def gauss(shape, x0, y0, s):
+    50	    yy, xx = np.indices(shape)
+    51	    g = np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * s * s))
+    52	    return g / (2 * np.pi * s * s)
+    53	
+    54	share = {}
+    55	groups = {}
+    56	for q in qs:
+    57	    groups.setdefault((D.group_key(q), tuple(np.round(np.array(q['target_px']) / 0.05).astype(int))), []).append(q)
+    58	C = []
+    59	for key, gq in groups.items():
+    60	    q0 = gq[0]
+    61	    shape, ap = q0['shape'], q0['ap']
+    62	    inap = (ap & 2) > 0
+    63	    rows = np.vstack([q['rows'] for q in gq])
+    64	    img = np.average([q['img'] for q in gq], axis=0, weights=[len(q['rows']) for q in gq]).reshape(shape)
+    65	    diff = rows.mean(0).reshape(shape)
+    66	    sig = (rows.std(0, ddof=1) / np.sqrt(len(rows))).reshape(shape)
+    67	    ys, xs = np.where(inap)
+    68	    box = np.zeros_like(inap)
+    69	    box[max(0, ys.min() - 1):ys.max() + 2, max(0, xs.min() - 1):xs.max() + 2] = True
+    70	    s = D.psf_width(img, box) * float(__import__("os").environ.get("SFAC","1"))
+    71	    xt, yt = q0['target_px']; xn, yn = nb_pix(q0)
+    72	    gt, gn = gauss(shape, xt, yt, s), gauss(shape, xn, yn, s)
+    73	    for q in gq:
+    74	        share[q['quarter']] = dict(gt=float(gt[inap].sum()), gn=float(gn[inap].sum()),
+    75	                                   ratio=float(gn[inap].sum() / gt[inap].sum()), psf_s=round(s, 2),
+    76	                                   nb_dpix=(round(float(xn - xt), 2), round(float(yn - yt), 2)))
+    77	    w = np.where(box & (sig > 0), 1 / np.where(sig > 0, sig, 1) ** 2, 0)
+    78	    d = diff
+    79	    def chi2_one(g):
+    80	        a = (w * g * d).sum() / (w * g * g).sum()
+    81	        a = max(a, 0)
+    82	        return float((w * (d - a * g) ** 2).sum()), a
+    83	    c0 = float((w * d * d).sum())
+    84	    ct, at = chi2_one(gt); cn, an = chi2_one(gn)
+    85	    M = np.array([[(w * gt * gt).sum(), (w * gt * gn).sum()], [(w * gt * gn).sum(), (w * gn * gn).sum()]])
+    86	    b = np.array([(w * gt * d).sum(), (w * gn * d).sum()])
+    87	    ab = np.linalg.solve(M, b)
+    88	    cb = float((w * (d - ab[0] * gt - ab[1] * gn) ** 2).sum())
+    89	    # amplitudes as a fraction of each star's flux: total flux of target from the image fit
+    90	    ftot = (img[inap].sum()) / gt[inap].sum()
+    91	    C.append(dict(quarters=sorted(q['quarter'] for q in gq), n_in=len(rows), psf_s=round(s, 2),
+    92	                  chi2_none=round(c0, 1), chi2_target=round(ct, 1), chi2_neigh=round(cn, 1),
+    93	                  chi2_both=round(cb, 1), npix=int(box.sum()),
+    94	                  depth_if_target_ppm=round(1e6 * at / ftot, 1),
+    95	                  depth_if_neigh_pct=round(100 * an / (ftot * R), 2),
+    96	                  both_target_ppm=round(1e6 * ab[0] / ftot, 1), both_neigh_pct=round(100 * ab[1] / (ftot * R), 2)))
+    97	out['two_source_groups'] = C
+    98	tot = {k: round(sum(c[k] for c in C), 1) for k in ('chi2_none', 'chi2_target', 'chi2_neigh', 'chi2_both')}
+    99	tot['dchi2_neigh_minus_target'] = round(tot['chi2_neigh'] - tot['chi2_target'], 2)
+   100	tot['likelihood_ratio_target_over_neigh'] = float(np.exp(0.5 * tot['dchi2_neigh_minus_target']))
+   101	out['two_source_total'] = tot
+   102	
+   103	# season-level share ratio and the test
+   104	rows = []
+   105	for s, a in A.items():
+   106	    rat = [share[q]['ratio'] for q in a['quarters'] if q in share]
+   107	    a['neigh_over_target_ap'] = round(float(np.mean(rat)), 4) if rat else None
+   108	    rows.append((a['depth_ppm'], a['err_ppm'], a['neigh_over_target_ap']))
+   109	dd, ee, rr = map(np.array, zip(*rows))
+   110	w = 1 / ee ** 2
+   111	c_const = (w * dd).sum() / w.sum(); chi_const = float((w * (dd - c_const) ** 2).sum())
+   112	k = (w * dd * rr).sum() / (w * rr * rr).sum(); chi_prop = float((w * (dd - k * rr) ** 2).sum())
+   113	out['season_test'] = dict(const_ppm=round(float(c_const), 1), chi2_const=round(chi_const, 2),
+   114	                          chi2_prop_to_neigh_share=round(chi_prop, 2), dof=len(dd) - 1,
+   115	                          ratio_spread=(round(float(rr.min()), 4), round(float(rr.max()), 4)),
+   116	                          implied_neigh_eclipse_pct=round(float(c_const * 1e-6 / (R * np.mean(rr)) * 100), 2))
+   117	out['share_by_quarter'] = share
+   118	json.dump(out, open('/home/claude/work/k512/season/season.json', 'w'), indent=1, default=float)
+   119	print(json.dumps({k: out[k] for k in ('season_depth', 'all_depth', 'season_test', 'two_source_total')}, indent=1, default=float))
+   120	for c in C: print(c)
+
+
+===== FILE: llm/facts/repo/candidates/k512/ephemeris_fine.py (33 lines) =====
+     1	import json, sys, time
+     2	import numpy as np
+     3	sys.path.insert(0, '/home/claude/kepler-tps-rewrite/tools/analysis')
+     4	import gp_depth as G
+     5	KIC = 11259686
+     6	f2 = json.load(open('/home/claude/work/k512/f2.json')); theta = np.array(f2['fit']['theta'])
+     7	files, _ = G.fetch(KIC, '/home/claude/work/k512/cache')
+     8	raw = G.load_pdcsap(files)
+     9	t, y, e = raw['t'], raw['y'], raw['err']
+    10	# --- 18.52 d ephemeris uncertainty: depth SNR scan over period and mid-baseline epoch ---
+    11	P0, E0, T = 18.52384015, 54980.599162, 1.5
+    12	lc, _ = G.apply_masks(raw, ['34.4359387,55025.538,5.82,2.0'])
+    13	nmid = round((0.5 * (t.min() + t.max()) - E0) / P0); Tm0 = E0 + nmid * P0
+    14	def snr(P, Tm):
+    15	    ep = Tm - nmid * P
+    16	    w = G.extract_windows(lc, G.transit_centres(t.min(), t.max(), P, ep), T)
+    17	    d, s = G.depth_at_hyper(w, theta); return d / s
+    18	t0 = time.time(); s0 = snr(P0, Tm0); print('snr0', s0, time.time() - t0, flush=True)
+    19	dPs = np.linspace(-0.0008, 0.0008, 33); dTs = np.linspace(-0.6, 0.6, 25) / 24
+    20	grid = np.array([[snr(P0 + dp, Tm0 + dT) for dT in dTs] for dp in dPs])
+    21	np.save('/home/claude/work/k512/season/ephgrid_fine.npy', grid)
+    22	chi = -(grid ** 2)   # delta chi2 of the depth fit relative to no transit
+    23	chi -= chi.min()
+    24	L = np.exp(-0.5 * chi); L /= L.sum()
+    25	mp = (L.sum(1) * dPs).sum(); sp = np.sqrt((L.sum(1) * (dPs - mp) ** 2).sum())
+    26	mt = (L.sum(0) * dTs).sum(); st = np.sqrt((L.sum(0) * (dTs - mt) ** 2).sum())
+    27	cov = (L * np.outer(dPs - mp, dTs - mt)).sum()
+    28	tnow = 61390.0   # 2027-01-01 MJD ~ 61406; use 2027 Jan-Jun
+    29	for label, tq in (('2027-01-01', 61406.0), ('2027-07-01', 61587.0)):
+    30	    k = (tq - Tm0) / P0
+    31	    sig = np.sqrt(st ** 2 + (k * sp) ** 2 + 2 * k * cov)
+    32	    print(label, 'epochs', round(k), 'sigma_h', round(float(sig * 24), 1))
+    33	print(json.dumps(dict(nmid=nmid, Tmid_mjd=Tm0 + mt, P=P0 + mp, sigP_d=sp, sigTmid_h=st * 24, snr_max=float(grid.max()))))
+
+
+===== FILE: llm/facts/repo/candidates/k512/onsky_centroid_v24.py (39 lines) =====
+     1	import sys, math, numpy as np
+     2	sys.path.insert(0, 'tools/analysis'); sys.argv=['x']
+     3	import vet_periodic as vp
+     4	c=dict(kic='11259686', period_d=18.52379, epoch_mjd=55684.502, duration_h=1.5)
+     5	files=vp.fetch(11259686, 'lc_cache')
+     6	o,_=vp.vet(c, files, ())
+     7	vp.verdict(o,3)
+     8	print({k:o.get(k) for k in ('depth_ppm','snr','snr_clip','cen_sig','cen_offset_pix','cen_sig_det','cen_offset_pix_det','cen_ra_mas','cen_dec_mas','cen_n_quarters','pass','fails','warn')})
+     9	# per-quarter shifts on the sky (same steps as vp.centroid_on_sky)
+    10	lc=dict(vp.load_lc(files)); t,q=lc['t'],lc['q']
+    11	good=(q==0)&np.isfinite(t)&np.isfinite(lc['pdc'])
+    12	for k in lc: lc[k]=lc[k][good]
+    13	t,qt=lc['t'],lc['qt']; P,ep,dur=c['period_d'],c['epoch_mjd'],c['duration_h']/24
+    14	ph=(t-ep+0.5*P)%P-0.5*P; intr=np.abs(ph)<0.5*dur; mask=np.abs(ph)<dur; win=max(1.0,4*dur); nin=max(1,int(round(dur/vp.CAD)))
+    15	res=lc['pdc']/vp.detrend(t,lc['pdc'],qt,mask,win)-1; oot=~mask&np.isfinite(res)
+    16	print('quarter n_in  dRA_mas  dDec_mas  err_mas')
+    17	for qq in np.unique(qt):
+    18	    sel=qt==qq
+    19	    cd=np.array([[lc['cd11'][sel][0],lc['cd12'][sel][0]],[lc['cd21'][sel][0],lc['cd22'][sel][0]]])
+    20	    if not (intr&sel).any() or not np.all(np.isfinite(cd)): continue
+    21	    sh=[];er=[]
+    22	    for key in ('cx','cy'):
+    23	        x=np.where(sel,lc[key],np.nan); r=x-vp.detrend(t,x,qt,mask,win)
+    24	        d,k=vp.box(-r,intr&sel); en=vp.noise_per_window(r,oot&sel&np.isfinite(r),nin); sh.append(d); er.append(en*math.sqrt(nin/max(k,1)))
+    25	    v=cd@np.array(sh)*3.6e6; e=np.sqrt(np.diag(cd@np.diag(np.square(er))@cd.T))*3.6e6
+    26	    print(f'{int(qq):7d} {int((intr&sel).sum()):4d} {v[0]:8.3f} {v[1]:8.3f}  {e[0]:.3f}/{e[1]:.3f}')
+    27	s,C,nq=vp.centroid_on_sky(lc,t,qt,mask,intr,oot,win,nin)
+    28	s=s*3.6e6; C=C*3.6e6**2
+    29	print('combined', s.round(4), 'err', np.sqrt(np.diag(C)).round(4), 'corr', round(C[0,1]/math.sqrt(C[0,0]*C[1,1]),3), 'nq', nq)
+    30	for name,e in (('neighbour host',np.array([0.175,0.030])),('target host',np.array([0.0412,-0.020])),('no shift',np.zeros(2))):
+    31	    d=s-e; chi=float(d@np.linalg.solve(C,d)); print(f'{name:15s} chi2 {chi:.2f} (2 dof)')
+    32	# without Q0/Q1 (3 cadences each, discrepant)
+    33	sel=~np.isin(qt,[0,1])
+    34	lc2={k:v[sel] for k,v in lc.items()}
+    35	r=vp.centroid_on_sky(lc2,t[sel],qt[sel],mask[sel],intr[sel],oot[sel],win,nin)
+    36	s2=r[0]*3.6e6; C2=r[1]*3.6e6**2
+    37	print('without Q0,Q1', s2.round(4), 'err', np.sqrt(np.diag(C2)).round(4))
+    38	for name,e in (('neighbour host',np.array([0.175,0.030])),('target host',np.array([0.0412,-0.020]))):
+    39	    d=s2-e; print(f'  {name:15s} chi2 {float(d@np.linalg.solve(C2,d)):.2f}')
+
+
+===== FILE: llm/facts/repo/candidates/k512/ttv_ephemeris.py (59 lines) =====
+     1	import json, sys, time
+     2	import numpy as np
+     3	sys.path.insert(0, '/home/claude/kepler-tps-rewrite/tools/analysis')
+     4	import gp_depth as G
+     5	KIC = 11259686
+     6	f2 = json.load(open('/home/claude/work/k512/f2.json')); theta = np.array(f2['fit']['theta'])
+     7	files, _ = G.fetch(KIC, '/home/claude/work/k512/cache')
+     8	raw = G.load_pdcsap(files)
+     9	t, y, e = raw['t'], raw['y'], raw['err']
+    10	# --- Kepler-512 b transit times ---
+    11	Pb, Eb, Tb = 34.4359387, 55025.538, 5.82
+    12	res = []
+    13	for tc in G.transit_centres(t.min(), t.max(), Pb, Eb):
+    14	    m = np.abs(t - tc) < 1.0
+    15	    if m.sum() < 60: continue
+    16	    tt, yy, ee = t[m], y[m], e[m]
+    17	    best = None
+    18	    for dt in np.arange(-0.25, 0.2501, 0.002):
+    19	        tpl = G.box_template(tt, tc + dt, Tb)
+    20	        if (tpl > 0.5).sum() < 4: continue
+    21	        X = np.vstack([np.ones_like(tt), tt - tc, -tpl]).T
+    22	        W = 1 / ee ** 2
+    23	        A = (X * W[:, None]).T @ X; b = (X * W[:, None]).T @ yy
+    24	        c = np.linalg.solve(A, b); chi = float((W * (yy - X @ c) ** 2).sum())
+    25	        if best is None or chi < best[0]: best = (chi, dt, c[2])
+    26	    if best is None: continue
+    27	    # 1-sigma from chi2 curve
+    28	    res.append(dict(tc=float(tc), dt_min=round(best[1] * 1440, 1), depth=round(float(best[2]), 0)))
+    29	dts = np.array([r['dt_min'] for r in res]); n = np.array([round((r['tc'] - Eb) / Pb) for r in res])
+    30	A = np.vstack([np.ones_like(n), n]).T; c, *_ = np.linalg.lstsq(A, dts, rcond=None)
+    31	resid = dts - A @ c
+    32	out = dict(b_n_transits=len(res), b_linear_corr_min=[round(float(v), 3) for v in c],
+    33	           b_resid_rms_min=round(float(resid.std()), 1), b_resid_max_min=round(float(np.abs(resid).max()), 1),
+    34	           b_resid=[(int(k), round(float(r), 1)) for k, r in zip(n, resid)])
+    35	print(json.dumps(out))
+    36	# --- 18.52 d ephemeris uncertainty: depth SNR scan over period and mid-baseline epoch ---
+    37	P0, E0, T = 18.52384015, 54980.599162, 1.5
+    38	lc, _ = G.apply_masks(raw, ['34.4359387,55025.538,5.82,2.0'])
+    39	nmid = round((0.5 * (t.min() + t.max()) - E0) / P0); Tm0 = E0 + nmid * P0
+    40	def snr(P, Tm):
+    41	    ep = Tm - nmid * P
+    42	    w = G.extract_windows(lc, G.transit_centres(t.min(), t.max(), P, ep), T)
+    43	    d, s = G.depth_at_hyper(w, theta); return d / s
+    44	t0 = time.time(); s0 = snr(P0, Tm0); print('snr0', s0, time.time() - t0, flush=True)
+    45	dPs = np.linspace(-0.004, 0.004, 17); dTs = np.linspace(-1.5, 1.5, 13) / 24
+    46	grid = np.array([[snr(P0 + dp, Tm0 + dT) for dT in dTs] for dp in dPs])
+    47	np.save('/home/claude/work/k512/season/ephgrid.npy', grid)
+    48	chi = -(grid ** 2)   # delta chi2 of the depth fit relative to no transit
+    49	chi -= chi.min()
+    50	L = np.exp(-0.5 * chi); L /= L.sum()
+    51	mp = (L.sum(1) * dPs).sum(); sp = np.sqrt((L.sum(1) * (dPs - mp) ** 2).sum())
+    52	mt = (L.sum(0) * dTs).sum(); st = np.sqrt((L.sum(0) * (dTs - mt) ** 2).sum())
+    53	cov = (L * np.outer(dPs - mp, dTs - mt)).sum()
+    54	tnow = 61390.0   # 2027-01-01 MJD ~ 61406; use 2027 Jan-Jun
+    55	for label, tq in (('2027-01-01', 61406.0), ('2027-07-01', 61587.0)):
+    56	    k = (tq - Tm0) / P0
+    57	    sig = np.sqrt(st ** 2 + (k * sp) ** 2 + 2 * k * cov)
+    58	    print(label, 'epochs', round(k), 'sigma_h', round(float(sig * 24), 1))
+    59	print(json.dumps(dict(nmid=nmid, Tmid_mjd=Tm0 + mt, P=P0 + mp, sigP_d=sp, sigTmid_h=st * 24, snr_max=float(grid.max()))))
+
+
+===== FILE: llm/facts/repo/data/revet/heldout/make_heldout.py (34 lines) =====
+     1	import glob,os,csv,collections,sys
+     2	dirs=sys.argv[1].split(','); tag=sys.argv[2]
+     3	s20k={l.split()[0] for l in open('data/lists/s20k.txt') if l.split()}
+     4	koi=collections.defaultdict(list)
+     5	for r in csv.DictReader(open('data/known/all_known_signals.csv')):
+     6	    if r['source']!='KOI': continue
+     7	    try: koi[r['kic']].append((float(r['period_d']),float(r['epoch_bkjd'])+54832.5,float(r['duration_h'] or 'nan'),r['label'],r['disposition']))
+     8	    except ValueError: pass
+     9	best={}
+    10	for d in dirs:
+    11	    for f in glob.glob(f'/tmp/ho/{d}/**/stars/*.txt',recursive=True):
+    12	        k=os.path.basename(f)[:-4]
+    13	        if k in s20k: continue
+    14	        tces=[]
+    15	        for l in open(f):
+    16	            x=l.split()
+    17	            if x and x[0]=='tce':
+    18	                kv={x[j]:x[j+1] for j in range(10,len(x)-1,2)}
+    19	                if kv.get('det')=='1': tces.append((float(x[5]),float(x[6]),float(x[3]),float(x[4])))
+    20	        if tces: best[k]=tces
+    21	rows={}
+    22	for k,tces in best.items():
+    23	    for P,E,D,mes in tces:
+    24	        for (Pk,Ek,Dk,lab,disp) in koi.get(k,()):
+    25	            if abs(P/Pk-1)>0.01: continue
+    26	            dt=((E-Ek)/Pk+0.5)%1-0.5
+    27	            if abs(dt*Pk)*24 > 0.5*(D+Dk): continue
+    28	            if (k,lab) not in rows or mes>rows[(k,lab)]['mes']:
+    29	                rows[(k,lab)]=dict(kic=k,period_d=P,epoch_mjd=E,duration_h=D,mes=mes,koi=lab,disposition=disp)
+    30	print(tag,'matched',dict(collections.Counter(r['disposition'] for r in rows.values())))
+    31	for disp,fn in (('CONFIRMED','confirmed'),('FALSE POSITIVE','fp')):
+    32	    sel=sorted((r for r in rows.values() if r['disposition']==disp),key=lambda r:(int(r['kic']),r['koi']))
+    33	    with open(f'/tmp/s1/heldout_{tag}_{fn}.csv','w',newline='') as fh:
+    34	        w=csv.DictWriter(fh,fieldnames=['kic','period_d','epoch_mjd','duration_h','mes','koi','disposition']); w.writeheader(); w.writerows(sel)
+
+
+===== FILE: llm/facts/repo/llm/run.sh (54 lines) =====
+     1	#!/bin/bash
+     2	# Run one LLM job through OpenRouter (key in OPENROUTER_API_KEY; never printed).
+     3	# Usage: llm/run.sh JOB   -> llm/out/JOB.md (+ JOB.usage.json); job settings in llm/jobs/JOB.conf:
+     4	#   MODEL (an OpenRouter model id, or "free" = best available free model), PROMPT (file),
+     5	#   FILES (paths; "NASA:<path>" = file under third_party/kepler-pipeline/source-code/matlab),
+     6	#   MAX_TOKENS, REASONING (low|medium|high, optional), NUMBER_LINES (1 = prefix line numbers)
+     7	set -euo pipefail
+     8	JOB=$1
+     9	source "llm/jobs/$JOB.conf"
+    10	mkdir -p llm/out
+    11	CANDIDATES=$MODEL
+    12	if [ "$MODEL" = free ]; then
+    13	  curl -fsSL https://openrouter.ai/api/v1/models | jq -r '.data[] | select(.id | endswith(":free")) | "\(.context_length) \(.id)"' \
+    14	    | sort -rn > llm/out/free_models.txt
+    15	  echo "free models: $(wc -l < llm/out/free_models.txt)"; head -20 llm/out/free_models.txt
+    16	  CANDIDATES=""
+    17	  for want in ${FREE_PREFER:-muse nemotron-3-ultra deepseek qwen gemma llama gemini mistral}; do
+    18	    m=$(awk '$1 >= 64000 {print $2}' llm/out/free_models.txt | grep -i "$want" | head -1 || true)
+    19	    [ -n "$m" ] && case " $CANDIDATES " in *" $m "*) ;; *) CANDIDATES="$CANDIDATES $m";; esac
+    20	  done
+    21	  [ -n "$CANDIDATES" ] || CANDIDATES=$(head -1 llm/out/free_models.txt | cut -d' ' -f2)
+    22	  CANDIDATES=$(echo $CANDIDATES | cut -d' ' -f1-3)   # at most three free models, in order of preference
+    23	fi
+    24	echo "job $JOB: model(s) $CANDIDATES"
+    25	body=llm/out/$JOB.input.txt
+    26	# a line {{COMMON}} in the prompt is replaced by llm/prompts/_review_common.md
+    27	awk '/^\{\{COMMON\}\}$/ { while ((getline l < "llm/prompts/_review_common.md") > 0) print l; next } { print }' "$PROMPT" > "$body"
+    28	for f in $FILES; do
+    29	  path=$f
+    30	  [[ $f == NASA:* ]] && path=third_party/kepler-pipeline/source-code/matlab/${f#NASA:}
+    31	  [ -f "$path" ] || { echo "missing $path"; exit 1; }
+    32	  printf '\n\n===== FILE: %s (%d lines) =====\n' "${f#NASA:}" "$(wc -l < "$path")" >> "$body"
+    33	  if [ "${NUMBER_LINES:-0}" = 1 ]; then cat -n "$path" >> "$body"; else cat "$path" >> "$body"; fi
+    34	done
+    35	echo "prompt: $(wc -c < "$body") bytes"
+    36	ok=0
+    37	for MODEL in $CANDIDATES; do
+    38	  req=$(jq -n --arg m "$MODEL" --rawfile u "$body" --argjson mt "${MAX_TOKENS:-8000}" --arg r "${REASONING:-}" \
+    39	    '{model: $m, messages: [{role: "user", content: $u}], max_tokens: $mt, usage: {include: true}}
+    40	     + (if $r != "" then {reasoning: {effort: $r}} else {} end)')
+    41	  for attempt in 1 2; do
+    42	    printf '%s' "$req" > "llm/out/$JOB.request.json"   # from a file: one argument may not exceed 128 kB
+    43	    resp=$(curl -sS -m 900 https://openrouter.ai/api/v1/chat/completions -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+    44	      -H 'Content-Type: application/json' -H 'X-Title: kepler-tps-rewrite' --data-binary "@llm/out/$JOB.request.json") || resp='{}'
+    45	    echo "$resp" | jq -e '.choices[0].message.content | length > 0' >/dev/null 2>&1 && { ok=1; break 2; }
+    46	    echo "$MODEL attempt $attempt failed: $(echo "$resp" | jq -c '(.error // .choices[0].finish_reason // .)' | head -c 300)"; sleep 20
+    47	  done
+    48	done
+    49	rm -f "llm/out/$JOB.request.json"
+    50	echo "model used: $MODEL (ok=$ok)"
+    51	echo "$resp" | jq -r '.choices[0].message.content' > "llm/out/$JOB.md"
+    52	echo "$resp" | jq '{model, usage}' > "llm/out/$JOB.usage.json"
+    53	cat "llm/out/$JOB.usage.json"
+    54	[ -s "llm/out/$JOB.md" ] && [ "$(head -c 4 "llm/out/$JOB.md")" != null ]
+
+
+===== FILE: llm/facts/repo/llm/vision_triage.py (306 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Triage vetting plots with cheap or free vision models on OpenRouter, and score them against labels.
+     3	
+     4	Usage: python3 llm/vision_triage.py PNG_DIR OUT_PREFIX [--models LIST] [--labels CSV] [--max N]
+     5	                                    [--max-cost USD] [--votes K]
+     6	Each PNG is one candidate event plot from tools/analysis/vet_events.py (PDCSAP blue, SAP grey,
+     7	quality flags red x, the event window shaded). Each model answers with one JSON object per plot:
+     8	  {"verdict": "transit-like|step|variability|outlier|gap-edge|unclear", "confidence": 0-1, "why": "..."}
+     9	
+    10	--models: comma-separated OpenRouter ids, or "auto:N" = the N free image models with the longest context
+    11	plus the 3 cheapest paid image models under $0.5 per million input tokens, or a mix ("auto:4,qwen/x").
+    12	Google Gemini directly (free tier, key in GEMINI_API_KEY): "gemini:<model>" (e.g. gemini:gemini-2.5-flash)
+    13	or "gemini:auto[:N]" = the N newest Flash models the key can use. Gemini calls are sequential, about 8 per
+    14	minute, and back off on 429 as the API's retryDelay says (free-tier rate limits).
+    15	--labels: CSV with plot,claude_label; when given, OUT_PREFIX_score.md ranks the models. The score that
+    16	matters is binary: transit-like vs everything else. A model is useful as a first pass only if it misses
+    17	no transit-like plot (recall 1.0) while rejecting as many others as possible.
+    18	--votes K: also report a majority vote of the K best-scoring models.
+    19	Outputs: OUT_PREFIX.csv (one row per plot and model) and, with labels, OUT_PREFIX_score.md.
+    20	Keys come from OPENROUTER_API_KEY / GEMINI_API_KEY (sent in a header, never in a URL) and are never printed. --max-cost stops paid calls past that spend.
+    21	"""
+    22	import argparse, base64, collections, csv, glob, json, os, re, sys, threading, time, urllib.error, urllib.request
+    23	from concurrent.futures import ThreadPoolExecutor
+    24	
+    25	API = 'https://openrouter.ai/api/v1'
+    26	GEMINI = 'https://generativelanguage.googleapis.com/v1beta'
+    27	GEMINI_GAP_S = 7.5        # free tier: about 10 requests per minute per model; stay under it
+    28	VERDICTS = ['transit-like', 'step', 'variability', 'outlier', 'gap-edge', 'unclear']
+    29	PROMPT = """You are vetting a Kepler light-curve plot for a possible single planetary transit.
+    30	Left panel: +-3 days around the event; right panel: close-up. Blue = PDCSAP flux, grey = SAP flux
+    31	(offset below), red x = cadences with quality flags, orange band = the candidate event window.
+    32	A transit-like event is a flat-bottomed or U-shaped dip inside the band, with a flat baseline on BOTH
+    33	sides at the SAME level, also visible in SAP, made of many points, and not one of many similar wiggles.
+    34	Classify as exactly one of:
+    35	transit-like; step (the flux after the band stays at a different level than before it, or a jump);
+    36	variability (stellar wiggles or slow trends of similar size to the dip); outlier (one to three low
+    37	points); gap-edge (the dip touches the edge of missing data); unclear.
+    38	Look carefully before answering. Reply with ONLY a JSON object, no other text:
+    39	{"verdict": "...", "confidence": 0.0-1.0, "why": "<= 25 words"}"""
+    40	
+    41	
+    42	def get(url, key=None, body=None, timeout=90, gemini_key=None):
+    43	    h = {'Content-Type': 'application/json', 'X-Title': 'kepler-tps-rewrite'}
+    44	    if key:
+    45	        h['Authorization'] = 'Bearer ' + key
+    46	    if gemini_key:
+    47	        h['x-goog-api-key'] = gemini_key
+    48	    req = urllib.request.Request(url, data=json.dumps(body).encode() if body else None, headers=h)
+    49	    with urllib.request.urlopen(req, timeout=timeout) as r:
+    50	        return json.load(r)
+    51	
+    52	
+    53	def image_models():
+    54	    data = get(API + '/models')['data']
+    55	    return [m for m in data if 'image' in (m.get('architecture', {}).get('input_modalities') or [])]
+    56	
+    57	
+    58	def gemini_models(n):
+    59	    """The n newest Flash models this key can call generateContent on (no TTS / image / live / audio)."""
+    60	    key = os.environ.get('GEMINI_API_KEY')
+    61	    if not key:
+    62	        print('gemini: no GEMINI_API_KEY, skipped', flush=True); return []
+    63	    names, tok = [], ''
+    64	    for _ in range(10):
+    65	        r = get(GEMINI + '/models?pageSize=200' + (f'&pageToken={tok}' if tok else ''), gemini_key=key)
+    66	        for m in r.get('models', []):
+    67	            nm = m['name'].split('/', 1)[-1]
+    68	            if 'generateContent' in (m.get('supportedGenerationMethods') or []) and 'flash' in nm \
+    69	                    and not re.search(r'tts|image|live|audio|embed|thinking-exp|native', nm):
+    70	                names.append(nm)
+    71	        tok = r.get('nextPageToken') or ''
+    72	        if not tok:
+    73	            break
+    74	    ver = lambda nm: [float(x) for x in re.findall(r'(\d+(?:\.\d+)?)', nm)[:1]] or [0.0]
+    75	    # newest version first; within a version the plain name before -lite / -preview / dated variants
+    76	    names.sort(key=lambda nm: (-ver(nm)[0], 'lite' in nm, 'preview' in nm or 'exp' in nm, len(nm)))
+    77	    print('gemini models available:', ' '.join(names), flush=True)
+    78	    return ['gemini:' + nm for nm in names[:n]]
+    79	
+    80	
+    81	def resolve(spec):
+    82	    out, models = [], None
+    83	    for s in spec.split(','):
+    84	        s = s.strip()
+    85	        if not s:
+    86	            continue
+    87	        if s.startswith('gemini:auto'):
+    88	            try:
+    89	                out += gemini_models(int(s.split(':')[2]) if s.count(':') == 2 else 2)
+    90	            except Exception as e:
+    91	                print('gemini: model list failed:', type(e).__name__, str(e)[:80], flush=True)
+    92	        elif s.startswith('or-gemini'):   # Gemini Flash image models through OpenRouter (cheapest first)
+    93	            n = int(s.split(':')[1]) if ':' in s else 2
+    94	            models = models or image_models()
+    95	            g = sorted([m for m in models if m['id'].startswith('google/gemini') and 'flash' in m['id']
+    96	                        and not m['id'].endswith((':free', ':batch')) and '-image' not in m['id']], key=lambda m: float(m['pricing'].get('prompt') or 1))
+    97	            print('openrouter gemini flash models:', ' '.join(m['id'] for m in g), flush=True)
+    98	            out += [m['id'] for m in g[:n]]
+    99	        elif s.startswith('auto'):
+   100	            n = int(s.split(':')[1]) if ':' in s else 3
+   101	            models = models or image_models()
+   102	            free = sorted([m for m in models if m['id'].endswith(':free')], key=lambda m: -(m.get('context_length') or 0))
+   103	            pin = lambda m: float(m['pricing'].get('prompt') or 1)
+   104	            paid = sorted([m for m in models if not m['id'].endswith(':free') and 0 < pin(m) < 0.5e-6
+   105	                           and float(m['pricing'].get('image') or 0) < 0.002], key=pin)
+   106	            out += [m['id'] for m in free[:n]] + [m['id'] for m in paid[:3]]
+   107	        else:
+   108	            out.append(s)
+   109	    return list(dict.fromkeys(out))
+   110	
+   111	
+   112	def parse(txt):
+   113	    txt = txt or ''
+   114	    ans = json.loads(txt[txt.find('{'):txt.rfind('}') + 1])
+   115	    v = str(ans.get('verdict', '')).strip().lower().replace(' ', '-').replace('_', '-')
+   116	    ans['verdict'] = v if v in VERDICTS else 'unclear'
+   117	    return ans
+   118	
+   119	
+   120	class Spend:
+   121	    def __init__(self, cap):
+   122	        self.cap, self.cost, self.lock = cap, 0.0, threading.Lock()
+   123	
+   124	    def add(self, c):
+   125	        with self.lock:
+   126	            self.cost += c
+   127	
+   128	    def over(self):
+   129	        return self.cost >= self.cap
+   130	
+   131	
+   132	BYOK = {}   # model -> replies OpenRouter served with the user's own provider key (usage.is_byok)
+   133	DEADLINE = [float('inf')]   # time.time() after which no new request starts (--minutes)
+   134	
+   135	
+   136	def is_free(model):
+   137	    return model.endswith(':free') or model.startswith('gemini:')
+   138	
+   139	
+   140	def retry_delay(e):
+   141	    """seconds from a Gemini 429 body (RetryInfo retryDelay "31s"), else None"""
+   142	    try:
+   143	        body = json.loads(e.read().decode())
+   144	        for d in body.get('error', {}).get('details', []):
+   145	            if 'retryDelay' in d:
+   146	                return float(str(d['retryDelay']).rstrip('s'))
+   147	    except Exception:
+   148	        pass
+   149	    return None
+   150	
+   151	
+   152	def ask_gemini(model, b64):
+   153	    key = os.environ.get('GEMINI_API_KEY')
+   154	    if not key:
+   155	        return {'verdict': 'error', 'why': 'no GEMINI_API_KEY'}
+   156	    body = {'contents': [{'parts': [{'text': PROMPT}, {'inline_data': {'mime_type': 'image/png', 'data': b64}}]}],
+   157	            'generationConfig': {'temperature': 0, 'maxOutputTokens': 8192, 'responseMimeType': 'application/json'}}
+   158	    last = ''
+   159	    for attempt in range(5):
+   160	        if time.time() > DEADLINE[0]:
+   161	            return {'verdict': 'skipped', 'why': 'time limit'}
+   162	        try:
+   163	            r = get(f"{GEMINI}/models/{model.split(':', 1)[1]}:generateContent", body=body, gemini_key=key)
+   164	            cand = (r.get('candidates') or [{}])[0]
+   165	            txt = ''.join(p.get('text', '') for p in (cand.get('content') or {}).get('parts', []) if not p.get('thought'))
+   166	            if not txt.strip():
+   167	                last = f"empty reply (finish {cand.get('finishReason')})"
+   168	                time.sleep(GEMINI_GAP_S); continue
+   169	            return parse(txt)
+   170	        except urllib.error.HTTPError as e:
+   171	            last = f'HTTP {e.code}'
+   172	            wait = retry_delay(e) if e.code == 429 else None
+   173	            time.sleep(min(70, (wait or 20 * (attempt + 1)) + 2) if e.code in (429, 503) else 5)
+   174	        except Exception as e:
+   175	            last = type(e).__name__ + ': ' + str(e)[:100]
+   176	            time.sleep(5 * (attempt + 1))
+   177	    return {'verdict': 'error', 'why': last[:120]}
+   178	
+   179	
+   180	def ask(model, png, key, spend):
+   181	    if model.startswith('gemini:'):
+   182	        if time.time() > DEADLINE[0]:
+   183	            return {'verdict': 'skipped', 'why': 'time limit'}
+   184	        return ask_gemini(model, base64.b64encode(open(png, 'rb').read()).decode())
+   185	    if not model.endswith(':free') and spend.over():
+   186	        return {'verdict': 'skipped', 'why': 'max-cost reached'}
+   187	    if time.time() > DEADLINE[0]:
+   188	        return {'verdict': 'skipped', 'why': 'time limit'}
+   189	    b64 = base64.b64encode(open(png, 'rb').read()).decode()
+   190	    body = {'model': model, 'max_tokens': 6000, 'temperature': 0, 'usage': {'include': True},
+   191	            'reasoning': {'effort': 'low', 'exclude': True},
+   192	            'messages': [{'role': 'user', 'content': [
+   193	                {'type': 'text', 'text': PROMPT},
+   194	                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + b64}}]}]}
+   195	    last = ''
+   196	    for attempt in range(3):
+   197	        if time.time() > DEADLINE[0]:
+   198	            return {'verdict': 'skipped', 'why': 'time limit'}
+   199	        try:
+   200	            r = get(API + '/chat/completions', key, body)
+   201	            spend.add(float((r.get('usage') or {}).get('cost') or 0))
+   202	            if (r.get('usage') or {}).get('is_byok'):
+   203	                BYOK[model] = BYOK.get(model, 0) + 1
+   204	            ch = (r.get('choices') or [{}])[0]
+   205	            txt = (ch.get('message') or {}).get('content') or ''
+   206	            if not txt.strip():
+   207	                last = f"empty reply (finish {ch.get('finish_reason')})"
+   208	                time.sleep(3)
+   209	                continue
+   210	            return parse(txt)
+   211	        except urllib.error.HTTPError as e:
+   212	            last = f'HTTP {e.code}'
+   213	            time.sleep(15 * (attempt + 1) if e.code == 429 else 5)
+   214	        except Exception as e:
+   215	            last = str(e)[:120]
+   216	            time.sleep(5 * (attempt + 1))
+   217	    return {'verdict': 'error', 'why': last[:120]}
+   218	
+   219	
+   220	def run_model(model, pngs, key, spend):
+   221	    free = is_free(model)
+   222	
+   223	    def one(p):
+   224	        if free:
+   225	            time.sleep(GEMINI_GAP_S if model.startswith('gemini:') else 3.5)  # free tiers: rate limits per minute
+   226	        ans = ask(model, p, key, spend)
+   227	        return dict(plot=os.path.basename(p), model=model, **{k: ans.get(k) for k in ('verdict', 'confidence', 'why')})
+   228	
+   229	    with ThreadPoolExecutor(1 if free else 4) as ex:
+   230	        rows = list(ex.map(one, pngs))
+   231	    errs = collections.Counter(r['why'] for r in rows if r['verdict'] == 'error')
+   232	    print(f"{model}: {sum(r['verdict'] in VERDICTS for r in rows)}/{len(rows)} answered"
+   233	          + (f"; {BYOK[model]} served with your own provider key (BYOK)" if BYOK.get(model) else '')
+   234	          + (f'; errors {dict(errs)}' if errs else ''), flush=True)
+   235	    return rows
+   236	
+   237	
+   238	def metrics(v, labels):
+   239	    ans = sum(v.get(p) in VERDICTS for p in labels)
+   240	    acc = sum(v.get(p) == l for p, l in labels.items()) / len(labels)
+   241	    pos = [p for p, l in labels.items() if l == 'transit-like']
+   242	    neg = [p for p, l in labels.items() if l not in ('transit-like', 'unclear')]
+   243	    hit = [p for p in pos if v.get(p) in ('transit-like', 'unclear')]  # unclear goes to a person: not lost
+   244	    missed = ' '.join(p[:-4] for p in pos if p not in hit)
+   245	    spec = sum(v.get(p) in VERDICTS and v.get(p) not in ('transit-like', 'unclear') for p in neg) / max(1, len(neg))
+   246	    flagged = sum(v.get(p) not in VERDICTS or v.get(p) in ('transit-like', 'unclear') for p in labels)
+   247	    return dict(answered=ans, acc=acc, recall=f'{len(hit)}/{len(pos)}', rec=len(hit) / max(1, len(pos)),
+   248	                spec=spec, missed=missed, flagged=flagged)
+   249	
+   250	
+   251	def row(name, m):
+   252	    return (f"| {name} | {m['answered']} | {m['acc']:.2f} | {m['recall']} | {m['missed'] or '-'} "
+   253	            f"| {m['spec']:.2f} | {m['flagged']} |")
+   254	
+   255	
+   256	def score(rows, labels, votes):
+   257	    by = collections.defaultdict(dict)
+   258	    for r in rows:
+   259	        by[r['model']][r['plot']] = r['verdict']
+   260	    res = sorted(((m, metrics(v, labels)) for m, v in by.items()),
+   261	                 key=lambda t: (-t[1]['answered'], -t[1]['rec'], -t[1]['spec']))
+   262	    lines = ['| model | answered | 6-class accuracy | transit-like kept | missed | others rejected | sent to a person |',
+   263	             '|---|---|---|---|---|---|---|'] + [row(m, s) for m, s in res]
+   264	    best = [m for m, s in res if s['answered'] >= 0.9 * len(labels)][:votes]
+   265	    if votes and len(best) >= 2:
+   266	        vote = {}
+   267	        for p in labels:
+   268	            c = collections.Counter(by[m].get(p) for m in best if by[m].get(p) in VERDICTS)
+   269	            keep = c['transit-like'] + c['unclear']
+   270	            # a first pass must not lose real transits: any half-vote for transit-like or unclear keeps it
+   271	            vote[p] = 'transit-like' if keep * 2 >= sum(c.values()) and keep else (c.most_common(1)[0][0] if c else 'error')
+   272	        lines.append(row('vote of ' + ' + '.join(best), metrics(vote, labels)))
+   273	    return '\n'.join(lines) + '\n'
+   274	
+   275	
+   276	def main():
+   277	    ap = argparse.ArgumentParser()
+   278	    ap.add_argument('pngdir'); ap.add_argument('out')
+   279	    ap.add_argument('--models', default='auto:3'); ap.add_argument('--model', help='same as --models')
+   280	    ap.add_argument('--labels'); ap.add_argument('--max', type=int, default=5000)
+   281	    ap.add_argument('--max-cost', type=float, default=1.0); ap.add_argument('--votes', type=int, default=3)
+   282	    ap.add_argument('--minutes', type=float, default=35, help='start no request after this many minutes')
+   283	    a = ap.parse_args()
+   284	    DEADLINE[0] = time.time() + 60 * a.minutes
+   285	    key = os.environ.get('OPENROUTER_API_KEY', '')
+   286	    models = resolve(a.model or a.models)
+   287	    print('models:', ' '.join(models), flush=True)
+   288	    pngs = sorted(glob.glob(os.path.join(a.pngdir, '*.png')))[:a.max]
+   289	    spend = Spend(a.max_cost)
+   290	    with ThreadPoolExecutor(max(1, len(models))) as ex:
+   291	        per = list(ex.map(lambda m: run_model(m, pngs, key, spend), models))
+   292	    rows = [r for rs in per for r in rs]
+   293	    out = a.out[:-4] if a.out.endswith('.csv') else a.out
+   294	    with open(out + '.csv', 'w', newline='') as f:
+   295	        w = csv.DictWriter(f, fieldnames=['plot', 'model', 'verdict', 'confidence', 'why'])
+   296	        w.writeheader(); w.writerows(rows)
+   297	    print(f'{len(pngs)} plots x {len(models)} models, cost ${spend.cost:.4f}')
+   298	    if a.labels:
+   299	        labels = {r['plot']: r['claude_label'] for r in csv.DictReader(open(a.labels)) if r.get('claude_label')}
+   300	        md = f'# Vision triage vs labels ({len(labels)} plots, cost ${spend.cost:.4f})\n\n' + score(rows, labels, a.votes)
+   301	        open(out + '_score.md', 'w').write(md)
+   302	        print(md)
+   303	
+   304	
+   305	if __name__ == '__main__':
+   306	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/ref/nasa_fold_all.c (8 lines) =====
+     1	/* NASA's unmodified fold_time_series_algorithm.h, compiled as nasa_fold_all (FOLD_ALL_PERIODS_ALL_PHASES). */
+     2	#include <stdio.h>
+     3	#include <stdlib.h>
+     4	#include <math.h>
+     5	#define fold_time_series nasa_fold_all
+     6	#include "fold_time_series.h"
+     7	#define FOLD_ALL_PERIODS_ALL_PHASES
+     8	#include "fold_time_series_algorithm.h"
+
+
+===== FILE: llm/facts/repo/ref/nasa_fold_one.c (8 lines) =====
+     1	/* NASA's unmodified fold_time_series_algorithm.h, compiled as nasa_fold_one (FOLD_ONE_PERIOD_ONE_PHASE). */
+     2	#include <stdio.h>
+     3	#include <stdlib.h>
+     4	#include <math.h>
+     5	#define fold_time_series nasa_fold_one
+     6	#include "fold_time_series.h"
+     7	#define FOLD_ONE_PERIOD_ONE_PHASE
+     8	#include "fold_time_series_algorithm.h"
+
+
+===== FILE: llm/facts/repo/ref/nasa_fold_phases.c (8 lines) =====
+     1	/* NASA's unmodified fold_time_series_algorithm.h, compiled as nasa_fold_phases (FOLD_ONE_PERIOD_ALL_PHASES). */
+     2	#include <stdio.h>
+     3	#include <stdlib.h>
+     4	#include <math.h>
+     5	#define fold_time_series nasa_fold_phases
+     6	#include "fold_time_series.h"
+     7	#define FOLD_ONE_PERIOD_ALL_PHASES
+     8	#include "fold_time_series_algorithm.h"
+
+
+===== FILE: llm/facts/repo/ref/nasa_ref.h (9 lines) =====
+     1	/* Prototypes for NASA's fold kernel compiled in its three modes (see nasa_*.c). */
+     2	#ifndef NASA_REF_H
+     3	#define NASA_REF_H
+     4	#define NASA_FOLD_ARGS double*, double*, int, double*, int, double, int, double, double, double, int, \
+     5	    double*, double*, double*, double*, double*, double*, int*, int*, double*, double*, double*, double*, double*
+     6	void nasa_fold_all(NASA_FOLD_ARGS);
+     7	void nasa_fold_phases(NASA_FOLD_ARGS);
+     8	void nasa_fold_one(NASA_FOLD_ARGS);
+     9	#endif
+
+
+===== FILE: llm/facts/repo/scripts/analysis/archive_s20k_passes.sh (11 lines) =====
+     1	#!/bin/bash
+     2	# NASA Exoplanet Archive lookups for the 5 s20k vetting passes (2026-12-15): every KOI (cumulative table,
+     3	# all dispositions), confirmed planets, and DR25 / earlier TCEs on these stars.
+     4	set -u
+     5	K="9466571,5868059,11259686,3937814,9837828"
+     6	tap() { curl -sS --max-time 120 "https://exoplanetarchive.ipac.caltech.edu/TAP/sync" --data-urlencode "query=$1" --data-urlencode "format=csv" > "$OUT/$2.csv"; echo "== $2"; cat "$OUT/$2.csv"; }
+     7	tap "select kepid,kepoi_name,kepler_name,koi_disposition,koi_pdisposition,koi_period,koi_time0bk,koi_depth,koi_duration,koi_prad,koi_comment from cumulative where kepid in ($K)" cumulative
+     8	tap "select kepid,kepoi_name,koi_disposition,koi_period,koi_depth from q1_q17_dr24_koi where kepid in ($K)" dr24_koi
+     9	tap "select kepid,tce_plnt_num,tce_period,tce_time0bk,tce_depth,tce_max_mult_ev from q1_q16_tce where kepid in ($K)" q16_tce
+    10	tap "select kepid,kepoi_name,kepler_name from cumulative where kepoi_name like 'K00294.%' or kepoi_name like 'K04084.%'" koi_siblings
+    11	tap "select kepid,teff,logg,radius,kepmag,nconfp,nkoi,ntce,st_quarters from keplerstellar where kepid in ($K) and st_delivname='q1_q17_dr25_stellar'" stellar
+
+
+===== FILE: llm/facts/repo/scripts/analysis/check_12166755.sh (61 lines) =====
+     1	#!/bin/bash
+     2	# KIC 12166755 (the one periodic pass of the pilot vetting: P 22.91204228 d, epoch MJD 54970.9076, 2.5 h, 337 ppm).
+     3	# 1. Stacked pixel difference image over every transit (and Kepler-7 b as an on-target check).
+     4	# 2. Catalogue rows: DR25 stellar, KOI (cumulative), DR25 TCE, DR25 inverted/scrambled are in the repo already;
+     5	#    Gaia DR3 sources within 20 arcsec.
+     6	# 3. Expected duration for the DR25 stellar density (stellar_density.py).
+     7	set -u
+     8	python3 tools/analysis/diff_image_periodic.py 12166755 22.91204228 54970.907567 2.5 --out "$OUT" --cache /tmp/c \
+     9	  || echo "12166755 pdiff failed"
+    10	python3 tools/analysis/diff_image_periodic.py 5780885 4.885488596 54966.777 5.16 --out "$OUT" --cache /tmp/c \
+    11	  || echo "Kepler-7 pdiff failed"
+    12	q() {  # $1 = file name, $2 = ADQL
+    13	  python3 - "$1" "$2" <<'PY'
+    14	import sys, urllib.parse, urllib.request
+    15	name, adql = sys.argv[1], sys.argv[2]
+    16	url = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' + urllib.parse.urlencode({'query': adql, 'format': 'csv'})
+    17	try:
+    18	    txt = urllib.request.urlopen(url, timeout=120).read().decode()
+    19	except Exception as e:
+    20	    txt = f'error: {e}\n'
+    21	open(f"{__import__('os').environ['OUT']}/{name}", 'w').write(txt)
+    22	print(name); print(txt[:2000])
+    23	PY
+    24	}
+    25	q stellar_12166755.csv "select * from keplerstellar where kepid=12166755 and st_delivname='q1_q17_dr25_stellar'"
+    26	q koi_12166755.csv "select kepoi_name,koi_disposition,koi_pdisposition,koi_period,koi_depth from cumulative where kepid=12166755"
+    27	q tce_12166755.csv "select * from q1_q17_dr25_tce where kepid=12166755"
+    28	python3 - <<'PY'
+    29	import os, sys, csv, io, json, urllib.parse, urllib.request
+    30	sys.path.insert(0, 'tools/analysis')
+    31	import stellar_density as sd
+    32	out = os.environ['OUT']
+    33	rows = list(csv.DictReader(open(f'{out}/stellar_12166755.csv')))
+    34	if not rows:
+    35	    print('no DR25 stellar row'); sys.exit(0)
+    36	r = rows[0]
+    37	print({k: r.get(k) for k in ('teff', 'logg', 'radius', 'mass', 'dens', 'kepmag', 'ra', 'dec')})
+    38	rho, ep, em = sd.rho_from_row(r)[:3]
+    39	res = {'rho': rho, 'rho_err': [ep, em]}
+    40	for name, rr in (('rho', rho), ('rho_low', rho - em), ('rho_high', rho + ep)):
+    41	    if rr and rr > 0:
+    42	        res[name + '_t14_b0_h'] = sd.t14_expected(22.91204, rr, 0.0, depth=337e-6)
+    43	        res[name + '_flag'] = sd.duration_flag(22.91204, 2.5, rr, depth=337e-6)
+    44	        for b in (0.5, 0.8, 0.9, 0.95):
+    45	            res[f'{name}_t14_b{b}_h'] = sd.t14_expected(22.91204, rr, b, depth=337e-6)
+    46	print(json.dumps(res, indent=1, default=str))
+    47	json.dump(res, open(f'{out}/duration_12166755.json', 'w'), indent=1, default=str)
+    48	# Gaia DR3 cone, 20 arcsec
+    49	ra, dec = float(r['ra']), float(r['dec'])
+    50	adql = (f"select source_id, ra, dec, phot_g_mean_mag, ruwe, ipd_frac_multi_peak, non_single_star, "
+    51	        f"DISTANCE(POINT({ra},{dec}), POINT(ra,dec))*3600 as sep from gaiadr3.gaia_source "
+    52	        f"where 1=CONTAINS(POINT(ra,dec), CIRCLE({ra},{dec},{20/3600})) order by sep")
+    53	url = 'https://gea.esac.esa.int/tap-server/tap/sync?' + urllib.parse.urlencode(
+    54	    {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': adql})
+    55	try:
+    56	    txt = urllib.request.urlopen(url, timeout=120).read().decode()
+    57	except Exception as e:
+    58	    txt = f'error: {e}\n'
+    59	open(f'{out}/gaia_12166755.csv', 'w').write(txt)
+    60	print(txt[:3000])
+    61	PY
+
+
+===== FILE: llm/facts/repo/scripts/analysis/check_12166755b.sh (6 lines) =====
+     1	#!/bin/bash
+     2	# KIC 12166755: the stacked pixel depth (10 +- 55 ppm) disagrees with the light-curve depth (337 ppm).
+     3	# Same local depth method on the PDC and SAP light curves, to see which cadences or windows carry the signal.
+     4	set -u
+     5	python3 scripts/analysis/lc_local_depth.py 12166755 22.91204228 54970.907567 2.5
+     6	python3 scripts/analysis/lc_local_depth.py 5780885 4.885488596 54966.777 5.16 | head -4
+
+
+===== FILE: llm/facts/repo/scripts/analysis/check_12166755c.sh (9 lines) =====
+     1	#!/bin/bash
+     2	# KIC 12166755 at its vetted ephemeris (P 22.91204228 d, epoch MJD 54970.907567, 2.5 h): stacked pixel
+     3	# difference image, light-curve depth with the pixel method's windows, and vet_periodic's null test.
+     4	set -u
+     5	pip install --quiet pandas
+     6	E=54970.907567; P=22.91204228
+     7	python3 tools/analysis/diff_image_periodic.py 12166755 $P $E 2.5 --out "$OUT" --cache /tmp/c || echo "pdiff failed"
+     8	python3 scripts/analysis/lc_local_depth.py 12166755 $P $E 2.5
+     9	python3 scripts/analysis/vet_null.py 12166755 $P $E 2.5
+
+
+===== FILE: llm/facts/repo/scripts/analysis/cuda_inspect.sh (22 lines) =====
+     1	#!/bin/bash
+     2	# Compile the GPU fold kernels in NVIDIA's CUDA 12.6 container (no GPU needed) and save what the compiler
+     3	# made of them: registers, spills, shared memory and constant memory per kernel (ptxas -v and
+     4	# cuobjdump --dump-resource-usage), PTX, and SASS for sm_86 (RTX 3090/3080/A4000) and sm_89 (RTX 40xx).
+     5	set -u
+     6	docker run --rm -v "$PWD":/w -v "$OUT":/out -w /w nvidia/cuda:12.6.3-devel-ubuntu24.04 bash -c '
+     7	set -u
+     8	nvcc --version | tail -2
+     9	for a in 86 89; do
+    10	  for f in src/kfold_cuda_screen.cu src/kfold_cuda.cu; do
+    11	    b=$(basename $f .cu)
+    12	    nvcc -O3 -std=c++17 -arch=sm_$a -Xptxas -v -c $f -o /tmp/${b}_$a.o 2> /out/${b}_sm$a.ptxas.txt
+    13	    nvcc -O3 -std=c++17 -arch=sm_$a -ptx $f -o /out/${b}_sm$a.ptx
+    14	    cuobjdump --dump-resource-usage /tmp/${b}_$a.o > /out/${b}_sm$a.resources.txt
+    15	    cuobjdump -sass /tmp/${b}_$a.o > /out/${b}_sm$a.sass
+    16	    echo "== $b sm_$a: $(grep -c "Function properties" /out/${b}_sm$a.ptxas.txt) functions, SASS lines $(wc -l < /out/${b}_sm$a.sass)"
+    17	    grep -E "Compiling entry|registers|spill" /out/${b}_sm$a.ptxas.txt | sed "s/ptxas info    : //" | paste - - - | cut -c1-260
+    18	  done
+    19	done
+    20	for f in /out/*.sass; do gzip -9 $f; done
+    21	'
+    22	ls -la "$OUT"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/diffimg_10284655.sh (8 lines) =====
+     1	#!/bin/bash
+     2	# KIC 10284655 follow-up: pixel difference image of the single event (plus Kepler-7 b as an on-target
+     3	# check) and a search of TESS full-frame images for another transit.
+     4	set -u
+     5	python3 tools/analysis/diff_image.py 10284655 55990.74 15 --out "$OUT" --cache /tmp/c || echo "10284655 diff failed"
+     6	# Kepler-7 b: P 4.8855 d, epoch BJD 2454967.277 (MJD 54966.777); a transit in Q2
+     7	python3 tools/analysis/diff_image.py 5780885 $(python3 -c "print(round(54966.777+4.8855*13, 4))") 5.2 --out "$OUT" --cache /tmp/c || echo "Kepler-7 diff failed"
+     8	python3 tools/analysis/tess_single.py 10284655 1050 15 --out "$OUT" --cache /tmp/c || echo "TESS search failed"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/dr25_known_issues.sh (17 lines) =====
+     1	#!/bin/bash
+     2	# Data for the DR25 known-issues review (docs/dr25_known_issues.md):
+     3	# 1. DR25 stellar table columns (look for TPS timeout flags) and the stars whose search timed out.
+     4	# 2. DR25 KOI false positives with their Robovetter flags and score, to cross-match with our vetter passes.
+     5	set -u
+     6	T="https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+     7	q() { curl -sS --max-time 300 "$T" --data-urlencode "query=$2" --data-urlencode "format=csv" > "$OUT/$1"; echo "$1: $(wc -l < "$OUT/$1") lines"; head -c 600 "$OUT/$1"; echo; }
+     8	q stellar_cols.csv "select column_name from TAP_SCHEMA.columns where table_name='keplerstellar'"
+     9	cat "$OUT/stellar_cols.csv" | tr '\n' ' '; echo
+    10	cols=$(grep -i -E 'timeout|tps' "$OUT/stellar_cols.csv" | tr -d '"' | paste -sd, -)
+    11	echo "timeout-like columns: $cols"
+    12	if [ -n "$cols" ]; then
+    13	  q dr25_tps_cols.csv "select kepid,$cols from keplerstellar where st_delivname='q1_q17_dr25_stellar'"
+    14	fi
+    15	q koi_cols.csv "select column_name from TAP_SCHEMA.columns where table_name='q1_q17_dr25_koi'"
+    16	cat "$OUT/koi_cols.csv" | tr '\n' ' '; echo
+    17	q dr25_koi_fp.csv "select kepid,kepoi_name,koi_pdisposition,koi_score,koi_fpflag_nt,koi_fpflag_ss,koi_fpflag_co,koi_fpflag_ec,koi_comment,koi_period,koi_time0bk,koi_duration,koi_depth,koi_model_snr from q1_q17_dr25_koi where koi_pdisposition='FALSE POSITIVE'"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/eb_and_stellar.sh (36 lines) =====
+     1	#!/bin/bash
+     2	# Kepler eclipsing-binary catalogue (Kirk et al. 2016, VizieR J/AJ/151/68) in full, plus DR25 stellar
+     3	# parameters and Berger et al. 2020 Gaia-based radii for the stars in $KICS (default: the s20k vet v2 passes).
+     4	set -u
+     5	KICS=${KICS:-candidates/s20k_v2_pass_kics.txt}
+     6	python3 - "$OUT" "$KICS" <<'PY'
+     7	import sys, urllib.request, urllib.parse
+     8	out, kf = sys.argv[1], sys.argv[2]
+     9	kics = [l.strip() for l in open(kf) if l.strip()]
+    10	def get(url, name):
+    11	    try:
+    12	        r = urllib.request.urlopen(url, timeout=300).read().decode('utf-8', 'replace')
+    13	    except Exception as e:
+    14	        r = f'error: {e}\n'
+    15	    open(f'{out}/{name}', 'w').write(r)
+    16	    print('==', name, len(r.splitlines()), 'lines'); print(r[:1500])
+    17	tap = 'https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync?'
+    18	def adql(q, name):
+    19	    get(tap + urllib.parse.urlencode({'request': 'doQuery', 'lang': 'ADQL', 'format': 'csv', 'query': q}), name)
+    20	# table names first, since VizieR's asu-tsv path answered 404
+    21	adql("select table_name from TAP_SCHEMA.tables where table_name like 'J/AJ/151/68%' or table_name like 'J/AJ/159/280%'",
+    22	     'vizier_tables.csv')
+    23	names = [l.strip().strip('"') for l in open(f'{out}/vizier_tables.csv').read().splitlines()[1:] if l.strip()]
+    24	for t in names:
+    25	    safe = t.replace('/', '_')
+    26	    if t.startswith('J/AJ/151/68'):
+    27	        adql(f'select * from "{t}"', f'kirk2016_{safe}.csv')
+    28	    else:
+    29	        adql(f'select * from "{t}" where KIC in ({",".join(kics)})', f'berger2020_{safe}.csv')
+    30	# Villanova Kepler EB catalogue as a second source
+    31	get('https://keplerebs.villanova.edu/results/?' + urllib.parse.urlencode({'q': '{"sort":"kic","incat1":true}', 'format': 'csv'}),
+    32	    'villanova_ebs.csv')
+    33	q = ("select kepid,teff,logg,radius,mass,dens,kepmag,feh from keplerstellar where st_delivname='q1_q17_dr25_stellar' "
+    34	     f"and kepid in ({','.join(kics)})")
+    35	get('https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' + urllib.parse.urlencode({'query': q, 'format': 'csv'}), 'dr25_stellar_pass.csv')
+    36	PY
+
+
+===== FILE: llm/facts/repo/scripts/analysis/exominer_nt3.sh (18 lines) =====
+     1	#!/bin/bash
+     2	# DR25 false positives that ExoMiner (ApJ 926, 120) scores >= 0.5, are still FALSE POSITIVE in the cumulative
+     3	# table, and were flagged only "not transit-like": status, stellar data, stacked difference images, null epochs.
+     4	# Epochs: MJD = BKJD + 54832.5.
+     5	set -u
+     6	pip install -q pandas >/dev/null 2>&1 || true
+     7	T="https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+     8	K="10419797,9839062,8012732"
+     9	curl -sS --max-time 300 "$T" --data-urlencode "query=select kepid,kepoi_name,kepler_name,koi_disposition,koi_pdisposition,koi_score,koi_period,koi_depth,koi_duration,koi_prad,koi_impact,koi_comment from cumulative where kepid in ($K)" --data-urlencode "format=csv" | tee "$OUT/cumulative.csv"
+    10	curl -sS --max-time 300 "$T" --data-urlencode "query=select kepid,teff,logg,radius,mass,dens,kepmag from keplerstellar where kepid in ($K) and st_delivname='q1_q17_dr25_stellar'" --data-urlencode "format=csv" | tee "$OUT/stellar.csv"
+    11	while read k P E D; do
+    12	  python3 tools/analysis/diff_image_periodic.py $k $P $E $D --out "$OUT" --cache /tmp/c || echo "pdiff $k failed"
+    13	  python3 scripts/analysis/vet_null.py $k $P $E $D > "$OUT/${k}_null.txt" 2>&1 || echo "null $k failed"; tail -5 "$OUT/${k}_null.txt"
+    14	done <<'L'
+    15	10419797 87.140633 55001.762 18.11
+    16	9839062 424.623345 55050.75955 9.666
+    17	8012732 431.51734 55224.19732 16.42
+    18	L
+
+
+===== FILE: llm/facts/repo/scripts/analysis/exominer_scores.sh (9 lines) =====
+     1	#!/bin/bash
+     2	# ExoMiner (Valizadegan et al. 2022, ApJ 926, 120) Table 3: per-TCE scores for Kepler Q1-Q17 DR25 TCEs.
+     3	# The machine-readable table is saved to OUT as data; parsing and cross-matching run elsewhere.
+     4	set -u
+     5	U="https://content.cld.iop.org/journals/0004-637X/926/2/120/revision1/apjac4399t3_mrt.txt"
+     6	curl -sSL --max-time 300 -o "$OUT/apjac4399t3_mrt.txt" "$U"; echo "curl exit $?"
+     7	ls -la "$OUT"; wc -l "$OUT/apjac4399t3_mrt.txt"
+     8	echo "== header"; awk '{print} /^-----/{n++} n>=4{exit}' "$OUT/apjac4399t3_mrt.txt" | head -80
+     9	echo "== last lines"; tail -3 "$OUT/apjac4399t3_mrt.txt"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/fit_12166755.sh (7 lines) =====
+     1	#!/bin/bash
+     2	# Limb-darkened transit fit of KIC 12166755 (DR25: Teff 4842 K, logg 4.51; Kepler-band quadratic LD ~0.55, 0.15),
+     3	# plus Kepler-7 b as a known planet to check the method.
+     4	set -u
+     5	pip install --quiet pandas batman-package
+     6	python3 scripts/analysis/fit_transit.py 12166755 22.91204228 54970.907567 2.5 --rho 2.04 || echo "fit 12166755 failed"
+     7	python3 scripts/analysis/fit_transit.py 5780885 4.885488596 54966.777 5.16 --u1 0.40 --u2 0.26 --rho 0.25 || echo "fit kepler-7 failed"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/fit_7287677.sh (7 lines) =====
+     1	#!/bin/bash
+     2	# Limb-darkened transit fit of the 24.25 d signal on KIC 7287677 (DR25: Teff 5937 K, logg 4.56, 2.235 g/cc;
+     3	# Kepler-band quadratic LD ~0.40, 0.26) and of its known KOI K04815.01 (18.372 d) for comparison.
+     4	set -u
+     5	pip install --quiet pandas batman-package
+     6	python3 scripts/analysis/fit_transit.py 7287677 24.24789803 54982.027882 4.5 --u1 0.40 --u2 0.26 --rho 2.235 || echo "fit 24.25 d failed"
+     7	mkdir -p "$OUT/koi" && OUT="$OUT/koi" python3 scripts/analysis/fit_transit.py 7287677 18.3721835 54981.9627 3.738 --u1 0.40 --u2 0.26 --rho 2.235 || echo "fit K04815.01 failed"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/fit_transit.py (119 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Limb-darkened transit fit of a periodic candidate (batman, 29.4 min cadences supersampled x7).
+     3	Each transit: straight line fitted to 0.75-3 T14 from the centre (both sides), divided out; quality 0, PDCSAP.
+     4	Fit: t0 shift, k = Rp/R*, a/R*, with b profiled on a grid (0 .. 1.2); quadratic limb darkening fixed.
+     5	Reports chi2(b), k(b) and the stellar density each b implies, to compare with the catalogue density.
+     6	Usage: fit_transit.py KIC PERIOD EPOCH_MJD DUR_H [--u1 0.55 --u2 0.15] [--rho 2.04]"""
+     7	import argparse, json, math, os, sys
+     8	import numpy as np
+     9	from scipy.optimize import least_squares
+    10	import batman
+    11	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+    12	from vet_events import fetch, load  # noqa: E402
+    13	import matplotlib
+    14	matplotlib.use('Agg')
+    15	import matplotlib.pyplot as plt  # noqa: E402
+    16	
+    17	ap = argparse.ArgumentParser()
+    18	ap.add_argument('kic', type=int); ap.add_argument('P', type=float); ap.add_argument('ep', type=float); ap.add_argument('dur', type=float)
+    19	ap.add_argument('--u1', type=float, default=0.55); ap.add_argument('--u2', type=float, default=0.15)
+    20	ap.add_argument('--rho', type=float, default=np.nan, help='catalogue density g/cc, for the plot only')
+    21	a = ap.parse_args()
+    22	OUT = os.environ.get('OUT', '.')
+    23	t, pdc, sap, q, qt = load(fetch(a.kic, '/tmp/c'))
+    24	T = a.dur / 24
+    25	good = np.isfinite(t) & np.isfinite(pdc) & (q == 0)
+    26	n0, n1 = int((t[good].min() - a.ep) / a.P) - 1, int((t[good].max() - a.ep) / a.P) + 1
+    27	X, Y, S = [], [], []
+    28	for n in range(n0, n1 + 1):
+    29	    tn = a.ep + n * a.P
+    30	    dt = t - tn
+    31	    w = good & (np.abs(dt) < 3 * T)
+    32	    o = w & (np.abs(dt) > 0.75 * T)
+    33	    if (o & (dt < 0)).sum() < 4 or (o & (dt > 0)).sum() < 4 or (w & (np.abs(dt) < 0.5 * T)).sum() < 2:
+    34	        continue
+    35	    co = np.polyfit(dt[o], pdc[o], 1)
+    36	    f = pdc[w] / np.polyval(co, dt[w])
+    37	    s = np.std(pdc[o] / np.polyval(co, dt[o]), ddof=2)
+    38	    X.append(dt[w]); Y.append(f); S.append(np.full(w.sum(), s))
+    39	x, y, s = np.concatenate(X), np.concatenate(Y), np.concatenate(S)
+    40	ntr = len(X)
+    41	
+    42	pm = batman.TransitParams()
+    43	pm.t0, pm.per, pm.rp, pm.a, pm.inc, pm.ecc, pm.w = 0.0, a.P, 0.02, 30.0, 89.0, 0.0, 90.0
+    44	pm.u, pm.limb_dark = [a.u1, a.u2], 'quadratic'
+    45	mod = batman.TransitModel(pm, x, supersample_factor=7, exp_time=29.4244 / 1440)
+    46	
+    47	
+    48	def model(t0, k, aR, b):
+    49	    if aR <= b or aR < 1.5:
+    50	        return np.full(x.size, 1e3)
+    51	    pm.t0, pm.rp, pm.a = t0, k, aR
+    52	    pm.inc = math.degrees(math.acos(b / aR))
+    53	    return mod.light_curve(pm)
+    54	
+    55	
+    56	def rho_of(aR):  # g/cc
+    57	    G = 6.674e-8; Ps = a.P * 86400
+    58	    return 3 * math.pi * aR ** 3 / (G * Ps ** 2)
+    59	
+    60	
+    61	prof = []
+    62	best = None
+    63	for b in np.round(np.arange(0.0, 1.21, 0.05), 2):
+    64	    bb = None
+    65	    starts = [(k0, aR0) for k0 in (0.015, 0.05, 0.1) for aR0 in (12, 40)]
+    66	    if b > 0.9:
+    67	        starts += [(b - 1 + dk, aR0) for dk in (0.05, 0.15, 0.3) for aR0 in (12, 40) if b - 1 + dk > 0.003]
+    68	    if best is not None:
+    69	        starts.insert(0, (best['k'], max(best['aR'], b + 1)))
+    70	    for k0, aR0 in starts:
+    71	            if aR0 <= b: continue
+    72	            r = least_squares(lambda p: (y - model(p[0], p[1], p[2], b)) / s, [0.0, k0, aR0],
+    73	                              bounds=([-0.05, 0.003, 1.6], [0.05, 0.6, 400]))
+    74	            c2 = float(np.sum(r.fun ** 2))
+    75	            if bb is None or c2 < bb[0]:
+    76	                bb = (c2, r.x)
+    77	    c2, (t0, k, aR) = bb
+    78	    T14 = a.P / math.pi * math.asin(min(1, math.sqrt(max(0, (1 + k) ** 2 - b ** 2)) / aR / math.sin(math.acos(b / aR)))) * 24
+    79	    row = dict(b=float(b), chi2=round(c2, 2), k=round(float(k), 4), depth_ppm=round(float(1 - model(t0, k, aR, b).min()) * 1e6, 1),
+    80	               aR=round(float(aR), 2), rho_gcc=round(rho_of(aR), 3), t0_min=round(float(t0) * 1440, 1), t14_h=round(T14, 2),
+    81	               grazing=bool(b > 1 - k))
+    82	    prof.append(row); print(row)
+    83	    if best is None or c2 < best['chi2']:
+    84	        best = dict(row, _p=(t0, k, aR, b))
+    85	c2min = best['chi2']
+    86	for r in prof:
+    87	    r['dchi2'] = round(r['chi2'] - c2min, 2)
+    88	# no-transit chi2 for the SNR of the fit
+    89	c2null = float(np.sum(((y - 1) / s) ** 2))
+    90	res = dict(kic=a.kic, P=a.P, epoch=a.ep, n_transits=ntr, n_points=int(x.size), u=[a.u1, a.u2],
+    91	           chi2_null=round(c2null, 1), delta_chi2_best=round(c2null - c2min, 1), best={k: v for k, v in best.items() if k != '_p'},
+    92	           profile=prof, note='dchi2 < 1 for b values consistent at 1 sigma; grazing means b > 1 - k')
+    93	json.dump(res, open(os.path.join(OUT, f'{a.kic}_fit.json'), 'w'), indent=1)
+    94	
+    95	# plot: binned fold with best, b=0 and the best grazing model
+    96	fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+    97	bins = np.arange(-3 * T, 3 * T + 1e-9, 10 / 1440)
+    98	idx = np.digitize(x, bins)
+    99	bx = np.array([x[idx == i].mean() for i in range(1, len(bins)) if (idx == i).sum() > 5])
+   100	by = np.array([y[idx == i].mean() for i in range(1, len(bins)) if (idx == i).sum() > 5])
+   101	be = np.array([y[idx == i].std() / math.sqrt((idx == i).sum()) for i in range(1, len(bins)) if (idx == i).sum() > 5])
+   102	ax[0].errorbar(bx * 24, (by - 1) * 1e6, be * 1e6, fmt='.', color='k', ms=3, lw=0.5)
+   103	xs = np.linspace(-3 * T, 3 * T, 600)
+   104	for b_sel, lab in ((best['b'], 'best'), (0.0, 'b=0'), (max(r['b'] for r in prof if r['grazing']) if any(r['grazing'] for r in prof) else None, 'grazing')):
+   105	    if b_sel is None: continue
+   106	    r = [p for p in prof if p['b'] == b_sel][0]
+   107	    m2 = batman.TransitModel(pm, xs, supersample_factor=7, exp_time=29.4244 / 1440)
+   108	    pm.t0, pm.rp, pm.a = r['t0_min'] / 1440, r['k'], r['aR']; pm.inc = math.degrees(math.acos(b_sel / r['aR']))
+   109	    ax[0].plot(xs * 24, (m2.light_curve(pm) - 1) * 1e6, label=f"{lab}: b={b_sel}, dchi2={r['dchi2']}")
+   110	ax[0].set_xlabel('hours from transit'); ax[0].set_ylabel('ppm'); ax[0].legend(fontsize=8)
+   111	ax[0].set_title(f'KIC {a.kic} P={a.P:.5f} d, {ntr} transits, delta chi2 vs flat {res["delta_chi2_best"]}', fontsize=9)
+   112	bb_ = [r['b'] for r in prof]
+   113	ax[1].plot(bb_, [r['dchi2'] for r in prof], 'o-', label='dchi2')
+   114	ax2 = ax[1].twinx(); ax2.plot(bb_, [r['rho_gcc'] for r in prof], 's--', color='C1', label='rho implied')
+   115	if np.isfinite(a.rho): ax2.axhline(a.rho, color='C1', lw=0.8)
+   116	ax2.set_yscale('log'); ax2.set_ylabel('implied density g/cc')
+   117	ax[1].set_xlabel('impact parameter b'); ax[1].set_ylabel('chi2 - min'); ax[1].set_ylim(0, 25)
+   118	fig.tight_layout(); fig.savefig(os.path.join(OUT, f'{a.kic}_fit.png'), dpi=110)
+   119	print(json.dumps({k: v for k, v in res.items() if k != 'profile'}))
+
+
+===== FILE: llm/facts/repo/scripts/analysis/fp_rescue3.sh (14 lines) =====
+     1	#!/bin/bash
+     2	# DR25 false positives flagged only "not transit-like" that pass vetter v2.2: current KOI status, stellar
+     3	# properties, stacked difference images.
+     4	set -u
+     5	T="https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+     6	curl -sS --max-time 300 "$T" --data-urlencode "query=select kepid,kepoi_name,kepler_name,koi_disposition,koi_pdisposition,koi_score,koi_period,koi_depth,koi_duration,koi_prad,koi_comment from cumulative where kepid in (6975129,8807057,7050060)" --data-urlencode "format=csv" | tee "$OUT/cumulative.csv"
+     7	curl -sS --max-time 300 "$T" --data-urlencode "query=select kepid,teff,logg,radius,mass,dens,kepmag from keplerstellar where kepid in (6975129,8807057,7050060) and st_delivname='q1_q17_dr25_stellar'" --data-urlencode "format=csv" | tee "$OUT/stellar.csv"
+     8	while read k P E D; do
+     9	  python3 tools/analysis/diff_image_periodic.py $k $P $E $D --out "$OUT" --cache /tmp/c || echo "pdiff $k failed"
+    10	done <<'L'
+    11	6975129 37.8404232 54979.77624 6.408
+    12	8807057 97.991569 54967.675 4.665
+    13	7050060 22.0425953 54967.1281 15
+    14	L
+
+
+===== FILE: llm/facts/repo/scripts/analysis/fpp_7287677.sh (13 lines) =====
+     1	#!/bin/bash
+     2	# TRICERATOPS false-positive probability of KIC 7287677 24.25 d (tools/analysis/fpp_triceratops.py).
+     3	# Python 3.12 runner: pip's resolver otherwise falls back to old source tarballs (scipy 1.11, tables 3.8), so the
+     4	# heavy packages are pinned to versions with wheels and triceratops/pytransit go in without their own pins.
+     5	set -o pipefail
+     6	python3 -m pip install --quiet --only-binary=tables,blosc2,numpy,scipy,pandas,numba,llvmlite,astropy,matplotlib \
+     7	  --prefer-binary "numpy<2" "scipy<1.14" "pandas<2.3" "setuptools<81" "tables==3.9.2" matplotlib astropy \
+     8	  astroquery mechanicalsoup emcee seaborn numba pyrr lightkurve arviz corner beautifulsoup4 xarray semantic-version \
+     9	  2>&1 | tail -5
+    10	python3 -m pip install --quiet --prefer-binary celerite 2>&1 | tail -3
+    11	python3 -m pip install --quiet --no-deps triceratops==1.1.0 pytransit==2.2 2>&1 | tail -3
+    12	python3 -c "import triceratops.triceratops, lightkurve, celerite; print('triceratops ok, lightkurve', lightkurve.__version__)" || exit 1
+    13	python3 tools/analysis/fpp_triceratops.py --out "$OUT" ${FPP_ARGS:-}
+
+
+===== FILE: llm/facts/repo/scripts/analysis/fpp_7287677_oracle.sh (24 lines) =====
+     1	#!/bin/bash
+     2	# TRICERATOPS FPP of KIC 7287677 on the Oracle runner (ORACLE_SCRIPT), same as scripts/analysis/fpp_7287677.sh on
+     3	# analysis-run, in its own venv (runner tool cache, kr-fpp-venv) so the vetter's venv keeps its versions.
+     4	# Results are printed to the log ("FPP_JSON ..." lines), since artifacts cannot be downloaded by the reader.
+     5	set -o pipefail
+     6	# no python3-venv on this VM: packages go to their own --target directory (runner tool cache), put first on
+     7	# PYTHONPATH, so the vetter's user-site packages are left as they are
+     8	T=$RUNNER_TOOL_CACHE/kr-fpp-site
+     9	export PYTHONPATH=$T
+    10	python3 --version
+    11	python3 -c 'import coverage, triceratops.triceratops; assert int(coverage.__version__.split(".")[0]) >= 7' 2>/dev/null || {
+    12	  rm -rf "$T"; mkdir -p "$T"
+    13	  PI="python3 -m pip install --quiet --target $T --break-system-packages"
+    14	  $PI --only-binary=tables,blosc2,numpy,scipy,pandas,numba,llvmlite,astropy,matplotlib \
+    15	    --prefer-binary "numpy<2" "scipy<1.14" "pandas<2.3" "setuptools<81" "tables==3.9.2" matplotlib astropy \
+    16	    astroquery mechanicalsoup emcee seaborn numba pyrr lightkurve arviz corner beautifulsoup4 xarray semantic-version 2>&1 | tail -5
+    17	  $PI --prefer-binary celerite "coverage>=7.4" 2>&1 | tail -3   # numba fails on the system's old coverage package
+    18	  $PI --no-deps triceratops==1.1.0 pytransit==2.2 2>&1 | tail -3; }
+    19	python3 -c "import numpy, triceratops.triceratops, lightkurve; print('triceratops ok, numpy', numpy.__version__)" || exit 1
+    20	nproc
+    21	nice -n 5 python3 tools/analysis/fpp_triceratops.py --out "$OUT" ${FPP_ARGS:-}
+    22	for f in "$OUT"/fpp_result.json; do [ -f "$f" ] && echo "FPP_JSON $(tr -d '\n' < "$f")"; done
+    23	for f in "$OUT"/stars_A.csv "$OUT"/probs_*.csv; do [ -f "$f" ] && { echo "== $(basename "$f")"; head -30 "$f"; }; done
+    24	exit 0
+
+
+===== FILE: llm/facts/repo/scripts/analysis/gaia_cone.sh (23 lines) =====
+     1	#!/bin/bash
+     2	# Gaia DR3 sources within 20 arcsec of each KIC in $KICS (positions from the Exoplanet Archive DR25 stellar table).
+     3	set -u
+     4	KICS="11259686 5868059"
+     5	for k in $KICS; do
+     6	python3 - "$k" "$OUT" <<'PY'
+     7	import sys, urllib.request, urllib.parse, csv, io
+     8	k, out = sys.argv[1], sys.argv[2]
+     9	def tap(url, q, extra):
+    10	    return urllib.request.urlopen(url + urllib.parse.urlencode(dict(extra, QUERY=q) if 'REQUEST' in extra else dict(extra, query=q)), timeout=120).read().decode()
+    11	s = tap('https://exoplanetarchive.ipac.caltech.edu/TAP/sync?', f"select kepid,ra,dec,kepmag from keplerstellar where kepid={k} and st_delivname='q1_q17_dr25_stellar'", {'format': 'csv'})
+    12	r = list(csv.DictReader(io.StringIO(s)))[0]; ra, dec = float(r['ra']), float(r['dec'])
+    13	print(k, ra, dec, 'kepmag', r['kepmag'])
+    14	adql = (f"select source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, ruwe, ipd_frac_multi_peak, non_single_star, "
+    15	        f"DISTANCE(POINT({ra},{dec}), POINT(ra,dec))*3600 as sep from gaiadr3.gaia_source "
+    16	        f"where 1=CONTAINS(POINT(ra,dec), CIRCLE({ra},{dec},{20/3600})) order by sep")
+    17	try:
+    18	    txt = tap('https://gea.esac.esa.int/tap-server/tap/sync?', adql, {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv'})
+    19	except Exception as e:
+    20	    txt = f'error: {e}\n'
+    21	open(f'{out}/gaia_{k}.csv', 'w').write(txt); print(txt)
+    22	PY
+    23	done
+
+
+===== FILE: llm/facts/repo/scripts/analysis/gaia_dr4_k512.sh (19 lines) =====
+     1	#!/bin/bash
+     2	# Gaia DR4 variability rows for Kepler-512 (KIC 11259686) and its 1.68 arcsec neighbour.
+     3	set -u
+     4	python3 - "$OUT" <<'PY'
+     5	import sys, urllib.request, urllib.parse
+     6	out = sys.argv[1]
+     7	def q(adql):
+     8	    url = 'https://gea.esac.esa.int/tap-server/tap/sync?' + urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': adql})
+     9	    try: return urllib.request.urlopen(url, timeout=180).read().decode()
+    10	    except Exception as e: return f'error: {e}\n'
+    11	ids = '2086940448965828992, 2086940453270808704'
+    12	for t in ['gaia_source', 'vari_summary', 'vari_eclipsing_binary', 'vari_planetary_transit', 'vari_classifier_result',
+    13	          'vari_rotation_modulation', 'nss_two_body_orbit', 'nss_multiplicity', 'nss_resolved_pair', 'optical_pair', 'all_source_flags']:
+    14	    col = 'source_id'
+    15	    r = q(f"select * from gaiadr4.{t} where {col} in ({ids})")
+    16	    if t == 'gaia_source':
+    17	        r = q(f"select source_id, phot_variable_flag, phot_variable_score, phot_variable_best_class, blended, ruwe, ipd_frac_multi_peak, ipd_gof_harmonic_amplitude, astrometric_excess_noise, phot_g_n_obs, phot_bp_mean_mag, phot_rp_mean_mag, teff, logg, distance_gspphot from gaiadr4.gaia_source where source_id in ({ids})")
+    18	    open(f'{out}/dr4_{t}.csv', 'w').write(r); print('==', t); print(r[:3000])
+    19	PY
+
+
+===== FILE: llm/facts/repo/scripts/analysis/gaia_dr4_probe.sh (16 lines) =====
+     1	#!/bin/bash
+     2	# Is Gaia DR4 in the Gaia archive's TAP service? List its tables, then cone-search Kepler-512 (KIC 11259686).
+     3	set -u
+     4	python3 - "$OUT" <<'PY'
+     5	import sys, urllib.request, urllib.parse
+     6	out = sys.argv[1]
+     7	def q(adql):
+     8	    url = 'https://gea.esac.esa.int/tap-server/tap/sync?' + urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': adql})
+     9	    try: return urllib.request.urlopen(url, timeout=180).read().decode()
+    10	    except Exception as e: return f'error: {e}\n'
+    11	t = q("select schema_name, table_name from tap_schema.tables where schema_name like 'gaiadr4%' order by table_name")
+    12	open(f'{out}/dr4_tables.csv', 'w').write(t); print(t[:6000])
+    13	ra, dec = 298.26895, 48.91674
+    14	c = q(f"select top 20 *, DISTANCE(POINT({ra},{dec}), POINT(ra,dec))*3600 as sep from gaiadr4.gaia_source where 1=CONTAINS(POINT(ra,dec), CIRCLE({ra},{dec},{10/3600})) order by sep")
+    15	open(f'{out}/dr4_cone_11259686.csv', 'w').write(c); print(c[:6000])
+    16	PY
+
+
+===== FILE: llm/facts/repo/scripts/analysis/gaia_null_v22.sh (23 lines) =====
+     1	#!/bin/bash
+     2	# Gaia DR3 neighbours within 20" and null epochs for three v2.2 second-signal candidates.
+     3	set -u
+     4	python3 -m pip install --quiet pandas 2>&1 | tail -1
+     5	python3 - "$OUT" <<'PY'
+     6	import sys, urllib.parse, urllib.request
+     7	out = sys.argv[1]
+     8	def get(url):
+     9	    try: return urllib.request.urlopen(url, timeout=120).read().decode()
+    10	    except Exception as e: return f'error: {e}\n'
+    11	for k in (7287677, 7047824, 5631257):
+    12	    a = get('https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' + urllib.parse.urlencode(
+    13	        {'query': f"select ra, dec from keplerstellar where kepid={k} and st_delivname='q1_q17_dr25_stellar'", 'format': 'csv'}))
+    14	    print(k, a.strip().replace('\n', ' | '))
+    15	    try: ra, dec = map(float, a.strip().splitlines()[1].split(','))
+    16	    except Exception: continue
+    17	    adql = (f"select source_id, ra, dec, phot_g_mean_mag, ruwe, ipd_frac_multi_peak, non_single_star, "
+    18	            f"DISTANCE(POINT({ra},{dec}), POINT(ra,dec))*3600 as sep from gaiadr3.gaia_source "
+    19	            f"where 1=CONTAINS(POINT(ra,dec), CIRCLE({ra},{dec},{20/3600})) order by sep")
+    20	    t = get('https://gea.esac.esa.int/tap-server/tap/sync?' + urllib.parse.urlencode(
+    21	        {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': adql}))
+    22	    open(f'{out}/gaia_{k}.csv', 'w').write(t); print(t[:2000])
+    23	PY
+
+
+===== FILE: llm/facts/repo/scripts/analysis/glowfu5.sh (13 lines) =====
+     1	#!/usr/bin/env bash
+     2	# Glow follow-up on the 5 lowest-mass glow survivors: the background-stars Claude's glow_followup.py
+     3	# (branch glow-followup 53fc26a5) rerun here so the full JSON lands on `collected` (its own run kept only artifacts).
+     4	set -u
+     5	pip install --quiet numpy scipy astropy matplotlib
+     6	mkdir -p "$OUT"
+     7	tail -n +2 data/lists/glow_followup5.csv | cut -d, -f1,2 | while IFS=, read K P; do
+     8	  (head -1 data/lists/glow_followup5.csv; grep "^$K," data/lists/glow_followup5.csv) > /tmp/c.csv
+     9	  python3 tools/analysis/glow_vet.py --candidates /tmp/c.csv --cache /tmp/cache --out "$OUT/vet_$K.csv" --known data/known/dr25_koi_ephem.csv 2>&1 | tail -3
+    10	  mkdir -p "$OUT/$K"
+    11	  python3 tools/analysis/glow_followup.py --stars "$K:$P" --cache /tmp/cache --out "$OUT/$K" 2>&1 | tail -3 | cut -c1-300
+    12	done
+    13	ls -R "$OUT" | head -40
+
+
+===== FILE: llm/facts/repo/scripts/analysis/glowfu5_oracle.sh (17 lines) =====
+     1	#!/bin/bash
+     2	# Glow follow-up on the 5 lowest-mass glow survivors on the Oracle runner: the background-stars Claude's
+     3	# glow_followup.py (glow-followup 53fc26a5). Full JSON printed to the log ("GLOWFU_JSON <kic> ..."), since
+     4	# artifacts can't be downloaded by the reader. Uses the kr-fpp-site packages (numpy, scipy, astropy, matplotlib).
+     5	set -o pipefail
+     6	export PYTHONPATH=$RUNNER_TOOL_CACHE/kr-fpp-site
+     7	python3 -c "import numpy, scipy, astropy, matplotlib; print('deps ok')" || exit 1
+     8	mkdir -p "$OUT"
+     9	tail -n +2 data/lists/glow_followup5.csv | cut -d, -f1,2 | while IFS=, read K P; do
+    10	  (head -1 data/lists/glow_followup5.csv; grep "^$K," data/lists/glow_followup5.csv) > /tmp/glowfu_c.csv
+    11	  python3 tools/analysis/glow_vet.py --candidates /tmp/glowfu_c.csv --cache "$CACHE" --out "$OUT/vet_$K.csv" --known data/known/dr25_koi_ephem.csv 2>&1 | tail -3
+    12	  echo "GLOWVET_CSV $K"; cat "$OUT/vet_$K.csv" 2>/dev/null
+    13	  mkdir -p "$OUT/$K"
+    14	  python3 tools/analysis/glow_followup.py --stars "$K:$P" --cache "$CACHE" --out "$OUT/$K" 2>&1 | tail -3 | cut -c1-200
+    15	  [ -f "$OUT/$K/glow_followup.json" ] && echo "GLOWFU_JSON $K $(python3 -c 'import json,sys;print(json.dumps(json.load(open(sys.argv[1]))))' "$OUT/$K/glow_followup.json")"
+    16	done
+    17	exit 0
+
+
+===== FILE: llm/facts/repo/scripts/analysis/k07968_events.sh (13 lines) =====
+     1	#!/bin/bash
+     2	# K07968.01 (KIC 9839062, DR25 P 424.623345 d, epoch MJD 55050.75955, 9.666 h; data/known/dr25_koi_ephem.csv):
+     3	# per-event depth/SNR, quality and rolling-band bits, aperture background and same-channel neighbours
+     4	# (tools/analysis/event_systematics.py). Run by vet-oracle.yml when vet.conf sets ORACLE_SCRIPT to this file.
+     5	# Second call: the ~9 % deep, ~22 h dips at BKJD 764.95 and 1189.58 (424.63 d apart; Kirk et al. 2016 EB
+     6	# catalogue lists the star with P 424.615 d), checked the same way.
+     7	set -u
+     8	PY=${PY:-python3}
+     9	$PY tools/analysis/event_systematics.py 9839062 424.623345 55050.75955 9.666 \
+    10	    --out "$OUT/k07968" --cache "${CACHE:-lc_cache}" --radius 0.35 --nmax 30
+    11	echo "== neighbours.csv"; cat "$OUT/k07968/neighbours.csv"
+    12	$PY tools/analysis/event_systematics.py 9839062 424.623345 55597.45 22 \
+    13	    --out "$OUT/k07968_deep" --cache "${CACHE:-lc_cache}" --radius 0.35 --nmax 30
+
+
+===== FILE: llm/facts/repo/scripts/analysis/known_signals_all.sh (28 lines) =====
+     1	#!/bin/bash
+     2	# Every known Kepler signal for cross-matching "new" detections, not only DR25's 8,054 KOIs:
+     3	#   cumulative KOI table (all deliveries, ~9,600 KOIs: DR25 drops ~1,500 earlier KOIs such as K04084.02),
+     4	#   the Q1-Q16, DR24 and DR25 TCE tables, and the Kepler eclipsing-binary catalogue (Kirk et al. 2016,
+     5	#   J/AJ/151/68) from the CfA VizieR mirror (the CDS asu-tsv path answered 404 and its TAP timed out).
+     6	set -u
+     7	python3 - "$OUT" <<'PY'
+     8	import sys, urllib.request, urllib.parse
+     9	out = sys.argv[1]
+    10	def get(url, name):
+    11	    try:
+    12	        r = urllib.request.urlopen(url, timeout=600).read().decode('utf-8', 'replace')
+    13	    except Exception as e:
+    14	        r = f'error: {e}\n'
+    15	    open(f'{out}/{name}', 'w').write(r)
+    16	    print('==', name, len(r.splitlines()), 'lines'); print(r[:600])
+    17	tap = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync?'
+    18	def q(sql, name):
+    19	    get(tap + urllib.parse.urlencode({'query': sql, 'format': 'csv'}), name)
+    20	q('select kepid,kepoi_name,kepler_name,koi_disposition,koi_pdisposition,koi_period,koi_time0bk,koi_duration,koi_depth,koi_prad '
+    21	  'from cumulative', 'cumulative_all.csv')
+    22	for tab in ('q1_q16_tce', 'q1_q17_dr24_tce', 'q1_q17_dr25_tce'):
+    23	    q(f'select kepid,tce_plnt_num,tce_period,tce_time0bk,tce_duration,tce_depth,tce_max_mult_ev from {tab}', f'{tab}.csv')
+    24	for host in ('https://vizier.cfa.harvard.edu', 'https://vizier.cds.unistra.fr'):
+    25	    get(host + '/viz-bin/asu-tsv?-source=J/AJ/151/68&-out.max=unlimited&-out.all', 'kirk2016_ebs.tsv')
+    26	    if not open(f'{out}/kirk2016_ebs.tsv').read().startswith('error'):
+    27	        break
+    28	PY
+
+
+===== FILE: llm/facts/repo/scripts/analysis/lc_local_depth.py (39 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Folded depth of a periodic candidate in PDC and SAP light curves with the same local method as
+     3	diff_image_periodic.py (per transit: straight line fitted 0.75-1.75 T14 from the centre on both sides,
+     4	in transit |t - tn| < 0.4 T14), with quality 0 only and with all finite cadences, and with wider windows.
+     5	Usage: lc_local_depth.py KIC PERIOD EPOCH_MJD DUR_H"""
+     6	import sys, os, json
+     7	import numpy as np
+     8	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+     9	from vet_events import fetch, load
+    10	
+    11	kic, P, ep, dur = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+    12	t, pdc, sap, q, qt = load(fetch(kic, '/tmp/c'))
+    13	T = dur / 24
+    14	res = {}
+    15	for qual in ('q0', 'all'):
+    16	    for name, f in (('pdc', pdc), ('sap', sap)):
+    17	        for (a, b, c) in ((0.4, 0.75, 1.75), (0.4, 1.0, 3.0), (0.5, 0.75, 1.75)):
+    18	            good = np.isfinite(t) & np.isfinite(f) & ((q == 0) if qual == 'q0' else True)
+    19	            n0, n1 = int((t[good].min() - ep) / P) - 1, int((t[good].max() - ep) / P) + 1
+    20	            d, e, ntr = [], [], 0
+    21	            for n in range(n0, n1 + 1):
+    22	                tn = ep + n * P
+    23	                dt = np.abs(t - tn)
+    24	                i = good & (dt < a * T)
+    25	                o = good & (dt > b * T) & (dt < c * T)
+    26	                if i.sum() < 2 or (o & (t < tn)).sum() < 3 or (o & (t > tn)).sum() < 3:
+    27	                    continue
+    28	                co = np.polyfit(t[o] - tn, f[o], 1)
+    29	                r = np.polyval(co, t[i] - tn) - f[i]
+    30	                s = np.std(f[o] - np.polyval(co, t[o] - tn), ddof=2)
+    31	                d.append(r.mean()); e.append(s / np.sqrt(i.sum())); ntr += 1
+    32	            d, e = np.array(d), np.array(e)
+    33	            w = 1 / e ** 2
+    34	            m = float((d * w).sum() / w.sum()); me = float(1 / np.sqrt(w.sum()))
+    35	            key = f'{name}_{qual}_in{a}_out{b}-{c}'
+    36	            res[key] = dict(n_transits=ntr, depth_ppm=round(1e6 * m, 1), err_ppm=round(1e6 * me, 1),
+    37	                            median_ppm=round(1e6 * float(np.median(d)), 1))
+    38	            print(key, res[key])
+    39	json.dump(res, open(os.path.join(os.environ.get('OUT', '.'), f'{kic}_lcdepth.json'), 'w'), indent=1)
+
+
+===== FILE: llm/facts/repo/scripts/analysis/pdiff_12166755.sh (5 lines) =====
+     1	#!/bin/bash
+     2	# Stacked difference images with transit-block bootstrap errors: KIC 12166755 and Kepler-7 b.
+     3	set -u
+     4	python3 tools/analysis/diff_image_periodic.py 12166755 22.91204228 54970.907567 2.5 --out "$OUT" --cache /tmp/c || echo "pdiff failed"
+     5	python3 tools/analysis/diff_image_periodic.py 5780885 4.885488596 54966.777 5.16 --out "$OUT" --cache /tmp/c || echo "Kepler-7 pdiff failed"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/pdiff_v22_top.sh (13 lines) =====
+     1	#!/bin/bash
+     2	# v2.2 new passes that look like box dips around planet hosts: stacked difference images and null epochs.
+     3	# 7287677: 24.25 d (host K04815.01 at 18.37 d); 7047824: 8.47 d (host K02806.01 at 24.75 d); 5631257: 5.03 d.
+     4	set -u
+     5	while read k P E D; do
+     6	  python3 tools/analysis/diff_image_periodic.py $k $P $E $D --out "$OUT" --cache /tmp/c || echo "pdiff $k failed"
+     7	  python3 scripts/analysis/vet_null.py $k $P $E $D > "$OUT/${k}_null.txt" 2>&1 || echo "null $k failed"
+     8	  cat "$OUT/${k}_null.txt"
+     9	done <<'L'
+    10	7287677 24.24789803 54982.027882 4.5
+    11	7047824 8.46619268 54967.760508 1.5
+    12	5631257 5.02693458 54965.548689 2.5
+    13	L
+
+
+===== FILE: llm/facts/repo/scripts/analysis/peak_windows.py (55 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Fine period-epoch box search in narrow period windows (step 0.001 d, epoch step T14/4), local-line depth per
+     3	transit as in rot_scan.py. For each window prints the strongest peak by the empirical SNR (mean / (std / sqrt N) of
+     4	per-transit depths) and the white SNR. If windows at unrelated periods reach the candidate's SNR, the candidate is
+     5	not distinguishable from the light curve's own noise peaks.
+     6	Usage: peak_windows.py KIC PERIOD EPOCH_MJD DUR_H --windows 22.60:22.90 23.23:23.53 ... [--cache DIR]"""
+     7	import argparse, json, os, sys
+     8	import numpy as np
+     9	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+    10	from vet_events import fetch, load  # noqa: E402
+    11	
+    12	ap = argparse.ArgumentParser()
+    13	ap.add_argument('kic', type=int); ap.add_argument('P', type=float); ap.add_argument('ep', type=float); ap.add_argument('dur', type=float)
+    14	ap.add_argument('--windows', nargs='+', required=True); ap.add_argument('--cache', default='/tmp/c')
+    15	ap.add_argument('--dp', type=float, default=0.001)
+    16	a = ap.parse_args()
+    17	t, pdc, sap, q, qt = load(fetch(a.kic, a.cache))
+    18	g = np.isfinite(t) & np.isfinite(pdc) & (q == 0); t, f = t[g], pdc[g]
+    19	T = a.dur / 24; step = T / 6
+    20	C = np.arange(t.min(), t.max(), step); D = np.full(C.size, np.nan); E = D.copy()
+    21	for i, tn in enumerate(C):
+    22	    lo, hi = np.searchsorted(t, [tn - 1.75 * T, tn + 1.75 * T]); tt, ff = t[lo:hi] - tn, f[lo:hi]
+    23	    inn = np.abs(tt) < 0.4 * T; o = np.abs(tt) > 0.75 * T
+    24	    if inn.sum() < 2 or (o & (tt < 0)).sum() < 3 or (o & (tt > 0)).sum() < 3:
+    25	        continue
+    26	    co = np.polyfit(tt[o], ff[o], 1)
+    27	    D[i] = np.mean(np.polyval(co, tt[inn]) - ff[inn])
+    28	    E[i] = np.std(ff[o] - np.polyval(co, tt[o]), ddof=2) / np.sqrt(inn.sum())
+    29	
+    30	
+    31	def snr(P, ep):
+    32	    n0, n1 = int((t.min() - ep) / P) - 1, int((t.max() - ep) / P) + 1
+    33	    k = np.round((ep + np.arange(n0, n1 + 1) * P - C[0]) / step).astype(int); k = k[(k >= 0) & (k < C.size)]
+    34	    d, e = D[k], E[k]; m = np.isfinite(d) & (e > 0); d, e = d[m], e[m]
+    35	    if d.size < 3:
+    36	        return -1, -1, 0, 0
+    37	    w = 1 / e ** 2; mu = (d * w).sum() / w.sum()
+    38	    return mu * np.sqrt(w.sum()), d.mean() / (d.std(ddof=1) / np.sqrt(d.size)), int(d.size), mu * 1e6
+    39	
+    40	
+    41	own = snr(a.P, a.ep)
+    42	res = dict(kic=a.kic, own=dict(P=a.P, snr_white=round(own[0], 2), snr_emp=round(own[1], 2), n=own[2], depth_ppm=round(own[3], 1)), windows={})
+    43	for wdw in a.windows:
+    44	    p0, p1 = map(float, wdw.split(':'))
+    45	    best = None
+    46	    for P in np.arange(p0, p1, a.dp):
+    47	        for ep in a.ep + np.arange(0, P, T / 4):
+    48	            sw, se, n, dep = snr(P, ep)
+    49	            if best is None or se > best[1]:
+    50	                best = (sw, se, n, dep, P, ep)
+    51	    res['windows'][wdw] = dict(P=round(best[4], 4), epoch=round(best[5], 4), snr_white=round(best[0], 2), snr_emp=round(best[1], 2),
+    52	                               n=best[2], depth_ppm=round(best[3], 1))
+    53	    print(wdw, res['windows'][wdw], flush=True)
+    54	print(json.dumps(res))
+    55	json.dump(res, open(os.path.join(os.environ.get('OUT', '.'), f'{a.kic}_peakwin.json'), 'w'), indent=1)
+
+
+===== FILE: llm/facts/repo/scripts/analysis/rot_12166755.sh (5 lines) =====
+     1	#!/bin/bash
+     2	# KIC 12166755: best box SNR over epoch at trial periods near the rotation (23.2-23.5 d) and in control ranges.
+     3	set -u
+     4	python3 scripts/analysis/rot_scan.py 12166755 22.91204228 54970.907567 2.5 --mark 23.21 23.50 \
+     5	  --ranges 21.5:25.0:0.02 14.0:17.0:0.05 29:33:0.05 --nphase 700 || echo "rot_scan failed"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/rot_scan.py (84 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""How often does stellar rotation alone produce a box signal as strong as the candidate's?
+     3	For trial periods near the rotation period and in control ranges, scan the epoch over one period and record the
+     4	best box SNR, with the same per-transit local-line depth as rotation_check.py. Two SNRs: 'white' (per-transit
+     5	error from the out-of-transit scatter) and 'emp' (mean / (std of per-transit depths / sqrt(N))), which absorbs
+     6	red noise. Compare the candidate's own SNR with the distribution at other periods.
+     7	Usage: rot_scan.py KIC PERIOD EPOCH_MJD DUR_H --ranges 22.0:24.6:0.05 14.5:17.0:0.05 30:33:0.05 [--nphase 300]"""
+     8	import argparse, json, os, sys
+     9	import numpy as np
+    10	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+    11	from vet_events import fetch, load  # noqa: E402
+    12	import matplotlib
+    13	matplotlib.use('Agg')
+    14	import matplotlib.pyplot as plt  # noqa: E402
+    15	
+    16	ap = argparse.ArgumentParser()
+    17	ap.add_argument('kic', type=int); ap.add_argument('P', type=float); ap.add_argument('ep', type=float); ap.add_argument('dur', type=float)
+    18	ap.add_argument('--ranges', nargs='+', default=['22.0:24.6:0.05', '14.5:17.0:0.05', '30:33:0.05'])
+    19	ap.add_argument('--nphase', type=int, default=300)
+    20	ap.add_argument('--mark', type=float, nargs='*', default=[])
+    21	a = ap.parse_args()
+    22	OUT = os.environ.get('OUT', '.')
+    23	t, pdc, sap, q, qt = load(fetch(a.kic, '/tmp/c'))
+    24	good = np.isfinite(t) & np.isfinite(pdc) & (q == 0)
+    25	t, f = t[good], pdc[good]
+    26	T = a.dur / 24
+    27	# precompute, for a fine grid of centre times covering the baseline, the local-line depth and its error
+    28	step = T / 6
+    29	centres = np.arange(t.min(), t.max(), step)
+    30	D = np.full(centres.size, np.nan); E = np.full(centres.size, np.nan)
+    31	for i, tn in enumerate(centres):
+    32	    lo, hi = np.searchsorted(t, [tn - 1.75 * T, tn + 1.75 * T])
+    33	    tt, ff = t[lo:hi] - tn, f[lo:hi]
+    34	    inn = np.abs(tt) < 0.4 * T
+    35	    o = (np.abs(tt) > 0.75 * T)
+    36	    if inn.sum() < 2 or (o & (tt < 0)).sum() < 3 or (o & (tt > 0)).sum() < 3:
+    37	        continue
+    38	    co = np.polyfit(tt[o], ff[o], 1)
+    39	    D[i] = np.mean(np.polyval(co, tt[inn]) - ff[inn])
+    40	    E[i] = np.std(ff[o] - np.polyval(co, tt[o]), ddof=2) / np.sqrt(inn.sum())
+    41	
+    42	
+    43	def snr(P, ep):
+    44	    n0, n1 = int((t.min() - ep) / P) - 1, int((t.max() - ep) / P) + 1
+    45	    tn = ep + np.arange(n0, n1 + 1) * P
+    46	    k = np.round((tn - centres[0]) / step).astype(int)
+    47	    k = k[(k >= 0) & (k < centres.size)]
+    48	    d, e = D[k], E[k]
+    49	    m = np.isfinite(d) & np.isfinite(e) & (e > 0)
+    50	    d, e = d[m], e[m]
+    51	    if d.size < 3:
+    52	        return np.nan, np.nan, 0
+    53	    w = 1 / e ** 2
+    54	    mu = (d * w).sum() / w.sum()
+    55	    return mu / np.sqrt(1 / w.sum()), d.mean() / (d.std(ddof=1) / np.sqrt(d.size)), d.size
+    56	
+    57	
+    58	own = snr(a.P, a.ep)
+    59	res = dict(kic=a.kic, P=a.P, own_snr_white=round(own[0], 2), own_snr_emp=round(own[1], 2), own_n=own[2], ranges={})
+    60	fig, ax = plt.subplots(1, 1, figsize=(12, 4))
+    61	for r in a.ranges:
+    62	    p0, p1, dp = map(float, r.split(':'))
+    63	    rows = []
+    64	    for P in np.arange(p0, p1 + 1e-9, dp):
+    65	        best_w = best_e = -1e9
+    66	        for ph in np.linspace(0, P, a.nphase, endpoint=False):
+    67	            sw, se, n = snr(P, a.ep + ph)
+    68	            if np.isfinite(sw): best_w = max(best_w, sw)
+    69	            if np.isfinite(se): best_e = max(best_e, se)
+    70	        rows.append((float(P), best_w, best_e))
+    71	    rows = np.array(rows)
+    72	    res['ranges'][r] = dict(median_max_white=round(float(np.median(rows[:, 1])), 2), median_max_emp=round(float(np.median(rows[:, 2])), 2),
+    73	                            frac_white_ge_own=round(float(np.mean(rows[:, 1] >= own[0])), 3),
+    74	                            frac_emp_ge_own=round(float(np.mean(rows[:, 2] >= own[1])), 3),
+    75	                            top=[[round(x, 3), round(y, 2), round(z, 2)] for x, y, z in rows[np.argsort(-rows[:, 2])[:5]]])
+    76	    ax.plot(rows[:, 0], rows[:, 2], '.-', label=f'{r} (emp)')
+    77	    ax.plot(rows[:, 0], rows[:, 1], '.', alpha=0.4, label=f'{r} (white)')
+    78	ax.axhline(own[1], color='k', lw=0.8, label='candidate (emp)'); ax.axhline(own[0], color='k', ls='--', lw=0.8, label='candidate (white)')
+    79	for m in a.mark: ax.axvline(m, color='r', lw=0.8)
+    80	ax.axvline(a.P, color='g', lw=0.8)
+    81	ax.set_xlabel('trial period (d)'); ax.set_ylabel('best SNR over epoch'); ax.legend(fontsize=7)
+    82	fig.tight_layout(); fig.savefig(os.path.join(OUT, f'{a.kic}_rotscan.png'), dpi=110)
+    83	json.dump(res, open(os.path.join(OUT, f'{a.kic}_rotscan.json'), 'w'), indent=1)
+    84	print(json.dumps(res))
+
+
+===== FILE: llm/facts/repo/scripts/analysis/rotation_check.py (129 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Is a periodic candidate a residual of stellar rotation? (for KIC 12166755: Prot 23.2-23.5 d vs P 22.91 d)
+     3	Per transit (same local-line method as lc_local_depth.py, quality 0, PDCSAP): depth, local slope and local level
+     4	of the undetrended flux (+-1 d). Reports
+     5	  - correlations of depth with slope, |slope| and level (spot residuals track the slope / level),
+     6	  - depth by Kepler year and by quarter,
+     7	  - a trial-period scan around P with the transit nearest mid-baseline held fixed: a real transit peaks within
+     8	    ~T14 * P / baseline of P; spot residuals give a broad bump,
+     9	  - depth at the rotation periods given (should be ~0 if the 2.5 h dip is not a rotation artefact).
+    10	Usage: rotation_check.py KIC PERIOD EPOCH_MJD DUR_H [--prot 23.21 23.50]"""
+    11	import argparse, json, os, sys
+    12	import numpy as np
+    13	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+    14	from vet_events import fetch, load  # noqa: E402
+    15	import matplotlib
+    16	matplotlib.use('Agg')
+    17	import matplotlib.pyplot as plt  # noqa: E402
+    18	
+    19	ap = argparse.ArgumentParser()
+    20	ap.add_argument('kic', type=int); ap.add_argument('P', type=float); ap.add_argument('ep', type=float); ap.add_argument('dur', type=float)
+    21	ap.add_argument('--prot', type=float, nargs='*', default=[])
+    22	a = ap.parse_args()
+    23	OUT = os.environ.get('OUT', '.')
+    24	t, pdc, sap, q, qt = load(fetch(a.kic, '/tmp/c'))
+    25	good = np.isfinite(t) & np.isfinite(pdc) & (q == 0)
+    26	t, f, qt = t[good], pdc[good], qt[good]
+    27	T = a.dur / 24
+    28	
+    29	
+    30	def depths(P, ep):
+    31	    n0, n1 = int((t.min() - ep) / P) - 1, int((t.max() - ep) / P) + 1
+    32	    rows = []
+    33	    for n in range(n0, n1 + 1):
+    34	        tn = ep + n * P
+    35	        dt = t - tn
+    36	        i = np.abs(dt) < 0.4 * T
+    37	        o = (np.abs(dt) > 0.75 * T) & (np.abs(dt) < 1.75 * T)
+    38	        if i.sum() < 2 or (o & (dt < 0)).sum() < 3 or (o & (dt > 0)).sum() < 3:
+    39	            continue
+    40	        co = np.polyfit(dt[o], f[o], 1)
+    41	        s = np.std(f[o] - np.polyval(co, dt[o]), ddof=2)
+    42	        d = float(np.mean(np.polyval(co, dt[i]) - f[i]))
+    43	        w = np.abs(dt) < 1.0
+    44	        cw = np.polyfit(dt[w], f[w], 1)
+    45	        rows.append(dict(n=n, t=tn, q=int(np.median(qt[i])), depth=d, err=float(s / np.sqrt(i.sum())),
+    46	                         slope=float(cw[0]), level=float(np.median(f[w]))))
+    47	    return rows
+    48	
+    49	
+    50	def wmean(rows):
+    51	    if not rows: return np.nan, np.nan
+    52	    d = np.array([r['depth'] for r in rows]); e = np.array([r['err'] for r in rows]); w = 1 / e ** 2
+    53	    return float((d * w).sum() / w.sum()), float(1 / np.sqrt(w.sum()))
+    54	
+    55	
+    56	rows = depths(a.P, a.ep)
+    57	m, me = wmean(rows)
+    58	res = dict(kic=a.kic, P=a.P, n_transits=len(rows), depth_ppm=round(m * 1e6, 1), err_ppm=round(me * 1e6, 1))
+    59	d = np.array([r['depth'] for r in rows]); e = np.array([r['err'] for r in rows])
+    60	sl = np.array([r['slope'] for r in rows]); lv = np.array([r['level'] for r in rows])
+    61	
+    62	
+    63	def wcorr(x, y, w):
+    64	    mx, my = np.average(x, weights=w), np.average(y, weights=w)
+    65	    return float(np.average((x - mx) * (y - my), weights=w) / np.sqrt(np.average((x - mx) ** 2, weights=w) * np.average((y - my) ** 2, weights=w)))
+    66	
+    67	
+    68	w = 1 / e ** 2
+    69	rng = np.random.default_rng(1)
+    70	for name, x in (('slope', sl), ('abs_slope', np.abs(sl)), ('level', lv)):
+    71	    r = wcorr(x, d, w)
+    72	    null = np.array([wcorr(x, rng.permutation(d), w) for _ in range(2000)])   # permutation test
+    73	    res[f'corr_depth_{name}'] = round(r, 3); res[f'corr_depth_{name}_p'] = round(float(np.mean(np.abs(null) >= abs(r))), 4)
+    74	# depth split by |slope| and by level
+    75	for name, x in (('abs_slope', np.abs(sl)), ('level', lv)):
+    76	    lo = x <= np.median(x)
+    77	    a1, e1 = wmean([r for r, k in zip(rows, lo) if k]); a2, e2 = wmean([r for r, k in zip(rows, lo) if not k])
+    78	    res[f'depth_low_{name}_ppm'] = [round(a1 * 1e6, 1), round(e1 * 1e6, 1)]; res[f'depth_high_{name}_ppm'] = [round(a2 * 1e6, 1), round(e2 * 1e6, 1)]
+    79	# by year and quarter
+    80	yr = {}
+    81	for lab, qs in (('Q1-4', range(0, 5)), ('Q5-8', range(5, 9)), ('Q9-12', range(9, 13)), ('Q13-17', range(13, 18))):
+    82	    mm, ee = wmean([r for r in rows if r['q'] in qs]); yr[lab] = [round(mm * 1e6, 1), round(ee * 1e6, 1), sum(r['q'] in qs for r in rows)]
+    83	res['by_year'] = yr
+    84	qd = {}
+    85	for qq in sorted(set(r['q'] for r in rows)):
+    86	    mm, ee = wmean([r for r in rows if r['q'] == qq]); qd[str(qq)] = [round(mm * 1e6, 1), round(ee * 1e6, 1)]
+    87	res['by_quarter'] = qd
+    88	c2 = float(np.sum(((np.array([v[0] for v in yr.values()]) - m * 1e6) / np.array([v[1] for v in yr.values()])) ** 2))
+    89	res['by_year_chi2_dof3'] = round(c2, 2)
+    90	# trial-period scan, transit nearest mid-baseline held fixed
+    91	nmid = round((0.5 * (t.min() + t.max()) - a.ep) / a.P); tmid = a.ep + nmid * a.P
+    92	base = t.max() - t.min()
+    93	dPc = T * a.P / base
+    94	grid = a.P + np.linspace(-30, 30, 241) * dPc
+    95	scan = []
+    96	for P2 in grid:
+    97	    mm, ee = wmean(depths(P2, tmid - nmid * P2))
+    98	    scan.append((float(P2), mm / ee if ee > 0 else 0.0, mm * 1e6))
+    99	scan = np.array(scan)
+   100	res['coherence_dP_expected_d'] = round(dPc, 5)
+   101	pk = int(np.argmax(scan[:, 1]))
+   102	res['scan_peak_P'] = round(scan[pk, 0], 5); res['scan_peak_snr'] = round(scan[pk, 1], 2)
+   103	half = scan[:, 1] >= 0.5 * scan[pk, 1]
+   104	# width of the contiguous region around the peak above half maximum
+   105	lo_i = pk
+   106	while lo_i > 0 and half[lo_i - 1]: lo_i -= 1
+   107	hi_i = pk
+   108	while hi_i < len(scan) - 1 and half[hi_i + 1]: hi_i += 1
+   109	res['scan_fwhm_d'] = round(scan[hi_i, 0] - scan[lo_i, 0], 5)
+   110	res['scan_snr_outside_5dPc_max'] = round(float(np.max(scan[np.abs(scan[:, 0] - a.P) > 5 * dPc, 1])), 2)
+   111	# rotation periods: same box at P = Prot, epochs scanned over one period (max SNR found)
+   112	rot = {}
+   113	for pr in a.prot:
+   114	    best = -1e9
+   115	    for ph in np.linspace(0, pr, 400, endpoint=False):
+   116	        mm, ee = wmean(depths(pr, a.ep + ph))
+   117	        if ee > 0: best = max(best, mm / ee)
+   118	    rot[str(pr)] = round(best, 2)
+   119	res['max_snr_at_rotation_period_any_epoch'] = rot
+   120	json.dump(res, open(os.path.join(OUT, f'{a.kic}_rotcheck.json'), 'w'), indent=1)
+   121	print(json.dumps(res))
+   122	fig, ax = plt.subplots(1, 3, figsize=(15, 4))
+   123	ax[0].errorbar(sl * 1e6, d * 1e6, e * 1e6, fmt='.', lw=0.5); ax[0].set_xlabel('local slope (ppm/d)'); ax[0].set_ylabel('depth ppm')
+   124	ax[0].set_title(f"corr {res['corr_depth_slope']} (p {res['corr_depth_slope_p']})", fontsize=9)
+   125	ax[1].errorbar([r['t'] for r in rows], d * 1e6, e * 1e6, fmt='.', lw=0.5); ax[1].axhline(m * 1e6, color='C1')
+   126	ax[1].set_xlabel('MJD'); ax[1].set_title('per-transit depth', fontsize=9)
+   127	ax[2].plot(scan[:, 0] - a.P, scan[:, 1]); ax[2].axvspan(-dPc, dPc, alpha=0.2)
+   128	ax[2].set_xlabel('trial P - P (d)'); ax[2].set_ylabel('SNR'); ax[2].set_title(f"period scan; expected width +-{dPc:.4f} d", fontsize=9)
+   129	fig.tight_layout(); fig.savefig(os.path.join(OUT, f'{a.kic}_rotcheck.png'), dpi=110)
+
+
+===== FILE: llm/facts/repo/scripts/analysis/stellar_revet_passes.sh (7 lines) =====
+     1	#!/bin/bash
+     2	# DR25 stellar properties (and Berger 2020 Gaia radii from the CfA VizieR mirror) for the stars of the 94 vetter
+     3	# v2.1 passes of the 9,106-row re-vet (Oracle run 49586180895, 2026-12-15), for the duration-vs-density check.
+     4	set -u
+     5	K="10122937,10158813,10161309,10354997,10468404,10470814,10797891,10989620,11037498,11182570,11259686,11560273,11859811,12109451,12166755,12307455,12645729,1430741,2305311,2720594,2853889,3330643,3441906,3661206,3862354,3937814,4355503,4371947,4372620,4551563,4574195,4648848,4833652,4838376,4914231,4919344,5024146,5471016,5513822,5615682,5631257,5632939,5801925,5868059,5952309,5963726,6141488,6436723,6442735,6610346,6680635,6949009,6953912,6962752,7021194,7033067,7047824,7191877,7257373,7287677,7293937,7466828,7522019,7522572,7629078,7755741,7767699,7770256,7983581,8024918,8166299,8288248,8330286,8386982,8816889,8841113,8892211,8907618,9008737,9048976,9107617,9150898,9223831,9518506,9662332,9777327,9790144,9837828,9899538,9959492,9970558"
+     6	curl -sS --max-time 180 "https://exoplanetarchive.ipac.caltech.edu/TAP/sync" --data-urlencode "query=select kepid,teff,logg,radius,mass,dens,kepmag,feh from keplerstellar where kepid in ($K) and st_delivname='q1_q17_dr25_stellar'" --data-urlencode "format=csv" > "$OUT/dr25_stellar.csv"
+     7	echo "dr25_stellar rows: $(( $(wc -l < "$OUT/dr25_stellar.csv") - 1 ))"; head -3 "$OUT/dr25_stellar.csv"
+
+
+===== FILE: llm/facts/repo/scripts/analysis/vet_null.py (33 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Null test for vet_periodic.py's depth: run its detrending and per-transit box depth at the candidate's
+     3	epoch and at 40 random epochs (same period and duration). Also print the mean and median of the
+     4	out-of-transit residuals: x / running median - 1 has a non-zero mean when the noise is skewed, and the box
+     5	depth (a mean) then reports that offset as a dip at every epoch.
+     6	Usage: vet_null.py KIC PERIOD EPOCH_MJD DUR_H"""
+     7	import sys, os, math
+     8	import numpy as np
+     9	sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'analysis'))
+    10	import vet_periodic as vp
+    11	from vet_events import fetch
+    12	
+    13	kic, P, ep, dur_h = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+    14	files = fetch(kic, '/tmp/c')
+    15	base = dict(kic=kic, period_d=P, duration_h=dur_h)
+    16	o, _ = vp.vet(dict(base, epoch_mjd=ep), files)
+    17	print('candidate epoch:', {k: o.get(k) for k in ('depth_ppm', 'snr', 'n_tr', 'fails')})
+    18	lc = vp.load_lc(files)
+    19	good = (lc['q'] == 0) & np.isfinite(lc['t']) & np.isfinite(lc['pdc'])
+    20	t, x, qt = lc['t'][good], lc['pdc'][good], lc['qt'][good]
+    21	none = np.zeros(t.size, bool)
+    22	r = x / vp.detrend(t, x, qt, none, max(1.0, 4 * dur_h / 24)) - 1
+    23	r = r[np.isfinite(r)]
+    24	print(f'residuals: mean {1e6*r.mean():.1f} ppm, median {1e6*np.median(r):.1f} ppm, '
+    25	      f'skew {float(((r-r.mean())**3).mean()/r.std()**3):.2f}, n {r.size}')
+    26	rng = np.random.default_rng(5)
+    27	d = []
+    28	for k in range(40):
+    29	    oo, _ = vp.vet(dict(base, epoch_mjd=ep + rng.uniform(0.1, 0.9) * P), files)
+    30	    d.append((oo.get('depth_ppm'), oo.get('snr')))
+    31	d = np.array(d, float)
+    32	print(f'random epochs: depth median {np.nanmedian(d[:,0]):.1f} ppm, spread {np.nanstd(d[:,0]):.1f}; '
+    33	      f'SNR median {np.nanmedian(d[:,1]):.2f}, max {np.nanmax(d[:,1]):.2f}, fraction SNR>=7.1 {np.mean(d[:,1]>=7.1):.2f}')
+
+
+===== FILE: llm/facts/repo/scripts/analysis/vet_v22_side.sh (23 lines) =====
+     1	#!/bin/bash
+     2	# Side-by-side re-vet: the frozen v2.2 vetter (tools/analysis/vet_periodic_v22.py, a copy of vet_periodic.py at
+     3	# 9380c69) on the same CANDIDATES and VET_ARGS as the vetting step, which runs the current vetter. Prints each
+     4	# row with the prefix "v22," (artifact downloads are not available to the reader). Run by vet-oracle.yml when
+     5	# vet.conf sets ORACLE_SCRIPT to this file.
+     6	set -u
+     7	PY=${PY:-python3}
+     8	source vet.conf
+     9	n=$(( $(wc -l < "$CANDIDATES") - 1 ))
+    10	mkdir -p "$OUT/v22"
+    11	for i in $(seq 0 $((n - 1))); do
+    12	  head -1 "$CANDIDATES" > "$OUT/v22/in$i.csv"; tail -n +2 "$CANDIDATES" | sed -n "$((i + 1))p" >> "$OUT/v22/in$i.csv"
+    13	done
+    14	seq 0 $((n - 1)) | nice -n 19 xargs -P 20 -I{} bash -c \
+    15	  "$PY tools/analysis/vet_periodic_v22.py $OUT/v22/in{}.csv --outdir $OUT/v22/o{} --cache ${CACHE:-lc_cache} ${VET_ARGS:-} > $OUT/v22/log{}.txt 2>&1"
+    16	$PY - "$OUT/v22" <<'PYEOF'
+    17	import csv, glob, sys
+    18	c = 'kic,period_d,pass,fails,warn,n_tr,depth_ppm,snr,n_clip,half_z,season_p,season_minfrac,ph05_snr,ph05_frac'.split(',')
+    19	print('v22,' + ','.join(c))
+    20	for f in sorted(glob.glob(sys.argv[1] + '/o*/metrics.csv'), key=lambda f: int(f.split('/o')[-1].split('/')[0])):
+    21	    for r in csv.DictReader(open(f)):
+    22	        print('v22,' + ','.join(str(r.get(k, '')).replace(',', ';') for k in c))
+    23	PYEOF

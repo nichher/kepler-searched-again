@@ -1,0 +1,1878 @@
+You are auditing code from nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search (TPS) to find planets NASA missed. It contains: C and CUDA ports of NASA's MATLAB TPS (whitening, folding, gap filling), GPU search kernels, Python vetters that decide whether a periodic transit signal is a real planet on the target star, pilot searches (single transits, microlensing, self-lensing binaries, background stars from KBonus, K2, TESS cross-checks, Gaia, radial velocities), and shell scripts that rent cloud machines (Vast, RunPod, Vultr, Oracle) and run the jobs. A manifest at the top says which branch each file came from. Line numbers are prefixed.
+
+Find REAL bugs only. For each finding give:
+- severity: HIGH (wrong science result, wrong planet/false-positive verdict, silent data loss, wrong cost/billing, leaked secret, machine left running) / MED / LOW
+- confidence: sure / likely / check
+- file and line, quoting the code
+- a concrete failure: inputs or situation -> what goes wrong
+- the fix (one or two lines)
+
+Look especially for: unit and time-system mix-ups (days/hours/minutes, BKJD/BJD/MJD, ppm/fraction), off-by-one and fencepost errors, wrong array axis or broadcast, NaN and masked data silently dropped or propagated, integer overflow or float precision in C/CUDA, race conditions and missing synchronisation in CUDA, uninitialised memory, out-of-bounds indexing, wrong sign, statistics done wrong (sigma, chi-square, p-values, Wilson intervals, MAD scaling), selection bias (dropping failures from denominators), leakage of injected truth into the detection, shell scripts that ignore errors (missing set -e / pipefail with pipes), scripts that could leave a paid cloud machine running or print a secret, and code that disagrees with its own comments.
+
+Do NOT report style, naming, docstrings, refactors, performance unless it changes a result, or "consider adding validation". Do not invent behaviour of code that is not shown; if a finding depends on code outside this batch, mark it "check". If a file has no real bugs, do not mention it. Sort findings HIGH first. If there are none, answer exactly NONE. Be concise: at most about 1,500 words.
+
+
+===== FILE: llm/facts/repo/_manifest_13.txt (11 lines) =====
+     1	Files in this batch and the branch each was taken from:
+     2	tools/analysis/pilot_recovery.py  (branch origin/vet-v24)
+     3	tools/analysis/pilot_report.py  (branch origin/vet-v24)
+     4	tools/analysis/recovery.py  (branch origin/vet-v24)
+     5	tools/analysis/same_channel_dip.py  (branch origin/lead-10284655)
+     6	tools/analysis/sample_list.py  (branch origin/vet-v24)
+     7	tools/analysis/score_known.py  (branch origin/vet-v24)
+     8	tools/analysis/scorecard_summary.py  (branch origin/vet-scorecard)
+     9	tools/analysis/shared_glitches.py  (branch origin/vet-v24)
+    10	tools/analysis/single_events.py  (branch origin/vet-v24)
+    11	tools/analysis/single_periods.py  (branch origin/vet-v24)
+
+
+===== FILE: llm/facts/repo/tools/analysis/pilot_recovery.py (129 lines) =====
+     1	"""Recovery of DR25 TCEs by the rules of FREEZE.md ("How the pilot will be judged", as changed on
+     2	2026-12-13). Usage:
+     3	  pilot_recovery.py dr25_tce.csv --stars data/lists/pilot10k.txt --results DIR [DIR ...] [--passes 6] [--list]
+     4	Each DIR holds status.txt and fold.txt from tools/analysis/unpack_results.sh; for a star found in
+     5	several DIRs the last one wins (a retry replaces the earlier result). The denominator is the frozen
+     6	star list: a star without a result counts as missing, never as dropped.
+     7	
+     8	A detection is a tce line the search acted on: "det 1" in the line (from 2026-12-13 on); for older
+     9	lines, every pass but a final one that stopped the search (below the threshold), and a final pass at
+    10	the pass limit when its printed MES is >= the threshold.
+    11	
+    12	Primary rule (ephemeris match): a TCE is recovered by a detection whose period is within 1 % of the
+    13	TCE's and whose predicted transits cover at least 75 % of the TCE's predicted transit centres in the
+    14	Q1-Q17 span (MJD 54964.0-56423.6): a centre is covered when the nearest predicted transit of the
+    15	detection is within half the sum of the two durations. Secondary rule (the rule first written in
+    16	FREEZE.md): period within 0.1 % and the transit windows overlapping at the TCE's epoch.
+    17	Categories, first applicable wins: missing / failed / fallback; recovered (pass N = earliest
+    18	matching pass); ephemeris wrong (period within 1 %, coverage below 75 %); harmonic only (period
+    19	within 1 % of 1/3, 1/2, 2 or 3 times the TCE's); pass limit reached without match; no matching
+    20	detection."""
+    21	import argparse, collections, csv, math, sys
+    22	
+    23	ap = argparse.ArgumentParser()
+    24	ap.add_argument('tce_csv')
+    25	ap.add_argument('--stars', required=True, help='the frozen star list (one KIC per line)')
+    26	ap.add_argument('--results', nargs='+', required=True)
+    27	ap.add_argument('--passes', type=int, default=6, help='KR_PASSES of the run (FREEZE: 6)')
+    28	ap.add_argument('--thr', type=float, default=7.1)
+    29	ap.add_argument('--expect', default='10000,860,1696', help='stars,TCE hosts,TCEs of the frozen list ("" = no check)')
+    30	ap.add_argument('--list', action='store_true', help='print every TCE')
+    31	a = ap.parse_args()
+    32	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    33	SPAN = (54964.0, 56423.6)
+    34	COVER, PTOL, PTOL2 = 0.75, 0.01, 0.001
+    35	
+    36	stars = []
+    37	for line in open(a.stars):
+    38	    t = line.strip()
+    39	    if t.isdigit(): stars.append(int(t))
+    40	if len(set(stars)) != len(stars): sys.exit('the star list has duplicates')
+    41	starset = set(stars)
+    42	tces = collections.defaultdict(list)
+    43	for r in csv.DictReader(open(a.tce_csv)):
+    44	    k = int(r['kepid'])
+    45	    if k in starset:
+    46	        tces[k].append(dict(n=int(r['tce_plnt_num']), P=float(r['tce_period']), E=float(r['tce_time0bk']) + BKJD_TO_MJD,
+    47	                            dur=float(r['tce_duration']), mes=float(r['tce_max_mult_ev'])))
+    48	if a.expect:
+    49	    want = [int(x) for x in a.expect.split(',')]
+    50	    got = [len(stars), len(tces), sum(len(v) for v in tces.values())]
+    51	    if got != want: sys.exit(f'frozen sample mismatch: stars, TCE hosts, TCEs = {got}, expected {want}')
+    52	
+    53	status, lines = {}, {}
+    54	for d in a.results:
+    55	    st, ln = {}, collections.defaultdict(list)
+    56	    for line in open(f'{d}/status.txt'):
+    57	        f = line.split()
+    58	        if not f: continue
+    59	        k = int(f[0])
+    60	        if k in st: sys.exit(f'{d}: two status lines for {k}')
+    61	        st[k] = f[1] if f[1] != 'fallback' else 'fallback ' + (f[2] if len(f) > 2 else '?')
+    62	    for line in open(f'{d}/fold.txt'):
+    63	        f = line.split()
+    64	        if f and f[0] == 'tce': ln[int(f[1])].append(f)
+    65	    for k in st:
+    66	        if k not in starset: sys.exit(f'{d}: result for {k}, which is not in the frozen list')
+    67	        status[k] = st[k]; lines[k] = ln.get(k, [])          # a later DIR replaces the star's result
+    68	
+    69	def detections(k):
+    70	    out = []
+    71	    rows = sorted(lines.get(k, []), key=lambda f: int(f[2]))
+    72	    passes = [int(f[2]) for f in rows]
+    73	    if passes != list(range(1, len(rows) + 1)): sys.exit(f'{k}: pass numbers {passes}')
+    74	    if len(rows) > a.passes: sys.exit(f'{k}: {len(rows)} passes, more than --passes {a.passes}')
+    75	    for i, f in enumerate(rows):
+    76	        d = dict(ps=int(f[2]), dur=float(f[3]), mes=float(f[4]), P=float(f[5]), E=float(f[6]))
+    77	        kv = {f[j]: f[j + 1] for j in range(10, len(f) - 1, 2)} if len(f) > 10 else {}
+    78	        if 'det' in kv: det = kv['det'] == '1'
+    79	        elif i < len(rows) - 1: det = True                 # the search went on, so it acted on this pass
+    80	        else: det = len(rows) == a.passes and d['mes'] >= a.thr
+    81	        d['mes_unmasked'] = float(kv['mes_unmasked']) if 'mes_unmasked' in kv else float('nan')
+    82	        if det: out.append(d)
+    83	    return out
+    84	
+    85	def coverage(t, d):
+    86	    k0 = math.ceil((SPAN[0] - t['E']) / t['P']); k1 = math.floor((SPAN[1] - t['E']) / t['P'])
+    87	    if k1 < k0: return 0.0
+    88	    tol = 0.5 * (t['dur'] + d['dur']) / 24.0
+    89	    hit = sum(1 for k in range(k0, k1 + 1)
+    90	              if abs((tc := t['E'] + k * t['P']) - (d['E'] + round((tc - d['E']) / d['P']) * d['P'])) <= tol)
+    91	    return hit / (k1 - k0 + 1)
+    92	
+    93	def ref_overlap(t, d):
+    94	    dt = ((d['E'] - t['E']) / t['P'] + 0.5) % 1.0 - 0.5
+    95	    return abs(dt * t['P'] * 24) < 0.5 * (t['dur'] + d['dur'])
+    96	
+    97	def mes_bin(m): return '<7.1' if m < 7.1 else '[7.1,10)' if m < 10 else '[10,20)' if m < 20 else '>=20'
+    98	by = collections.defaultdict(lambda: [0, 0, 0])            # TCEs, recovered (primary), recovered (secondary)
+    99	cat, rows, maskdep = collections.Counter(), [], 0
+   100	for k in stars:
+   101	    for t in sorted(tces.get(k, []), key=lambda t: t['n']):
+   102	        st = status.get(k, 'missing')
+   103	        ds = detections(k) if st == 'ok' else []
+   104	        rel = lambda d, r=1.0: abs(d['P'] / (t['P'] * r) - 1)
+   105	        prim = [d for d in ds if rel(d) <= PTOL and coverage(t, d) >= COVER]
+   106	        sec = any(rel(d) < PTOL2 and ref_overlap(t, d) for d in ds)
+   107	        if st != 'ok': c = st.split()[0]
+   108	        elif prim:
+   109	            first = min(prim, key=lambda d: d['ps']); c = f"recovered pass {first['ps']} mes {first['mes']:.2f}"
+   110	            maskdep += first['ps'] > 1 and first['mes_unmasked'] < a.thr
+   111	        elif any(rel(d) <= PTOL for d in ds): c = 'ephemeris wrong'
+   112	        elif any(rel(d, r) <= PTOL for d in ds for r in (1 / 3, 0.5, 2, 3)): c = 'harmonic only'
+   113	        elif len(ds) == a.passes: c = 'pass limit reached without match'
+   114	        else: c = 'no matching detection'
+   115	        rec = c.startswith('recovered')
+   116	        cat['recovered' if rec else c] += 1
+   117	        for key in ('all', 'first TCE of the star' if t['n'] == 1 else 'later TCEs', 'DR25 MES ' + mes_bin(t['mes'])):
+   118	            by[key][0] += 1; by[key][1] += rec; by[key][2] += (st == 'ok' and sec)
+   119	        rows.append(f"{k:>9} {t['n']:>2} P={t['P']:>11.5f} d dur={t['dur']:5.2f} h MES={t['mes']:>8.2f} | {c}")
+   120	if a.list: print('\n'.join(rows))
+   121	sc = collections.Counter(status.get(k, 'missing').split()[0] for k in stars)
+   122	print(f"frozen list {len(stars)} stars: " + ', '.join(f'{s} {n}' for s, n in sc.most_common())
+   123	      + f"; {len(tces)} host {sum(len(v) for v in tces.values())} DR25 TCEs")
+   124	print(f"{'':<24}{'TCEs':>6} {'recovered':>10} {'(primary)':>9} {'secondary rule':>15}")
+   125	for key in ['all', 'first TCE of the star', 'later TCEs', 'DR25 MES [7.1,10)', 'DR25 MES [10,20)', 'DR25 MES >=20', 'DR25 MES <7.1']:
+   126	    n, r, s2 = by[key]
+   127	    if n: print(f"  {key:<22}{n:>6} {r:>10} {100 * r / n:>8.1f}% {s2:>8} {100 * s2 / n:>5.1f}%")
+   128	print('  outcomes: ' + ', '.join(f'{k} {v}' for k, v in cat.most_common()))
+   129	print(f'  later-pass recoveries whose MES without earlier masks is below the threshold: {maskdep}')
+
+
+===== FILE: llm/facts/repo/tools/analysis/pilot_report.py (241 lines) =====
+     1	"""Verification report for a stage run on the pods (the 10,000-star pilot, and later the full run).
+     2	
+     3	Usage: pilot_report.py --stage-dir results/STAGE --stars LIST --tce dr25_tce.csv --koi dr25_koi.csv
+     4	                       [--ledger ledger.csv] [--passes 6] [--expect S,H,T] [--compare UNPACKED_DIR] --out DIR
+     5	Writes DIR/report.md, DIR/figs/*.png and these lists:
+     6	  retry.txt       frozen-list stars with no result or a failed/fallback result (input for a retry stage)
+     7	  misses.txt      DR25 TCEs not recovered, with their category (pilot_recovery.py --list)
+     8	  candidates.csv  detections (det 1) matching no DR25 TCE or KOI, with robustness flags; UNVETTED
+     9	Sections: 1 accounting, 2 recovery (FREEZE.md rules, by tools/analysis/pilot_recovery.py), 3 exactness
+    10	checks (pod gates, gap-fill fallbacks, optional comparison with a NASA-code rerun of a sample),
+    11	4 throughput and cost with the projection to 200,000 and 500,000 stars, 5 detection statistics,
+    12	6 new-candidate list."""
+    13	import argparse, collections, csv, datetime, glob, math, os, re, statistics, subprocess, sys
+    14	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    15	import kr_common as kc
+    16	
+    17	ap = argparse.ArgumentParser()
+    18	ap.add_argument('--stage-dir', required=True, nargs='+', help='one or more results/STAGE dirs; for a star in several, the last wins'); ap.add_argument('--stars', required=True)
+    19	ap.add_argument('--tce', required=True); ap.add_argument('--koi', required=True)
+    20	ap.add_argument('--ledger'); ap.add_argument('--passes', type=int, default=6)
+    21	ap.add_argument('--expect', default='10000,860,1696'); ap.add_argument('--compare')
+    22	ap.add_argument('--out', required=True)
+    23	a = ap.parse_args()
+    24	here = os.path.dirname(os.path.abspath(__file__))
+    25	os.makedirs(f'{a.out}/figs', exist_ok=True)
+    26	uns = []
+    27	for i, sd in enumerate(a.stage_dir):
+    28	    uns.append(f'{a.out}/unpacked/{i}')
+    29	    subprocess.run(['bash', f'{here}/unpack_results.sh', sd, uns[-1]], check=True, stdout=subprocess.DEVNULL)
+    30	stars = kc.read_list(a.stars); sset = set(stars)
+    31	status, lines = kc.read_results(uns)
+    32	tces = kc.read_catalog(a.tce, 'tce', sset); kois = kc.read_catalog(a.koi, 'koi', sset)
+    33	R = []                                                   # report lines
+    34	def P(s=''): R.append(s)
+    35	stages = [os.path.basename(os.path.normpath(d)) for d in a.stage_dir]; stage = '+'.join(stages)
+    36	P(f'# Verification report: stage `{stage}`'); P()
+    37	P(f'Generated {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC by `tools/analysis/pilot_report.py`. '
+    38	  'Recovery rules: FREEZE.md. Candidates are unvetted detections, not planets.'); P()
+    39	
+    40	# 1. accounting -------------------------------------------------------------------------------
+    41	P('## 1. Accounting'); P()
+    42	st = collections.Counter(status[k][0] if k in status else 'missing' for k in stars)
+    43	extra = [k for k in status if k not in sset]
+    44	P(f'Frozen list: {len(stars):,} stars. ' + ', '.join(f'{s}: {n:,}' for s, n in st.most_common()) + '.')
+    45	if extra: P(f'**{len(extra)} results for stars not in the frozen list** (first: {extra[:5]}).')
+    46	fails = collections.Counter(' '.join(status[k][1:2]) for k in stars if k in status and status[k][0] != 'ok')
+    47	if fails: P(); P('Not ok, by stage or reason: ' + ', '.join(f'`{s}` {n}' for s, n in fails.most_common()) + '.')
+    48	retry = [k for k in stars if k not in status or status[k][0] != 'ok']
+    49	open(f'{a.out}/retry.txt', 'w').write(''.join(f'{k}\n' for k in retry))
+    50	P(); P(f'Retry list: {len(retry):,} stars (`retry.txt`).'); P()
+    51	
+    52	# 2. recovery ---------------------------------------------------------------------------------
+    53	P('## 2. Recovery of DR25 TCEs (FREEZE.md rules)'); P()
+    54	cmd = [sys.executable, f'{here}/pilot_recovery.py', a.tce, '--stars', a.stars, '--results', *uns,
+    55	       '--passes', str(a.passes), '--expect', a.expect, '--list']
+    56	r = subprocess.run(cmd, capture_output=True, text=True)
+    57	if r.returncode: P('```'); P(r.stdout[-2000:] + r.stderr[-2000:]); P('```'); summary = []
+    58	else:
+    59	    out = r.stdout.splitlines(); summary = [l for l in out if not re.match(r'\s*\d+ +\d+ P=', l)]
+    60	    misses = [l for l in out if re.match(r'\s*\d+ +\d+ P=', l) and 'recovered' not in l]
+    61	    open(f'{a.out}/misses.txt', 'w').write('\n'.join(misses) + '\n')
+    62	    P('```'); P('\n'.join(summary)); P('```'); P(); P(f'{len(misses)} TCEs not recovered: `misses.txt`.')
+    63	    done = [l for l in misses if 'missing' not in l and 'fail' not in l]
+    64	    n_ok = sum(len(tces.get(k, [])) for k in stars if status.get(k, ['missing'])[0] == 'ok')
+    65	    if n_ok: P(f'Among stars searched so far: {n_ok - len(done)} of {n_ok} TCEs recovered ({100 * (n_ok - len(done)) / n_ok:.1f} %).')
+    66	    # the same recovery split by what the TCE turned out to be (DR25 KOI disposition, KOI within 1 % in period):
+    67	    # most TCEs that never became a KOI are systematics, so this is the number that says whether planets are found
+    68	    missed = {}
+    69	    for l in misses:
+    70	        mm = re.match(r'\s*(\d+)\s+(\d+)\s+P=.*\|\s*(.*)', l)
+    71	        if mm: missed[(int(mm.group(1)), int(mm.group(2)))] = mm.group(3).strip()
+    72	    grp = collections.Counter(); lost = []
+    73	    for k in stars:
+    74	        if status.get(k, ['missing'])[0] != 'ok': continue
+    75	        for t in tces.get(k, []):
+    76	            disp = next((q['disp'] for q in kois.get(k, []) if abs(q['P'] - t['P']) < 0.01 * t['P']), None)
+    77	            g = disp if disp in ('CONFIRMED', 'CANDIDATE', 'FALSE POSITIVE') else 'not a KOI'
+    78	            rec = (k, t['n']) not in missed
+    79	            grp[(g, rec)] += 1
+    80	            if not rec and g in ('CONFIRMED', 'CANDIDATE'):
+    81	                lost.append(f"{k} TCE {t['n']} P={t['P']:.4f} d MES {t['mes']:.1f} ({g}): {missed[(k, t['n'])]}")
+    82	    P(); P('| DR25 disposition of the TCE (searched stars) | recovered | of | % |'); P('|---|---|---|---|')
+    83	    for g in ('CONFIRMED', 'CANDIDATE', 'FALSE POSITIVE', 'not a KOI'):
+    84	        n1, n0 = grp[(g, True)], grp[(g, False)]
+    85	        if n1 + n0: P(f'| {g.lower()} | {n1} | {n1 + n0} | {100 * n1 / (n1 + n0):.1f} |')
+    86	    if lost:
+    87	        P(); P('Missed confirmed planets and candidates:'); P(); P('\n'.join(f'- {x}' for x in lost))
+    88	P()
+    89	
+    90	# 3. exactness --------------------------------------------------------------------------------
+    91	P('## 3. Exactness checks'); P()
+    92	P('| pod | unit check (bit-exact gap filling) | GPU fold vs CPU | stars |'); P('|---|---|---|---|')
+    93	for log in sorted(sum((glob.glob(f'{d}/*/run.log') for d in a.stage_dir), [])):
+    94	    t = open(log, errors='replace').read(); pod = os.path.basename(os.path.dirname(log))
+    95	    u = re.search(r'unit check exit (\d+)', t); g = re.findall(r'fold gpu check: (\d+) periods;.*?beyond tolerance at (\d+)', t)
+    96	    ties = re.search(r'unique-extremum lags differing from the CPU: (\d+)', t)
+    97	    n = len(open(f'{os.path.dirname(log)}/expected.txt').read().split()) if os.path.exists(f'{os.path.dirname(log)}/expected.txt') else '?'
+    98	    P(f"| {pod} | {'pass' if u and u.group(1) == '0' else 'FAIL' if u else 'not run'} | "
+    99	      f"{'pass' if g and g[0][1] == '0' and ties and ties.group(1) == '0' else 'FAIL' if g else 'not run'} | {n} |")
+   100	gcalls = gbad = 0
+   101	for k in stars:
+   102	    s = ' '.join(status.get(k, []))
+   103	    m = re.search(r'gapfill calls (\d+) bad (\d+)', s)
+   104	    if m: gcalls += int(m.group(1)); gbad += int(m.group(2))
+   105	P(); P(f'Gap-filling calls declined by the C port or mismatched (check mode): {gbad} (calls checked: {gcalls}; '
+   106	       'in mode c only declines are counted).')
+   107	if a.compare:
+   108	    cs, cl = kc.read_results([a.compare])
+   109	    same = diff = 0; rows = []
+   110	    for k in sorted(set(cs) & set(status)):
+   111	        b1 = [f for f in lines.get(k, []) if f[0] == 'best']; b2 = [f for f in cl.get(k, []) if f[0] == 'best']
+   112	        if not b1 or not b2: continue
+   113	        m1, p1, m2, p2 = float(b1[0][3]), float(b1[0][4]), float(b2[0][3]), float(b2[0][4])
+   114	        ok = abs(m1 - m2) <= 1e-4 * max(1, abs(m2)) and abs(p1 - p2) <= 1e-6 * p2
+   115	        same += ok; diff += not ok
+   116	        if not ok: rows.append(f'| {k} | {m1:.4f} | {p1:.6f} | {m2:.4f} | {p2:.6f} |')
+   117	    P(); P(f'Comparison with `{a.compare}` (best detection per star; MES within 1e-4, period within 1e-6): '
+   118	           f'**{same} identical, {diff} different**.')
+   119	    if rows: P(); P('| KIC | MES | period | MES (reference) | period (reference) |'); P('|---|---|---|---|---|'); P('\n'.join(rows[:50]))
+   120	P()
+   121	
+   122	# 4. throughput and cost ----------------------------------------------------------------------
+   123	P('## 4. Throughput and cost'); P()
+   124	def num(s, key):
+   125	    m = re.search(key + r' ([0-9.]+)', s); return float(m.group(1)) if m else None
+   126	T = collections.defaultdict(list)
+   127	for k in stars:
+   128	    s = ' '.join(status.get(k, []))
+   129	    if not s.startswith('ok'): continue
+   130	    for key in ('download', 'stitch', 'search'):
+   131	        v = num(s, key + r'(?: )?'); v = num(s, key)
+   132	        if v is not None: T[key].append(v)
+   133	    for key in ('octave', 'search'):
+   134	        m = re.search(r'rss_mb octave (\d+) search (\d+)', s)
+   135	        if m: T['rss_octave'].append(int(m.group(1))); T['rss_search'].append(int(m.group(2)))
+   136	    for f in lines.get(k, []):
+   137	        if f[0] == 'star':
+   138	            kv = {f[j]: f[j + 1] for j in range(3, len(f) - 1, 2)}
+   139	            for key in ('fold_s', 'gpu_wait_s', 'whiten_s'):
+   140	                if key in kv: T[key].append(float(kv[key]))
+   141	    T['passes'].append(sum(1 for f in lines.get(k, []) if f[0] == 'tce'))
+   142	def med(v): return f'{statistics.median(v):.1f}' if v else 'n/a'
+   143	def p90(v): return f'{sorted(v)[int(0.9 * (len(v) - 1))]:.1f}' if v else 'n/a'
+   144	P('| per star (ok stars) | median | 90th percentile |'); P('|---|---|---|')
+   145	for key, lab in [('download', 'MAST download, s'), ('stitch', 'Octave stitching, s (wall, shared CPUs)'), ('search', 'kr_search, s (wall, incl. GPU wait)'),
+   146	                 ('whiten_s', 'whitening CPU, s'), ('fold_s', 'GPU fold, s (all passes)'), ('gpu_wait_s', 'wait for a GPU slot, s'),
+   147	                 ('passes', 'search passes'), ('rss_octave', 'Octave peak memory, MB'), ('rss_search', 'kr_search peak memory, MB')]:
+   148	    P(f'| {lab} | {med(T[key])} | {p90(T[key])} |')
+   149	if T['fold_s'] and T['passes']:
+   150	    P(); P(f"GPU fold per pass: {sum(T['fold_s']) / max(1, sum(T['passes'])):.2f} s on average (with 2 searches sharing the GPU).")
+   151	pods = []
+   152	led = {}
+   153	if a.ledger and os.path.exists(a.ledger):
+   154	    for r_ in csv.DictReader(open(a.ledger)):
+   155	        if r_['stage'] in stages: led[r_['id']] = r_
+   156	for d in sorted(sum((glob.glob(f'{x}/*/') for x in a.stage_dir), [])):
+   157	    pid = os.path.basename(os.path.normpath(d)).rsplit('-', 1)[-1]
+   158	    t = open(f'{d}/run.log', errors='replace').read() if os.path.exists(f'{d}/run.log') else ''
+   159	    def when(tag):
+   160	        m = re.search(rf'^{tag} (\w+ \w+ +\d+ [\d:]+ \w+ \d+)', t, re.M)
+   161	        return datetime.datetime.strptime(m.group(1).replace('  ', ' '), '%a %b %d %H:%M:%S %Z %Y') if m else None
+   162	    t0, t1 = when('start'), when('end')
+   163	    nres = sum(int(l.split()[3]) for l in open(f'{d}/batches.txt') if len(l.split()) > 3) if os.path.exists(f'{d}/batches.txt') else 0
+   164	    lr = led.get(pid); rate = float(lr['rate']) if lr else None
+   165	    created = datetime.datetime.strptime(lr['utc'], '%Y-%m-%dT%H:%M:%SZ') if lr else None
+   166	    run_h = (t1 - t0).total_seconds() / 3600 if t0 and t1 else None
+   167	    billed_h = (t1 - created).total_seconds() / 3600 + 0.1 if t1 and created else None
+   168	    pods.append(dict(pod=os.path.basename(os.path.normpath(d)), gpu=lr['gpu'] if lr else '?', rate=rate, stars=nres, run_h=run_h, billed_h=billed_h))
+   169	P(); P('| pod | GPU | $/h | stars | run hours | stars/hour | billed hours (est.) | $ (est.) |'); P('|---|---|---|---|---|---|---|---|')
+   170	tot_s = tot_c = tot_h = 0
+   171	for p in pods:
+   172	    sph = p['stars'] / p['run_h'] if p['run_h'] else None
+   173	    cost = p['rate'] * p['billed_h'] if p['rate'] and p['billed_h'] else None
+   174	    if cost: tot_s += p['stars']; tot_c += cost; tot_h += p['billed_h']
+   175	    P(f"| {p['pod']} | {p['gpu']} | {p['rate'] or '?'} | {p['stars']} | {p['run_h'] and round(p['run_h'], 2) or 'running'} | "
+   176	      f"{sph and round(sph) or '-'} | {p['billed_h'] and round(p['billed_h'], 2) or '-'} | {cost and round(cost, 2) or '-'} |")
+   177	if tot_s:
+   178	    per1k = 1000 * tot_c / tot_s
+   179	    P(); P(f'Finished pods: {tot_s:,} stars for ${tot_c:.2f} in {tot_h:.1f} pod-hours: **${per1k:.2f} per 1,000 stars**, '
+   180	           f'{tot_s / tot_h:.0f} stars per pod-hour.')
+   181	    P(f'Projection, one search pass: 200,000 stars ${per1k * 200:,.0f} ({200000 / (tot_s / tot_h):,.0f} pod-hours); '
+   182	      f'500,000 stars ${per1k * 500:,.0f}. Budget for the full run: $200 (FREEZE.md: the full run starts only if this fits).')
+   183	else: P(); P('No finished pods yet: cost per star not available.')
+   184	P()
+   185	
+   186	# 5. detection statistics ---------------------------------------------------------------------
+   187	P('## 5. Detection statistics'); P()
+   188	best_t, best_n, det_n, junk = [], [], collections.Counter(), 0
+   189	for k in stars:
+   190	    if status.get(k, ['missing'])[0] != 'ok': continue
+   191	    b = [f for f in lines.get(k, []) if f[0] == 'best']
+   192	    if b: (best_t if k in tces else best_n).append(float(b[0][3]))
+   193	    ps = kc.passes(lines.get(k, []), a.passes); det_n[sum(d['det'] for d in ps)] += 1
+   194	    junk += sum(d['det'] and not math.isnan(d['mes_wo']) and d['mes_wo'] < 7.1 for d in ps)
+   195	frac = lambda v: f'{100 * sum(x >= 7.1 for x in v) / len(v):.1f} %' if v else 'n/a'
+   196	P(f'Best MES >= 7.1: {frac(best_n)} of {len(best_n):,} stars without a DR25 TCE (an upper bound on false alarms per star, '
+   197	  f'no vetoes applied); {frac(best_t)} of {len(best_t):,} stars with one.')
+   198	P(f'Stars by number of detections (det 1): ' + ', '.join(f'{n}: {c:,}' for n, c in sorted(det_n.items())) + '.')
+   199	P(f'Detections carried by a single event (MES without the largest event below 7.1): {junk:,}.')
+   200	try:
+   201	    import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
+   202	    fig, ax = plt.subplots(figsize=(6, 3.6))
+   203	    bins = [x / 2 for x in range(6, 61)]
+   204	    ax.hist([min(x, 30) for x in best_n], bins=bins, alpha=0.7, label='stars without a DR25 TCE')
+   205	    ax.hist([min(x, 30) for x in best_t], bins=bins, alpha=0.7, label='stars with a DR25 TCE')
+   206	    ax.axvline(7.1, color='k', lw=1, ls='--'); ax.set_xlabel('best MES (pass 1; capped at 30)'); ax.set_ylabel('stars'); ax.legend(fontsize=8)
+   207	    fig.tight_layout(); fig.savefig(f'{a.out}/figs/best_mes.png', dpi=110); plt.close(fig)
+   208	    P(); P('![best MES](figs/best_mes.png)')
+   209	except Exception as e:
+   210	    P(f'(figure skipped: {e})')
+   211	P()
+   212	
+   213	# 6. candidates -------------------------------------------------------------------------------
+   214	P('## 6. Detections matching no DR25 TCE or KOI (unvetted)'); P()
+   215	cands = []; at_known = 0
+   216	for k in stars:
+   217	    if status.get(k, ['missing'])[0] != 'ok': continue
+   218	    known = tces.get(k, []) + kois.get(k, [])
+   219	    for d in kc.passes(lines.get(k, []), a.passes):
+   220	        if not d['det']: continue
+   221	        if any(kc.match(t, d) for t in known): at_known += 1; continue    # same signal, its harmonic, or same period
+   222	                                                                          # at another phase (e.g. a secondary eclipse)
+   223	        robust = d['nev'] >= 3 and d['mes_wo'] >= 7.1 and (math.isnan(d['mes_unmasked']) or d['mes_unmasked'] >= 7.1)
+   224	        cands.append(dict(kic=k, pass_=d['ps'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], mes=d['mes'], events=d['nev'],
+   225	                          max_ses=d['sesmax'], mes_without_max=d['mes_wo'], mes_unmasked=d['mes_unmasked'], robust=int(robust),
+   226	                          star_has_dr25=int(k in tces)))
+   227	cands.sort(key=lambda c: (-c['robust'], -c['mes']))
+   228	with open(f'{a.out}/candidates.csv', 'w', newline='') as fh:
+   229	    w = csv.DictWriter(fh, fieldnames=list(cands[0].keys()) if cands else ['kic']); w.writeheader(); w.writerows(cands)
+   230	nr = sum(c['robust'] for c in cands)
+   231	P(f'Detections at the period of a known TCE or KOI (or a harmonic of it) but not matching it, e.g. secondary eclipses: '
+   232	  f'{at_known:,}; not listed. Eclipsing binaries without a KOI are not excluded yet (to add: the Kepler EB catalogue).'); P()
+   233	P(f'{len(cands):,} detections; {nr:,} pass the simple robustness flags (at least 3 events, MES >= 7.1 without the largest '
+   234	  f'event and without earlier masks). Without NASA\'s vetoes most are expected to be noise or systematics: this list is '
+   235	  f'the input to vetting, not a result (`candidates.csv`).')
+   236	if nr:
+   237	    P(); P('| KIC | period (d) | duration (h) | MES | events | MES w/o largest |'); P('|---|---|---|---|---|---|')
+   238	    for c in [c for c in cands if c['robust']][:20]:
+   239	        P(f"| {c['kic']} | {c['period_d']:.5f} | {c['duration_h']} | {c['mes']:.1f} | {c['events']} | {c['mes_without_max']:.1f} |")
+   240	open(f'{a.out}/report.md', 'w').write('\n'.join(R) + '\n')
+   241	print('\n'.join(R[:12])); print(f'... report in {a.out}/report.md')
+
+
+===== FILE: llm/facts/repo/tools/analysis/recovery.py (37 lines) =====
+     1	"""Compare fold results (fold/peak/tce/best lines from tools/fold_star.cu or tools/kr_search.cu) with
+     2	the DR25 TCE table. Usage: recovery.py dr25_tce.csv fold.txt [fold2.txt ...]
+     3	A TCE counts as recovered when the best detection over all durations, a detection of any search
+     4	pass (tce lines, kr_search), or any MES(period) peak of any duration with MES >= 7.1 has a period
+     5	within 0.1 % of the TCE's (also reported: matches at 2x / 0.5x / 3x / 1/3 the period only).
+     6	Prints a per-TCE table for stars in the run and totals; "pass N" = found by search pass N."""
+     7	import csv, sys, collections
+     8	tce = collections.defaultdict(list)
+     9	for r in csv.DictReader(open(sys.argv[1])):
+    10	    tce[int(r['kepid'])].append((int(r['tce_plnt_num']), float(r['tce_period']), float(r['tce_max_mult_ev']), float(r['tce_duration'])))
+    11	best, peaks, stars, passes = {}, collections.defaultdict(list), set(), collections.defaultdict(list)
+    12	for fn in sys.argv[2:]:
+    13	    for line in open(fn):
+    14	        f = line.split()
+    15	        if not f: continue
+    16	        if f[0] == 'best': best[int(f[1])] = (float(f[2]), float(f[3]), float(f[4])); stars.add(int(f[1]))
+    17	        elif f[0] == 'peak': peaks[int(f[1])].append((float(f[2]), float(f[4]), float(f[5])))
+    18	        elif f[0] == 'tce': passes[int(f[1])].append((int(f[2]), float(f[4]), float(f[5])))
+    19	        elif f[0] == 'fold' and len(f) > 4 and f[3] != 'invalid': peaks[int(f[1])].append((float(f[2]), float(f[3]), float(f[4])))
+    20	def close(p, q, tol=1e-3): return abs(p / q - 1) < tol
+    21	n = rec = rec_best = rec_harm = 0
+    22	rows = []
+    23	for k in sorted(stars):
+    24	    for (pl, P, mes, dur) in sorted(tce.get(k, [])):
+    25	        n += 1
+    26	        b = best.get(k)
+    27	        hit_best = b and close(b[2], P)
+    28	        cands = [x for x in peaks[k] if x[1] >= 7.1] + [(0, m, p) for (_, m, p) in passes[k] if m >= 7.1]
+    29	        hit_pass = [ps for (ps, m, p) in passes[k] if m >= 7.1 and close(p, P)]
+    30	        hit = hit_best or bool(hit_pass) or any(close(x[2], P) for x in cands)
+    31	        harm = (not hit) and any(close(x[2], P * m) for x in cands for m in (0.5, 2, 1 / 3, 3))
+    32	        rec += bool(hit); rec_best += bool(hit_best); rec_harm += bool(harm)
+    33	        ourP = b[2] if b else float('nan'); ourM = b[1] if b else float('nan')
+    34	        rows.append(f"{k:>9} {pl:>2} P={P:>10.5f} d MES={mes:>8.2f} dur={dur:5.2f}h | best P={ourP:>10.5f} MES={ourM:>9.2f} | {'BEST' if hit_best else (f'pass {min(hit_pass)}' if hit_pass else ('peak' if hit else ('harmonic' if harm else 'MISS')))}")
+    35	print('\n'.join(rows))
+    36	nstar_tce = sum(1 for k in stars if k in tce)
+    37	print(f"stars {len(stars)}, with DR25 TCEs {nstar_tce}; TCEs {n}: recovered {rec} ({100 * rec / max(n, 1):.1f}%), as best {rec_best}, harmonic only {rec_harm}")
+
+
+===== FILE: llm/facts/repo/tools/analysis/same_channel_dip.py (48 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Same-channel check for a single transit: do other stars on the same CCD channel dip at the same time?
+     3	For each cached Kepler light curve of a quarter that covers the epoch, the depth of a window of 15 h around T0
+     4	(median of the window vs the median of 0.75-3 d either side) is compared with the same statistic at 40 null
+     5	epochs within +-24 d. Prints the target, the same-channel stars (z = depth / null sd) and the other channels
+     6	of the module. Needs a cache from vet_events.fetch (one directory per star)."""
+     7	import glob, json, os, sys
+     8	import numpy as np
+     9	from astropy.io import fits
+    10	
+    11	T0 = float(sys.argv[1]) - 54832.5 if len(sys.argv) > 1 else 55990.74 - 54832.5     # BKJD
+    12	QUARTER = int(sys.argv[2]) if len(sys.argv) > 2 else 12
+    13	TARGET = sys.argv[3] if len(sys.argv) > 3 else '010284655'
+    14	CACHE = sys.argv[4] if len(sys.argv) > 4 else '/work/lc_cache'
+    15	HW = 7.5 / 24
+    16	out = []
+    17	for d in sorted(glob.glob(CACHE + '/*')):
+    18	    kic = os.path.basename(d)
+    19	    for f in glob.glob(d + '/*_llc.fits'):
+    20	        try:
+    21	            h = fits.getheader(f)
+    22	            if h.get('QUARTER') != QUARTER:
+    23	                continue
+    24	            with fits.open(f) as hh:
+    25	                dd = hh[1].data
+    26	                t = np.asarray(dd['TIME'], float); x = np.asarray(dd['PDCSAP_FLUX'], float); q = np.asarray(dd['SAP_QUALITY'])
+    27	            ch, mod = int(h['CHANNEL']), int(h['MODULE'])
+    28	        except Exception:
+    29	            continue
+    30	        ok = np.isfinite(t) & np.isfinite(x) & (q == 0)
+    31	        t, x = t[ok], x[ok]
+    32	        if t.size < 500 or t.min() > T0 - 4 or t.max() < T0 + 4:
+    33	            continue
+    34	        x = x / np.median(x)
+    35	
+    36	        def depth(c):
+    37	            w = np.abs(t - c) < HW; b = (np.abs(t - c) > 0.75) & (np.abs(t - c) < 3.0)
+    38	            return float(np.median(x[b]) - np.median(x[w])) if w.sum() >= 20 and b.sum() >= 60 else np.nan
+    39	        nul = np.array([v for v in (depth(T0 + s) for s in np.arange(-24, 24.1, 1.0)
+    40	                                    if abs(s) > 3.2 and t.min() < T0 + s - 3 and t.max() > T0 + s + 3) if np.isfinite(v)])
+    41	        out.append(dict(kic=kic, ch=ch, mod=mod, depth_ppm=depth(T0) * 1e6,
+    42	                        null_sd_ppm=float(nul.std()) * 1e6 if nul.size > 5 else np.nan))
+    43	tg = [x for x in out if x['kic'] == TARGET][0]
+    44	print('target depth %.0f ppm, null sd %.0f ppm (z %.1f), channel %d' % (tg['depth_ppm'], tg['null_sd_ppm'], tg['depth_ppm'] / tg['null_sd_ppm'], tg['ch']))
+    45	for name, sel in (('same channel', [x for x in out if x['ch'] == tg['ch'] and x['kic'] != TARGET]),
+    46	                  ('other channels, same module', [x for x in out if x['ch'] != tg['ch'] and x['mod'] == tg['mod']])):
+    47	    z = np.array([x['depth_ppm'] / x['null_sd_ppm'] for x in sel if np.isfinite(x['depth_ppm']) and x['null_sd_ppm'] > 0])
+    48	    print('%s: %d stars, median z %.2f, max z %.2f, z>3: %d, z>5: %d' % (name, z.size, np.median(z), z.max(), (z > 3).sum(), (z > 5).sum()))
+
+
+===== FILE: llm/facts/repo/tools/analysis/sample_list.py (11 lines) =====
+     1	"""Verification sample for a stage: N random stars of the frozen list plus N stars that host DR25 TCEs,
+     2	drawn with a fixed seed, to be rerun with NASA's own Octave code up to the fold inputs (pipeline v1,
+     3	gap filling in check mode: pilot_verify.conf) and compared star by star (pilot_report.py --compare).
+     4	Usage: sample_list.py LIST dr25_tce.csv N SEED > sample.txt"""
+     5	import csv, random, sys
+     6	lst = [int(l) for l in open(sys.argv[1]) if l.strip().isdigit()]
+     7	hosts = {int(r['kepid']) for r in csv.DictReader(open(sys.argv[2]))}
+     8	n, rng = int(sys.argv[3]), random.Random(int(sys.argv[4]))
+     9	a = rng.sample(lst, n); rest = sorted(set(k for k in lst if k in hosts) - set(a))
+    10	b = rng.sample(rest, min(n, len(rest)))
+    11	print('\n'.join(str(k) for k in sorted(set(a + b))))
+
+
+===== FILE: llm/facts/repo/tools/analysis/score_known.py (328 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Score search output against data/usp_known.csv (Task 16).
+     3	
+     4	Usage:
+     5	    python3 tools/analysis/score_known.py STARDIR [STARDIR ...]
+     6	        [--known PATH] [--out PREFIX] [--ptol FRAC]
+     7	
+     8	Under each STARDIR, star files match **/stars/*.txt. A star file is
+     9	usable only if its first line contains ' ok '. Detections are lines
+    10	starting 'tce ' with whitespace fields:
+    11	
+    12	    tce kic pass dur_h mes P_days epoch_mjd nev sesmax mes_wo X det ...
+    13	
+    14	Field index 11 (zero-based) is the det flag, per the task spec; only
+    15	det == 1 lines are kept. (The named fields alone would put det at
+    16	index 10, so there is one further field, shown as X above, before det.
+    17	Change DET_INDEX below if that assumption is wrong.)
+    18	
+    19	Epochs in star files are MJD. Epochs in usp_known.csv are BKJD, so
+    20	MJD = BKJD + 54832.5.
+    21	
+    22	A known row on a searched KIC is recovered when any det == 1 TCE on
+    23	that KIC has period within --ptol (fractional, default 0.001) of
+    24	m * P for m in {1, 1/2, 2, 1/3, 3} and an epoch within
+    25	max(duration_h / 48, 0.1 d) of a known transit time, folding the
+    26	epoch difference by the known period. Here duration_h is the known
+    27	row's duration_h column (half a duration, in days); if it is missing,
+    28	the 0.1 d floor applies. If several TCEs match one known row, the
+    29	highest-MES one is recorded.
+    30	
+    31	A KIC counts as searched if it has a usable star file. The KIC is
+    32	taken from, in order: a purely numeric file name stem, any integer
+    33	token in the first line, or the kic field of a tce line in the file.
+    34	Known rows on KICs with no usable star file are counted as not
+    35	searched, not missed.
+    36	
+    37	Outputs:
+    38	    stdout summary: searched / recovered / missed, split by
+    39	        disposition and by period bins 0.17-0.3, 0.3-0.5, 0.5-0.75,
+    40	        0.75-1.0 d (bins are [lo, hi), last bin includes 1.0).
+    41	    PREFIX_rows.csv: one row per known row on a searched KIC, in
+    42	        usp_known.csv order. recovered is 1 or 0; det_P, det_mes,
+    43	        alias_m and det_pass describe the recorded match and are
+    44	        empty when missed. alias_m is m as a number (1, 0.5, 2,
+    45	        0.333333, 3).
+    46	    PREFIX_new.csv: det == 1 TCEs with P < 1 d that match no known
+    47	        row on that KIC (same matching rules), sorted by kic, P.
+    48	
+    49	--out PREFIX defaults to 'uspscore'. --known defaults to
+    50	data/usp_known.csv relative to the current directory if that exists,
+    51	else relative to the repository root (two levels above this file).
+    52	
+    53	Python 3 standard library only, no network.
+    54	"""
+    55	
+    56	import argparse
+    57	import csv
+    58	import glob
+    59	import os
+    60	import sys
+    61	from collections import defaultdict
+    62	
+    63	DET_INDEX = 11
+    64	BKJD_TO_MJD = 54832.5
+    65	ALIASES = (1.0, 0.5, 2.0, 1.0 / 3.0, 3.0)
+    66	DISPOSITIONS = ("confirmed", "candidate", "false positive")
+    67	PERIOD_BINS = ((0.17, 0.3), (0.3, 0.5), (0.5, 0.75), (0.75, 1.0))
+    68	
+    69	
+    70	def parse_float(text):
+    71	    """Return float(text), or None if blank/unparseable."""
+    72	    try:
+    73	        return float(text)
+    74	    except (TypeError, ValueError):
+    75	        return None
+    76	
+    77	
+    78	def read_known(path):
+    79	    """Read usp_known.csv into a list of dicts, preserving order."""
+    80	    rows = []
+    81	    with open(path, newline="") as handle:
+    82	        for raw in csv.DictReader(handle):
+    83	            kic = parse_float(raw.get("kic"))
+    84	            period = parse_float(raw.get("period_d"))
+    85	            if kic is None or period is None or period <= 0:
+    86	                continue
+    87	            epoch_bkjd = parse_float(raw.get("epoch_bkjd"))
+    88	            rows.append({
+    89	                "kic": int(kic),
+    90	                "koi": (raw.get("koi") or "").strip(),
+    91	                "period_d": period,
+    92	                "epoch_mjd": (None if epoch_bkjd is None
+    93	                              else epoch_bkjd + BKJD_TO_MJD),
+    94	                "depth_ppm": (raw.get("depth_ppm") or "").strip(),
+    95	                "duration_h": parse_float(raw.get("duration_h")),
+    96	                "disposition": (raw.get("disposition") or "").strip(),
+    97	            })
+    98	    return rows
+    99	
+   100	
+   101	def read_star_files(stardirs):
+   102	    """Return (searched_kics, tces_by_kic) from usable star files.
+   103	
+   104	    tces_by_kic maps kic -> list of det == 1 TCE dicts. Identical
+   105	    TCE lines seen via overlapping STARDIRs are de-duplicated.
+   106	    """
+   107	    searched = set()
+   108	    tces_by_kic = defaultdict(list)
+   109	    seen_files = set()
+   110	    seen_tces = set()
+   111	    for stardir in stardirs:
+   112	        pattern = os.path.join(stardir, "**", "stars", "*.txt")
+   113	        for path in sorted(glob.glob(pattern, recursive=True)):
+   114	            real = os.path.realpath(path)
+   115	            if real in seen_files:
+   116	                continue
+   117	            seen_files.add(real)
+   118	            with open(path, errors="replace") as handle:
+   119	                lines = handle.readlines()
+   120	            if not lines or " ok " not in lines[0]:
+   121	                continue
+   122	            file_kics = set()
+   123	            stem = os.path.splitext(os.path.basename(path))[0]
+   124	            if stem.isdigit():
+   125	                file_kics.add(int(stem))
+   126	            head = lines[0].split()   # "status KIC ok ...": only the KIC field, not timing numbers
+   127	            if len(head) > 1 and head[0] == "status" and head[1].isdigit():
+   128	                file_kics.add(int(head[1]))
+   129	            for line in lines:
+   130	                if not line.startswith("tce "):
+   131	                    continue
+   132	                fields = line.split()
+   133	                if len(fields) <= DET_INDEX:
+   134	                    continue
+   135	                kic = parse_float(fields[1])
+   136	                if kic is None:
+   137	                    continue
+   138	                kic = int(kic)
+   139	                file_kics.add(kic)
+   140	                det = parse_float(fields[DET_INDEX])
+   141	                if det != 1:
+   142	                    continue
+   143	                dur_h = parse_float(fields[3])
+   144	                mes = parse_float(fields[4])
+   145	                period = parse_float(fields[5])
+   146	                epoch = parse_float(fields[6])
+   147	                if period is None or period <= 0 or epoch is None:
+   148	                    continue
+   149	                tce = {
+   150	                    "kic": kic,
+   151	                    "pass": fields[2],
+   152	                    "dur_h": dur_h,
+   153	                    "mes": mes,
+   154	                    "period": period,
+   155	                    "epoch": epoch,
+   156	                }
+   157	                key = (kic, tce["pass"], dur_h, mes, period, epoch)
+   158	                if key in seen_tces:
+   159	                    continue
+   160	                seen_tces.add(key)
+   161	                tces_by_kic[kic].append(tce)
+   162	            searched.update(file_kics)
+   163	    return searched, tces_by_kic
+   164	
+   165	
+   166	def match_alias(known, tce, ptol):
+   167	    """Return alias m if tce matches known row, else None."""
+   168	    period = known["period_d"]
+   169	    for m in ALIASES:
+   170	        target = m * period
+   171	        if abs(tce["period"] - target) > ptol * target:
+   172	            continue
+   173	        if known["epoch_mjd"] is not None:
+   174	            tol = 0.1
+   175	            if known["duration_h"] is not None:
+   176	                tol = max(known["duration_h"] / 48.0, 0.1)
+   177	            diff = (tce["epoch"] - known["epoch_mjd"]) % period
+   178	            if diff > period / 2.0:
+   179	                diff -= period
+   180	            if abs(diff) > tol:
+   181	                continue
+   182	        return m
+   183	    return None
+   184	
+   185	
+   186	def best_match(known, tces, ptol):
+   187	    """Return (tce, m) for the highest-MES matching TCE, or None."""
+   188	    best = None
+   189	    for tce in tces:
+   190	        m = match_alias(known, tce, ptol)
+   191	        if m is None:
+   192	            continue
+   193	        mes = tce["mes"] if tce["mes"] is not None else float("-inf")
+   194	        if best is None or mes > best[0]:
+   195	            best = (mes, tce, m)
+   196	    if best is None:
+   197	        return None
+   198	    return best[1], best[2]
+   199	
+   200	
+   201	def period_bin(period):
+   202	    """Return the PERIOD_BINS index for period, or None."""
+   203	    for index, (lo, hi) in enumerate(PERIOD_BINS):
+   204	        if lo <= period < hi:
+   205	            return index
+   206	    if period == PERIOD_BINS[-1][1]:
+   207	        return len(PERIOD_BINS) - 1
+   208	    return None
+   209	
+   210	
+   211	def fmt(value):
+   212	    """Format a float compactly for CSV output; '' for None."""
+   213	    if value is None:
+   214	        return ""
+   215	    return "%g" % value
+   216	
+   217	
+   218	def main(argv=None):
+   219	    parser = argparse.ArgumentParser(
+   220	        description="Score search output against usp_known.csv.")
+   221	    parser.add_argument("stardirs", nargs="+", metavar="STARDIR",
+   222	                        help="directory tree(s) holding stars/*.txt")
+   223	    parser.add_argument("--known", default=None,
+   224	                        help="path to usp_known.csv "
+   225	                             "(default: data/usp_known.csv)")
+   226	    parser.add_argument("--out", default="uspscore", metavar="PREFIX",
+   227	                        help="output prefix (default: uspscore)")
+   228	    parser.add_argument("--ptol", type=float, default=0.001,
+   229	                        help="fractional period tolerance "
+   230	                             "(default: 0.001)")
+   231	    args = parser.parse_args(argv)
+   232	
+   233	    known_path = args.known
+   234	    if known_path is None:
+   235	        candidates = [
+   236	            os.path.join(os.getcwd(), "data", "usp_known.csv"),
+   237	            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+   238	                         "..", "..", "data", "usp_known.csv"),
+   239	        ]
+   240	        known_path = next((c for c in candidates if os.path.exists(c)),
+   241	                          candidates[0])
+   242	
+   243	    known_rows = read_known(known_path)
+   244	    searched, tces_by_kic = read_star_files(args.stardirs)
+   245	    known_by_kic = defaultdict(list)
+   246	    for row in known_rows:
+   247	        known_by_kic[row["kic"]].append(row)
+   248	
+   249	    results = []  # (known row, match or None), searched rows only
+   250	    for row in known_rows:
+   251	        if row["kic"] not in searched:
+   252	            continue
+   253	        match = best_match(row, tces_by_kic.get(row["kic"], []),
+   254	                           args.ptol)
+   255	        results.append((row, match))
+   256	    not_searched = len(known_rows) - len(results)
+   257	    recovered = sum(1 for _, match in results if match is not None)
+   258	
+   259	    rows_path = args.out + "_rows.csv"
+   260	    with open(rows_path, "w", newline="") as handle:
+   261	        writer = csv.writer(handle)
+   262	        writer.writerow(["kic", "koi", "period_d", "depth_ppm",
+   263	                         "disposition", "recovered", "det_P", "det_mes",
+   264	                         "alias_m", "det_pass"])
+   265	        for row, match in results:
+   266	            if match is None:
+   267	                writer.writerow([row["kic"], row["koi"],
+   268	                                 fmt(row["period_d"]), row["depth_ppm"],
+   269	                                 row["disposition"], 0, "", "", "", ""])
+   270	            else:
+   271	                tce, m = match
+   272	                writer.writerow([row["kic"], row["koi"],
+   273	                                 fmt(row["period_d"]), row["depth_ppm"],
+   274	                                 row["disposition"], 1,
+   275	                                 fmt(tce["period"]), fmt(tce["mes"]),
+   276	                                 fmt(m), tce["pass"]])
+   277	
+   278	    new_tces = []
+   279	    for kic, tces in tces_by_kic.items():
+   280	        for tce in tces:
+   281	            if tce["period"] >= 1.0:
+   282	                continue
+   283	            if any(match_alias(row, tce, args.ptol) is not None
+   284	                   for row in known_by_kic.get(kic, [])):
+   285	                continue
+   286	            new_tces.append(tce)
+   287	    new_tces.sort(key=lambda t: (t["kic"], t["period"]))
+   288	
+   289	    new_path = args.out + "_new.csv"
+   290	    with open(new_path, "w", newline="") as handle:
+   291	        writer = csv.writer(handle)
+   292	        writer.writerow(["kic", "pass", "P", "epoch", "mes", "dur_h"])
+   293	        for tce in new_tces:
+   294	            writer.writerow([tce["kic"], tce["pass"], fmt(tce["period"]),
+   295	                             fmt(tce["epoch"]), fmt(tce["mes"]),
+   296	                             fmt(tce["dur_h"])])
+   297	
+   298	    print("known rows: %d (searched %d, not searched %d)"
+   299	          % (len(known_rows), len(results), not_searched))
+   300	    print("searched known rows: %d" % len(results))
+   301	    print("recovered: %d" % recovered)
+   302	    print("missed: %d" % (len(results) - recovered))
+   303	    print("not searched: %d" % not_searched)
+   304	    print("by disposition (searched / recovered / missed):")
+   305	    dispositions = list(DISPOSITIONS)
+   306	    for row, _ in results:
+   307	        if row["disposition"] not in dispositions:
+   308	            dispositions.append(row["disposition"])
+   309	    for disposition in dispositions:
+   310	        subset = [(r, m) for r, m in results
+   311	                  if r["disposition"] == disposition]
+   312	        rec = sum(1 for _, m in subset if m is not None)
+   313	        print("  %s: %d / %d / %d"
+   314	              % (disposition, len(subset), rec, len(subset) - rec))
+   315	    print("by period bin in days (searched / recovered / missed):")
+   316	    for index, (lo, hi) in enumerate(PERIOD_BINS):
+   317	        subset = [(r, m) for r, m in results
+   318	                  if period_bin(r["period_d"]) == index]
+   319	        rec = sum(1 for _, m in subset if m is not None)
+   320	        print("  %g-%g: %d / %d / %d"
+   321	              % (lo, hi, len(subset), rec, len(subset) - rec))
+   322	    print("new USP TCEs (P < 1 d, no known match): %d" % len(new_tces))
+   323	    print("wrote %s and %s" % (rows_path, new_path))
+   324	    return 0
+   325	
+   326	
+   327	if __name__ == "__main__":
+   328	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/scorecard_summary.py (69 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Vetter scorecard summary: one table per version, with explicit denominators (review of the scorecard, point 9).
+     3	
+     4	Usage: scorecard_summary.py --inj 'out/inj*.csv' --stars data/lists/scorecard_quiet600.txt --per-star 1
+     5	                            [--fa 'out/fa_v*/metrics.csv' --fa-expected N]
+     6	Injections: every expected (star, injection, kind, version) is counted; rows that never arrived are 'missing'.
+     7	Outcomes are mutually exclusive: pass, pass-with-warning, fail, error, setup-error, missing. On-target rows are
+     8	binned by injected SNR, so completeness is read at a known detectability. The inverted set is an inverted
+     9	false-alarm sample (a brightening turned into a dip can still be stellar), not a sterile null (point 8).
+    10	95 % intervals are Wilson intervals; rows of one star are not independent, so they are optimistic."""
+    11	import argparse, csv, glob, math, collections
+    12	
+    13	ap = argparse.ArgumentParser()
+    14	ap.add_argument('--inj', required=True); ap.add_argument('--stars', required=True)
+    15	ap.add_argument('--per-star', type=int, default=1); ap.add_argument('--known', default='data/known/all_known_signals.csv')
+    16	ap.add_argument('--fa', default=''); ap.add_argument('--fa-expected', type=int, default=0)
+    17	a = ap.parse_args()
+    18	
+    19	
+    20	def wilson(k, n, z=1.96):
+    21	    if n == 0:
+    22	        return float('nan'), float('nan')
+    23	    p = k / n; d = 1 + z * z / n; c = (p + z * z / (2 * n)) / d; h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    24	    return max(0.0, c - h), min(1.0, c + h)
+    25	
+    26	
+    27	known = set()
+    28	for r in csv.DictReader(open(a.known)):
+    29	    try:
+    30	        known.add(int(r['kic']))
+    31	    except (KeyError, ValueError):
+    32	        pass
+    33	stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
+    34	stars = [k for k in stars if int(k) not in known]
+    35	rows = []
+    36	for f in sorted(glob.glob(a.inj)):
+    37	    rows += list(csv.DictReader(open(f)))
+    38	versions = sorted({r['version'] for r in rows})
+    39	seen = {(r['kic'], r.get('inj', '0'), r['kind'], r['version']) for r in rows}
+    40	OUT = ('pass', 'pass-with-warning', 'fail', 'error', 'setup-error', 'missing')
+    41	print(f'quiet stars expected {len(stars)}, injections per star {a.per_star}, rows read {len(rows)}')
+    42	for v in versions:
+    43	    for kind in ('on', 'off'):
+    44	        cnt = collections.Counter(r.get('outcome', 'fail') for r in rows if r['version'] == v and r['kind'] == kind)
+    45	        exp = len(stars) * a.per_star
+    46	        cnt['missing'] = exp - sum(1 for k in stars for j in range(a.per_star) if (k, str(j), kind, v) in seen)
+    47	        good = cnt['pass'] + cnt['pass-with-warning']
+    48	        lo, hi = wilson(good, exp)
+    49	        what = 'completeness (passes / expected)' if kind == 'on' else 'blends passed (should be ~0)'
+    50	        print(f'{v} {kind:3s} {what}: {good}/{exp} = {good / exp:.3f} [{lo:.3f}, {hi:.3f}]  '
+    51	              + ' '.join(f'{o}={cnt[o]}' for o in OUT))
+    52	    bins = [(0, 7), (7, 10), (10, 20), (20, 1e9)]
+    53	    line = []
+    54	    for lo_, hi_ in bins:
+    55	        sel = [r for r in rows if r['version'] == v and r['kind'] == 'on' and r.get('injected_snr') not in ('', None)
+    56	               and lo_ <= float(r['injected_snr']) < hi_]
+    57	        k = sum(r.get('outcome') in ('pass', 'pass-with-warning') for r in sel)
+    58	        line.append(f'SNR {lo_:g}-{hi_ if hi_ < 1e9 else "inf"}: {k}/{len(sel)}')
+    59	    print(f'{v} on  completeness by injected SNR: ' + '; '.join(line))
+    60	    paths = collections.Counter((r['kind'], r.get('cen_path', '')) for r in rows if r['version'] == v)
+    61	    print(f'{v} centroid decision path: ' + ', '.join(f'{k}/{p}={n}' for (k, p), n in sorted(paths.items())))
+    62	if a.fa:
+    63	    for f in sorted(glob.glob(a.fa)):
+    64	        m = list(csv.DictReader(open(f)))
+    65	        p = sum(r.get('pass') in ('1', 'True') for r in m)
+    66	        exp = a.fa_expected or len(m)
+    67	        lo, hi = wilson(p, exp)
+    68	        print(f'inverted false-alarm sample {f}: {p} pass of {exp} expected ({len(m)} rows read, {exp - len(m)} missing) '
+    69	              f'= {p / exp:.4f} [{lo:.4f}, {hi:.4f}]')
+
+
+===== FILE: llm/facts/repo/tools/analysis/shared_glitches.py (215 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Shared-glitch finder: times when many stars show a strong single event at once.
+     3	
+     4	A real transit, flare or self-lensing pulse happens on one star; an instrument artifact (momentum dump,
+     5	safe-mode recovery, thermal settling, rolling-band noise on a CCD channel) shows up on many stars at the
+     6	same moment. With the whole catalogue searched, those moments can be found from the data.
+     7	
+     8	Input: per-star result files (kr_search with KR_SES_PEAKS=N) containing lines
+     9	    ses <kic> <dur_h> <rank> <ses> <time_mjd> [<edge>]
+    10	(edge = 1: the pulse window touches a gap or the series end; counted unless --no-edge)
+    11	Each star counts at most once per window (over all durations and ranks) when it has SES >= --min-ses there.
+    12	
+    13	Test. Windows of several widths (--widths, hours; default 1.5,3,6,12 to span the 1.5-15 h templates), each
+    14	on two grids offset by half a width, so an event on a window edge is still caught whole. A window's count
+    15	is compared with a Poisson background whose rate is LOCAL: the larger of the median counts of nonzero windows of the
+    16	same width in the --local-days before and the --local-days after. That follows the number of stars observed (it changes by quarter and
+    17	with data gaps) instead of one rate for the whole mission. Flag when P(X >= count) < --p / (number of
+    18	windows tested over all widths and grids): Bonferroni over everything tested. Flagged windows are merged
+    19	into intervals.
+    20	
+    21	Limits (keep in mind when using the output):
+    22	  - The output is a list of CANDIDATE shared events, not a mask. A bright eclipsing binary or flare leaking
+    23	    into neighbouring apertures (crosstalk, shared pixels) also makes many stars brighten or dim at once.
+    24	    Confirm an interval (same shape in the stars, confined to a CCD module/output, spacecraft event logs)
+    25	    before masking it catalogue-wide; each interval lists its stars for that check.
+    26	  - No CCD channel stratification yet: a glitch on one module/output is tested against the whole
+    27	    catalogue's background and needs more stars to reach significance. (To add: KIC -> module/output map.)
+    28	  - Only events in each star's top N SES per duration are seen (KR_SES_PEAKS=N); a shared event weaker than
+    29	    a star's N-th strongest is invisible for that star. Use a generous N (30+).
+    30	  - Durations are pooled (a star counts once per window whatever duration fired).
+    31	
+    32	Usage: shared_glitches.py STARDIR [STARDIR ...] [--widths 1.5,3,6,12] [--min-ses 7.1] [--p 0.01]
+    33	                          [--local-days 15] [--out PREFIX]
+    34	Writes PREFIX_windows.csv (every nonzero window tested), PREFIX_flagged.csv (merged intervals with their
+    35	stars) and PREFIX_rejected.txt (malformed input lines), and prints a summary.
+    36	"""
+    37	import argparse, bisect, glob, math, os, sys
+    38	from collections import defaultdict
+    39	
+    40	try:
+    41	    from scipy.stats import poisson as _poisson
+    42	except Exception:  # scipy is optional
+    43	    _poisson = None
+    44	
+    45	
+    46	def poisson_sf(k, lam):
+    47	    """P(X >= k) for X ~ Poisson(lam)."""
+    48	    if k <= 0:
+    49	        return 1.0
+    50	    if lam <= 0:
+    51	        return 0.0
+    52	    if _poisson is not None:
+    53	        return float(_poisson.sf(k - 1, lam))
+    54	    if k <= lam:            # at or below the mean: 1 - lower tail (no underflow problem there)
+    55	        lt, term = 0.0, math.exp(-lam)
+    56	        if term == 0.0:     # lam > ~745: P(X < k <= lam) is far from mattering; the tail is ~1
+    57	            return 1.0
+    58	        for i in range(k):
+    59	            lt += term
+    60	            term *= lam / (i + 1)
+    61	        return max(0.0, min(1.0, 1.0 - lt))
+    62	    # k > lam: terms of the upper tail decrease monotonically; sum in log space from the first term
+    63	    lt = -lam + k * math.log(lam) - math.lgamma(k + 1)
+    64	    s, term, i = 1.0, 1.0, k
+    65	    while term > 1e-17 * s and i < k + 100000:
+    66	        i += 1
+    67	        term *= lam / i
+    68	        s += term
+    69	    return min(1.0, math.exp(lt + math.log(s)))
+    70	
+    71	
+    72	def read_events(dirs, min_ses, rejected, no_edge=False):
+    73	    per_star = defaultdict(list)   # kic -> [time]
+    74	    nfiles = nlines = 0
+    75	    for d in dirs:
+    76	        for f in glob.glob(os.path.join(d, '**', '*.txt'), recursive=True):
+    77	            nfiles += 1
+    78	            with open(f, errors='replace') as fh:
+    79	                for ln, line in enumerate(fh, 1):
+    80	                    if not line.startswith('ses '):
+    81	                        continue
+    82	                    nlines += 1
+    83	                    p = line.split()
+    84	                    try:
+    85	                        if len(p) not in (6, 7):
+    86	                            raise ValueError('expected 6 or 7 fields')
+    87	                        edge = len(p) == 7 and p[6] == '1'
+    88	                        kic, dur, rank = int(p[1]), float(p[2]), int(p[3])
+    89	                        ses, t = float(p[4]), float(p[5])
+    90	                        if kic <= 0 or rank < 1 or not (0 < dur <= 48):
+    91	                            raise ValueError('kic/rank/duration out of range')
+    92	                        if not (math.isfinite(ses) and math.isfinite(t)):
+    93	                            raise ValueError('non-finite SES or time')
+    94	                    except ValueError as e:
+    95	                        rejected.append(f'{f}:{ln}: {e}: {line.strip()}')
+    96	                        continue
+    97	                    if ses >= min_ses and not (edge and no_edge):
+    98	                        per_star[kic].append(t)
+    99	    return per_star, nfiles, nlines
+   100	
+   101	
+   102	def test_width(per_star, width_d, offset_d, t0, local_days):
+   103	    """Counts per window for one grid; returns {window_index: set(kics)} and the window start of index 0."""
+   104	    base = t0 - offset_d
+   105	    stars_in = defaultdict(set)
+   106	    for kic, ts in per_star.items():
+   107	        for t in ts:
+   108	            stars_in[int((t - base) // width_d)].add(kic)
+   109	    return stars_in, base
+   110	
+   111	
+   112	def local_rates(stars_in, width_d, local_days):
+   113	    """Median nonzero count within +-local_days of each nonzero window (floored at 0.5)."""
+   114	    idx = sorted(stars_in)
+   115	    cnt = [len(stars_in[i]) for i in idx]
+   116	    half = max(1, int(round(local_days / width_d)))
+   117	    rates = {}
+   118	    def med(v):
+   119	        v = sorted(v)
+   120	        return v[len(v) // 2] if v else 0
+   121	    for i in idx:
+   122	        lo = bisect.bisect_left(idx, i - half)
+   123	        mid = bisect.bisect_left(idx, i)
+   124	        hi = bisect.bisect_right(idx, i + half)
+   125	        # the larger of the medians before and after: at a step in exposure (quarter boundary, gap edge)
+   126	        # a pooled median would understate the busier side and flag ordinary windows there
+   127	        rates[i] = max(med(cnt[lo:mid]), med(cnt[mid + 1:hi]), 0.5)
+   128	    return rates
+   129	
+   130	
+   131	def main():
+   132	    ap = argparse.ArgumentParser()
+   133	    ap.add_argument('dirs', nargs='+')
+   134	    ap.add_argument('--widths', default='1.5,3,6,12', help='window widths in hours, comma-separated')
+   135	    ap.add_argument('--min-ses', type=float, default=7.1)
+   136	    ap.add_argument('--p', type=float, default=0.01)
+   137	    ap.add_argument('--local-days', type=float, default=15.0)
+   138	    ap.add_argument('--out', default='shared_glitches')
+   139	    ap.add_argument('--no-edge', action='store_true', help='ignore events whose pulse window touches a gap')
+   140	    a = ap.parse_args()
+   141	    try:
+   142	        widths = [float(w) for w in a.widths.split(',') if w.strip()]
+   143	    except ValueError:
+   144	        ap.error('--widths must be numbers')
+   145	    if not widths or any(not math.isfinite(w) or w <= 0 for w in widths):
+   146	        ap.error('--widths must be positive')
+   147	    if not (math.isfinite(a.p) and 0 < a.p <= 1):
+   148	        ap.error('--p must be in (0, 1]')
+   149	    if not math.isfinite(a.min_ses):
+   150	        ap.error('--min-ses must be finite')
+   151	    if not (math.isfinite(a.local_days) and a.local_days > 0):
+   152	        ap.error('--local-days must be positive')
+   153	
+   154	    rejected = []
+   155	    per_star, nfiles, nlines = read_events(a.dirs, a.min_ses, rejected, a.no_edge)
+   156	    with open(a.out + '_rejected.txt', 'w') as f:
+   157	        f.write('\n'.join(rejected) + ('\n' if rejected else ''))
+   158	    if rejected:
+   159	        print(f'warning: {len(rejected)} of {nlines} ses lines rejected (see {a.out}_rejected.txt)', file=sys.stderr)
+   160	    if not per_star:
+   161	        print(f'no ses lines with SES >= {a.min_ses} in {nfiles} files (run kr_search with KR_SES_PEAKS=N)')
+   162	        return 1
+   163	    t0 = min(min(ts) for ts in per_star.values())
+   164	    t1 = max(max(ts) for ts in per_star.values())
+   165	
+   166	    grids = []    # (width_h, offset_h, stars_in, base, rates)
+   167	    ntests = 0
+   168	    for wh in widths:
+   169	        wd = wh / 24.0
+   170	        for off in (0.0, wd / 2):
+   171	            stars_in, base = test_width(per_star, wd, off, t0, a.local_days)
+   172	            rates = local_rates(stars_in, wd, a.local_days)
+   173	            grids.append((wh, off * 24.0, stars_in, base, rates))
+   174	            ntests += int((t1 - base) // wd) + 1     # every window of the span counts as tested
+   175	    thr = a.p / ntests
+   176	
+   177	    flagged = []  # (start, end, width_h, count, rate, p, kics)
+   178	    with open(a.out + '_windows.csv', 'w') as f:
+   179	        f.write('width_h,offset_h,start_mjd,end_mjd,stars,local_rate,p\n')
+   180	        for wh, offh, stars_in, base, rates in grids:
+   181	            wd = wh / 24.0
+   182	            for i in sorted(stars_in):
+   183	                k = len(stars_in[i]); lam = rates[i]
+   184	                p = poisson_sf(k, lam)
+   185	                s0, s1 = base + i * wd, base + (i + 1) * wd
+   186	                f.write(f'{wh:g},{offh:g},{s0:.5f},{s1:.5f},{k},{lam:g},{p:.3e}\n')
+   187	                if k >= 3 and p < thr:
+   188	                    flagged.append((s0, s1, wh, k, lam, p, stars_in[i]))
+   189	
+   190	    # merge overlapping/touching flagged windows (all widths) into intervals
+   191	    flagged.sort(key=lambda x: x[0])
+   192	    iv = []
+   193	    for s0, s1, wh, k, lam, p, ks in flagged:
+   194	        if iv and s0 <= iv[-1]['end']:
+   195	            v = iv[-1]
+   196	            v['end'] = max(v['end'], s1); v['kics'] |= ks
+   197	            if p < v['p']:
+   198	                v.update(p=p, width=wh, count=k, rate=lam)
+   199	        else:
+   200	            iv.append(dict(start=s0, end=s1, kics=set(ks), p=p, width=wh, count=k, rate=lam))
+   201	    with open(a.out + '_flagged.csv', 'w') as f:
+   202	        f.write('start_mjd,end_mjd,stars,best_width_h,best_count,local_rate,best_p,kics\n')
+   203	        for v in iv:
+   204	            f.write(f"{v['start']:.5f},{v['end']:.5f},{len(v['kics'])},{v['width']:g},{v['count']},"
+   205	                    f"{v['rate']:g},{v['p']:.3e},{' '.join(map(str, sorted(v['kics'])[:200]))}\n")
+   206	    span = sum(v['end'] - v['start'] for v in iv)
+   207	    print(f'{len(per_star)} stars with SES >= {a.min_ses} events ({nfiles} files, {nlines} ses lines); '
+   208	          f'widths {widths} h x 2 grids, {ntests} windows tested, threshold p < {thr:.2e}; '
+   209	          f'flagged {len(flagged)} windows in {len(iv)} intervals covering {span:.2f} d '
+   210	          f'({100.0 * span / max(t1 - t0, 1e-9):.2f}% of {t1 - t0:.1f} d). Candidates only: check before masking.')
+   211	    return 0
+   212	
+   213	
+   214	if __name__ == '__main__':
+   215	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/single_events.py (211 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Single- and double-transit candidates from the per-star single-event lists.
+     3	
+     4	NASA's TPS needs at least 3 transits, so a planet with 1 or 2 transits in the 4-year Kepler data
+     5	(periods longer than ~2 years, or 1-2 transits falling in gaps) is never a TCE. Their transits are
+     6	still in each star's single-event list (kr_search with KR_SES_PEAKS=N):
+     7	    ses <kic> <dur_h> <rank> <ses> <time_mjd> [<edge>]
+     8	
+     9	Per star:
+    10	  1. Events with SES >= --min-ses, not flagged edge (unless --keep-edge), outside every shared-glitch
+    11	     interval (shared_glitches.py *_flagged.csv, padded by --glitch-pad days).
+    12	  2. Events at a predicted transit of a known DR25 TCE or KOI of the same star are removed (window
+    13	     +-max(1.5 x duration, 0.25 d)): those signals are already known.
+    14	  3. Events from different durations and ranks within --merge-days are one event (keeps the best SES
+    15	     and its duration).
+    16	  4. Noise floor: the median SES of the star's own lower-ranked peaks (rank >= 10) at the event's
+    17	     duration. A real single transit stands out against it; a noisy star has many similar peaks.
+    18	Candidates:
+    19	  single: exactly one event with SES >= --strong and >= --contrast x the noise floor, and no other
+    20	          event above --second x its SES.
+    21	  double: exactly two such events with SES within a factor --pair-ratio and best durations within a
+    22	          factor 2; the separation is the period or a multiple of it.
+    23	Output: PREFIX_single.csv, PREFIX_double.csv, ranked by contrast; plus a summary. Candidates only:
+    24	each needs a look at the light curve (shape, odd/even, centroid) before it means anything.
+    25	"""
+    26	import argparse, bisect, csv, glob, math, os, statistics, sys
+    27	from collections import defaultdict
+    28	
+    29	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    30	
+    31	
+    32	def load_known(tce_csv, koi_csv):
+    33	    known = defaultdict(list)   # kic -> [(period_d, t0_mjd, dur_h, mes)]
+    34	    nbad = 0
+    35	    for path, kp, kt, kd, km in ((tce_csv, 'tce_period', 'tce_time0bk', 'tce_duration', 'tce_max_mult_ev'),
+    36	                                 (koi_csv, 'koi_period', 'koi_time0bk', 'koi_duration', 'koi_max_mult_ev')):
+    37	        if not path:
+    38	            continue
+    39	        with open(path) as f:
+    40	            for r in csv.DictReader(f):
+    41	                try:
+    42	                    kic, p, t0 = int(r['kepid']), float(r[kp]), float(r[kt]) + BKJD_TO_MJD
+    43	                    d = float(r[kd]) if (r.get(kd) or '').strip() else 6.0      # blank duration: generous default
+    44	                except (ValueError, KeyError, TypeError):
+    45	                    nbad += 1; continue
+    46	                try:
+    47	                    mes = float(r.get(km) or 'nan')
+    48	                except ValueError:
+    49	                    mes = float('nan')
+    50	                if not (kic > 0 and p > 0 and math.isfinite(p) and math.isfinite(t0)):
+    51	                    nbad += 1; continue
+    52	                if not (math.isfinite(d) and d > 0):
+    53	                    d = 6.0
+    54	                known[kic].append((p, t0, d, mes))
+    55	    if nbad:
+    56	        print(f'warning: {nbad} known-signal rows skipped (bad kepid/period/epoch)', file=sys.stderr)
+    57	    return known
+    58	
+    59	
+    60	def at_known_transit(t, signals, ttv_days=0.3):
+    61	    for p, t0, d, mes in signals:
+    62	        # a very strong known signal (deep eclipse) rings through the whitening filter for days: its
+    63	        # single-event peaks can sit well away from the eclipse; unknown MES counts as strong (conservative).
+    64	        # ttv_days: allowance for transit-timing variations of known planets (linear ephemeris only).
+    65	        extra = 3.0 if (not math.isfinite(mes) or mes > 100) else 1.0 if mes > 30 else 0.0
+    66	        w = max(1.5 * d / 24.0, 0.25) + extra + ttv_days
+    67	        ph = (t - t0) / p
+    68	        if abs(ph - round(ph)) * p <= w:
+    69	            return True
+    70	    return False
+    71	
+    72	
+    73	def load_glitches(path, pad):
+    74	    iv = []
+    75	    if path:
+    76	        with open(path) as f:
+    77	            for r in csv.DictReader(f):
+    78	                iv.append((float(r['start_mjd']) - pad, float(r['end_mjd']) + pad))
+    79	    iv.sort()
+    80	    starts = [a for a, _ in iv]
+    81	    def inside(t):
+    82	        i = bisect.bisect_right(starts, t) - 1
+    83	        return i >= 0 and t <= iv[i][1]
+    84	    return inside, len(iv)
+    85	
+    86	
+    87	def read_stars(dirs):
+    88	    """All ses lines of each KIC, over every file (retries, split outputs), exact duplicates removed."""
+    89	    by_kic = defaultdict(set)
+    90	    nbad = 0
+    91	    for d in dirs:
+    92	        for f in glob.glob(os.path.join(d, '**', '*.txt'), recursive=True):
+    93	            with open(f, errors='replace') as fh:
+    94	                for line in fh:
+    95	                    if not line.startswith('ses '):
+    96	                        continue
+    97	                    p = line.split()
+    98	                    try:
+    99	                        if len(p) not in (6, 7):
+   100	                            raise ValueError
+   101	                        kic, dur, rank, ses, t = int(p[1]), float(p[2]), int(p[3]), float(p[4]), float(p[5])
+   102	                        if not (kic > 0 and rank >= 1 and math.isfinite(dur) and 0 < dur <= 48
+   103	                                and math.isfinite(ses) and math.isfinite(t)):
+   104	                            raise ValueError
+   105	                    except ValueError:
+   106	                        nbad += 1; continue
+   107	                    by_kic[kic].add((kic, dur, rank, ses, t, len(p) == 7 and p[6] == '1'))
+   108	    if nbad:
+   109	        print(f'warning: {nbad} malformed ses lines skipped', file=sys.stderr)
+   110	    for kic in sorted(by_kic):
+   111	        yield kic, sorted(by_kic[kic], key=lambda e: (e[1], e[2]))
+   112	
+   113	
+   114	def main():
+   115	    ap = argparse.ArgumentParser()
+   116	    ap.add_argument('dirs', nargs='+')
+   117	    ap.add_argument('--glitches', help='shared_glitches *_flagged.csv')
+   118	    ap.add_argument('--glitch-pad', type=float, default=0.25)
+   119	    ap.add_argument('--tce', help='DR25 TCE csv (kepid,tce_period,tce_time0bk,tce_duration,...)')
+   120	    ap.add_argument('--koi', help='DR25 KOI csv (kepid,koi_period,koi_time0bk,koi_duration,...)')
+   121	    ap.add_argument('--min-ses', type=float, default=7.1)
+   122	    ap.add_argument('--strong', type=float, default=8.0)
+   123	    ap.add_argument('--contrast', type=float, default=1.6)
+   124	    ap.add_argument('--second', type=float, default=0.75)
+   125	    ap.add_argument('--pair-ratio', type=float, default=1.5)
+   126	    ap.add_argument('--merge-days', type=float, default=0.5)
+   127	    ap.add_argument('--keep-edge', action='store_true')
+   128	    ap.add_argument('--ttv-days', type=float, default=0.3, help='timing allowance around known transits')
+   129	    ap.add_argument('--min-floor-n', type=int, default=5, help='lower-rank SES values needed for a noise floor')
+   130	    ap.add_argument('--out', default='single_events')
+   131	    a = ap.parse_args()
+   132	
+   133	    known = load_known(a.tce, a.koi)
+   134	    in_glitch, nglitch = load_glitches(a.glitches, a.glitch_pad)
+   135	    singles, doubles = [], []
+   136	    nstars = n_noisy = 0
+   137	    for kic, ev in read_stars(a.dirs):
+   138	        nstars += 1
+   139	        # noise floor per duration: median of the star's lower-ranked peaks (ranks >= 10; if the list is
+   140	        # shorter, the lower half of what there is), and only with at least --min-floor-n values
+   141	        lists = defaultdict(list)
+   142	        for _, dur, rank, ses, t, edge in ev:
+   143	            lists[dur].append((rank, ses))
+   144	        floor = {}
+   145	        for d, v in lists.items():
+   146	            low = [x for r, x in v if r >= 10] or [x for r, x in sorted(v)[len(v) // 2:]]
+   147	            if len(low) >= a.min_floor_n:
+   148	                floor[d] = statistics.median(low)
+   149	        cand = []
+   150	        for _, dur, rank, ses, t, edge in ev:
+   151	            if ses < a.min_ses or (edge and not a.keep_edge) or in_glitch(t):
+   152	                continue
+   153	            if at_known_transit(t, known.get(kic, ()), a.ttv_days):
+   154	                continue
+   155	            cand.append((t, ses, dur))
+   156	        cand.sort()
+   157	        # cluster by consecutive gaps (transitive), then keep each cluster's strongest member
+   158	        clusters = []
+   159	        for e in cand:
+   160	            if clusters and e[0] - clusters[-1][-1][0] <= a.merge_days:
+   161	                clusters[-1].append(e)
+   162	            else:
+   163	                clusters.append([e])
+   164	        merged = [list(max(c, key=lambda e: e[1])) for c in clusters]
+   165	        if not merged:
+   166	            continue
+   167	        def contrast(e):
+   168	            fl = floor.get(e[2])
+   169	            return e[1] / fl if fl and fl > 0 else float('nan')
+   170	        strong = [e for e in merged if e[1] >= a.strong and contrast(e) >= a.contrast]
+   171	        strong.sort(key=lambda e: -e[1])
+   172	        if not strong:
+   173	            continue
+   174	        top = strong[0]
+   175	        # competing events disqualify a single only if they pass the same contrast test; weaker-contrast
+   176	        # competitors are reported (n_competing) for the vetting step instead of dropping the star
+   177	        others = [e for e in merged if e is not top and e[1] >= a.second * top[1]]
+   178	        hard = [e for e in others if contrast(e) >= a.contrast]
+   179	        if len(strong) == 1 and not hard:
+   180	            singles.append(dict(kic=kic, time_mjd=round(top[0], 4), ses=top[1], dur_h=top[2],
+   181	                                floor=floor.get(top[2]), contrast=round(contrast(top), 2),
+   182	                                n_events=len(merged), n_competing=len(others), known=len(known.get(kic, ()))))
+   183	        elif len(strong) == 2:
+   184	            b = strong[1]
+   185	            peers = [e for e in merged if e is not top and e is not b and e[1] >= a.second * b[1]]
+   186	            min_sep = max(1.5, 3 * max(top[2], b[2]) / 24.0)   # two lobes of one long event are not a double
+   187	            if (abs(top[0] - b[0]) >= min_sep and top[1] / b[1] <= a.pair_ratio
+   188	                    and max(top[2], b[2]) / min(top[2], b[2]) <= 2 and not peers):
+   189	                doubles.append(dict(kic=kic, t1_mjd=round(min(top[0], b[0]), 4), t2_mjd=round(max(top[0], b[0]), 4),
+   190	                                    sep_d=round(abs(top[0] - b[0]), 3), ses1=top[1], ses2=b[1],
+   191	                                    dur1_h=top[2], dur2_h=b[2],
+   192	                                    contrast=round(min(contrast(top), contrast(b)), 2),
+   193	                                    n_events=len(merged), known=len(known.get(kic, ()))))
+   194	            else:
+   195	                n_noisy += 1
+   196	        else:
+   197	            n_noisy += 1
+   198	    singles.sort(key=lambda r: -r['contrast'] if math.isfinite(r['contrast']) else 0)
+   199	    doubles.sort(key=lambda r: -r['contrast'] if math.isfinite(r['contrast']) else 0)
+   200	    for name, rows in (('single', singles), ('double', doubles)):
+   201	        with open(f'{a.out}_{name}.csv', 'w', newline='') as f:
+   202	            if rows:
+   203	                w = csv.DictWriter(f, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+   204	    print(f'{nstars} stars; {nglitch} glitch intervals masked; {len(known)} stars with known TCE/KOI signals; '
+   205	          f'{len(singles)} single-event and {len(doubles)} double-event candidates; '
+   206	          f'{n_noisy} stars with 3+ strong events or unmatched pairs (not candidates here)')
+   207	    return 0
+   208	
+   209	
+   210	if __name__ == '__main__':
+   211	    sys.exit(main())
+
+
+===== FILE: llm/facts/repo/tools/analysis/single_periods.py (533 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Period limits for a Kepler single transit from real time coverage.
+     3	
+     4	Intended repo location: tools/analysis/single_periods.py, next to
+     5	stellar_density.py (task 9).  Given a KIC number and the centre time of a
+     6	single observed transit, this module
+     7	
+     8	  1. downloads every long-cadence light-curve FITS file for the star from
+     9	     STScI's AWS (S3) mirror of the Kepler archive -- the same pattern as
+    10	     vet_events.py fetch(): S3 list-type=2 listing, manifest-trusted cache,
+    11	     per-process temp download, FITS integrity check, atomic rename;
+    12	  2. keeps cadences with quality flag == 0 and finite PDCSAP_FLUX (the
+    13	     Kepler long-cadence column is SAP_QUALITY; a plain QUALITY column is
+    14	     accepted as a fallback), converting TIME from BKJD (BJD - 2454833) to
+    15	     MJD;
+    16	  3. calls stellar_density.gap_period_min() and
+    17	     stellar_density.single_transit_period_range() on that real cadence
+    18	     array, so the gap limit reflects the quarters this star actually has,
+    19	     its monthly downlink gaps, safe modes, rejected cadences, and so on;
+    20	  4. measures what fraction of log-uniform periods between p_gap_min and a
+    21	     ceiling (default 3000 d) would hide every other transit.
+    22	
+    23	Hiding definition (identical to stellar_density.gap_period_min)
+    24	----------------------------------------------------------------
+    25	A trial period P "hides" if every other predicted transit centre
+    26	t0 + n*P (integer n != 0) either falls outside the observed baseline
+    27	[t_obs.min(), t_obs.max()] or has no kept cadence within T14/2 of it
+    28	(the whole transit would fall in a gap).  A centre with a cadence at
+    29	distance <= T14/2 counts as seen; this is conservative, because a partial
+    30	event at a gap edge might still be missed in practice.
+    31	
+    32	Note the vacuous tail: for P > max(t0 - t_min, t_max - t0) every other
+    33	transit is outside the baseline, so hiding is automatic.  With a 3000 d
+    34	ceiling and the ~1470 d Kepler baseline that tail is a large share of the
+    35	log-uniform measure; hiding_fraction() therefore also reports the
+    36	fraction below the vacuous threshold, which is the non-trivial part.
+    37	
+    38	Units: times in MJD days (t0_mjd), T14 in hours, periods in days,
+    39	rho in g/cm3, depth a dimensionless fraction (0.00117, not 1170 ppm).
+    40	
+    41	Importing this module does no network or file I/O.  astropy is imported
+    42	lazily inside the FITS-reading functions only, so the pure time-array
+    43	functions (hides_all_other_transits, hiding_fraction,
+    44	analyse_period_limits) need only numpy + stellar_density.
+    45	
+    46	Usage
+    47	-----
+    48	    python3 single_periods.py --kic 10284655 --t0-mjd 55990.74 \
+    49	        --t14-h 15 --depth 0.00117 \
+    50	        --rho 1.665 --rho-err-plus 0.3475 --rho-err-minus 0.8865 \
+    51	        --cache lc_cache
+    52	    # or take rho from a DR25 stellar CSV fetched by stellar_density:
+    53	    python3 single_periods.py --kic 10284655 --t0-mjd 55990.74 \
+    54	        --t14-h 15 --depth 0.00117 --dr25-csv dr25_stellar.csv
+    55	"""
+    56	import argparse
+    57	import json
+    58	import math
+    59	import os
+    60	import re
+    61	import sys
+    62	import urllib.request
+    63	
+    64	import numpy as np
+    65	
+    66	# ---------------------------------------------------------------------------
+    67	# stellar_density import, with fallbacks for the layouts this file may sit in:
+    68	#   1. package-relative (tools.analysis.single_periods next to
+    69	#      tools.analysis.stellar_density),
+    70	#   2. plain sibling import (script run from its own directory, or that
+    71	#      directory on sys.path),
+    72	#   3. load by path from the same directory as this file.
+    73	# ---------------------------------------------------------------------------
+    74	try:
+    75	    from .stellar_density import (  # type: ignore
+    76	        gap_period_min,
+    77	        period_from_duration,
+    78	        rho_star,
+    79	        single_transit_period_range,
+    80	    )
+    81	except Exception:  # not run as part of a package
+    82	    try:
+    83	        from stellar_density import (  # type: ignore
+    84	            gap_period_min,
+    85	            period_from_duration,
+    86	            rho_star,
+    87	            single_transit_period_range,
+    88	        )
+    89	    except ImportError:
+    90	        import importlib.util
+    91	
+    92	        _sd_path = os.path.join(
+    93	            os.path.dirname(os.path.abspath(__file__)), "stellar_density.py")
+    94	        if not os.path.isfile(_sd_path):
+    95	            raise ImportError(
+    96	                "stellar_density.py not found next to single_periods.py "
+    97	                "or on sys.path (put its directory on PYTHONPATH)")
+    98	        _spec = importlib.util.spec_from_file_location(
+    99	            "stellar_density", _sd_path)
+   100	        if _spec is None or _spec.loader is None:
+   101	            raise ImportError(
+   102	                "stellar_density.py not found next to single_periods.py "
+   103	                "or on sys.path")
+   104	        _sd = importlib.util.module_from_spec(_spec)
+   105	        _spec.loader.exec_module(_sd)
+   106	        gap_period_min = _sd.gap_period_min
+   107	        period_from_duration = _sd.period_from_duration
+   108	        rho_star = _sd.rho_star
+   109	        single_transit_period_range = _sd.single_transit_period_range
+   110	
+   111	S3 = "https://stpubdata.s3.amazonaws.com"
+   112	BKJD_TO_MJD = 2454833.0 - 2400000.5  # 54832.5; TIME in the FITS is BKJD
+   113	
+   114	
+   115	# ---------------------------------------------------------------------------
+   116	# Fetching Kepler long-cadence light curves (vet_events.py pattern)
+   117	# ---------------------------------------------------------------------------
+   118	
+   119	def _get(url, tries=6):
+   120	    """GET with bounded exponential backoff on transient errors."""
+   121	    import time
+   122	    import urllib.error
+   123	
+   124	    for i in range(tries):
+   125	        try:
+   126	            return urllib.request.urlopen(url, timeout=60).read()
+   127	        except urllib.error.HTTPError as e:
+   128	            if e.code < 500 or i == tries - 1:
+   129	                raise
+   130	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+   131	            if i == tries - 1:
+   132	                raise
+   133	        time.sleep(min(60, 2 ** i) + 0.1 * i)
+   134	
+   135	
+   136	def _quality_column(column_names):
+   137	    """Name of the quality-flag column: SAP_QUALITY in Kepler LLC FITS."""
+   138	    names = set(column_names)
+   139	    if "SAP_QUALITY" in names:
+   140	        return "SAP_QUALITY"
+   141	    if "QUALITY" in names:
+   142	        return "QUALITY"
+   143	    raise IOError("no SAP_QUALITY/QUALITY column in %r" % (sorted(names),))
+   144	
+   145	
+   146	def _parse_s3_keys(xml_text, kic):
+   147	    """Long-cadence FITS keys for kic from an S3 list-type=2 response."""
+   148	    kp = "%09d" % int(kic)
+   149	    pre = "kepler/public/lightcurves/%s/%s/" % (kp[:4], kp)
+   150	    if "<IsTruncated>false</IsTruncated>" not in xml_text:
+   151	        raise IOError("S3 listing for %d truncated or malformed" % int(kic))
+   152	    keys = sorted(set(re.findall(
+   153	        r"<Key>(%skplr%s-\d+_llc\.fits)</Key>" % (re.escape(pre), kp),
+   154	        xml_text)))
+   155	    if not keys:
+   156	        raise IOError("no light curves listed for %d" % int(kic))
+   157	    return keys
+   158	
+   159	
+   160	def fetch_kepler_lc(kic, cache):
+   161	    """All long-cadence FITS paths for a star, downloading into cache.
+   162	
+   163	    The cache is trusted only when a MANIFEST written after a complete,
+   164	    untruncated S3 listing and full download says so; downloads go to a
+   165	    per-process temp name and are checked (opens as FITS, has TIME,
+   166	    PDCSAP_FLUX and a quality column) before the atomic rename.  One
+   167	    process per star at a time (lock file).  Same contract as
+   168	    vet_events.fetch().
+   169	    """
+   170	    import fcntl
+   171	
+   172	    kic = int(kic)
+   173	    kp = "%09d" % kic
+   174	    d = os.path.join(cache, kp)
+   175	    os.makedirs(d, exist_ok=True)
+   176	    man = os.path.join(d, "MANIFEST")
+   177	    with open(os.path.join(d, ".lock"), "w") as lk:
+   178	        fcntl.flock(lk, fcntl.LOCK_EX)
+   179	        if os.path.exists(man):
+   180	            names = open(man).read().split()
+   181	            paths = [os.path.join(d, n) for n in names]
+   182	            if names and all(os.path.exists(x) for x in paths):
+   183	                return paths
+   184	        from astropy.io import fits  # only needed when downloading
+   185	
+   186	        pre = "kepler/public/lightcurves/%s/%s/" % (kp[:4], kp)
+   187	        xml = _get("%s/?list-type=2&prefix=%s" % (S3, pre)).decode()
+   188	        keys = _parse_s3_keys(xml, kic)
+   189	        out = []
+   190	        for k in keys:
+   191	            p = os.path.join(d, os.path.basename(k))
+   192	            if not os.path.exists(p):
+   193	                tmp = "%s.%d.part" % (p, os.getpid())
+   194	                with open(tmp, "wb") as f:
+   195	                    f.write(_get("%s/%s" % (S3, k)))
+   196	                with fits.open(tmp) as h:  # integrity check before rename
+   197	                    cols = h[1].columns.names
+   198	                    if not {"TIME", "PDCSAP_FLUX"} <= set(cols):
+   199	                        raise IOError("%s: missing light-curve columns" % k)
+   200	                    _quality_column(cols)  # raises if absent
+   201	                os.replace(tmp, p)
+   202	            out.append(p)
+   203	        with open(man + ".tmp", "w") as f:
+   204	            f.write("\n".join(os.path.basename(x) for x in out) + "\n")
+   205	        os.replace(man + ".tmp", man)
+   206	        return out
+   207	
+   208	
+   209	def load_observed_times(files):
+   210	    """Sorted MJD cadence times kept from Kepler LLC FITS files.
+   211	
+   212	    A cadence is kept iff TIME and PDCSAP_FLUX are finite and the quality
+   213	    flag (SAP_QUALITY, else QUALITY) is 0.  TIME is BKJD in the files and
+   214	    is converted to MJD.  Returns a 1-D float ndarray, sorted ascending.
+   215	    """
+   216	    from astropy.io import fits
+   217	
+   218	    chunks = []
+   219	    for path in files:
+   220	        with fits.open(path) as h:
+   221	            data = h[1].data
+   222	            qcol = _quality_column(h[1].columns.names)
+   223	            t = np.asarray(data["TIME"], dtype=float)
+   224	            flux = np.asarray(data["PDCSAP_FLUX"], dtype=float)
+   225	            qual = np.asarray(data[qcol])
+   226	            keep = np.isfinite(t) & np.isfinite(flux) & (qual == 0)
+   227	            chunks.append(t[keep] + BKJD_TO_MJD)
+   228	    if not chunks:
+   229	        return np.empty(0, dtype=float)
+   230	    return np.sort(np.concatenate(chunks))
+   231	
+   232	
+   233	def load_coverage(files):
+   234	    """load_observed_times() plus provenance: quarters and cadence counts.
+   235	
+   236	    Returns dict with t_obs (MJD ndarray), quarters (sorted list of the
+   237	    QUARTER header values present), n_files, n_cadences_total (rows in the
+   238	    files) and n_cadences_kept.
+   239	    """
+   240	    from astropy.io import fits
+   241	
+   242	    quarters = []
+   243	    n_total = 0
+   244	    for path in files:
+   245	        with fits.open(path) as h:
+   246	            quarters.append(int(h[0].header.get("QUARTER", -1)))
+   247	            n_total += len(h[1].data)
+   248	    t_obs = load_observed_times(files)
+   249	    return {
+   250	        "t_obs": t_obs,
+   251	        "quarters": sorted(set(quarters)),
+   252	        "n_files": len(files),
+   253	        "n_cadences_total": int(n_total),
+   254	        "n_cadences_kept": int(t_obs.size),
+   255	    }
+   256	
+   257	
+   258	# ---------------------------------------------------------------------------
+   259	# Hiding test and log-uniform hiding fraction (pure time-array functions)
+   260	# ---------------------------------------------------------------------------
+   261	
+   262	def _clean_times(t_obs):
+   263	    t = np.asarray(t_obs, dtype=float).ravel()
+   264	    t = np.sort(t[np.isfinite(t)])
+   265	    if t.size == 0:
+   266	        raise ValueError("t_obs is empty")
+   267	    return t
+   268	
+   269	
+   270	def hides_all_other_transits(t_obs, t0, T14_h, P):
+   271	    """True iff period P hides every other transit (see module docstring).
+   272	
+   273	    t_obs, t0 in days (same epoch), T14_h in hours, P in days.
+   274	    """
+   275	    t = _clean_times(t_obs)
+   276	    t0 = float(t0)
+   277	    P = float(P)
+   278	    half = float(T14_h) / 48.0
+   279	    if not (math.isfinite(t0) and math.isfinite(P) and P > 0
+   280	            and math.isfinite(half) and half > 0):
+   281	        raise ValueError("need finite t0, P > 0, T14_h > 0")
+   282	    t_min, t_max = float(t[0]), float(t[-1])
+   283	    n = 1
+   284	    while True:
+   285	        in_baseline = False
+   286	        for sgn in (1, -1):
+   287	            t_pred = t0 + sgn * n * P
+   288	            if t_min <= t_pred <= t_max:
+   289	                in_baseline = True
+   290	                idx = np.searchsorted(t, t_pred)
+   291	                nearest = min(
+   292	                    abs(t_pred - t[j]) for j in (idx - 1, idx)
+   293	                    if 0 <= j < t.size)
+   294	                if nearest <= half:
+   295	                    return False
+   296	        if not in_baseline:
+   297	            return True
+   298	        n += 1
+   299	
+   300	
+   301	def hiding_fraction(t_obs, t0, T14_h, p_lo, p_hi=3000.0, n_grid=200001):
+   302	    """Fraction of log-uniform periods in [p_lo, p_hi] that hide.
+   303	
+   304	    The fraction is estimated on a grid of n_grid points equally spaced in
+   305	    log10(P) between p_lo and p_hi inclusive: fraction = (grid points that
+   306	    hide) / n_grid.  This is a Riemann estimate of the log-uniform measure
+   307	    of the hiding set; with the default 200001 points the grid spacing is
+   308	    ~2e-5 in ln(P) for a decade-wide interval, far finer than the width
+   309	    of individual hiding intervals (gap width / distance, typically
+   310	    >= 1e-3 in ln(P)), so the estimate is stable to ~1e-3 or better.
+   311	
+   312	    Returns a dict:
+   313	      fraction             hiding fraction over [p_lo, p_hi]
+   314	      p_lo, p_hi, n_grid   echo of the inputs
+   315	      p_vacuous            max(t0 - t_min, t_max - t0): above this, hiding
+   316	                           is automatic (other transits outside baseline)
+   317	      fraction_below_vacuous
+   318	                           hiding fraction over [p_lo, min(p_hi,
+   319	                           p_vacuous)] on the same grid, or None if
+   320	                           p_lo >= p_vacuous (whole interval is vacuous)
+   321	      vacuous_share        share of the log interval [p_lo, p_hi] lying
+   322	                           above p_vacuous, i.e. the part of `fraction`
+   323	                           that is automatic
+   324	    """
+   325	    t = _clean_times(t_obs)
+   326	    t0 = float(t0)
+   327	    half = float(T14_h) / 48.0
+   328	    p_lo = float(p_lo)
+   329	    p_hi = float(p_hi)
+   330	    if not (math.isfinite(t0) and half > 0 and 0 < p_lo < p_hi):
+   331	        raise ValueError("need finite t0, T14_h > 0, 0 < p_lo < p_hi")
+   332	    if int(n_grid) < 2:
+   333	        raise ValueError("n_grid must be >= 2")
+   334	    n_grid = int(n_grid)
+   335	
+   336	    periods = np.logspace(math.log10(p_lo), math.log10(p_hi), n_grid)
+   337	    t_min, t_max = float(t[0]), float(t[-1])
+   338	    alive = np.ones(n_grid, dtype=bool)  # still hiding so far
+   339	    # n only matters while some surviving period puts t0 +/- n*P in the
+   340	    # baseline; the smallest period reaches furthest.
+   341	    n_max = int(max(t0 - t_min, t_max - t0) / p_lo) + 1
+   342	    for n in range(1, n_max + 1):
+   343	        if not alive.any():
+   344	            break
+   345	        idx_alive = np.nonzero(alive)[0]
+   346	        p_alive = periods[idx_alive]
+   347	        seen = np.zeros(idx_alive.size, dtype=bool)
+   348	        for sgn in (1, -1):
+   349	            t_pred = t0 + sgn * n * p_alive
+   350	            inside = (t_pred >= t_min) & (t_pred <= t_max)
+   351	            if not inside.any():
+   352	                continue
+   353	            tp = t_pred[inside]
+   354	            pos = np.searchsorted(t, tp)
+   355	            dist = np.full(tp.size, np.inf)
+   356	            right = pos < t.size
+   357	            dist[right] = np.minimum(dist[right], np.abs(t[pos[right]] - tp[right]))
+   358	            left = pos > 0
+   359	            dist[left] = np.minimum(dist[left], np.abs(tp[left] - t[pos[left] - 1]))
+   360	            seen_inside = dist <= half
+   361	            tmp = np.zeros(idx_alive.size, dtype=bool)
+   362	            tmp[np.nonzero(inside)[0][seen_inside]] = True
+   363	            seen |= tmp
+   364	        alive[idx_alive[seen]] = False
+   365	
+   366	    p_vacuous = max(t0 - t_min, t_max - t0)
+   367	    below = periods <= min(p_hi, p_vacuous)
+   368	    fraction_below = (float(np.mean(alive[below]))
+   369	                      if below.any() and p_lo < p_vacuous else None)
+   370	    vacuous_share = 0.0
+   371	    if p_hi > p_vacuous:
+   372	        vacuous_share = (math.log(p_hi / max(p_lo, p_vacuous))
+   373	                         / math.log(p_hi / p_lo))
+   374	    return {
+   375	        "fraction": float(np.mean(alive)),
+   376	        "p_lo": p_lo,
+   377	        "p_hi": p_hi,
+   378	        "n_grid": n_grid,
+   379	        "p_vacuous": float(p_vacuous),
+   380	        "fraction_below_vacuous": fraction_below,
+   381	        "vacuous_share": float(vacuous_share),
+   382	    }
+   383	
+   384	
+   385	def impact_parameter_for_period(T14_h, rho, depth, P):
+   386	    """Impact parameter b whose duration-implied period equals P.
+   387	
+   388	    Inverts period_from_duration() over b (monotonic: higher b, shorter
+   389	    chord, longer period for the same T14) by bisection.  Returns 0.0 if
+   390	    P <= p_b0, i.e. even a central transit at period P lasts at least
+   391	    T14_h, so no minimum b is implied.  Used as b_min_at_p_gap: a
+   392	    circular orbit that both matches the duration and hides in the gaps
+   393	    (P >= p_gap_min) needs b >= impact_parameter_for_period(..., p_gap).
+   394	    """
+   395	    p_b0 = period_from_duration(T14_h, rho, b=0.0, depth=depth)
+   396	    if P <= p_b0:
+   397	        return 0.0
+   398	    k = math.sqrt(depth) if depth else 0.0
+   399	    lo, hi = 0.0, (1.0 + k) * (1.0 - 1e-9)
+   400	    for _ in range(200):
+   401	        mid = 0.5 * (lo + hi)
+   402	        if period_from_duration(T14_h, rho, b=mid, depth=depth) < P:
+   403	            lo = mid
+   404	        else:
+   405	            hi = mid
+   406	        if hi - lo < 1e-10:
+   407	            break
+   408	    return 0.5 * (lo + hi)
+   409	
+   410	
+   411	# ---------------------------------------------------------------------------
+   412	# Full analysis for one single transit
+   413	# ---------------------------------------------------------------------------
+   414	
+   415	def analyse_period_limits(t_obs, t0_mjd, T14_h, depth, rho,
+   416	                          rho_err_plus=None, rho_err_minus=None,
+   417	                          p_hi=3000.0, n_grid=200001):
+   418	    """Period limits from a cadence array (no network).
+   419	
+   420	    Calls gap_period_min() once and single_transit_period_range() at the
+   421	    central density and, when errors are given, at rho - rho_err_minus
+   422	    ("low") and rho + rho_err_plus ("high").  The duration-implied period
+   423	    scales with rho, so the low-density end is where the gap limit can
+   424	    take over as the binding lower bound: effective_min = max(p_gap_min,
+   425	    p_b0) is reported for each density case.
+   426	
+   427	    Returns a JSON-serialisable dict (see keys in the code).
+   428	    """
+   429	    t = _clean_times(t_obs)
+   430	    p_gap = gap_period_min(t, float(t0_mjd), float(T14_h))
+   431	    cases = {}
+   432	    densities = {"central": float(rho)}
+   433	    if rho_err_minus is not None:
+   434	        densities["low"] = float(rho) - float(rho_err_minus)
+   435	    if rho_err_plus is not None:
+   436	        densities["high"] = float(rho) + float(rho_err_plus)
+   437	    for name, rho_case in densities.items():
+   438	        if rho_case <= 0:
+   439	            raise ValueError("density case %r is not positive: %r"
+   440	                             % (name, rho_case))
+   441	        rng = single_transit_period_range(
+   442	            float(T14_h), rho_case, depth=depth, t_obs=t, t0=float(t0_mjd))
+   443	        cases[name] = {
+   444	            "rho": rho_case,
+   445	            "p_b0": rng["p_b0"],
+   446	            "p_b05": rng["p_b05"],
+   447	            "p_b09": rng["p_b09"],
+   448	            "p_gap_min": rng["p_gap_min"],
+   449	            "effective_min": max(rng["p_gap_min"], rng["p_b0"]),
+   450	            "binding": ("gaps" if rng["p_gap_min"] > rng["p_b0"]
+   451	                        else "duration"),
+   452	            "b_min_at_p_gap": impact_parameter_for_period(
+   453	                float(T14_h), rho_case, depth, rng["p_gap_min"]),
+   454	        }
+   455	    frac = hiding_fraction(t, float(t0_mjd), float(T14_h), p_gap,
+   456	                           p_hi=p_hi, n_grid=n_grid)
+   457	    return {
+   458	        "t0_mjd": float(t0_mjd),
+   459	        "t14_h": float(T14_h),
+   460	        "depth": depth,
+   461	        "rho": float(rho),
+   462	        "rho_err_plus": rho_err_plus,
+   463	        "rho_err_minus": rho_err_minus,
+   464	        "baseline_mjd": [float(t[0]), float(t[-1])],
+   465	        "n_cadences_kept": int(t.size),
+   466	        "p_gap_min": p_gap,
+   467	        "density_cases": cases,
+   468	        "hiding": frac,
+   469	    }
+   470	
+   471	
+   472	def analyse_kic(kic, t0_mjd, T14_h, depth, rho=None, rho_err_plus=None,
+   473	                rho_err_minus=None, dr25_csv=None, cache="lc_cache",
+   474	                p_hi=3000.0, n_grid=200001):
+   475	    """Fetch a star's Kepler coverage and analyse its single transit.
+   476	
+   477	    Density: pass rho (with optional asymmetric errors) directly, or
+   478	    dr25_csv to read it via stellar_density.rho_star().  Returns the
+   479	    analyse_period_limits() dict plus kic, quarters and cadence counts.
+   480	    """
+   481	    if rho is None:
+   482	        if dr25_csv is None:
+   483	            raise ValueError("pass rho=... or dr25_csv=...")
+   484	        rho, rho_err_plus, rho_err_minus = rho_star(int(kic),
+   485	                                                    csv_path=dr25_csv)
+   486	    files = fetch_kepler_lc(kic, cache)
+   487	    cov = load_coverage(files)
+   488	    result = analyse_period_limits(
+   489	        cov["t_obs"], t0_mjd, T14_h, depth, rho,
+   490	        rho_err_plus=rho_err_plus, rho_err_minus=rho_err_minus,
+   491	        p_hi=p_hi, n_grid=n_grid)
+   492	    result.update({
+   493	        "kic": int(kic),
+   494	        "quarters": cov["quarters"],
+   495	        "n_files": cov["n_files"],
+   496	        "n_cadences_total": cov["n_cadences_total"],
+   497	    })
+   498	    return result
+   499	
+   500	
+   501	def main(argv=None):
+   502	    ap = argparse.ArgumentParser(
+   503	        description="Period limits for a Kepler single transit from the "
+   504	                    "star's real long-cadence time coverage.")
+   505	    ap.add_argument("--kic", type=int, required=True)
+   506	    ap.add_argument("--t0-mjd", type=float, required=True,
+   507	                    help="transit centre, MJD")
+   508	    ap.add_argument("--t14-h", type=float, required=True,
+   509	                    help="total duration T14, hours")
+   510	    ap.add_argument("--depth", type=float, default=None,
+   511	                    help="depth as a fraction, e.g. 0.00117 (not ppm)")
+   512	    ap.add_argument("--rho", type=float, default=None,
+   513	                    help="stellar density, g/cm3 (or use --dr25-csv)")
+   514	    ap.add_argument("--rho-err-plus", type=float, default=None)
+   515	    ap.add_argument("--rho-err-minus", type=float, default=None)
+   516	    ap.add_argument("--dr25-csv", default=None,
+   517	                    help="DR25 stellar CSV for rho_star()")
+   518	    ap.add_argument("--cache", default="lc_cache")
+   519	    ap.add_argument("--p-hi", type=float, default=3000.0)
+   520	    ap.add_argument("--n-grid", type=int, default=200001)
+   521	    args = ap.parse_args(argv)
+   522	    result = analyse_kic(
+   523	        args.kic, args.t0_mjd, args.t14_h, args.depth, rho=args.rho,
+   524	        rho_err_plus=args.rho_err_plus, rho_err_minus=args.rho_err_minus,
+   525	        dr25_csv=args.dr25_csv, cache=args.cache, p_hi=args.p_hi,
+   526	        n_grid=args.n_grid)
+   527	    print(json.dumps(result, indent=2, sort_keys=True))
+   528	    return 0
+   529	
+   530	
+   531	if __name__ == "__main__":
+   532	    sys.exit(main())
+   533	
