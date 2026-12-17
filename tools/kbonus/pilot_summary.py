@@ -26,9 +26,10 @@ ap.add_argument('--invert'); ap.add_argument('--known', default='data/known/all_
 ap.add_argument('--betka'); ap.add_argument('--out', default='kbonus_pilot_candidates.csv')
 ap.add_argument('--min-mes', type=float, default=7.1)
 ap.add_argument('--chance-coinc', action='store_true',
-                help='systematic only when the coincidence count is unlikely by chance (p < 1e-3 against the count with '
-                     'epochs shuffled uniformly within a period, mean of 3 shuffles, seed 1), or the detection sits in a '
-                     'period pile-up (a log-period bin > 3x its 31-bin running median and >= 20 detections). For runs of '
+                help='systematic only when the coincidence count is unlikely by chance (p < 1e-3, exact Poisson-binomial '
+                     'null: each other source in the period window matches the epoch with p = 1 - (1 - min(1, 1 d / P))^k, '
+                     'k its detections in the window), or the detection sits in a period pile-up (a log-period bin over '
+                     '0.5-30 d > 3x its 31-bin running median, reflected at the edges, and >= 20 detections). For runs of '
                      'tens of thousands of sources, where >= 2 chance coincidences are the norm (full run 2026-12-17)')
 ap.add_argument('--targets', default='', help='comma-separated files of KIC IDs the main run searches (first column)')
 a = ap.parse_args()
@@ -137,18 +138,28 @@ if a.chance_coinc and rows:
     # Chance null, analytic (DeepSeek review 2026-12-17: a mean of 3 shuffled counts was too noisy for a 1e-3 tail).
     # For row r, every other source with a detection in r's period window matches r's epoch by chance with
     # p = 1 - (1 - q)^k, q = min(1, 1 d / P_r) (epochs within +-0.5 d modulo P_r) and k its rows in the window;
-    # the count of matching sources is then binomial-like: tail from binom(n, mean p) over those n sources.
+    # the count of matching sources is Poisson-binomial; its exact tail is _pb_sf below.
     import numpy as np
     from scipy.stats import binom
+
+    def _pb_sf(c, groups, q):
+        # P(X >= c) for X = sum of independent Bernoulli(1 - (1 - q)^k), m_k sources with k detections in the window:
+        # exact Poisson-binomial, as a convolution of Binomial(m_k, p_k) truncated at c - 1 (DeepSeek review 2026-12-17:
+        # Binomial(n, mean p) is only an approximation when k varies)
+        dist = np.zeros(c); dist[0] = 1.0
+        for k, m in groups.items():
+            pk = binom.pmf(np.arange(c), m, 1 - (1 - q) ** k)
+            dist = np.convolve(dist, pk)[:c]
+        return max(0.0, 1.0 - float(dist.sum()))
+
     for r in rows:
         lo = bisect.bisect_left(_Ps, r['period_d'] / 1.0051); hi = bisect.bisect_right(_Ps, r['period_d'] / 0.9949)
         k = collections.Counter(o['pid'] for o in _byP[lo:hi]
                                 if o['pid'] != r['pid'] and abs(r['period_d'] / o['period_d'] - 1) <= 0.005)
         q = min(1.0, 1.0 / r['period_d'])
         ps = [1 - (1 - q) ** m for m in k.values()]
-        n = len(ps); pm = sum(ps) / n if n else 0.0
-        r['coinc_exp'] = round(n * pm, 3)
-        r['_chance'] = r['coinc'] >= 2 and n > 0 and binom.sf(r['coinc'] - 1, n, pm) < 1e-3
+        r['coinc_exp'] = round(sum(ps), 3)
+        r['_chance'] = r['coinc'] >= 2 and bool(ps) and _pb_sf(r['coinc'], collections.Counter(k.values()), q) < 1e-3
     # period pile-up: log-period histogram over 0.5-30 d; reflect at the edges (mode='nearest' made the edge bins
     # their own median, so a spike against the 30-d cap could never be flagged); periods outside the range are not
     # in any pile-up (they were clipped into the edge bins)
