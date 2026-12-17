@@ -25,6 +25,11 @@ ap.add_argument('list'); ap.add_argument('res')
 ap.add_argument('--invert'); ap.add_argument('--known', default='data/known/all_known_signals.csv')
 ap.add_argument('--betka'); ap.add_argument('--out', default='kbonus_pilot_candidates.csv')
 ap.add_argument('--min-mes', type=float, default=7.1)
+ap.add_argument('--chance-coinc', action='store_true',
+                help='systematic only when the coincidence count is unlikely by chance (p < 1e-3 against the count with '
+                     'epochs shuffled uniformly within a period, mean of 3 shuffles, seed 1), or the detection sits in a '
+                     'period pile-up (a log-period bin > 3x its 31-bin running median and >= 20 detections). For runs of '
+                     'tens of thousands of sources, where >= 2 chance coincidences are the norm (full run 2026-12-17)')
 ap.add_argument('--targets', default='', help='comma-separated files of KIC IDs the main run searches (first column)')
 a = ap.parse_args()
 
@@ -126,20 +131,46 @@ _byP = sorted(rows, key=lambda o: o['period_d']); _Ps = [o['period_d'] for o in 
 for r in rows:
     lo = bisect.bisect_left(_Ps, r['period_d'] / 1.0051); hi = bisect.bisect_right(_Ps, r['period_d'] / 0.9949)
     r['coinc'] = len({o['pid'] for o in _byP[lo:hi] if o['pid'] != r['pid'] and _same(r, o)})   # distinct other sources
-    if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
+    r['coinc_exp'] = ''; r['pileup'] = ''
+    if r['cls'] == 'new' and r['coinc'] >= 2 and not a.chance_coinc: r['cls'] = 'systematic'
+if a.chance_coinc and rows:
+    import numpy as np
+    from scipy.stats import poisson
+    _E = np.array([o['epoch_mjd'] for o in _byP]); _P = np.array(_Ps); _S = [o['pid'] for o in _byP]
+    def _count(ep):   # coincidences per row of _byP for epochs ep (same rule as _same)
+        out = np.zeros(len(_P), int)
+        for i in range(len(_P)):
+            lo = bisect.bisect_left(_Ps, _P[i] / 1.0051); hi = bisect.bisect_right(_Ps, _P[i] / 0.9949)
+            j = np.arange(lo, hi); j = j[np.abs(_P[i] / _P[j] - 1) <= 0.005]
+            dd = (ep[i] - ep[j]) % _P[i]; m = np.minimum(dd, _P[i] - dd) < 0.5
+            out[i] = len({_S[k] for k in j[m] if _S[k] != _S[i]})
+        return out
+    rng = np.random.default_rng(1)
+    lam = sum(_count(_E[0] + rng.uniform(0, _P)) for _ in range(3)) / 3
+    lb = np.linspace(math.log(0.5), math.log(30), 301)
+    h, _ = np.histogram(np.log(_P), lb)
+    from scipy.ndimage import median_filter
+    base = median_filter(h.astype(float), size=31, mode='nearest')
+    pile = (h > 3 * np.maximum(base, 1)) & (h >= 20)
+    bi = np.clip(np.digitize(np.log(_P), lb) - 1, 0, len(h) - 1)
+    for i, o in enumerate(_byP):
+        o['coinc_exp'] = round(float(lam[i]), 2); o['pileup'] = int(pile[bi[i]])
+        chance = o['coinc'] >= 2 and poisson.sf(o['coinc'] - 1, max(lam[i], 1e-3)) < 1e-3
+        if o['cls'] == 'new' and (chance or pile[bi[i]]): o['cls'] = 'systematic'
 rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
     w = csv.writer(fh)
     w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
-                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources', 'own_kic', 'dr25_target'])
+                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources', 'own_kic', 'dr25_target']
+               + (['coincident_expected', 'period_pileup'] if a.chance_coinc else []))
     for r in rows:
         w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
                     r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc'],
-                    r['own'] or '', int(r['own'] in targets)])
+                    r['own'] or '', int(r['own'] in targets)] + ([r['coinc_exp'], r['pileup']] if a.chance_coinc else []))
 
 ok = collections.Counter(v for v in st.values())
 print(f'status: {dict(ok)}  (of {len(src)} listed)')
-for role in ('nn', 'field'):
+for role in sorted({s['role'] for s in src.values()}):   # nn, field, or 'stage' for stage lists
     n_ok = sum(1 for p, v in st.items() if v == 'ok' and src[p]['role'] == role)
     c = collections.Counter(r['cls'] for r in rows if r['role'] == role)
     stars = len({r['pid'] for r in rows if r['role'] == role})
