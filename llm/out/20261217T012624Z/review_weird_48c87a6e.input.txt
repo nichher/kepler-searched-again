@@ -1,0 +1,761 @@
+You are reviewing a small pilot of a "weirdness search" over Kepler long-cadence light curves: find stars whose
+light curves look like nothing ordinary (Boyajian's-star-like dimming, disintegrating planets, exocomets,
+self-lensing pulses, heartbeat stars, supernovae in background galaxies), while throwing out instrument effects.
+Four attached Python files (line-numbered):
+- weird_fetch.py: downloads *_llc.fits from STScI's public S3 mirror, caches TIME, PDCSAP, SAP, SAP_QUALITY, quarter.
+- weird_features.py: glitch filter (quality bits, 0.5 d after gaps, lone single-cadence outliers, per-quarter
+  normalisation) then about 20 features per star, a periodic model (Lomb-Scargle + fold), residual dip/brightening
+  events, SAP-vs-PDC check per event, per-quarter ramp check.
+- weird_score.py: rank-normal transform fitted on the random reference sample, isolation forest + "three most extreme
+  features" score, a shared-moment Poisson test (the same time in many stars = spacecraft), categories.
+- weird_plot.py: review figures.
+
+Please check, citing file:line, and rank each finding high/medium/low:
+1. Correctness bugs: off-by-one, wrong sign (dip vs brightening), wrong units (days vs cadences, ppm vs fraction),
+   arrays misaligned after masking, quality bitmask errors (Kepler SAP_QUALITY bit values), NaN handling.
+2. The event finder `events()` and its merge step: can it miss long dips (days) or split/merge wrongly? Is the
+   threshold (larger of point-to-point noise and residual MAD) sensible?
+3. The periodic model: is subtracting a binned fold at the best of the 3 strongest Lomb-Scargle peaks (and twice
+   each) a sound way to remove ordinary periodic variability? Any way it can absorb a real aperiodic event?
+4. The shared-moment test: is the Poisson local-rate comparison right (window widths, counting each star once,
+   excluding the star itself)? Could it wrongly flag a real event, or miss a spacecraft event?
+5. The SAP-vs-PDC check (`sap_ratio`): is the logic sound for flagging events made by PDC cotrending?
+6. Scoring: is fitting the transform and isolation forest on the random sample only (answer-key stars excluded) done
+   correctly, and are the percentiles of answer-key stars against that sample computed correctly?
+7. Anything that would make a full run over ~200,000 stars fail or be very slow.
+
+Be concise; no praise; no restating the code. If a point is fine, say so in one line.
+
+
+===== FILE: llm/facts/weird/weird_fetch_48c87a6e.py (101 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Weirdness-search pilot: download Kepler long-cadence light curves and keep a small per-star cache.
+     3	
+     4	For each KIC: list and fetch its *_llc.fits files from STScI's public S3 mirror of MAST (same source and
+     5	KEPLERID check as the main search), keep TIME, PDCSAP_FLUX, SAP_FLUX, SAP_QUALITY and the quarter of every
+     6	cadence in CACHE/<kic>.npz (float32/int32, about 1 MB a star), then delete the FITS files.
+     7	A star already cached is skipped, so a run can be restarted.
+     8	
+     9	Usage: weird_fetch.py --list FILE [--start 1 --count N] [--kics 1,2,3] --cache DIR [--workers 8]
+    10	Prints one status line per star: kic status n_files seconds
+    11	"""
+    12	import argparse, os, re, shutil, sys, tempfile, time
+    13	import urllib.error, urllib.request
+    14	from concurrent.futures import ThreadPoolExecutor, as_completed
+    15	
+    16	import numpy as np
+    17	
+    18	S3 = 'https://stpubdata.s3.amazonaws.com'
+    19	
+    20	
+    21	def _get(url, tries=6):
+    22	    for i in range(tries):
+    23	        try:
+    24	            return urllib.request.urlopen(url, timeout=60).read()
+    25	        except urllib.error.HTTPError as e:
+    26	            if e.code < 500 or i == tries - 1:
+    27	                raise
+    28	        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+    29	            if i == tries - 1:
+    30	                raise
+    31	        time.sleep(min(60, 2 ** i) + 0.1 * i)
+    32	
+    33	
+    34	def fetch_cache(kic, cache, threads=4):
+    35	    from astropy.io import fits
+    36	    out = os.path.join(cache, f'{kic}.npz')
+    37	    if os.path.exists(out):
+    38	        return 'cached', -1
+    39	    kp = f'{kic:09d}'
+    40	    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+    41	    xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+    42	    if '<IsTruncated>false</IsTruncated>' not in xml:
+    43	        raise IOError('S3 listing truncated or malformed')
+    44	    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+    45	    if not keys:
+    46	        return 'no-files', 0
+    47	    d = tempfile.mkdtemp(prefix=f'w{kic}_')
+    48	    try:
+    49	        def one(k):
+    50	            p = os.path.join(d, os.path.basename(k))
+    51	            with open(p, 'wb') as f:
+    52	                f.write(_get(f'{S3}/{k}'))
+    53	            with fits.open(p, memmap=False) as h:
+    54	                if int(h[0].header.get('KEPLERID', -1)) != kic:
+    55	                    raise IOError(f'{os.path.basename(k)}: KEPLERID mismatch')
+    56	                q = int(h[0].header.get('QUARTER', -1))
+    57	                t = h[1].data
+    58	                return (np.asarray(t['TIME'], float), np.asarray(t['PDCSAP_FLUX'], float),
+    59	                        np.asarray(t['SAP_FLUX'], float), np.asarray(t['SAP_QUALITY'], np.int64),
+    60	                        np.full(len(t), q, np.int32))
+    61	        with ThreadPoolExecutor(max(1, threads)) as ex:
+    62	            parts = list(ex.map(one, keys))
+    63	    finally:
+    64	        shutil.rmtree(d, ignore_errors=True)
+    65	    t, pdc, sap, qual, quarter = (np.concatenate(x) for x in zip(*parts))
+    66	    o = np.argsort(t)
+    67	    np.savez_compressed(out + '.tmp.npz', time=t[o].astype(np.float64), pdc=pdc[o].astype(np.float32),
+    68	                        sap=sap[o].astype(np.float32), qual=qual[o].astype(np.int32), quarter=quarter[o])
+    69	    os.replace(out + '.tmp.npz', out)
+    70	    return 'ok', len(keys)
+    71	
+    72	
+    73	def main():
+    74	    ap = argparse.ArgumentParser()
+    75	    ap.add_argument('--list'); ap.add_argument('--start', type=int, default=1); ap.add_argument('--count', type=int)
+    76	    ap.add_argument('--kics', default='')
+    77	    ap.add_argument('--cache', required=True); ap.add_argument('--workers', type=int, default=8)
+    78	    ap.add_argument('--threads', type=int, default=4)
+    79	    a = ap.parse_args()
+    80	    kics = [int(x) for x in a.kics.split(',') if x.strip()]
+    81	    if a.list:
+    82	        lines = [l.split()[0] for l in open(a.list) if l.strip() and not l.startswith('#')]
+    83	        sel = lines[a.start - 1:(a.start - 1 + a.count) if a.count else None]
+    84	        kics += [int(x) for x in sel]
+    85	    os.makedirs(a.cache, exist_ok=True)
+    86	
+    87	    def job(k):
+    88	        t0 = time.time()
+    89	        try:
+    90	            st, n = fetch_cache(k, a.cache, a.threads)
+    91	        except Exception as e:  # noqa: BLE001 - one bad star must not stop a batch
+    92	            st, n = ('error:' + f'{type(e).__name__}:{e}'.replace(' ', '_'))[:160], 0
+    93	        return k, st, n, time.time() - t0
+    94	    with ThreadPoolExecutor(a.workers) as ex:
+    95	        for f in as_completed([ex.submit(job, k) for k in kics]):
+    96	            k, st, n, dt = f.result()
+    97	            print(k, st, n, f'{dt:.1f}', flush=True)
+    98	
+    99	
+   100	if __name__ == '__main__':
+   101	    sys.exit(main())
+
+
+===== FILE: llm/facts/weird/weird_features_48c87a6e.py (384 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Weirdness-search pilot, step 1: per-star features of a Kepler light curve, after removing known
+     3	instrument effects.
+     4	
+     5	Input: CACHE/<kic>.npz from weird_fetch.py (TIME, PDCSAP and SAP flux, SAP_QUALITY, quarter).
+     6	
+     7	Glitch filter (before any feature is computed):
+     8	  - cadences flagged by the spacecraft: attitude tweak, safe mode, coarse point, Earth point, momentum dump
+     9	    (desat), manual exclude, Argabrightening, detector anomaly, no fine point, no data (bits 1, 2, 4, 8, 32,
+    10	    128, 2048, 8192, 16384, 32768); NaN flux;
+    11	  - the first 0.5 d after every gap longer than 0.5 d (quarter starts, safe modes, downlinks: thermal settling);
+    12	  - lone outliers: a cadence more than 6 noise units from its neighbours' median when both neighbours are
+    13	    normal (cosmic rays and other single-cadence hits);
+    14	  - each quarter is divided by its median, so PDC's per-quarter offsets do not count as variability.
+    15	  Rolling-band (bits 65536/131072) cadences are kept, but every dip or brightening event records the fraction
+    16	  of its cadences carrying those flags, and the season test below records whether the variability follows
+    17	  the CCD the star lands on.
+    18	
+    19	Features (noise unit s = robust scatter of point-to-point differences / sqrt 2):
+    20	  amp         log10 of the 1-99 percentile range of the flux, in ppm
+    21	  amp_snr     log10 of that range over s (how far above the noise the variability is)
+    22	  skew        Bowley skew of the flux (negative: dips dominate; positive: brightenings dominate)
+    23	  tail        (99.5 - 0.5 percentile) / (84 - 16 percentile): heavy tails = rare large events
+    24	  vn          von Neumann ratio (smooth slow variability: small; white noise: 2)
+    25	  per_frac    fraction of the variance removed by the best periodic model (fold at the strongest
+    26	              Lomb-Scargle period and twice it, 0.05-40 d; 1 = a clean periodic variable)
+    27	  per_p       that period (days, log10)
+    28	  fold_skew   Bowley skew of the folded profile (heartbeats and self-lensing pulses are bright spikes)
+    29	  res_amp     log10 of the 1-99 percentile range of the residual (flux minus the periodic model) over s
+    30	  res_skew    Bowley skew of the residual
+    31	  n_dip       number of residual dips deeper than 5 s lasting at least 3 cadences (after a 3-day median filter)
+    32	  dip_max     deepest such dip / s (log10)
+    33	  dip_cv      scatter of the dip depths / their mean (changing depths: dust, comets)
+    34	  dip_aper    1 if the dips (>= 3) fit no common period, else 0
+    35	  dip_dur     longest dip, days
+    36	  n_brt, brt_max, brt_dur   the same for brightenings (flares, lensing pulses, outbursts)
+    37	  slow_brt    largest 1-day-binned rise above its quarter's median, over the 1-day noise (log10): slow
+    38	              brightening that lasts days to weeks (supernovae, outbursts)
+    39	  nonstat     scatter of the per-quarter variability over its median (variability that comes and goes)
+    40	  season      largest / smallest per-season (quarter mod 4) variability: high means the variability depends on
+    41	              which CCD the star is on - an instrument sign. Used as a glitch flag, not as a feature.
+    42	Plus bookkeeping: n_good, frac_rb (rolling-band fraction of the event cadences), and the five strongest
+    43	dip/brightening events (time, depth in s, duration) for review.
+    44	
+    45	Usage: weird_features.py --cache DIR --out features.csv [--workers 4] [--kics ...]
+    46	"""
+    47	import argparse, glob, json, math, os, sys
+    48	from concurrent.futures import ProcessPoolExecutor
+    49	
+    50	import numpy as np
+    51	
+    52	HARD = 1 | 2 | 4 | 8 | 32 | 128 | 2048 | 8192 | 16384 | 32768
+    53	RB = 65536 | 131072
+    54	CAD = 0.0204336  # days per long cadence
+    55	
+    56	
+    57	def bowley(x):
+    58	    p5, p50, p95 = np.percentile(x, [5, 50, 95])
+    59	    return (p95 + p5 - 2 * p50) / (p95 - p5) if p95 > p5 else 0.0
+    60	
+    61	
+    62	def noise(f):
+    63	    d = np.diff(f)
+    64	    return 1.4826 * np.median(np.abs(d - np.median(d))) / math.sqrt(2) if len(d) > 10 else np.nan
+    65	
+    66	
+    67	def clean(z):
+    68	    t, f, q, qu = z['time'], z['pdc'].astype(float), z['qual'], z['quarter']
+    69	    ok = np.isfinite(t) & np.isfinite(f) & ((q & HARD) == 0)
+    70	    t, f, q, qu = t[ok], f[ok], q[ok], qu[ok]
+    71	    # per-quarter normalisation
+    72	    for k in np.unique(qu):
+    73	        m = qu == k
+    74	        med = np.median(f[m])
+    75	        f[m] = f[m] / med - 1.0 if med > 0 else np.nan
+    76	    ok = np.isfinite(f)
+    77	    t, f, q, qu = t[ok], f[ok], q[ok], qu[ok]
+    78	    # thermal settling after gaps, and the drifts often seen just before a safe mode or downlink gap
+    79	    gi = np.where(np.diff(t) > 0.5)[0]
+    80	    keep = np.ones(len(t), bool)
+    81	    for i in np.r_[0, gi + 1]:
+    82	        keep[(t >= t[i]) & (t < t[i] + 0.5)] = False
+    83	    for i in np.r_[gi, len(t) - 1]:
+    84	        keep[(t <= t[i]) & (t > t[i] - 0.5)] = False
+    85	    t, f, q, qu = t[keep], f[keep], q[keep], qu[keep]
+    86	    # lone single-cadence outliers
+    87	    s = noise(f)
+    88	    if len(f) > 3 and s > 0:
+    89	        nb = np.median(np.vstack([np.r_[f[0], f[:-1]], np.r_[f[1:], f[-1]]]), axis=0)
+    90	        lone = (np.abs(f - nb) > 6 * s) & (np.abs(np.r_[f[0], f[:-1]] - nb) < 3 * s) & (np.abs(np.r_[f[1:], f[-1]] - nb) < 3 * s)
+    91	        t, f, q, qu = t[~lone], f[~lone], q[~lone], qu[~lone]
+    92	    return t, f, q, qu
+    93	
+    94	
+    95	def running_median(t, f, width):
+    96	    """Median of f in a window of `width` days around each point: medians of 0.25-d bins, then a running
+    97	    median of those bin medians, interpolated back to the cadences."""
+    98	    if len(t) < 10:
+    99	        return np.zeros_like(f)
+   100	    from scipy.ndimage import median_filter
+   101	    idx = np.floor((t - t[0]) / 0.25).astype(int)
+   102	    nb = idx[-1] + 1
+   103	    o = np.argsort(idx, kind='stable')
+   104	    bounds = np.searchsorted(idx[o], np.arange(nb + 1))
+   105	    fs = f[o]
+   106	    bm = np.full(nb, np.nan)
+   107	    for i in np.where(np.diff(bounds) > 0)[0]:
+   108	        bm[i] = np.median(fs[bounds[i]:bounds[i + 1]])
+   109	    good = np.isfinite(bm)
+   110	    centres = t[0] + (np.arange(nb) + 0.5) * 0.25
+   111	    # running median over the filled bins only (gaps are skipped, not treated as zeros)
+   112	    k = max(1, int(round(width / 0.25)) | 1)
+   113	    smooth = median_filter(bm[good], size=k, mode='nearest')
+   114	    return np.interp(t, centres[good], smooth)
+   115	
+   116	
+   117	def periodic_model(t, f):
+   118	    from astropy.timeseries import LombScargle
+   119	    # 2-hour bins for the periodogram (speed)
+   120	    b = np.floor((t - t[0]) / (4 * CAD)).astype(int)
+   121	    cnt = np.bincount(b)
+   122	    m = cnt > 0
+   123	    tb = (np.bincount(b, t) [m] / cnt[m])
+   124	    fb = (np.bincount(b, f)[m] / cnt[m])
+   125	    df = 1.0 / (4 * (tb[-1] - tb[0]))
+   126	    freq = np.arange(1 / 40.0, 24.0, df)
+   127	    pw = LombScargle(tb, fb).power(freq, method='fast')
+   128	    best = None
+   129	    var = np.var(f)
+   130	    for fr in freq[np.argsort(pw)[-3:]]:
+   131	        for mult in (1, 2):
+   132	            P = mult / fr
+   133	            ph = ((t - t[0]) / P) % 1.0
+   134	            nbin = 200 if P > 2 else 100
+   135	            k = np.minimum((ph * nbin).astype(int), nbin - 1)
+   136	            c = np.bincount(k, minlength=nbin)
+   137	            prof = np.bincount(k, f, minlength=nbin) / np.maximum(c, 1)
+   138	            # median-ish robustness: use the mean but require coverage
+   139	            if (c == 0).mean() > 0.2:
+   140	                continue
+   141	            res = f - prof[k]
+   142	            frac = 1 - np.var(res) / var if var > 0 else 0.0
+   143	            if best is None or frac > best[0] + 0.02:
+   144	                best = (frac, P, prof, res)
+   145	    if best is None:
+   146	        return 0.0, np.nan, 0.0, f.copy()
+   147	    frac, P, prof, res = best
+   148	    return float(frac), float(P), float(bowley(prof)), res
+   149	
+   150	
+   151	def events(t, r, s, q, sign, thr=5.0, minlen=3):
+   152	    """Runs of consecutive cadences with sign*r > thr*s (allowing single-cadence gaps)."""
+   153	    x = sign * r > thr * s
+   154	    out = []
+   155	    i, n = 0, len(x)
+   156	    while i < n:
+   157	        if not x[i]:
+   158	            i += 1
+   159	            continue
+   160	        j = i
+   161	        while j + 1 < n and (x[j + 1] or (j + 2 < n and x[j + 2] and t[j + 2] - t[j] < 3.5 * CAD)) and t[j + 1] - t[j] < 3.5 * CAD:
+   162	            j += 1
+   163	        if j - i + 1 >= minlen:
+   164	            seg = slice(i, j + 1)
+   165	            depth = float(np.max(sign * r[seg]) / s)
+   166	            rb = float(np.mean((q[seg] & RB) != 0))
+   167	            out.append((float(np.mean(t[seg])), depth, float(t[j] - t[i] + CAD), rb))
+   168	        i = j + 1
+   169	    # merge events closer than 0.5 d (one event broken by noise)
+   170	    merged = []
+   171	    for e in sorted(out):
+   172	        if merged and e[0] - merged[-1][0] < 0.5:
+   173	            a = merged[-1]
+   174	            merged[-1] = ((a[0] + e[0]) / 2, max(a[1], e[1]), a[2] + e[2], max(a[3], e[3]))
+   175	        else:
+   176	            merged.append(e)
+   177	    return merged
+   178	
+   179	
+   180	def near_gap(t, e, gap=0.08, pad=0.15):
+   181	    lo, hi = e[0] - pad, e[0] + pad
+   182	    i0, i1 = np.searchsorted(t, lo), np.searchsorted(t, hi)
+   183	    seg = t[max(i0 - 1, 0):min(i1 + 1, len(t))]
+   184	    return bool(len(seg) < 2 or np.max(np.diff(seg)) > gap)
+   185	
+   186	
+   187	def slow_sap(z, t, f, qu):
+   188	    """In the quarter where PDC's slow (1-day) variation is largest, that variation's size in SAP over its size
+   189	    in PDC, each after removing a quadratic in time. Near 0 means PDC made the slow structure itself."""
+   190	    best, out = 0.0, 1.0
+   191	    tt_all = z['time']
+   192	    okz = np.isfinite(tt_all) & ((z['qual'] & HARD) == 0) & np.isfinite(z['sap'])
+   193	    for k in np.unique(qu):
+   194	        m = qu == k
+   195	        if m.sum() < 500:
+   196	            continue
+   197	        tq = t[m]
+   198	        ms = okz & (z['quarter'] == k)
+   199	        ts, fs = tt_all[ms], z['sap'][ms].astype(float)
+   200	        if len(ts) < 500:
+   201	            continue
+   202	        fs = fs / np.median(fs) - 1.0
+   203	
+   204	        def rng(tx, fx):
+   205	            b = np.floor(tx - tx[0]).astype(int)
+   206	            c = np.bincount(b)
+   207	            g = c > 20
+   208	            if g.sum() < 10:
+   209	                return np.nan
+   210	            mb = (np.bincount(b, fx)[g] / c[g])
+   211	            x = np.arange(len(c))[g].astype(float)
+   212	            mb = mb - np.polyval(np.polyfit(x, mb, 2), x)
+   213	            return float(np.subtract(*np.percentile(mb, [98, 2])))
+   214	        rp, rs = rng(tq, f[m]), rng(ts, fs)
+   215	        if np.isfinite(rp) and np.isfinite(rs) and rp > best:
+   216	            best, out = rp, rs / rp
+   217	    return float(out)
+   218	
+   219	
+   220	def sap_ratio(z, tt, sign):
+   221	    """Depth of an event in the SAP (raw aperture) flux over its depth in PDCSAP, both measured as the
+   222	    extreme 3-cadence mean within +-0.3 d of the event against a straight line fitted to +-0.6..2 d around it.
+   223	    An event that PDC shows and SAP does not (ratio near 0) was made by PDC's cotrending."""
+   224	    t = z['time']
+   225	    ok = np.isfinite(t) & ((z['qual'] & HARD) == 0)
+   226	    out = []
+   227	    for col in ('sap', 'pdc'):
+   228	        f = z[col].astype(float)
+   229	        m = ok & np.isfinite(f) & (np.abs(t - tt) < 2.0)
+   230	        if m.sum() < 40:
+   231	            return np.nan
+   232	        tt_, ff = t[m], f[m] / np.nanmedian(f[m])
+   233	        side = np.abs(tt_ - tt) > 0.6
+   234	        core = np.abs(tt_ - tt) <= 0.3
+   235	        if side.sum() < 10 or core.sum() < 3:
+   236	            return np.nan
+   237	        cf = np.polyfit(tt_[side] - tt, ff[side], 1)
+   238	        r = sign * (ff[core] - np.polyval(cf, tt_[core] - tt))
+   239	        r = np.convolve(r, np.ones(3) / 3, mode='valid') if len(r) >= 3 else r
+   240	        out.append(r.max())
+   241	    return float(out[0] / out[1]) if out[1] > 0 else np.nan
+   242	
+   243	
+   244	def fits_period(times, tol=0.3):
+   245	    ts = sorted(times)
+   246	    gaps = [b - a for a, b in zip(ts, ts[1:]) if b - a > 0.5]
+   247	    if len(gaps) < 2:
+   248	        return False
+   249	    g0 = min(gaps)
+   250	    for div in (1, 2, 3):
+   251	        p = g0 / div
+   252	        if p < 0.5:
+   253	            break
+   254	        if all(abs(g / p - round(g / p)) * p <= tol for g in gaps):
+   255	            return True
+   256	    return False
+   257	
+   258	
+   259	def features(path):
+   260	    kic = int(os.path.basename(path).split('.')[0])
+   261	    z = np.load(path)
+   262	    t, f, q, qu = clean(z)
+   263	    row = {'kic': kic, 'n_good': len(t)}
+   264	    if len(t) < 2000:
+   265	        row['status'] = 'short'
+   266	        return row
+   267	    s = noise(f)
+   268	    p1, p99 = np.percentile(f, [1, 99])
+   269	    p05, p16, p84, p995 = np.percentile(f, [0.5, 16, 84, 99.5])
+   270	    row.update(noise_ppm=s * 1e6, amp=math.log10(max(p99 - p1, 1e-7) * 1e6), amp_snr=math.log10(max((p99 - p1) / s, 1e-3)),
+   271	               skew=bowley(f), tail=(p995 - p05) / max(p84 - p16, 1e-9),
+   272	               vn=float(np.mean(np.diff(f) ** 2) / max(np.var(f), 1e-20)))
+   273	    frac, P, fskew, res = periodic_model(t, f)
+   274	    row.update(per_frac=frac, per_p=math.log10(P) if np.isfinite(P) else 0.0, fold_skew=fskew)
+   275	    r1, r99 = np.percentile(res, [1, 99])
+   276	    row.update(res_amp=math.log10(max((r99 - r1) / s, 1e-3)), res_skew=bowley(res))
+   277	    # events on the residual after a 3-day running median (keeps dips up to ~1.5 d intact)
+   278	    rr = res - running_median(t, res, 3.0)
+   279	    # event threshold: the larger of the white noise and the star's own residual scatter, so ordinary
+   280	    # spot or pulsation leftovers do not count as events
+   281	    sr = max(noise(rr), 1.4826 * float(np.median(np.abs(rr - np.median(rr)))))
+   282	    dips = events(t, rr, sr, q, -1)
+   283	    brts = events(t, rr, sr, q, +1)
+   284	    for nm, ev in (('dip', dips), ('brt', brts)):
+   285	        row[f'n_{nm}'] = len(ev)
+   286	        row[f'{nm}_max'] = math.log10(max([e[1] for e in ev], default=1.0))
+   287	        row[f'{nm}_dur'] = max([e[2] for e in ev], default=0.0)
+   288	        d = np.array([e[1] for e in ev])
+   289	        row[f'{nm}_cv'] = float(d.std() / d.mean()) if len(d) >= 3 else 0.0
+   290	        row[f'{nm}_aper'] = int(len(ev) >= 3 and not fits_period([e[0] for e in ev]))
+   291	        top = sorted(ev, key=lambda e: -e[1])[:5]
+   292	        row[f'{nm}_top'] = ';'.join(f'{e[0]:.2f}:{e[1]:.1f}:{e[2]:.2f}:{e[3]:.2f}' for e in top)
+   293	        row[f'{nm}_rb'] = float(np.mean([e[3] for e in top])) if top else 0.0
+   294	        # edge: share of the three strongest events that touch a data gap (>2 h of missing or flagged cadences),
+   295	        # where momentum dumps, safe modes and pointing tweaks leave steps that the cleaning misses
+   296	        row[f'{nm}_edge'] = float(np.mean([near_gap(t, e) for e in top[:3]])) if top else 0.0
+   297	        sr_ = [sap_ratio(z, e[0], -1 if nm == 'dip' else 1) for e in top[:3]]
+   298	        sr_ = [x for x in sr_ if np.isfinite(x)]
+   299	        row[f'{nm}_sap'] = float(np.median(sr_)) if sr_ else 1.0
+   300	    # slow brightening: 1-day bins vs quarter median
+   301	    sb = 0.0
+   302	    for k in np.unique(qu):
+   303	        m = qu == k
+   304	        if m.sum() < 200:
+   305	            continue
+   306	        b = np.floor((t[m] - t[m][0])).astype(int)
+   307	        c = np.bincount(b)
+   308	        mb = np.bincount(b, f[m])[c > 20] / c[c > 20]
+   309	        if len(mb) < 10:
+   310	            continue
+   311	        sd = 1.4826 * np.median(np.abs(np.diff(mb))) / math.sqrt(2)
+   312	        if sd > 0:
+   313	            sb = max(sb, (np.max(mb) - np.median(mb)) / sd)
+   314	    row['slow_brt'] = math.log10(max(sb, 1.0))
+   315	    row['slow_sap'] = slow_sap(z, t, f, qu)
+   316	    # non-stationarity and season dependence of the residual variability
+   317	    qamp, seas = [], {}
+   318	    for k in np.unique(qu):
+   319	        m = qu == k
+   320	        if m.sum() < 500:
+   321	            continue
+   322	        a = np.subtract(*np.percentile(res[m], [95, 5]))
+   323	        qamp.append(a)
+   324	        seas.setdefault(int(k) % 4, []).append(a)
+   325	    qamp = np.array(qamp)
+   326	    # PDC ramp check: the change between the first and last 3 days of each quarter, largest over the median of all quarters.
+   327	    # One quarter with a big ramp and the others flat is the usual sign of a cotrending failure.
+   328	    ramps = []
+   329	    for k in np.unique(qu):
+   330	        m = qu == k
+   331	        if m.sum() < 500:
+   332	            continue
+   333	        tq, fq = t[m], f[m]
+   334	        a0, a1 = fq[tq < tq[0] + 3], fq[tq > tq[-1] - 3]
+   335	        if len(a0) > 20 and len(a1) > 20:   # endpoint medians: dips inside the quarter do not move them
+   336	            ramps.append(abs(np.median(a1) - np.median(a0)))
+   337	    ramps = np.array(ramps)
+   338	    row['q_ramp'] = float(ramps.max() / max(np.median(ramps), s / 10)) if len(ramps) >= 4 else 1.0
+   339	    row['q_ramp_snr'] = float(ramps.max() / s) if len(ramps) else 0.0
+   340	    row['nonstat'] = float(np.std(qamp) / np.median(qamp)) if len(qamp) > 2 and np.median(qamp) > 0 else 0.0
+   341	    sm = [np.median(v) for v in seas.values()]
+   342	    row['season'] = float(max(sm) / min(sm)) if len(sm) >= 3 and min(sm) > 0 else 1.0
+   343	    row['status'] = 'ok'
+   344	    return row
+   345	
+   346	
+   347	def safe(path):
+   348	    try:
+   349	        return features(path)
+   350	    except Exception as e:  # noqa: BLE001
+   351	        return {'kic': int(os.path.basename(path).split('.')[0]), 'status': f'error:{type(e).__name__}:{e}'[:120]}
+   352	
+   353	
+   354	def main():
+   355	    ap = argparse.ArgumentParser()
+   356	    ap.add_argument('--cache', required=True); ap.add_argument('--out', required=True)
+   357	    ap.add_argument('--workers', type=int, default=4); ap.add_argument('--kics', default='')
+   358	    a = ap.parse_args()
+   359	    paths = sorted(glob.glob(os.path.join(a.cache, '*.npz')))
+   360	    paths = [p for p in paths if not p.endswith('.tmp.npz')]
+   361	    if a.kics:
+   362	        want = {x.strip() for x in a.kics.split(',')}
+   363	        paths = [p for p in paths if os.path.basename(p).split('.')[0] in want]
+   364	    import csv
+   365	    rows = []
+   366	    with ProcessPoolExecutor(a.workers) as ex:
+   367	        for i, r in enumerate(ex.map(safe, paths, chunksize=4)):
+   368	            rows.append(r)
+   369	            if (i + 1) % 200 == 0:
+   370	                print(f'{i + 1}/{len(paths)}', file=sys.stderr, flush=True)
+   371	    keys = []
+   372	    for r in rows:
+   373	        for k in r:
+   374	            if k not in keys:
+   375	                keys.append(k)
+   376	    with open(a.out, 'w', newline='') as fh:
+   377	        w = csv.DictWriter(fh, fieldnames=keys)
+   378	        w.writeheader()
+   379	        w.writerows(rows)
+   380	    print(f'{len(rows)} stars, ok {sum(r.get("status") == "ok" for r in rows)}', file=sys.stderr)
+   381	
+   382	
+   383	if __name__ == '__main__':
+   384	    sys.exit(main())
+
+
+===== FILE: llm/facts/weird/weird_score_48c87a6e.py (156 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Weirdness-search pilot, step 2: turn per-star features (weird_features.py) into a weirdness rank.
+     3	
+     4	Score. Each feature is mapped to a normal score by its rank in the sample (so no feature dominates by its
+     5	units). Two scores are combined:
+     6	  iforest   an isolation forest over all features (how easily a star is separated from the rest);
+     7	  extreme   the root-sum-square of the star's three most extreme normal scores (one strange property is
+     8	            enough).
+     9	weirdness = mean of the two percentile ranks (100 = the strangest star in the sample).
+    10	
+    11	Glitch checks attached to each star (shown, and used to mark rows; nothing is dropped silently):
+    12	  shared    fraction of the star's five strongest events that coincide (within 0.5 d) with events in at least
+    13	            --shared-min other stars of the sample: the same moment in many stars is the spacecraft, not the
+    14	            star. Weighted toward the strongest event.
+    15	  rb        rolling-band flag fraction of the strongest events' cadences
+    16	  season    variability ratio between the CCDs the star lands on (season), from weird_features.py
+    17	
+    18	Known labels: DR25 KOI disposition and whether the star has a DR25 TCE (a periodic transit or eclipse the
+    19	NASA pipeline already found), and the answer-key class (known.csv).
+    20	
+    21	Usage: weird_score.py FEATURES.csv --koi dr25_koi.csv --tce dr25_tce.csv --known known.csv --out ranked.csv
+    22	"""
+    23	import argparse, csv, math, sys
+    24	from collections import defaultdict
+    25	
+    26	import numpy as np
+    27	
+    28	FEATS = ['amp_snr', 'skew', 'tail', 'vn', 'per_frac', 'fold_skew', 'res_amp', 'res_skew', 'n_dip', 'dip_max',
+    29	         'dip_cv', 'dip_aper', 'dip_dur', 'n_brt', 'brt_max', 'brt_cv', 'brt_aper', 'brt_dur', 'slow_brt', 'nonstat']
+    30	LOGC = {'n_dip', 'n_brt', 'tail'}
+    31	
+    32	
+    33	def events_of(r):
+    34	    out = []
+    35	    for nm in ('dip', 'brt'):
+    36	        for tok in (r.get(f'{nm}_top') or '').split(';'):
+    37	            if tok:
+    38	                t, d, dur, rb = (float(x) for x in tok.split(':'))
+    39	                out.append((t, d, nm))
+    40	    return out
+    41	
+    42	
+    43	def main():
+    44	    ap = argparse.ArgumentParser()
+    45	    ap.add_argument('features'); ap.add_argument('--koi'); ap.add_argument('--tce'); ap.add_argument('--known')
+    46	    ap.add_argument('--shared-min', type=int, default=0, help='0: chosen from the sample size')
+    47	    ap.add_argument('--seed', type=int, default=20261216)
+    48	    ap.add_argument('--out', required=True)
+    49	    a = ap.parse_args()
+    50	    rows = [r for r in csv.DictReader(open(a.features)) if r.get('status') == 'ok']
+    51	    known = {}
+    52	    if a.known:
+    53	        for r in csv.DictReader(open(a.known)):
+    54	            known[int(r['kic'])] = (r['class'], r['name'])
+    55	    X = np.array([[math.log1p(float(r[f])) if f in LOGC else float(r[f]) for f in FEATS] for r in rows])
+    56	    n = len(rows)
+    57	    from scipy.stats import norm, rankdata
+    58	    isref = np.array([int(r['kic']) not in known for r in rows])
+    59	    Z = np.empty_like(X)
+    60	    for j in range(X.shape[1]):
+    61	        rv = np.sort(X[isref, j])
+    62	        lo = np.searchsorted(rv, X[:, j], side='left'); hi = np.searchsorted(rv, X[:, j], side='right')
+    63	        Z[:, j] = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), 1e-4, 1 - 1e-4))
+    64	    from sklearn.ensemble import IsolationForest
+    65	    ref = np.array([int(r['kic']) not in known for r in rows])   # the random sample defines "normal"
+    66	    iso = IsolationForest(n_estimators=1000, random_state=a.seed).fit(Z[ref])
+    67	    s_if = -iso.score_samples(Z)
+    68	    top3 = np.sort(np.abs(Z), axis=1)[:, -3:]
+    69	    s_ex = np.sqrt((top3 ** 2).sum(1))
+    70	
+    71	    def pr(v):   # percentile among the random-sample stars
+    72	        rv = np.sort(v[ref])
+    73	        return 100 * (np.searchsorted(rv, v, side='left') + 0.5) / len(rv)
+    74	    weird = (pr(s_if) + pr(s_ex)) / 2
+    75	
+    76	    # shared-event glitch check: for each of a star's strongest events, count the other stars with an event
+    77	    # within +-0.25 d and compare with the local rate (other stars' events within +-15 d). An event is shared
+    78	    # when that count is improbable (Poisson p < 1e-3 per event). The local rate follows quarter gaps and
+    79	    # the changing number of stars observed.
+    80	    from scipy.stats import poisson
+    81	    allev = []
+    82	    for i, r in enumerate(rows):
+    83	        for t, d, nm in events_of(r):
+    84	            allev.append((t, i))
+    85	    allev.sort()
+    86	    ts = np.array([e[0] for e in allev])
+    87	    owner = np.array([e[1] for e in allev])
+    88	    shared = np.zeros(n)
+    89	    nshared = np.zeros(n, int)
+    90	    for i, r in enumerate(rows):
+    91	        ev = sorted(events_of(r), key=lambda e: -e[1])
+    92	        if not ev:
+    93	            continue
+    94	        wsum = wsh = 0.0
+    95	        for k, (t, d, nm) in enumerate(ev):
+    96	            lo, hi = np.searchsorted(ts, t - 0.25), np.searchsorted(ts, t + 0.25)
+    97	            near = len(set(owner[lo:hi].tolist()) - {i})
+    98	            lo2, hi2 = np.searchsorted(ts, t - 15), np.searchsorted(ts, t + 15)
+    99	            wide = int(np.sum(owner[lo2:hi2] != i))
+   100	            lam = max(wide * 0.5 / 30.0, 0.05)
+   101	            sh = poisson.sf(near - 1, lam) < 1e-3 if near > 0 else False
+   102	            w = 1.0 / (k + 1)
+   103	            wsum += w
+   104	            wsh += w * sh
+   105	            nshared[i] += int(sh)
+   106	        shared[i] = wsh / wsum
+   107	
+   108	    koi = defaultdict(list)
+   109	    if a.koi:
+   110	        for r in csv.DictReader(open(a.koi)):
+   111	            koi[int(r['kepid'])].append(r['koi_disposition'])
+   112	    tce = set()
+   113	    if a.tce:
+   114	        for r in csv.DictReader(open(a.tce)):
+   115	            tce.add(int(r['kepid']))
+   116	
+   117	    p_if, p_ex = pr(s_if), pr(s_ex)
+   118	    order = np.argsort(-weird)
+   119	    with open(a.out, 'w', newline='') as fh:
+   120	        w = csv.writer(fh)
+   121	        w.writerow(['rank', 'kic', 'category', 'weirdness', 'iforest_pct', 'extreme_pct', 'drivers', 'shared', 'rb', 'season',
+   122	                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm', 'dip_sap', 'brt_sap', 'q_ramp', 'edge', 'slow_sap'])
+   123	        for rk, i in enumerate(order, 1):
+   124	            r = rows[i]
+   125	            k = int(r['kic'])
+   126	            drv = ' '.join(f'{FEATS[j]}{Z[i, j]:+.1f}' for j in np.argsort(-np.abs(Z[i]))[:3])
+   127	            rb = max(float(r.get('dip_rb') or 0), float(r.get('brt_rb') or 0))
+   128	            ramp = float(r.get('q_ramp') or 1) > 20 and float(r.get('q_ramp_snr') or 0) > 200
+   129	            # PDC-only: the strongest events (of the stronger kind, dips or brightenings) are not in the SAP flux
+   130	            strongest = 'dip' if float(r.get('dip_max') or 0) >= float(r.get('brt_max') or 0) else 'brt'
+   131	            pdc_only = float(r.get(f'{strongest}_max') or 0) > 1.0 and float(r.get(f'{strongest}_sap') or 1) < 0.3
+   132	            # slow structure that only PDC shows, when slow brightening is what makes the star stand out
+   133	            pdc_only = pdc_only or (float(r.get('slow_brt') or 0) > 1.0 and float(r.get('slow_sap') or 1) < 0.3)
+   134	            # gap-edge share is reported but not used to label: in testing it also fired on a real heartbeat star
+   135	            if k in known:
+   136	                cat = 'answer_key'
+   137	            elif shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only:
+   138	                cat = 'glitch?' + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
+   139	                    ('_rollband' if rb > 0.5 else '') + ('_pdconly' if pdc_only else '')
+   140	            elif koi.get(k) or k in tce:
+   141	                cat = 'known_signal'
+   142	            elif float(r['per_frac']) >= 0.8:
+   143	                cat = 'periodic_variable'
+   144	            else:
+   145	                cat = 'unexplained'
+   146	            w.writerow([rk, k, cat, f'{weird[i]:.2f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
+   147	                        f'{rb:.2f}', f'{float(r["season"]):.2f}', '|'.join(sorted(set(koi.get(k, [])))),
+   148	                        int(k in tce), ':'.join(known[k]) if k in known else '', r['dip_top'], r['brt_top'],
+   149	                        f'{10 ** float(r["per_p"]):.3f}', f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}',
+   150	                        r.get('dip_sap', ''), r.get('brt_sap', ''), r.get('q_ramp', ''),
+   151	                        r.get(f'{strongest}_edge', ''), r.get('slow_sap', '')])
+   152	    print(f'{n} stars ranked ({int(ref.sum())} in the reference sample)', file=sys.stderr)
+   153	
+   154	
+   155	if __name__ == '__main__':
+   156	    sys.exit(main())
+
+
+===== FILE: llm/facts/weird/weird_plot_48c87a6e.py (81 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Weirdness-search pilot, step 3: one review picture per star.
+     3	
+     4	Panels: (1) the whole cleaned PDCSAP light curve (grey cadences, black 1-day means), with the strongest dip
+     5	(red) and brightening (blue) events marked; (2) a 6-day zoom on the strongest event; (3) the light curve folded
+     6	at weird_features' best periodic model period; (4) a 6-day zoom of the SAP (raw aperture) flux at the same event,
+     7	so a feature PDC added or removed shows up.
+     8	
+     9	Usage: weird_plot.py RANKED.csv --cache DIR --outdir DIR [--top 40] [--kics 1,2]
+    10	"""
+    11	import argparse, csv, os, sys
+    12	
+    13	import numpy as np
+    14	
+    15	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    16	import weird_features as wf  # noqa: E402
+    17	
+    18	
+    19	def main():
+    20	    ap = argparse.ArgumentParser()
+    21	    ap.add_argument('ranked'); ap.add_argument('--cache', required=True); ap.add_argument('--outdir', required=True)
+    22	    ap.add_argument('--top', type=int, default=40); ap.add_argument('--kics', default='')
+    23	    a = ap.parse_args()
+    24	    import matplotlib
+    25	    matplotlib.use('Agg')
+    26	    import matplotlib.pyplot as plt
+    27	    rows = list(csv.DictReader(open(a.ranked)))
+    28	    want = {x.strip() for x in a.kics.split(',') if x.strip()}
+    29	    sel = [r for r in rows if r['kic'] in want] if want else rows[:a.top]
+    30	    os.makedirs(a.outdir, exist_ok=True)
+    31	    for r in sel:
+    32	        kic = int(r['kic'])
+    33	        z = np.load(os.path.join(a.cache, f'{kic}.npz'))
+    34	        t, f, q, qu = wf.clean(z)
+    35	        ev = []
+    36	        for nm, col in (('dip_top', 'r'), ('brt_top', 'b')):
+    37	            for tok in (r[nm] or '').split(';'):
+    38	                if tok:
+    39	                    tt, d, dur, rb = (float(x) for x in tok.split(':'))
+    40	                    ev.append((d, tt, col))
+    41	        ev.sort(reverse=True)
+    42	        fig, ax = plt.subplots(4, 1, figsize=(11, 11))
+    43	        ax[0].plot(t, f * 1e3, ',', color='0.6')
+    44	        b = np.floor(t - t[0]).astype(int)
+    45	        c = np.bincount(b)
+    46	        m = c > 10
+    47	        ax[0].plot((np.bincount(b, t)[m] / c[m]), (np.bincount(b, f)[m] / c[m]) * 1e3, 'k.', ms=2)
+    48	        for d, tt, col in ev:
+    49	            ax[0].axvline(tt, color=col, alpha=0.4, lw=0.8)
+    50	        ax[0].set_ylabel('flux - 1 (ppt)')
+    51	        ax[0].set_title(f"KIC {kic}  rank {r['rank']}  weirdness {r['weirdness']}  [{r['drivers']}]\n"
+    52	                        f"KOI: {r['koi'] or '-'}  TCE: {r['has_tce']}  shared {r['shared']}  rb {r['rb']}  "
+    53	                        f"season {r['season']}  {r['answer_key']}", fontsize=9)
+    54	        if ev:
+    55	            tt = ev[0][1]
+    56	            w = (t > tt - 3) & (t < tt + 3)
+    57	            ax[1].plot(t[w], f[w] * 1e3, '.', ms=2, color='k')
+    58	            ax[1].axvline(tt, color=ev[0][2], alpha=0.3)
+    59	            ax[1].set_title(f'strongest event at BKJD {tt:.2f} ({ev[0][0]:.0f} noise units)', fontsize=9)
+    60	            ts, sap, qs = z['time'], z['sap'].astype(float), z['qual']
+    61	            w2 = np.isfinite(ts) & np.isfinite(sap) & (ts > tt - 3) & (ts < tt + 3)
+    62	            if w2.any():
+    63	                ax[3].plot(ts[w2], sap[w2] / np.nanmedian(sap[w2]) * 1e3 - 1e3, '.', ms=2, color='g')
+    64	                bad = w2 & ((qs & wf.HARD) != 0)
+    65	                ax[3].plot(ts[bad], sap[bad] / np.nanmedian(sap[w2]) * 1e3 - 1e3, 'x', ms=3, color='m')
+    66	            ax[3].set_title('SAP (raw aperture) flux around the same event; magenta x = flagged cadences', fontsize=9)
+    67	        P = float(r['per_p_d'])
+    68	        if np.isfinite(P) and P > 0:
+    69	            ph = ((t - t[0]) / P) % 1.0
+    70	            ax[2].plot(ph, f * 1e3, ',', color='0.5')
+    71	            k = np.minimum((ph * 200).astype(int), 199)
+    72	            cc = np.bincount(k, minlength=200)
+    73	            ax[2].plot((np.arange(200) + 0.5) / 200, np.bincount(k, f, minlength=200) / np.maximum(cc, 1) * 1e3, 'r-')
+    74	            ax[2].set_title(f'folded at {P:.4f} d (periodic part explains {float(r["per_frac"]) * 100:.0f}% of the variance)', fontsize=9)
+    75	        fig.tight_layout()
+    76	        fig.savefig(os.path.join(a.outdir, f"r{int(r['rank']):04d}_{kic}.png"), dpi=70)
+    77	        plt.close(fig)
+    78	
+    79	
+    80	if __name__ == '__main__':
+    81	    sys.exit(main())
