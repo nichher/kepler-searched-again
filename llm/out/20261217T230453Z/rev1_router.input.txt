@@ -1,0 +1,483 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+You are reviewing a batch of recent git commits (unified diffs, one file per commit) to a Kepler DR25 transit-search rerun (Python vetter, analysis tools, bash runner scripts, GitHub Actions workflows that rent GPU machines).
+
+For each diff, report only REAL bugs: wrong results, crashes, silent data loss, wrong statistics, shell quoting/variable-export errors, misconfigured paid-machine selection, or tests that cannot fail. Ignore style, naming, docs and hypothetical future misuse.
+
+For each finding give: commit hash, file, line (diff context), severity (high/medium/low), a one-sentence failure scenario with concrete inputs, and a minimal fix. If a commit looks correct, say "<hash>: no bugs found". Be concise; do not restate the code.
+
+
+===== FILE: llm/facts/rev1/4bda30be.diff (70 lines) =====
+     1	commit 4bda30be vast favr1 (Nick approved the false-alarm calibration spend, cap $18): restricted-grid (8-65 d) inverted search of 1,250 fa10k stars to validate against fainv10k; vast_bench.sh appends EXTRA_Q to the offer query and vast.yml exports it (cheap-bandwidth hosts, inet_down_cost<=0.003); fa80k list for stage B
+     2	
+     3	diff --git a/.github/workflows/vast.yml b/.github/workflows/vast.yml
+     4	index 766fc2eb..a7313899 100644
+     5	--- a/.github/workflows/vast.yml
+     6	+++ b/.github/workflows/vast.yml
+     7	@@ -88,6 +88,7 @@ jobs:
+     8	           [ -f res/ledger.csv ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > res/ledger.csv
+     9	           export JOB_DEADLINE=$(( $(date +%s) + 350 * 60 ))   # the job stops at 360 min; machines save before this
+    10	           export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG FALLBACK_GPUS COLLECT_MIN
+    11	+          export EXTRA_Q="${EXTRA_Q:-}"   # optional extra Vast offer filter, e.g. inet_down_cost<=0.003 (cheap-bandwidth hosts)
+    12	           n=$(echo $GPUS | wc -w); i=0
+    13	           declare -A rank
+    14	           for g in $GPUS; do                      # a type listed k times gets its k cheapest offers
+    15	diff --git a/scripts/vast_bench.sh b/scripts/vast_bench.sh
+    16	index c02f88d0..9f6734c9 100644
+    17	--- a/scripts/vast_bench.sh
+    18	+++ b/scripts/vast_bench.sh
+    19	@@ -12,7 +12,7 @@ set -u -o pipefail
+    20	 GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+    21	 V() { vastai "$@"; }
+    22	 log() { echo "[$LABEL] $*"; }
+    23	-q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+    24	+q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true ${EXTRA_Q:-}"
+    25	 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+    26	 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+    27	 offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+    28	diff --git a/vast.conf b/vast.conf
+    29	index 8586194f..614ffc3d 100644
+    30	--- a/vast.conf
+    31	+++ b/vast.conf
+    32	@@ -1,21 +1,18 @@
+    33	-# read by .github/workflows/vast.yml (push to branch vast-run)
+    34	-# Vet the two false-alarm stages (inverted fainv10k, season-scrambled fascr10k) as their batches land, on one Vast
+    35	-# 2026-12-16 20:45 UTC: glowv2m reruns lines 163143 + 7692, the part of glowv2d lost to the copy bug
+    36	-# CPU machine (vet_live.sh local mode, code from branch vet-live-code; results pushed to branch vet-live).
+    37	-ACTION=cpu
+    38	-KIND=glow
+    39	-STAGE=glowv2m
+    40	-GLOW_LIST=data/lists/glow_all.txt
+    41	-GLOW_START=163143
+    42	-GLOW_COUNT=7692
+    43	-MIN_CPU=48
+    44	-MAX_RATE=0.90
+    45	-RUN_MIN=200
+    46	-HOURS=3.5
+    47	-COLLECT_MIN=10
+    48	+# favr1 (2026-12-17, Nick approved the calibration spend 14:26 PT: stage V ~$0.3 then stage B ~$9-18, cap $18): restricted-grid validation.
+    49	+# 1,250 fa10k stars, inverted, period grid 8-65 d; compare 10-30 d MES>=7.75 detections with fainv10k (full grid).
+    50	+ACTION=bench
+    51	+GPUS="RTX_3090"
+    52	+STAGE=favr1
+    53	+LIST=data/lists/fa_val1250.txt
+    54	+MIN_CPU=12
+    55	+MAX_RATE=0.25
+    56	+RUN_MIN=150
+    57	+HOURS=3
+    58	+MODE=c
+    59	+PIPELINE=v2
+    60	+POD_ENV="KR_PASSES=6 KR_GPU_SLOTS=1 KR_SES_PEAKS=30 KR_INVERT=1 KR_MIN_PERIOD=8 KR_MAX_PERIOD=65"
+    61	 BUDGET_TAG=research
+    62	-GPUS=""
+    63	-DESTROY_PREFIX=kr1-
+    64	-PROBE_PREFIX=kr49845040553-glowv2g
+    65	-PROBE_FINISH=0
+    66	-PROBE_SAVE=0
+    67	+COLLECT_MIN=15
+    68	+FALLBACK_GPUS="RTX_3090 RTX_A5000 RTX_A4000"
+    69	+DESTROY_PREFIX=kr0-
+    70	+EXTRA_Q="inet_down_cost<=0.003"   # cheap-bandwidth hosts (vast_bench.sh appends EXTRA_Q to the offer query)
+
+
+===== FILE: llm/facts/rev1/30dc6244_merge.diff (126 lines) =====
+     1	diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+     2	index 4a93bf6b..3f404cd8 100644
+     3	--- a/.github/workflows/tests.yml
+     4	+++ b/.github/workflows/tests.yml
+     5	@@ -42,7 +42,9 @@ jobs:
+     6	           # pytest collects every test_ function (the __main__ loops ran only some: test_vet_v24's ran test_v24*
+     7	           # names defined above its guard, so later tests never ran in CI)
+     8	           python3 -m pip install --quiet pytest
+     9	-          python3 -m pytest -q tests/py/test_vet_periodic.py tests/py/test_vet_v24.py
+    10	+          python3 -m pytest -q tests/py/test_vet_periodic.py tests/py/test_vet_v24.py tests/py/test_vet_kbonus_cuts.py
+    11	+          python3 tests/py/test_kbonus_invert.py
+    12	+          python3 tests/py/test_kbonus_summary.py
+    13	           python3 tests/py/test_batch_candidates.py
+    14	           bash -n scripts/vet_live.sh scripts/vet_live_env.sh
+    15	           python3 tests/py/test_gp_depth.py
+    16	diff --git a/tests/py/test_vet_kbonus_cuts.py b/tests/py/test_vet_kbonus_cuts.py
+    17	new file mode 100644
+    18	index 00000000..5acc7931
+    19	--- /dev/null
+    20	+++ b/tests/py/test_vet_kbonus_cuts.py
+    21	@@ -0,0 +1,65 @@
+    22	+#!/usr/bin/env python3
+    23	+"""The KBonus v1 cuts in vet_periodic.verdict() act only with --kbonus.
+    24	+
+    25	+1. Without --kbonus, no KBonus cut ever fires on main-run rows (tests/data/vet_live_main0609_sample.csv = all 65
+    26	+   main06-09 passes + 935 random other v2.3 rows), and adding the KBonus cut values to a non-kbonus cuts dict changes
+    27	+   no verdict. (Before v2.4 this test also required v2.3's exact verdicts; v2.4 changes main verdicts on purpose,
+    28	+   e.g. the CROWDSAP-aware SAP/PDC test and the clipped-snr floor, so that half no longer applies.)
+    29	+2. With --kbonus, each of the three cuts fires on its own and a clean row still passes."""
+    30	+import csv, importlib.util, math, os, sys
+    31	+
+    32	+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    33	+spec = importlib.util.spec_from_file_location('vp', os.path.join(ROOT, 'tools', 'analysis', 'vet_periodic.py'))
+    34	+vp = importlib.util.module_from_spec(spec)
+    35	+argv, sys.argv = sys.argv, ['vet_periodic.py']
+    36	+spec.loader.exec_module(vp)
+    37	+sys.argv = argv
+    38	+
+    39	+SKIP = ('fails', 'warn', 'pass', 'vet_cfg', 'kic', 'shape')
+    40	+
+    41	+
+    42	+def metrics(r):
+    43	+    o = {}
+    44	+    for k, v in r.items():
+    45	+        if k in SKIP or v in ('', None):
+    46	+            continue
+    47	+        try:
+    48	+            o[k] = float(v)
+    49	+        except ValueError:
+    50	+            o[k] = v
+    51	+    o['n_tr'] = int(o.get('n_tr', 0))
+    52	+    return o
+    53	+
+    54	+
+    55	+n = 0
+    56	+for r in csv.DictReader(open(os.path.join(ROOT, 'tests', 'data', 'vet_live_main0609_sample.csv'))):
+    57	+    o = metrics(r); o2 = dict(o)
+    58	+    vp.verdict(o, 3, cuts={'legacy': 1})
+    59	+    vp.verdict(o2, 3, cuts=dict({'legacy': 1}, **{f'kb_{k}': v for k, v in vp.KBONUS_CUTS.items()}))
+    60	+    assert not any(w.startswith('kb-') for w in (o['fails'] + ' ' + o['warn']).split()), (r['kic'], o['fails'])
+    61	+    assert (o['fails'], o['warn'], o['pass']) == (o2['fails'], o2['warn'], o2['pass']), r['kic']
+    62	+    n += 1
+    63	+assert n == 1000, n
+    64	+
+    65	+clean = dict(snr=20.0, snr_clip=20.0, n_tr=20, odd_even_sig=0.5, sec_sig=0.5, sec_depth_ppm=0.0, depth_ppm=1000.0,
+    66	+             chi2_p_clip=0.5, max_frac=0.1, sap_ratio=1.0, cen_sig=0.0, cen_offset_pix=0.0, wing_frac=0.0, wing_sig=0.0,
+    67	+             period_d=5.0, null_chi2red=1.0, half_z=1.0, season_p=0.5, season_minfrac=0.9, ph05_frac=0.0, ph05_snr=0.0,
+    68	+             ph05_n=10, ph05_share=0.1)
+    69	+KB = dict(kbonus=1)
+    70	+
+    71	+
+    72	+def fails(over, cuts=KB):
+    73	+    o = dict(clean, **over)
+    74	+    vp.verdict(o, 3, cuts=cuts)
+    75	+    return o['fails'].split()
+    76	+
+    77	+
+    78	+assert fails({}) == [] and fails({}, cuts=None) == []
+    79	+assert fails({'snr_clip': 9.0}) == ['kb-snr-clipped'] and fails({'snr_clip': 9.0}, cuts=None) == []
+    80	+assert fails({'snr_clip': 6.0}) == ['snr-clipped']                       # the old floor still names itself
+    81	+assert fails({'season_minfrac': 0.4}) == ['kb-seasonal'] and fails({'season_minfrac': 0.4}, cuts=None) == []
+    82	+assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}) == ['kb-secondary']
+    83	+assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}, cuts=None) == []
+    84	+assert fails({'sec_sig': 6.0, 'sec_depth_ppm': 100.0}) == ['secondary']  # not reported twice
+    85	+assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0}) == ['kb-secondary']
+    86	+print(f'vet_periodic: {n} saved main-run rows reproduce without --kbonus; KBonus v1 cuts act only with --kbonus: ok')
+    87	diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+    88	index 591ef46b..1c46f9e2 100644
+    89	--- a/tools/analysis/vet_periodic.py
+    90	+++ b/tools/analysis/vet_periodic.py
+    91	@@ -788,6 +788,10 @@ def round_row(o):
+    92	 V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
+    93	 
+    94	 
+    95	+# --kbonus only: flipped-control false alarms on KBonus PSF light curves have weak seasons, secondaries and clipped snr
+    96	+KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+    97	+
+    98	+
+    99	 def verdict(o, min_events, min_snr=7.0, cuts=None):
+   100	     cu = dict(V22_CUTS, **(cuts or {}))
+   101	     if o.get('fails') == 'no-data':
+   102	@@ -813,8 +817,14 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+   103	     elif not sc >= min_snr: f.append('snr-clipped')
+   104	     if cu.get('kbonus'):
+   105	         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
+   106	-        # tests the neighbour, not this source
+   107	-        pass
+   108	+        # tests the neighbour, not this source. The clipped-snr floor is applied above for every mode (v2.4).
+   109	+        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes as
+   110	+        # negatives and 193 confirmed planets as positives; held-out pilot flipped passes 3 -> 0. All three only
+   111	+        # with --kbonus, so main-run verdicts are unaffected (tests/py/test_vet_kbonus_cuts.py).
+   112	+        if np.isfinite(sc) and min_snr <= sc < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
+   113	+        if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
+   114	+        if (g('sec_sig') / math.sqrt(scale) >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+   115	+                and 'secondary' not in f): f.append('kb-secondary')
+   116	     else:
+   117	         # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
+   118	         # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
+   119	@@ -977,6 +987,7 @@ def main():
+   120	                 season_p=a.season_max_p, season_frac=a.season_min_frac)
+   121	     if a.kbonus:
+   122	         cuts['kbonus'] = 1
+   123	+        cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
+   124	     if a.legacy_rows:
+   125	         cuts['legacy'] = 1
+   126	     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
+
+
+===== FILE: llm/facts/rev1/23e3f948.diff (52 lines) =====
+     1	commit 23e3f948 vet-oracle rv1: main06-09 re-vet at vet-v24 4c474b93 + fainv10k inverted false alarms v2.3 vs v2.4
+     2	
+     3	diff --git a/scripts/analysis/fa_oracle.sh b/scripts/analysis/fa_oracle.sh
+     4	new file mode 100755
+     5	index 00000000..e3e0684d
+     6	--- /dev/null
+     7	+++ b/scripts/analysis/fa_oracle.sh
+     8	@@ -0,0 +1,28 @@
+     9	+#!/bin/bash
+    10	+# Inverted false alarms (fainv10k, 2,235 inverted detections) vetted by v2.3 and v2.4 (vet-v24 4c474b93) on the
+    11	+# Oracle runner, 22 shards per version; summary printed. Run after the main06-09 re-vet in the same job.
+    12	+set -o pipefail
+    13	+mkdir -p "$OUT"; N=22; C=data/lists/scorecard_fainv10k_cands.csv
+    14	+for i in $(seq 0 $((N - 1))); do head -1 $C > /tmp/fa_in$i.csv; tail -n +2 $C | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/fa_in$i.csv; done
+    15	+for v in v23 v24; do
+    16	+  f=tools/analysis/vet_periodic.py; [ $v = v23 ] && f=tools/analysis/vet_periodic_v23.py
+    17	+  seq 0 $((N - 1)) | VET_TRANSFORM=invert F=$f V=$v nice -n 19 xargs -P $N -I{} bash -c \
+    18	+    '$PY $F /tmp/fa_in{}.csv --outdir $OUT/fa_$V/s{} --cache $CACHE --min-events 3 --known data/known/dr25_koi_ephem.csv > /tmp/fa_$V{}.log 2>&1; tail -1 /tmp/fa_$V{}.log'
+    19	+done
+    20	+$PY - "$OUT" <<'PYEOF'
+    21	+import csv, glob, sys, collections, math
+    22	+def wilson(k, n, z=1.96):
+    23	+    if n == 0: return (float('nan'),) * 2
+    24	+    p = k / n; d = 1 + z * z / n; c = p + z * z / (2 * n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    25	+    return ((c - h) / d, (c + h) / d)
+    26	+res = {}
+    27	+for v in ('v23', 'v24'):
+    28	+    rows = [r for f in glob.glob(f'{sys.argv[1]}/fa_{v}/s*/metrics.csv') for r in csv.DictReader(open(f))]
+    29	+    res[v] = {(r['kic'], r['period_d']): r for r in rows}
+    30	+    k = sum(r.get('pass') == '1' for r in rows); lo, hi = wilson(k, 2235)
+    31	+    print(f'FA {v}: {k} pass of 2235 expected ({len(rows)} rows) = {k/2235:.4f} [{lo:.4f}, {hi:.4f}]')
+    32	+    print('  passes:', ' '.join(f"{r['kic']}:{float(r['period_d']):.2f}" for r in rows if r.get('pass') == '1'))
+    33	+a, b = res['v23'], res['v24']
+    34	+print('FA v23 pass -> v24 fail:', [k for k in a if a[k].get('pass') == '1' and b.get(k, {}).get('pass') != '1'])
+    35	+print('FA v23 fail -> v24 pass:', [k for k in b if b[k].get('pass') == '1' and a.get(k, {}).get('pass') != '1'])
+    36	+PYEOF
+    37	diff --git a/vet.conf b/vet.conf
+    38	index 70098a05..8c529420 100644
+    39	--- a/vet.conf
+    40	+++ b/vet.conf
+    41	@@ -1,5 +1,8 @@
+    42	 # Settings for .github/workflows/vet-oracle.yml (push to branch vet-oracle-run; Oracle self-hosted runner)
+    43	 # (earlier settings: see git history of this file)
+    44	-# sco6 (2026-12-17): 8 scorecard injections per quiet star, vetter vet-v24 4c474b93 (final Code Router check)
+    45	-CANDIDATES=
+    46	-ORACLE_SCRIPT=scripts/analysis/scorecard_oracle.sh
+    47	+# rv1 (2026-12-17): main06-09 re-vet (13,825 rows, from vet-v24-run) with vetter v2.4 4c474b93 (final PR #13 head),
+    48	+# replacing the provisional 2b0e1953 numbers; then the fainv10k inverted false alarms, v2.3 vs v2.4.
+    49	+CANDIDATES=data/revet_main0609_all_candidates.csv
+    50	+VET_ARGS="--min-events 3 --known data/known/dr25_koi_ephem.csv"
+    51	+ORACLE_SHARDS=22
+    52	+ORACLE_SCRIPT=scripts/analysis/fa_oracle.sh
+
+
+===== FILE: llm/facts/rev1/f6c583f3.diff (102 lines) =====
+     1	commit f6c583f3 vet-oracle fin1: PR #13 final evaluation at vet-v24 0a01c46d (main06-09 re-vet, inverted false alarms, held-out DR25, scorecard)
+     2	
+     3	diff --git a/scripts/analysis/final_oracle.sh b/scripts/analysis/final_oracle.sh
+     4	new file mode 100755
+     5	index 00000000..f4e9feae
+     6	--- /dev/null
+     7	+++ b/scripts/analysis/final_oracle.sh
+     8	@@ -0,0 +1,8 @@
+     9	+#!/bin/bash
+    10	+# PR #13 final evaluation at vet-v24 0a01c46d on the Oracle runner, after the main06-09 re-vet step of this job:
+    11	+# fainv10k inverted false alarms (v2.3 vs v2.4), the held-out DR25 check, and the scorecard (8 per quiet star).
+    12	+set -o pipefail
+    13	+for s in fa heldout scorecard; do
+    14	+  echo "################ $s"
+    15	+  mkdir -p "$OUT/$s"; OUT=$OUT/$s bash scripts/analysis/${s}_oracle.sh 2>&1 | tail -60
+    16	+done
+    17	diff --git a/scripts/analysis/scorecard_oracle.sh b/scripts/analysis/scorecard_oracle.sh
+    18	index c4ee5b1f..284f35a8 100755
+    19	--- a/scripts/analysis/scorecard_oracle.sh
+    20	+++ b/scripts/analysis/scorecard_oracle.sh
+    21	@@ -9,7 +9,7 @@ grep -v '^#' data/lists/scorecard_quiet600.txt | grep -v '^\s*$' > /tmp/sco_all.
+    22	 for i in $(seq 0 $((N - 1))); do awk -v n=$N -v i=$i '(NR - 1) % n == i' /tmp/sco_all.txt > /tmp/sco_$i.txt; done
+    23	 start=$(date +%s)
+    24	 seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c \
+    25	-  "\$PY tools/analysis/vet_scorecard.py /tmp/sco_{}.txt \$OUT/inj{}.csv --seed \$((20320000 + {})) --per-star $PER \
+    26	+  "\$PY tools/analysis/vet_scorecard.py /tmp/sco_{}.txt \$OUT/inj{}.csv --seed \$((20330000 + {})) --per-star $PER \
+    27	      --cache \$CACHE \
+    28	      --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py > /tmp/sco_log{}.txt 2>&1; tail -1 /tmp/sco_log{}.txt"
+    29	 echo "== wall $(( $(date +%s) - start )) s"
+    30	diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+    31	index 2af0f917..591ef46b 100644
+    32	--- a/tools/analysis/vet_periodic.py
+    33	+++ b/tools/analysis/vet_periodic.py
+    34	@@ -357,7 +357,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+    35	         ss = cd @ sd; Cq = cd @ Cs @ cd.T
+    36	         Wq = np.linalg.inv(Cq)
+    37	         sky_A += Wq; sky_b += Wq @ ss
+    38	-        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
+    39	+        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cq=cq, cds=cd @ cds_pix))
+    40	     if not quarters:
+    41	         return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_orientation(cds_seen),
+    42	                     orient_unknown=orient_unknown) if nq_wcs else None
+    43	@@ -379,7 +379,9 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+    44	     # The mission-average depth is itself measured from this light curve: an accepted approximation (it averages all
+    45	     # quarters, so no single quarter's noise sets the cut), noted in the review of 36954605, point 5.
+    46	     dref = depth_ref if depth_ref is not None else np.nan
+    47	-    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref / math.sqrt(x['vd_sel']) >= 2
+    48	+    # vd_sel is the error of the CROWDSAP-scaled depth, so the expected depth is scaled too (DeepSeek final check:
+    49	+    # dref / sqrt(vd_sel) overstated a crowded quarter's snr by 1 / CROWDSAP)
+    50	+    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref * x['cq'] / math.sqrt(x['vd_sel']) >= 2
+    51	             and np.all(np.isfinite(x['cds']))]
+    52	     out['nq_fit'] = len(fitq)
+    53	     if not fitq:
+    54	@@ -618,7 +620,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+    55	     # the sky with that quarter's WCS and combine there (inverse covariance). The detector-frame values stay
+    56	     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
+    57	     # the mission-average shift follows the whole aperture's dip, CROWDSAP x the PDC depth: scale the pooled offset as
+    58	-    # the per-quarter fit does (missing CROWDSAP -> 1; <= 0 -> indeterminate)
+    59	+    # the per-quarter fit does
+    60	     # (only 0 < CROWDSAP < 1 rescales; a missing, zero or > 1 value leaves the raw offset, so the v2.3 veto is never
+    61	     # weakened by a bad crowding value: Code Router review of the rule)
+    62	     cwi = out.get('crowd_intr', np.nan)
+    63	@@ -834,6 +836,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+    64	     # offsets) or the shift itself is indeterminate, v2.3's pooled detector-frame rule decides (cen_sig_det,
+    65	     # cen_offset_pix_det), named centroid-offset-pooled. Without it, weak near-threshold signals could no longer fail
+    66	     # the centroid test (568 of 2,246 snr >= 7 rows in the full main06-09 re-vet at 38eb7838).
+    67	+    if 'cen_sig_det' not in o and 'cen_mirrored' not in o:
+    68	+        # rows from versions before 2.4 (re-scored with --legacy-rows) carry only the detector-frame values, under the
+    69	+        # old names: use them, or the centroid test would silently not run (DeepSeek final check)
+    70	+        # (written into the row, which verdict() annotates in place anyway)
+    71	+        o['cen_sig_det'] = o.get('cen_sig', np.nan); o['cen_offset_pix_det'] = o.get('cen_offset_pix', np.nan)
+    72	     pooled = (o.get('cen_indeterminate') == 1 or o.get('cen_offset_indeterminate') == 1
+    73	               or o.get('cen_offset_uncalibrated') == 1)
+    74	     # Which estimator decides (2026-12-17, scorecard + held-out + inverted false alarms): the per-quarter sky fit is
+    75	@@ -854,7 +861,10 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+    76	         if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0:
+    77	             f.append('centroid-offset-pooled' if pooled else 'centroid-offset')
+    78	         elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
+    79	-        if (not pooled and o.get('cen_indeterminate') == 0 and g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0
+    80	+        # also when only uncalibrated (< 3 null offsets): on a mirrored star the pooled shift can cancel a real sky
+    81	+        # offset, so a fail-level sky offset must at least ask for a difference image (DeepSeek final check)
+    82	+        sky_ok = o.get('cen_indeterminate') == 0 and o.get('cen_offset_indeterminate') != 1
+    83	+        if (sky_ok and (not pooled or o.get('cen_mirrored') == 1) and g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0
+    84	                 and not any(x.startswith('centroid-offset') for x in f)):
+    85	             warn.append('centroid-sky-offset')
+    86	             if 'centroid-check' not in warn:
+    87	diff --git a/vet.conf b/vet.conf
+    88	index 8c529420..f9d773fd 100644
+    89	--- a/vet.conf
+    90	+++ b/vet.conf
+    91	@@ -1,8 +1,8 @@
+    92	 # Settings for .github/workflows/vet-oracle.yml (push to branch vet-oracle-run; Oracle self-hosted runner)
+    93	 # (earlier settings: see git history of this file)
+    94	-# rv1 (2026-12-17): main06-09 re-vet (13,825 rows, from vet-v24-run) with vetter v2.4 4c474b93 (final PR #13 head),
+    95	-# replacing the provisional 2b0e1953 numbers; then the fainv10k inverted false alarms, v2.3 vs v2.4.
+    96	+# fin1 (2026-12-17): PR #13 final evaluation at vet-v24 0a01c46d: main06-09 re-vet (13,825 rows), then fainv10k inverted
+    97	+# false alarms, held-out DR25 (438 confirmed, 590 FPs) and the scorecard (8 per quiet star), v2.3 vs v2.4.
+    98	 CANDIDATES=data/revet_main0609_all_candidates.csv
+    99	 VET_ARGS="--min-events 3 --known data/known/dr25_koi_ephem.csv"
+   100	 ORACLE_SHARDS=22
+   101	-ORACLE_SCRIPT=scripts/analysis/fa_oracle.sh
+   102	+ORACLE_SCRIPT=scripts/analysis/final_oracle.sh
+
+
+===== FILE: llm/facts/rev1/0a01c46d.diff (95 lines) =====
+     1	commit 0a01c46d vet_periodic v2.4, DeepSeek final check: quarter choice compares the CROWDSAP-scaled expected depth with the scaled depth error (crowded quarters' snr was overstated by 1/CROWDSAP); an uncalibrated mirrored star's fail-level sky offset still warns (centroid-sky-offset); pre-2.4 rows use their detector-frame cen_sig/cen_offset_pix so the centroid test runs; stale comment; 2 tests (32)
+     2	
+     3	diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+     4	index 4d3a8165..69f3dcb2 100644
+     5	--- a/tests/py/test_vet_v24.py
+     6	+++ b/tests/py/test_vet_v24.py
+     7	@@ -526,9 +526,30 @@ def test_v24_missing_data_paths():
+     8	     assert 'centroid-check' in o['warn'].split(), o
+     9	     assert vp._cd_ok(KEPLER_CD) and not vp._cd_ok(np.array([[1.0, 1.0], [1.0, 1.0 + 1e-9]]))
+    10	 
+    11	+def test_v24_uncalibrated_mirrored_sky_offset_warns():
+    12	+    """Mirrored star, < 3 null offsets (uncalibrated): the pooled rule decides, but a fail-level sky offset the pooled
+    13	+    shift does not show must still ask for a difference image (DeepSeek final check)."""
+    14	+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1,
+    15	+                cen_mirrored=1, cen_n_quarters_fit=4, cen_sig=8.0, cen_offset_pix=5.0, cen_sig_det=4.0, cen_offset_pix_det=1.0)
+    16	+    assert 'centroid-offset' not in o['fails'], o
+    17	+    assert 'centroid-sky-offset' in o['warn'] and 'centroid-check' in o['warn'], o
+    18	+    # not on an unmirrored star, where the pooled shift measures the same vector
+    19	+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1,
+    20	+                cen_mirrored=0, cen_n_quarters_fit=4, cen_sig=8.0, cen_offset_pix=5.0, cen_sig_det=4.0, cen_offset_pix_det=0.4)
+    21	+    assert 'centroid-sky-offset' not in o['warn'], o
+    22	+
+    23	+
+    24	+def test_v24_legacy_row_centroid_still_tested():
+    25	+    """A pre-2.4 row has only cen_sig / cen_offset_pix (detector frame): the centroid rule must use them, not skip."""
+    26	+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=8.0, cen_offset_pix=5.0)
+    27	+    assert 'centroid-offset' in o['fails'], o
+    28	+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=8.0, cen_offset_pix=2.0)
+    29	+    assert 'centroid-offset' not in o['fails'] and 'centroid-check' in o['warn'], o
+    30	+
+    31	+
+    32	 if __name__ == '__main__':
+    33	     names = [n for n in list(globals()) if n.startswith('test_')]
+    34	     for name in names:
+    35	         globals()[name](); print('ok', name)
+    36	-    assert len(names) == 30 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
+    37	+    assert len(names) == 32 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
+    38	     print(f'{len(names)} tests ok')
+    39	diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+    40	index 2af0f917..591ef46b 100644
+    41	--- a/tools/analysis/vet_periodic.py
+    42	+++ b/tools/analysis/vet_periodic.py
+    43	@@ -357,7 +357,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+    44	         ss = cd @ sd; Cq = cd @ Cs @ cd.T
+    45	         Wq = np.linalg.inv(Cq)
+    46	         sky_A += Wq; sky_b += Wq @ ss
+    47	-        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
+    48	+        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cq=cq, cds=cd @ cds_pix))
+    49	     if not quarters:
+    50	         return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_orientation(cds_seen),
+    51	                     orient_unknown=orient_unknown) if nq_wcs else None
+    52	@@ -379,7 +379,9 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+    53	     # The mission-average depth is itself measured from this light curve: an accepted approximation (it averages all
+    54	     # quarters, so no single quarter's noise sets the cut), noted in the review of 36954605, point 5.
+    55	     dref = depth_ref if depth_ref is not None else np.nan
+    56	-    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref / math.sqrt(x['vd_sel']) >= 2
+    57	+    # vd_sel is the error of the CROWDSAP-scaled depth, so the expected depth is scaled too (DeepSeek final check:
+    58	+    # dref / sqrt(vd_sel) overstated a crowded quarter's snr by 1 / CROWDSAP)
+    59	+    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref * x['cq'] / math.sqrt(x['vd_sel']) >= 2
+    60	             and np.all(np.isfinite(x['cds']))]
+    61	     out['nq_fit'] = len(fitq)
+    62	     if not fitq:
+    63	@@ -618,7 +620,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+    64	     # the sky with that quarter's WCS and combine there (inverse covariance). The detector-frame values stay
+    65	     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
+    66	     # the mission-average shift follows the whole aperture's dip, CROWDSAP x the PDC depth: scale the pooled offset as
+    67	-    # the per-quarter fit does (missing CROWDSAP -> 1; <= 0 -> indeterminate)
+    68	+    # the per-quarter fit does
+    69	     # (only 0 < CROWDSAP < 1 rescales; a missing, zero or > 1 value leaves the raw offset, so the v2.3 veto is never
+    70	     # weakened by a bad crowding value: Code Router review of the rule)
+    71	     cwi = out.get('crowd_intr', np.nan)
+    72	@@ -834,6 +836,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+    73	     # offsets) or the shift itself is indeterminate, v2.3's pooled detector-frame rule decides (cen_sig_det,
+    74	     # cen_offset_pix_det), named centroid-offset-pooled. Without it, weak near-threshold signals could no longer fail
+    75	     # the centroid test (568 of 2,246 snr >= 7 rows in the full main06-09 re-vet at 38eb7838).
+    76	+    if 'cen_sig_det' not in o and 'cen_mirrored' not in o:
+    77	+        # rows from versions before 2.4 (re-scored with --legacy-rows) carry only the detector-frame values, under the
+    78	+        # old names: use them, or the centroid test would silently not run (DeepSeek final check)
+    79	+        # (written into the row, which verdict() annotates in place anyway)
+    80	+        o['cen_sig_det'] = o.get('cen_sig', np.nan); o['cen_offset_pix_det'] = o.get('cen_offset_pix', np.nan)
+    81	     pooled = (o.get('cen_indeterminate') == 1 or o.get('cen_offset_indeterminate') == 1
+    82	               or o.get('cen_offset_uncalibrated') == 1)
+    83	     # Which estimator decides (2026-12-17, scorecard + held-out + inverted false alarms): the per-quarter sky fit is
+    84	@@ -854,7 +861,10 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+    85	         if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0:
+    86	             f.append('centroid-offset-pooled' if pooled else 'centroid-offset')
+    87	         elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
+    88	-        if (not pooled and o.get('cen_indeterminate') == 0 and g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0
+    89	+        # also when only uncalibrated (< 3 null offsets): on a mirrored star the pooled shift can cancel a real sky
+    90	+        # offset, so a fail-level sky offset must at least ask for a difference image (DeepSeek final check)
+    91	+        sky_ok = o.get('cen_indeterminate') == 0 and o.get('cen_offset_indeterminate') != 1
+    92	+        if (sky_ok and (not pooled or o.get('cen_mirrored') == 1) and g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0
+    93	                 and not any(x.startswith('centroid-offset') for x in f)):
+    94	             warn.append('centroid-sky-offset')
+    95	             if 'centroid-check' not in warn:
