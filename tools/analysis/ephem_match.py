@@ -38,7 +38,8 @@ def times(p, t, lo=T0, hi=T1):
 
 def match(p1, t1, d1, p2, t2, d2):
     """ratio string when p1 ~ (m/n) p2 (drift over the baseline < half the longer duration) and >= 80 % of the
-    longer-period signal's transits fall within that half-duration of a transit of the other; else None."""
+    longer-period signal's transits that can coincide (1 in k for a ratio with denominator k) fall within that
+    half-duration of a transit of the other; else None."""
     import numpy as np
     win = 0.5 * max(d1, d2)
     for q in RATIOS:
@@ -51,7 +52,11 @@ def match(p1, t1, d1, p2, t2, d2):
             continue
         ph = (tt - ts) % ps
         hit = np.minimum(ph, ps - ph) < win
-        if hit.mean() >= 0.8:
+        # For a non-integer ratio (e.g. 3:2) only one in every k transits of the longer signal can coincide with a
+        # transit of the shorter one (k = denominator of P_long/P_short in lowest terms), so 80 % of all of them
+        # could never be reached and those RATIOS were dead (code review 2026-12-17): require 80 % of 1/k.
+        k = max(q, 1 / q).denominator
+        if hit.mean() >= 0.8 / k:
             return f'{q.numerator}:{q.denominator}'
     return None
 
