@@ -148,7 +148,10 @@ for kic in stars:
                     # photocentre moves away from the dimming source, in proportion to the dip at each cadence
                     # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
                     upix = np.linalg.solve(cd, -src)
-                    lc['cx'][sel] += dip[sel] * upix[0]; lc['cy'][sel] += dip[sel] * upix[1]
+                    # the flux-weighted centroid follows the WHOLE aperture's fractional dip, dip x CROWDSAP (the SAP
+                    # dip above), not the PDC depth (DeepSeek check of the fix, 2026-12-17)
+                    ap_dip = dip[sel] * crowd[sel]
+                    lc['cx'][sel] += ap_dip * upix[0]; lc['cy'][sel] += ap_dip * upix[1]
             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
             for name, m in vers:
                 try:
