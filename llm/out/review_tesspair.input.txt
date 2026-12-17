@@ -1,0 +1,406 @@
+You are reviewing a small pilot that tests whether TESS full-frame images can pin down the period of a long-period planet that Kepler saw transit only once.
+Method: tess_deep.py (excerpt attached, lines 440-560 of the file) scans trial periods P in [pmin, pmax] from the single Kepler transit time t1; for each P it stacks TESS data at t1 + n*P and gives a Bayes factor; periods are labelled Kepler-excluded, TESS-excluded (BF <= 1/100), TESS-supported (BF >= 100) or open.
+The patch adds `_ranges()` so the JSON keeps all contiguous runs of supported / excluded periods (not just the first 50 periods).
+tess_pair_list.py builds the test list: confirmed long-period Kepler planets as periodic "controls", the same planets re-entered as one transit ("pseudo-singles", the transit nearest MJD 55700, pmin = max(30, 0.55 P), pmax = min(5000, 2.5 P)), and 4 of our own single-transit leads.
+tess_pair_eval.py scores it: for a pseudo-single, is the true period inside a supported range (within tol = duration / (2 n_cycles))? Is it wrongly inside an excluded range? Which P*n/m aliases are supported?
+
+Questions:
+1. Is `_ranges()` correct (off-by-one at the ends, the max_n trimming keeping original order)?
+2. In tess_pair_list.py: is the pseudo-single epoch right (koi_time0bk is BKJD; MJD = BKJD + 2454833 - 2400000.5)? Is pmin = 0.55 P a sensible choice given that Kepler excludes P/2 by measurement, and does anything in analyse_single make pmin/pmax choices bias the result?
+3. In tess_pair_eval.py: is the tolerance for "true period hit" sensible, and are there scoring errors (e.g. how `true_excluded` is defined, key matching between JSON and input.csv by (kic, kind, name) where tess_deep turns kind 'control' rows into name tags)?
+4. Anything in analyse_single that would make the pseudo-single test pass or fail for the wrong reason (e.g. the attenuation factor, the depth used, the Kepler exclusion using the same event).
+List bugs as high / medium / low with file:line. Be concise; no praise.
+
+
+===== FILE: llm/facts/tesspair/tess_deep_ranges.patch (33 lines) =====
+     1	diff --git a/tools/analysis/tess_deep.py b/tools/analysis/tess_deep.py
+     2	index cb800816..958b3a2a 100644
+     3	--- a/tools/analysis/tess_deep.py
+     4	+++ b/tools/analysis/tess_deep.py
+     5	@@ -483,6 +483,18 @@ def analyse_periodic(ser, prior, dur, depth, noise, cad, rng, n_inj=20, n_null=9
+     6	     return out
+     7	 
+     8	 
+     9	+def _ranges(Ps, m, max_n=200):
+    10	+    """Contiguous runs of trial periods where m is True, as [lo, hi] pairs (at most max_n, the longest kept)."""
+    11	+    m = np.asarray(m, bool)
+    12	+    if not m.any():
+    13	+        return []
+    14	+    d = np.diff(np.concatenate([[0], m.astype(int), [0]]))
+    15	+    a, b = np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
+    16	+    if len(a) > max_n:
+    17	+        keep = np.sort(np.argsort(b - a)[::-1][:max_n]); a, b = a[keep], b[keep]
+    18	+    return [[round(float(Ps[i]), 3), round(float(Ps[j]), 3)] for i, j in zip(a, b)]
+    19	+
+    20	+
+    21	 def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdepth=None):
+    22	     """Single-transit candidate: per trial period, Kepler exclusion and TESS Bayes factor."""
+    23	     nmax_t = max(1.0, (ser.t.max() - t1) / pmin) if ser.t.size else 1.0
+    24	@@ -516,7 +528,8 @@ def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdep
+    25	     frac = lambda m: float(m.sum() / max(allowed.sum(), 1))  # noqa: E731
+    26	     out = dict(n_trial=int(len(Ps)), frac_kepler_excluded=float(kex.mean()), frac_tess_excluded=frac(res == 2),
+    27	                frac_tess_supported=frac(res == 3), frac_tess_covered=frac(allowed & (n_cov > 0)),
+    28	-               supported_periods=[round(float(p), 3) for p in Ps[res == 3][:50]])
+    29	+               supported_periods=[round(float(p), 3) for p in Ps[res == 3][:50]],
+    30	+               supported_ranges=_ranges(Ps, res == 3), excluded_ranges=_ranges(Ps, res == 2, max_n=400))
+    31	     if out['frac_tess_supported'] > 0:
+    32	         out['label'], out['note'] = 'mixed', f"TESS dips at {int((res == 3).sum())} trial periods; look by eye"
+    33	     elif out['frac_tess_excluded'] > 0.05:
+
+
+===== FILE: llm/facts/tesspair/tess_deep_single_excerpt.py (121 lines) =====
+     1	        n = np.round((ser.t - t0) / P)
+     2	        var = prior.get('sig_t', 0.0) ** 2 + (n * prior.get('sig_P', 0.0)) ** 2 + 2 * n * prior.get('cov_tp', 0.0)
+     3	        cut = np.abs(ser.t - (t0 + n * P)) < kk * np.sqrt(np.maximum(var, 0.0)) + dur
+     4	        sn = Series(ser.t[~cut], ser.r[~cut], ser.sec[~cut])
+     5	        for _ in range(n_null):
+     6	            u = rng.uniform(sep, P - sep)
+     7	            dn, en, kn = stack(sn, Pg, tg + u, dur, noise, cad, period=P)
+     8	            if not (kn > 0).any():
+     9	                continue
+    10	            nulls.append((dn, en))
+    11	            d0, e0, k0 = stack(sn, [P], [t0 + u], dur, noise, cad, period=P)
+    12	            if k0[0] > 0:
+    13	                z.append(d0[0] / e0[0])
+    14	    z = np.array(z)
+    15	    infl = max(1.0, robust_std(z)) if z.size >= 20 else 1.0
+    16	    out['error_inflation'] = float(infl); out['n_null_used'] = len(nulls); out['phase_lost'] = lost
+    17	    e = e * infl
+    18	    ew = e[has]
+    19	    e_typ = float(np.exp(np.sum(w[has] * np.log(ew)) / max(np.sum(w[has]), 1e-300))) if has.any() else np.inf
+    20	    out['e_typ'] = e_typ
+    21	    out['snr_exp'] = float(deff / e_typ) if np.isfinite(e_typ) else 0.0
+    22	    out['lbf'] = log_bf(d, e, w, deff) if has.any() else 0.0
+    23	    i = int(np.argmax(np.where(has, d / e, -np.inf))) if has.any() else 0
+    24	    out['best'] = dict(P=float(Pg[i]), t=float(tg[i]), depth=float(d[i]) if has.any() else float('nan'),
+    25	                       err=float(e[i]), n=int(k[i]))
+    26	    # depth averaged over the prior (posterior-weighted with free depth would favour noise peaks)
+    27	    if has.any():
+    28	        ww = w[has] / e[has] ** 2
+    29	        out['depth_prior_mean'] = float(np.sum(ww * d[has]) / ww.sum())
+    30	        out['depth_prior_err'] = float(1 / math.sqrt(np.sum(w[has] / np.sum(w[has]) / e[has] ** 2)))
+    31	    else:
+    32	        out['depth_prior_mean'] = out['depth_prior_err'] = float('nan')
+    33	    out['depth_ratio'] = out['best']['depth'] / deff if deff > 0 else float('nan')
+    34	    # limit on the processed depth, converted to a true (Kepler-scale) depth
+    35	    out['depth_limit'] = depth_limit(d, e, w) / att if has.any() else float('nan')
+    36	    nl = np.array([log_bf(dn, en * infl, w, deff) for dn, en in nulls])
+    37	    out['null_lbf'] = nl.tolist()
+    38	    out['null_exceed'] = int(np.sum(nl >= out['lbf']))
+    39	    out['fap'] = float((1 + out['null_exceed']) / (1 + len(nl))) if len(nl) else float('nan')
+    40	    inj = [0.0 if r is None else (log_bf(r[0], r[1] * infl, w, deff) if (r[2] > 0).any() else 0.0) for r in runs]
+    41	    out['inj_lbf'] = inj
+    42	    out['inj_rec'] = float(np.mean(np.array(inj) >= LN100)) if inj else float('nan')
+    43	    out['label'], out['note'] = verdict(out)
+    44	    return out
+    45	
+    46	
+    47	def _ranges(Ps, m, max_n=200):
+    48	    """Contiguous runs of trial periods where m is True, as [lo, hi] pairs (at most max_n, the longest kept)."""
+    49	    m = np.asarray(m, bool)
+    50	    if not m.any():
+    51	        return []
+    52	    d = np.diff(np.concatenate([[0], m.astype(int), [0]]))
+    53	    a, b = np.flatnonzero(d == 1), np.flatnonzero(d == -1) - 1
+    54	    if len(a) > max_n:
+    55	        keep = np.sort(np.argsort(b - a)[::-1][:max_n]); a, b = a[keep], b[keep]
+    56	    return [[round(float(Ps[i]), 3), round(float(Ps[j]), 3)] for i, j in zip(a, b)]
+    57	
+    58	
+    59	def analyse_single(ser, kser, t1, dur, depth, pmin, pmax, noise, cad, ksig, kdepth=None):
+    60	    """Single-transit candidate: per trial period, Kepler exclusion and TESS Bayes factor."""
+    61	    nmax_t = max(1.0, (ser.t.max() - t1) / pmin) if ser.t.size else 1.0
+    62	    step = dur / 4 / nmax_t
+    63	    Ps = np.arange(pmin, pmax, step)
+    64	    res = np.zeros(len(Ps), int)   # 0 open, 1 Kepler-excluded, 2 TESS-excluded, 3 TESS-supported
+    65	    # Kepler: a period is excluded when Kepler measured another predicted time and found it at least 5 sigma
+    66	    # shallower than the event (a measurement, not just coverage, so a real second dip keeps the period open)
+    67	    kex = np.zeros(len(Ps), bool)
+    68	    cad_k = 29.4244 / 1440
+    69	    kd = depth if kdepth is None else kdepth
+    70	    for c in range(1, int((kser.t.max() - kser.t.min()) / pmin) + 2):
+    71	        for sgn in (1, -1):
+    72	            tc = t1 + sgn * c * Ps
+    73	            d, k, no, _, _, q = measure(kser, tc, dur)
+    74	            with np.errstate(invalid='ignore'):
+    75	                e = ksig * np.sqrt(q)
+    76	                kex |= (k >= 0.5 * dur / cad_k) & (no >= 10) & np.isfinite(d) & ((kd - d) / e >= 5)
+    77	    lbf = np.zeros(len(Ps)); n_cov = np.zeros(len(Ps), int)
+    78	    if ser.t.size:
+    79	        chunk = 20000
+    80	        for j in range(0, len(Ps), chunk):
+    81	            d, e, k = stack(ser, Ps[j:j + chunk], np.full(len(Ps[j:j + chunk]), t1), dur, noise, cad)
+    82	            with np.errstate(invalid='ignore', divide='ignore'):
+    83	                lbf[j:j + chunk] = np.where(k > 0, (2 * d * depth - depth ** 2) / (2 * e ** 2), 0.0)
+    84	            n_cov[j:j + chunk] = k
+    85	    res[kex] = 1
+    86	    res[(~kex) & (lbf <= -LN100)] = 2
+    87	    res[(~kex) & (lbf >= LN100)] = 3
+    88	    allowed = ~kex
+    89	    frac = lambda m: float(m.sum() / max(allowed.sum(), 1))  # noqa: E731
+    90	    out = dict(n_trial=int(len(Ps)), frac_kepler_excluded=float(kex.mean()), frac_tess_excluded=frac(res == 2),
+    91	               frac_tess_supported=frac(res == 3), frac_tess_covered=frac(allowed & (n_cov > 0)),
+    92	               supported_periods=[round(float(p), 3) for p in Ps[res == 3][:50]],
+    93	               supported_ranges=_ranges(Ps, res == 3), excluded_ranges=_ranges(Ps, res == 2, max_n=400))
+    94	    if out['frac_tess_supported'] > 0:
+    95	        out['label'], out['note'] = 'mixed', f"TESS dips at {int((res == 3).sum())} trial periods; look by eye"
+    96	    elif out['frac_tess_excluded'] > 0.05:
+    97	        out['label'], out['note'] = "can't test", f"TESS rules out {out['frac_tess_excluded']:.0%} of the allowed periods"
+    98	    else:
+    99	        out['label'], out['note'] = "can't test", (f"TESS covers {out['frac_tess_covered']:.0%} of allowed periods but "
+   100	                                                   f"excludes {out['frac_tess_excluded']:.1%}")
+   101	    return out, Ps, res, lbf
+   102	
+   103	
+   104	# ------------------------------------------------------------------ detrending
+   105	def running_median(t, f, use, w, step=None):
+   106	    """Local trend: on a coarse grid, a quadratic fitted to f[use] within +-w/2 (one 4-sigma clip), evaluated at
+   107	    the grid point and interpolated. A quadratic, not a median, so curved variability is followed across
+   108	    protected windows instead of leaving a bump there (a median of the window edges is biased by the
+   109	    curvature exactly where the transits are)."""
+   110	    step = step or max(w / 10, 0.02)
+   111	    g = np.arange(t.min(), t.max() + step, step)
+   112	    tu, fu = t[use], f[use]
+   113	    a = np.searchsorted(tu, g - w / 2); b = np.searchsorted(tu, g + w / 2)
+   114	    m = np.full(len(g), np.nan)
+   115	    for i, (x, y) in enumerate(zip(a, b)):
+   116	        if y - x < 10:
+   117	            continue
+   118	        dt = (tu[x:y] - g[i]) / w; ff = fu[x:y]
+   119	        left, right = np.sum(dt < 0), np.sum(dt > 0)
+   120	        deg = 2 if min(left, right) >= 5 else (1 if min(left, right) >= 2 else 0)
+   121	        keep = np.ones(len(dt), bool)
+
+
+===== FILE: llm/facts/tesspair/tess_pair_list.py (113 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Input list for the TESS pairing pilot (tools/analysis/tess_deep.py on long-period and single-transit Kepler signals).
+     3	
+     4	Usage:  tess_pair_list.py --out DIR [--probe] [--n-controls 40] [--min-depth 2500]
+     5	Writes DIR/pair_list.csv with the tess_deep columns (kic, period_d, epoch_mjd, duration_h, depth_ppm, n_tr, kind, name,
+     6	pmin, pmax) plus true_period_d and source. Three groups:
+     7	  1. control     confirmed long-period KOIs (NASA Exoplanet Archive cumulative table, P >= 100 d, depth >= MIN ppm,
+     8	                 Kp <= 15.5) as periodic signals: does TESS back a known transit when it should?
+     9	  2. pseudo      the same planets entered as single transits (one Kepler epoch, no period): does the single-transit
+    10	                 period scan find TESS dips at the true period, and exclude the rest?
+    11	  3. single      our own single-transit leads plus published Kepler single transits (VizieR; read with --probe first).
+    12	--probe writes DIR/probe.txt: VizieR catalogue search results and the columns of each candidate table."""
+    13	import argparse, csv, io, math, os, sys, urllib.parse, urllib.request
+    14	
+    15	BKJD_TO_MJD = 2454833.0 - 2400000.5
+    16	TAP = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
+    17	COLS = ['kic', 'period_d', 'epoch_mjd', 'duration_h', 'depth_ppm', 'n_tr', 'kind', 'name', 'pmin', 'pmax',
+    18	        'true_period_d', 'source']
+    19	
+    20	# our own single-transit leads (candidates/README.md): kic, mid-time MJD, depth ppm, duration h, pmin d
+    21	OWN_SINGLES = [
+    22	    (10284655, 55990.74, 1150, 15.0, 434, 'ours: best single'),
+    23	    (7541738, 55481.57, 670, 15.0, 530, 'ours: marginal single'),
+    24	    (7694531, 56185.19, 340, 10.5, 292, 'ours: marginal single'),
+    25	    (5868059, 56366.9, 418, 12.5, 200, 'ours: Q16 single'),
+    26	]
+    27	
+    28	
+    29	def tap(query):
+    30	    u = TAP + '?' + urllib.parse.urlencode(dict(query=query, format='csv'))
+    31	    with urllib.request.urlopen(u, timeout=120) as r:
+    32	        return list(csv.DictReader(io.StringIO(r.read().decode())))
+    33	
+    34	
+    35	def controls(n, min_depth):
+    36	    q = ("select kepid,kepoi_name,kepler_name,koi_period,koi_time0bk,koi_duration,koi_depth,koi_kepmag "
+    37	         "from cumulative where koi_disposition='CONFIRMED' and koi_period>=100 and koi_depth>=%d "
+    38	         "and koi_kepmag<=15.5 order by koi_depth desc" % min_depth)
+    39	    rows = tap(q)
+    40	    seen, out = set(), []
+    41	    for r in rows:
+    42	        kic = int(r['kepid'])
+    43	        if kic in seen:
+    44	            continue
+    45	        seen.add(kic)
+    46	        P = float(r['koi_period']); t0 = float(r['koi_time0bk']) + BKJD_TO_MJD
+    47	        dur = float(r['koi_duration']); dep = float(r['koi_depth'])
+    48	        name = (r['kepler_name'] or r['kepoi_name']).replace(' ', '')
+    49	        n_tr = int(1470 / P) + 1
+    50	        out.append(dict(kic=kic, period_d=f'{P:.8f}', epoch_mjd=f'{t0:.6f}', duration_h=f'{dur:.3f}',
+    51	                        depth_ppm=f'{dep:.1f}', n_tr=n_tr, kind='control', name=name, pmin='', pmax='',
+    52	                        true_period_d=f'{P:.6f}', source='archive cumulative CONFIRMED'))
+    53	        # pseudo-single: the transit nearest the middle of the Kepler data (MJD ~55700)
+    54	        k = round((55700.0 - t0) / P)
+    55	        t1 = t0 + k * P
+    56	        pmin = max(30.0, 0.55 * P); pmax = min(5000.0, 2.5 * P)
+    57	        out.append(dict(kic=kic, period_d='', epoch_mjd=f'{t1:.6f}', duration_h=f'{dur:.3f}', depth_ppm=f'{dep:.1f}',
+    58	                        n_tr=1, kind='single', name=name + '_pseudo', pmin=f'{pmin:.1f}', pmax=f'{pmax:.1f}',
+    59	                        true_period_d=f'{P:.6f}', source='pseudo-single of a confirmed planet'))
+    60	        if len(seen) >= n:
+    61	            break
+    62	    return out
+    63	
+    64	
+    65	def own():
+    66	    return [dict(kic=k, period_d='', epoch_mjd=t, duration_h=d, depth_ppm=dep, n_tr=1, kind='single', name='single',
+    67	                 pmin=pm, pmax=5000, true_period_d='', source=s) for k, t, dep, d, pm, s in OWN_SINGLES]
+    68	
+    69	
+    70	def probe(path):
+    71	    from astroquery.vizier import Vizier
+    72	    lines = []
+    73	    for kw in ['Kepler single transit', 'Kepler long-period transiting planets', 'Kawahara Masuda',
+    74	               'Foreman-Mackey long-period', 'Uehara single transit', 'Planet Hunters long period Kepler',
+    75	               'Herman single transit Kepler', 'Kepler single-transit candidates']:
+    76	        try:
+    77	            cats = Vizier.find_catalogs(kw)
+    78	            for k, v in cats.items():
+    79	                lines.append(f'[{kw}] {k}: {v.description}')
+    80	        except Exception as e:  # noqa: BLE001
+    81	            lines.append(f'[{kw}] error {e}')
+    82	    ids = sorted({l.split(']')[1].split(':')[0].strip() for l in lines if '] J/' in l})
+    83	    v = Vizier(row_limit=4, columns=['**'])
+    84	    for cid in ids:
+    85	        try:
+    86	            for t in v.get_catalogs(cid):
+    87	                lines.append(f'== {cid} table {t.meta.get("name")} rows(shown) {len(t)} cols: {", ".join(t.colnames)}')
+    88	                for r in t[:3]:
+    89	                    lines.append('   ' + ' | '.join(str(r[c]) for c in t.colnames[:16]))
+    90	        except Exception as e:  # noqa: BLE001
+    91	            lines.append(f'== {cid} error {e}')
+    92	    open(path, 'w').write('\n'.join(lines) + '\n')
+    93	    print('\n'.join(lines))
+    94	
+    95	
+    96	def main():
+    97	    ap = argparse.ArgumentParser()
+    98	    ap.add_argument('--out', required=True)
+    99	    ap.add_argument('--probe', action='store_true')
+   100	    ap.add_argument('--n-controls', type=int, default=40)
+   101	    ap.add_argument('--min-depth', type=float, default=2500)
+   102	    a = ap.parse_args()
+   103	    os.makedirs(a.out, exist_ok=True)
+   104	    if a.probe:
+   105	        probe(os.path.join(a.out, 'probe.txt'))
+   106	    rows = own() + controls(a.n_controls, a.min_depth)
+   107	    with open(os.path.join(a.out, 'pair_list.csv'), 'w', newline='') as f:
+   108	        w = csv.DictWriter(f, fieldnames=COLS); w.writeheader(); w.writerows(rows)
+   109	    print(f'{len(rows)} rows -> {a.out}/pair_list.csv')
+   110	
+   111	
+   112	if __name__ == '__main__':
+   113	    main()
+
+
+===== FILE: llm/facts/tesspair/tess_pair_eval.py (115 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Score the TESS pairing pilot: tools/analysis/tess_deep.py results on tools/analysis/tess_pair_list.py's list.
+     3	
+     4	Usage:  tess_pair_eval.py RESULTS_DIR [--list input.csv] [--out report.md]
+     5	RESULTS_DIR holds tess_deep's per-signal JSON files (and input.csv, the list with true_period_d and source).
+     6	  control  periodic known planets: TESS label (backs / rules out / can't test / mixed) against the expected SNR.
+     7	  pseudo   a known planet entered as a single transit: is the true period among the periods TESS supports
+     8	           (hit), is it among those TESS rules out (false exclusion: a failure of the method), and what share of
+     9	           the allowed periods is left open.
+    10	  single   real single-transit leads: label, share of allowed periods TESS rules out, supported period ranges."""
+    11	import argparse, csv, glob, json, os
+    12	
+    13	
+    14	def near(ranges, P, tol):
+    15	    return any(lo - tol <= P <= hi + tol for lo, hi in ranges)
+    16	
+    17	
+    18	def alias_hit(ranges, P, tol, nmax=4):
+    19	    hits = []
+    20	    for n in range(1, nmax + 1):
+    21	        for m in range(1, nmax + 1):
+    22	            if n == m:
+    23	                continue
+    24	            Pa = P * n / m
+    25	            if near(ranges, Pa, tol * n / m):
+    26	                hits.append(f'{n}/{m}')
+    27	    return hits
+    28	
+    29	
+    30	def main():
+    31	    ap = argparse.ArgumentParser()
+    32	    ap.add_argument('dir')
+    33	    ap.add_argument('--list')
+    34	    ap.add_argument('--out')
+    35	    a = ap.parse_args()
+    36	    lst = a.list or os.path.join(a.dir, 'input.csv')
+    37	    meta = {}
+    38	    for r in csv.DictReader(open(lst)):
+    39	        meta[(int(r['kic']), r['kind'], (r.get('name') or '').strip())] = r
+    40	    rows = []
+    41	    for p in sorted(glob.glob(os.path.join(a.dir, '*.json'))):
+    42	        try:
+    43	            j = json.load(open(p))
+    44	        except Exception:  # noqa: BLE001
+    45	            continue
+    46	        if 'kic' not in j:
+    47	            continue
+    48	        kind = j.get('kind')
+    49	        name = j.get('name', '')
+    50	        m = meta.get((int(j['kic']), kind, name)) or meta.get((int(j['kic']), kind, name.replace('_', ' '))) or {}
+    51	        if kind == 'control' and not m:
+    52	            m = next((v for (k, kd, _), v in meta.items() if k == int(j['kic']) and kd == 'control'), {})
+    53	        if kind == 'single' and name.endswith('_pseudo'):
+    54	            kind = 'pseudo'
+    55	        Ptrue = float(m.get('true_period_d') or 0) or None
+    56	        r = dict(kic=j['kic'], name=name, kind=kind, label=j.get('label'), note=j.get('note', ''),
+    57	                 tmag=j.get('tmag'), depth_ppm=j.get('depth_used_ppm'), source=m.get('source', ''),
+    58	                 true_P=Ptrue, n_sectors=j.get('n_sectors_used'))
+    59	        if kind in ('pseudo', 'single'):
+    60	            sup, exc = j.get('supported_ranges', []), j.get('excluded_ranges', [])
+    61	            r.update(frac_kep_excl=j.get('frac_kepler_excluded'), frac_tess_excl=j.get('frac_tess_excluded'),
+    62	                     frac_tess_cov=j.get('frac_tess_covered'), frac_tess_sup=j.get('frac_tess_supported'),
+    63	                     n_sup_ranges=len(sup), sup=sup[:8])
+    64	            if Ptrue:
+    65	                tmax = 60400.0  # ~2024 end of TESS data used here (MJD); n cycles from the event
+    66	                t1 = (j.get('kepler') or {}).get('t1') or 55700.0
+    67	                n = max(1.0, (tmax - t1) / Ptrue)
+    68	                tol = max(j.get('duration_h', 6) / 24 / (2 * n), 0.002)
+    69	                r['true_hit'] = near(sup, Ptrue, tol)
+    70	                r['true_excluded'] = near(exc, Ptrue, 0.0) and not r['true_hit']
+    71	                r['alias_hits'] = alias_hit(sup, Ptrue, tol)
+    72	        else:
+    73	            r.update(snr_exp=j.get('snr_exp'), log10_bf=j.get('log10_bf'), inj_rec=j.get('inj_rec'),
+    74	                     tess_depth=j.get('tess_depth_ppm'), tess_depth_err=j.get('tess_depth_err_ppm'),
+    75	                     n_cov=j.get('n_cov'))
+    76	        rows.append(r)
+    77	    L = []
+    78	    ctl = [r for r in rows if r['kind'] == 'control']
+    79	    L.append(f'## Controls: {len(ctl)} known long-period planets as periodic signals')
+    80	    from collections import Counter
+    81	    L.append('labels: ' + ', '.join(f'{k} {v}' for k, v in Counter(r['label'] for r in ctl).items()))
+    82	    sens = [r for r in ctl if (r.get('snr_exp') or 0) >= 7]
+    83	    L.append(f'expected TESS SNR >= 7: {len(sens)}; of those backs {sum(r["label"] == "backs" for r in sens)}, '
+    84	             f'rules out {sum(r["label"] == "rules out" for r in sens)}')
+    85	    L.append('| planet | KIC | Tmag | depth ppm | transits in TESS | exp. SNR | log10 BF | label |')
+    86	    L.append('|---|---|---|---|---|---|---|---|')
+    87	    for r in sorted(ctl, key=lambda r: -(r.get('snr_exp') or 0)):
+    88	        L.append(f"| {r['name']} | {r['kic']} | {r['tmag']} | {r['depth_ppm'] or 0:.0f} | {r.get('n_cov')} | "
+    89	                 f"{r.get('snr_exp')} | {r.get('log10_bf')} | {r['label']} |")
+    90	    ps = [r for r in rows if r['kind'] == 'pseudo']
+    91	    L.append(f'\n## Pseudo-singles: {len(ps)} known planets entered as one transit')
+    92	    L.append(f"true period supported by TESS: {sum(bool(r.get('true_hit')) for r in ps)}; "
+    93	             f"true period wrongly ruled out: {sum(bool(r.get('true_excluded')) for r in ps)}")
+    94	    L.append('| planet | true P (d) | Kepler excl. | TESS excl. | TESS covered | supported ranges | true P hit | aliases | wrongly excl. |')
+    95	    L.append('|---|---|---|---|---|---|---|---|---|')
+    96	    for r in sorted(ps, key=lambda r: -(r.get('frac_tess_excl') or 0)):
+    97	        L.append(f"| {r['name']} | {r['true_P']:.2f} | {r.get('frac_kep_excl') or 0:.0%} | {r.get('frac_tess_excl') or 0:.0%} | "
+    98	                 f"{r.get('frac_tess_cov') or 0:.0%} | {r.get('n_sup_ranges')} | {r.get('true_hit')} | "
+    99	                 f"{' '.join(r.get('alias_hits') or [])} | {r.get('true_excluded')} |")
+   100	    sg = [r for r in rows if r['kind'] == 'single']
+   101	    L.append(f'\n## Single-transit leads: {len(sg)}')
+   102	    L.append('| KIC | source | depth ppm | Tmag | TESS excl. | TESS covered | supported ranges (d) | label |')
+   103	    L.append('|---|---|---|---|---|---|---|---|')
+   104	    for r in sorted(sg, key=lambda r: -(r.get('frac_tess_excl') or 0)):
+   105	        L.append(f"| {r['kic']} | {r['source']} | {r['depth_ppm'] or 0:.0f} | {r['tmag']} | {r.get('frac_tess_excl') or 0:.1%} | "
+   106	                 f"{r.get('frac_tess_cov') or 0:.0%} | {r.get('sup')} | {r['label']} |")
+   107	    txt = '\n'.join(L) + '\n'
+   108	    if a.out:
+   109	        open(a.out, 'w').write(txt)
+   110	    print(txt)
+   111	    json.dump(rows, open(os.path.join(a.out and os.path.dirname(a.out) or '.', 'pair_eval.json'), 'w'), default=str, indent=1)
+   112	
+   113	
+   114	if __name__ == '__main__':
+   115	    main()
