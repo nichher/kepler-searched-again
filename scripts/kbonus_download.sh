@@ -32,7 +32,9 @@ download() {
   if [ -z "${KR_MAX_PERIOD:-}" ] && [ "${gq:-0}" -lt "${KB_FULL_QUARTERS:-99}" ]; then export KR_MAX_PERIOD=${KB_SHORT_PMAX:-30}; fi
   # kbv6: 85 of 365 searched sources used all 6 passes, nearly all on systematics; background multi-planet systems
   # past a third detection are negligible. KBonus default 3 passes (~29 % less GPU); KR_PASSES overrides.
-  [ -n "${KR_PASSES:-}" ] || export KR_PASSES=${KB_PASSES:-3}
+  # Stage 1 (kbs2, 5,773 searched): 2,340 sources ran pass 3, which gave 5 vetted passes (4 noise, 1 known KOI)
+  # and no background candidate; capping at 2 cuts total fold passes by 20 % (11,913 -> 9,573). Default 2 (cost).
+  [ -n "${KR_PASSES:-}" ] || export KR_PASSES=${KB_PASSES:-2}
   KB_GOODQ=${gq:-0}
   rm -f "$W/kb.fits"
   c=${KB_CACHE:-/root/kbcache}

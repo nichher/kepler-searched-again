@@ -407,6 +407,10 @@ VERSION = '2.3'
 V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
 
 
+# --kbonus only: flipped-control false alarms on KBonus PSF light curves have weak seasons, secondaries and clipped snr
+KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+
+
 def verdict(o, min_events, min_snr=7.0, cuts=None):
     cu = dict(V22_CUTS, **(cuts or {}))
     if o.get('fails') == 'no-data':
@@ -426,6 +430,13 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
         # tests the neighbour, not this source; and the snr must hold without the clipped events
         if not g('snr_clip') >= min_snr: f.append('snr-clipped')
+        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes as
+        # negatives and 193 confirmed planets as positives; held-out pilot flipped passes 3 -> 0. All three only
+        # with --kbonus, so main-run verdicts stay byte-identical (tests/py/test_vet_kbonus_cuts.py).
+        elif g('snr_clip') < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
+        if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
+        if (g('sec_sig') / math.sqrt(scale) >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+                and 'secondary' not in f): f.append('kb-secondary')
     elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
@@ -509,6 +520,7 @@ def main():
                 season_p=a.season_max_p, season_frac=a.season_min_frac)
     if a.kbonus:
         cuts['kbonus'] = 1
+        cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
     print('vet_periodic', cfg, file=sys.stderr)
     known = {}

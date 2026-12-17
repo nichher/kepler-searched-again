@@ -3,7 +3,13 @@ function s = make_tps_input(table_file, report_file, kepler_id)
 %   table_file : output of tools/export_tps.py (one row per cadence)
 %   report_file: NASA's Q01-to-Q17_TPS pipeline report (parameter values)
 % Indices are 0-based, as the Java side would send them; validate_tps_input_structure adds 1.
-  T = load(table_file);
+  T = [];
+  fb = [table_file '.f64'];   % speed (KR_TABLE_BIN=1, tools/export_tps.py): the same doubles, written as binary
+  if exist(fb, 'file') == 2
+    fid = fopen(fb, 'r'); B = fread(fid, Inf, 'double', 0, 'ieee-le'); fclose(fid);
+    if mod(numel(B), 10) == 0 && ~isempty(B), T = reshape(B, [], 10); end
+  end
+  if isempty(T), T = load(table_file); end
   cad = T(:,1); t0 = T(:,2); tm = T(:,3); t1 = T(:,4);
   flux = T(:,5); sig = T(:,6); tgap = T(:,7) ~= 0; cgap = T(:,8) ~= 0; q = T(:,9); qual = T(:,10);
   n = numel(cad);

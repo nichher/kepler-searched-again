@@ -24,9 +24,17 @@ mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
 echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc time \
-  ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
-  libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
+# apt: a mirror mid-sync ("File has unexpected size") made apt-get update fail and killed a whole machine (kbprof,
+# 2026-12-16). Retry update; then try the install whatever update said (a partial index is usually enough), and fail
+# only if the install itself fails twice.
+for a in 1 2 3 4; do apt-get update -q >/tmp/apt_update.log 2>&1 && break; echo "apt-get update attempt $a failed: $(grep -m1 '^E:' /tmp/apt_update.log)"; sleep $((20 * a)); done
+for a in 1 2; do
+  apt-get install -y -q --no-install-recommends build-essential git curl bc time \
+    ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
+    libfftw3-dev libopenblas0-pthread >/tmp/apt_install.log 2>&1 && break
+  [ $a = 2 ] && { echo "apt failed"; tail -5 /tmp/apt_install.log; exit 1; }
+  echo "apt install attempt $a failed; retrying after update"; sleep 30; apt-get update -q >/dev/null 2>&1
+done
 octave-cli --version | head -1
 update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep 'link currently'
 scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
@@ -54,9 +62,17 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
-# one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
+# one star per CPU the pod may really use: the cgroup quota (v2 cpu.max, else v1 cfs quota), else RunPod's
+# RUNPOD_CPU_COUNT, else the pod's vCPU count, else nproc. RunPod pods are cgroup v1 and launch.sh passed VCPU=0,
+# so a 32-vCPU pod fell through to nproc = the host's 256 and ran 256 stars at once (load 64; main06, 2026-12-16).
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
-[ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+if ! [ "${Q:-0}" -ge 1 ] 2>/dev/null; then
+  cq=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us 2>/dev/null | head -1)
+  cp=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us 2>/dev/null | head -1)
+  Q=0; [ "${cq:-0}" -gt 0 ] 2>/dev/null && [ "${cp:-0}" -gt 0 ] 2>/dev/null && Q=$((cq / cp))
+fi
+[ "${Q:-0}" -ge 1 ] 2>/dev/null || { [ "${RUNPOD_CPU_COUNT:-0}" -ge 1 ] 2>/dev/null && Q=$RUNPOD_CPU_COUNT; }
+[ "${Q:-0}" -ge 1 ] 2>/dev/null || Q=$(OMP_NUM_THREADS= nproc)
 [ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
 # pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
 if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
@@ -73,8 +89,12 @@ export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
 if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
   STAR=scripts/kbonus_star.sh
+  # vet_periodic.py (KB_VET) needs scipy + matplotlib + pandas; kbs2 lost its on-machine vetting without them
+  apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib python3-pandas >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
+  python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
   make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
   export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+  export KR_TABLE_BIN=${KR_TABLE_BIN:-1}   # speed only: binary copy of the parsed table (tools/export_tps.py), same doubles
   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
   echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
   KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
