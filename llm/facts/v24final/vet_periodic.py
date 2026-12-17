@@ -357,7 +357,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
         ss = cd @ sd; Cq = cd @ Cs @ cd.T
         Wq = np.linalg.inv(Cq)
         sky_A += Wq; sky_b += Wq @ ss
-        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
+        quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cq=cq, cds=cd @ cds_pix))
     if not quarters:
         return dict(indeterminate=True, nq=0, nq_wcs=nq_wcs, nq_short=nq_short, mirrored=_orientation(cds_seen),
                     orient_unknown=orient_unknown) if nq_wcs else None
@@ -379,7 +379,9 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
     # The mission-average depth is itself measured from this light curve: an accepted approximation (it averages all
     # quarters, so no single quarter's noise sets the cut), noted in the review of 36954605, point 5.
     dref = depth_ref if depth_ref is not None else np.nan
-    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref / math.sqrt(x['vd_sel']) >= 2
+    # vd_sel is the error of the CROWDSAP-scaled depth, so the expected depth is scaled too (DeepSeek final check:
+    # dref / sqrt(vd_sel) overstated a crowded quarter's snr by 1 / CROWDSAP)
+    fitq = [x for x in quarters if np.isfinite(dref) and x['vd_sel'] > 0 and dref * x['cq'] / math.sqrt(x['vd_sel']) >= 2
             and np.all(np.isfinite(x['cds']))]
     out['nq_fit'] = len(fitq)
     if not fitq:
@@ -618,7 +620,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     # the sky with that quarter's WCS and combine there (inverse covariance). The detector-frame values stay
     # as diagnostics (cen_sig_det, cen_offset_pix_det); cen_sig / cen_offset_pix become the on-sky ones.
     # the mission-average shift follows the whole aperture's dip, CROWDSAP x the PDC depth: scale the pooled offset as
-    # the per-quarter fit does (missing CROWDSAP -> 1; <= 0 -> indeterminate)
+    # the per-quarter fit does
     # (only 0 < CROWDSAP < 1 rescales; a missing, zero or > 1 value leaves the raw offset, so the v2.3 veto is never
     # weakened by a bad crowding value: Code Router review of the rule)
     cwi = out.get('crowd_intr', np.nan)
@@ -834,6 +836,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # offsets) or the shift itself is indeterminate, v2.3's pooled detector-frame rule decides (cen_sig_det,
     # cen_offset_pix_det), named centroid-offset-pooled. Without it, weak near-threshold signals could no longer fail
     # the centroid test (568 of 2,246 snr >= 7 rows in the full main06-09 re-vet at 38eb7838).
+    if 'cen_sig_det' not in o and 'cen_mirrored' not in o:
+        # rows from versions before 2.4 (re-scored with --legacy-rows) carry only the detector-frame values, under the
+        # old names: use them, or the centroid test would silently not run (DeepSeek final check)
+        # (written into the row, which verdict() annotates in place anyway)
+        o['cen_sig_det'] = o.get('cen_sig', np.nan); o['cen_offset_pix_det'] = o.get('cen_offset_pix', np.nan)
     pooled = (o.get('cen_indeterminate') == 1 or o.get('cen_offset_indeterminate') == 1
               or o.get('cen_offset_uncalibrated') == 1)
     # Which estimator decides (2026-12-17, scorecard + held-out + inverted false alarms): the per-quarter sky fit is
@@ -854,7 +861,10 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0:
             f.append('centroid-offset-pooled' if pooled else 'centroid-offset')
         elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
-        if (not pooled and o.get('cen_indeterminate') == 0 and g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0
+        # also when only uncalibrated (< 3 null offsets): on a mirrored star the pooled shift can cancel a real sky
+        # offset, so a fail-level sky offset must at least ask for a difference image (DeepSeek final check)
+        sky_ok = o.get('cen_indeterminate') == 0 and o.get('cen_offset_indeterminate') != 1
+        if (sky_ok and (not pooled or o.get('cen_mirrored') == 1) and g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0
                 and not any(x.startswith('centroid-offset') for x in f)):
             warn.append('centroid-sky-offset')
             if 'centroid-check' not in warn:
