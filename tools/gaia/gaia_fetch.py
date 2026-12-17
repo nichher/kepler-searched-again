@@ -76,7 +76,9 @@ def by_ids(tmpl, ids, chunk=400):
         elif len(r):
             parts.append(r.to_pandas())
     if parts:
-        return pd.concat(parts, ignore_index=True)  # pandas: chunks may disagree on masked dtypes
+        df = pd.concat(parts, ignore_index=True)  # pandas: chunks may disagree on masked dtypes
+        df.columns = [str(c).lower() for c in df.columns]   # the archive returns e.g. SOURCE_ID
+        return df
     return None if failed else pd.DataFrame()
 
 
@@ -178,7 +180,7 @@ if c3 and c4:
     nbt = by_ids(f"select * from gaiadr4.dr3_neighbourhood where {c3} in ({{ids}})", all3)
     save(nbt, 'dr4_dr3_neighbourhood.csv')
     if nbt is not None and len(nbt):
-        ids4 = sorted({int(x) for x in nbt[c4]})
+        ids4 = sorted({int(x) for x in nbt[c4.lower()]})
 if not ids4:
     log('no DR3->DR4 neighbourhood ids; DR4 tables skipped')
 log('DR4 ids', len(ids4))
