@@ -163,6 +163,12 @@ when flipped). The planted-planet test was rerun with the fix; only the ±3-leng
 Three labels in this write-up were also corrected (QATS vs tolerant fold, transit lengths, the two-star dip
 count).
 
+A second DeepSeek review (Dec 17, about 3 cents) covered the full comet run and the false-alarm test. Fixed: the
+shared-time cut counted dips instead of light curves, the secondary-eclipse match was applied to planet signals,
+the known-signal window was too wide, and the write-up's star count added overlapping bands (69 stars, not 73).
+None of these changed the bad times or the shortlist. Also noted here: only the 5 strongest dips per light curve
+were kept, and the false-alarm rate is per light curve (real and flipped each count).
+
 ## Sources for the answer key
 
 Published transit times from arXiv 1208.3712 (Kepler-38), 1904.07255 (Kepler-47), 1210.3612 and 1210.3850
