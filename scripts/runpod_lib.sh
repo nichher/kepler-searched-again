@@ -7,8 +7,11 @@ rp_del() {
   echo "deleted $1: HTTP $c"; case "$c" in 2*) return 0;; *) return 1;; esac
 }
 # rp_pods -> one line per pod: ID NAME COST_PER_HR STATUS
+# exits non-zero when the API answer is not a pod list (an error must not read as "no pods": DeepSeek audit 2026-12-17)
 rp_pods() {
-  curl -s -m 60 -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '(if type == "array" then .[] else (.pods // [])[] end)
+  local r; r=$(curl -sf -m 60 -H "Authorization: Bearer $KEY" "$API/pods") || return 1
+  echo "$r" | jq -e 'type == "array" or (type == "object" and (.pods | type) == "array")' >/dev/null 2>&1 || return 1
+  echo "$r" | jq -r '(if type == "array" then .[] else .pods[] end)
     | "\(.id) \(.name) \(.costPerHr // .cost // "?") \(.desiredStatus // "?")"'
 }
 # rp_balance -> "balance $X spend/hr $Y" (GraphQL; empty when unavailable)
@@ -53,8 +56,8 @@ rp_create() {
 }
 # rp_ready ID -> 0 when the container answers and a CUDA allocation works
 rp_ready() {
-  local i r; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
-  [ "$i" -lt 60 ] || return 1
+  local i r up=0; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && { up=1; break; }; sleep 10; done
+  [ "$up" = 1 ] || return 1   # (was [ $i -lt 60 ]: a pod answering on the 60th try counted as not ready)
   printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > /tmp/hc.cu
   r=$(rp_ex "$1" "echo $(base64 -w0 /tmp/hc.cu) | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc")
   echo "$r" | jq -r .stdout; echo "$r" | jq -e '.exitCode == 0' >/dev/null
@@ -65,7 +68,9 @@ rp_upload() {
   rp_ex "$1" 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
   base64 -w0 "$2" | fold -w 3800 > /tmp/chunks.txt
   while read -r ch || [ -n "$ch" ]; do rp_ex "$1" "printf %s '$ch' >> /root/src.b64" >/dev/null; done < /tmp/chunks.txt
-  rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz" | jq -r .stdout | grep -q "$want"
+  # the hash AND the exit status of the whole command (a failed tar after a good hash was a success: DeepSeek audit)
+  local r; r=$(rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz")
+  echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && echo "$r" | jq -r .stdout | grep -q "$want"
 }
 # rp_run ID CMD MAXSEC -> runs CMD detached, waits for it, prints its log
 rp_run() {

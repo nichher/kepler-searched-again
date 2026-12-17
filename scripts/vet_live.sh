@@ -125,7 +125,8 @@ with open(out, 'w', newline='') as f:
 print(n, sum(r.get('pass') == '1' for r in rows))
 EOF
   # drop this batch's light curves: every star is searched (so vetted) in one batch only
-  for i in $(awk '{print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$i")"; done
+  # decimal, not octal: a zero-padded KIC with an 8 or 9 made printf fail (DeepSeek audit 2026-12-17)
+  for i in $(awk '$1 ~ /^[0-9]+$/ {print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$((10#$i))")"; done
   echo "$(( $(date +%s) - t0 ))" > "$w/secs"
 }
 

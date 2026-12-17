@@ -17,7 +17,8 @@ set -u -o pipefail
 STOP_STAGES=${STOP_STAGES:-}
 source scripts/runpod_lib.sh
 source scripts/res_git.sh
-pods=$(rp_pods | awk 'index($2, "kepler-pilot-") == 1')
+all_pods=$(rp_pods) || { echo "cannot list pods (API error)"; exit 1; }   # an error is not "no pods" (DeepSeek audit)
+pods=$(echo "$all_pods" | awk 'index($2, "kepler-pilot-") == 1')
 echo "Runpod: $(rp_balance)"
 [ -n "$pods" ] || { echo "no kepler-pilot pods"; exit 0; }
 res_setup

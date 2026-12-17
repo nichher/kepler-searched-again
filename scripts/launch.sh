@@ -15,7 +15,8 @@ set -u -o pipefail
 source pilot.conf; source scripts/runpod_lib.sh; source scripts/res_git.sh
 MAX_RATE=${MAX_RATE:-0.40}; BUDGET=${BUDGET:-200}; BUDGET_TAG=${BUDGET_TAG:-main}; STOP_MARGIN_MIN=${STOP_MARGIN_MIN:-60}
 echo "Runpod: $(rp_balance)"
-existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
+all_pods=$(rp_pods) || { echo "cannot list pods (API error): not launching"; exit 1; }   # DeepSeek audit 2026-12-17
+existing=$(echo "$all_pods" | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
 [ -z "$existing" ] || { echo "stage $STAGE already has pods; collect or delete them, or use a new STAGE:"; echo "$existing"; exit 1; }
 res_setup
 LEDGER=res/ledger.csv
@@ -52,8 +53,12 @@ for k in $(seq 0 $((PODS - 1))); do
       rate=$(echo "$pod" | jq -r '.costPerHr // .cost // empty')
       vcpu=$(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // 0')
       echo "pod $name = $id ($cloud $gpu) \$${rate:-?}/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
+      ledger_pod() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
+                     res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
-        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
+        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"
+        # a pod whose deletion is not confirmed may run to stopAt: reserve its full time (DeepSeek audit 2026-12-17)
+        rp_del "$id" || { echo "  DELETE NOT CONFIRMED: $id"; [ -n "$rate" ] && ledger_pod "$HOURS"; }; continue
       fi
       ledger() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
                  res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
@@ -66,8 +71,9 @@ for k in $(seq 0 $((PODS - 1))); do
         else echo "  upload failed"; fi
       else echo "  pod never answered, or CUDA does not work on it"; fi
       if [ "$started" = 1 ]; then ledger "$HOURS"; ok=1; launched=$((launched + 1)); break 2; fi
-      echo "  not started: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"
-      ledger 0.25   # what a pod that never started may have cost (a quarter hour at most)
+      echo "  not started: deleting"
+      if rp_del "$id"; then ledger 0.25   # what a pod that never started may have cost (about a quarter hour)
+      else echo "  DELETE NOT CONFIRMED: $id"; ledger "$HOURS"; fi   # may run to stopAt (DeepSeek audit 2026-12-17)
     done
   done
   [ "$ok" = 1 ] || echo "pod $name: not launched"
