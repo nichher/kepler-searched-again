@@ -75,11 +75,13 @@ def clean(z):
         f[m] = f[m] / med - 1.0 if med > 0 else np.nan
     ok = np.isfinite(f)
     t, f, q, qu = t[ok], f[ok], q[ok], qu[ok]
-    # thermal settling after gaps
-    gap_end = np.r_[0, np.where(np.diff(t) > 0.5)[0] + 1]
+    # thermal settling after gaps, and the drifts often seen just before a safe mode or downlink gap
+    gi = np.where(np.diff(t) > 0.5)[0]
     keep = np.ones(len(t), bool)
-    for i in gap_end:
+    for i in np.r_[0, gi + 1]:
         keep[(t >= t[i]) & (t < t[i] + 0.5)] = False
+    for i in np.r_[gi, len(t) - 1]:
+        keep[(t <= t[i]) & (t > t[i] - 0.5)] = False
     t, f, q, qu = t[keep], f[keep], q[keep], qu[keep]
     # lone single-cadence outliers
     s = noise(f)
@@ -175,6 +177,70 @@ def events(t, r, s, q, sign, thr=5.0, minlen=3):
     return merged
 
 
+def near_gap(t, e, gap=0.08, pad=0.15):
+    lo, hi = e[0] - pad, e[0] + pad
+    i0, i1 = np.searchsorted(t, lo), np.searchsorted(t, hi)
+    seg = t[max(i0 - 1, 0):min(i1 + 1, len(t))]
+    return bool(len(seg) < 2 or np.max(np.diff(seg)) > gap)
+
+
+def slow_sap(z, t, f, qu):
+    """In the quarter where PDC's slow (1-day) variation is largest, that variation's size in SAP over its size
+    in PDC, each after removing a quadratic in time. Near 0 means PDC made the slow structure itself."""
+    best, out = 0.0, 1.0
+    tt_all = z['time']
+    okz = np.isfinite(tt_all) & ((z['qual'] & HARD) == 0) & np.isfinite(z['sap'])
+    for k in np.unique(qu):
+        m = qu == k
+        if m.sum() < 500:
+            continue
+        tq = t[m]
+        ms = okz & (z['quarter'] == k)
+        ts, fs = tt_all[ms], z['sap'][ms].astype(float)
+        if len(ts) < 500:
+            continue
+        fs = fs / np.median(fs) - 1.0
+
+        def rng(tx, fx):
+            b = np.floor(tx - tx[0]).astype(int)
+            c = np.bincount(b)
+            g = c > 20
+            if g.sum() < 10:
+                return np.nan
+            mb = (np.bincount(b, fx)[g] / c[g])
+            x = np.arange(len(c))[g].astype(float)
+            mb = mb - np.polyval(np.polyfit(x, mb, 2), x)
+            return float(np.subtract(*np.percentile(mb, [98, 2])))
+        rp, rs = rng(tq, f[m]), rng(ts, fs)
+        if np.isfinite(rp) and np.isfinite(rs) and rp > best:
+            best, out = rp, rs / rp
+    return float(out)
+
+
+def sap_ratio(z, tt, sign):
+    """Depth of an event in the SAP (raw aperture) flux over its depth in PDCSAP, both measured as the
+    extreme 3-cadence mean within +-0.3 d of the event against a straight line fitted to +-0.6..2 d around it.
+    An event that PDC shows and SAP does not (ratio near 0) was made by PDC's cotrending."""
+    t = z['time']
+    ok = np.isfinite(t) & ((z['qual'] & HARD) == 0)
+    out = []
+    for col in ('sap', 'pdc'):
+        f = z[col].astype(float)
+        m = ok & np.isfinite(f) & (np.abs(t - tt) < 2.0)
+        if m.sum() < 40:
+            return np.nan
+        tt_, ff = t[m], f[m] / np.nanmedian(f[m])
+        side = np.abs(tt_ - tt) > 0.6
+        core = np.abs(tt_ - tt) <= 0.3
+        if side.sum() < 10 or core.sum() < 3:
+            return np.nan
+        cf = np.polyfit(tt_[side] - tt, ff[side], 1)
+        r = sign * (ff[core] - np.polyval(cf, tt_[core] - tt))
+        r = np.convolve(r, np.ones(3) / 3, mode='valid') if len(r) >= 3 else r
+        out.append(r.max())
+    return float(out[0] / out[1]) if out[1] > 0 else np.nan
+
+
 def fits_period(times, tol=0.3):
     ts = sorted(times)
     gaps = [b - a for a, b in zip(ts, ts[1:]) if b - a > 0.5]
@@ -225,6 +291,12 @@ def features(path):
         top = sorted(ev, key=lambda e: -e[1])[:5]
         row[f'{nm}_top'] = ';'.join(f'{e[0]:.2f}:{e[1]:.1f}:{e[2]:.2f}:{e[3]:.2f}' for e in top)
         row[f'{nm}_rb'] = float(np.mean([e[3] for e in top])) if top else 0.0
+        # edge: share of the three strongest events that touch a data gap (>2 h of missing or flagged cadences),
+        # where momentum dumps, safe modes and pointing tweaks leave steps that the cleaning misses
+        row[f'{nm}_edge'] = float(np.mean([near_gap(t, e) for e in top[:3]])) if top else 0.0
+        sr_ = [sap_ratio(z, e[0], -1 if nm == 'dip' else 1) for e in top[:3]]
+        sr_ = [x for x in sr_ if np.isfinite(x)]
+        row[f'{nm}_sap'] = float(np.median(sr_)) if sr_ else 1.0
     # slow brightening: 1-day bins vs quarter median
     sb = 0.0
     for k in np.unique(qu):
@@ -240,6 +312,7 @@ def features(path):
         if sd > 0:
             sb = max(sb, (np.max(mb) - np.median(mb)) / sd)
     row['slow_brt'] = math.log10(max(sb, 1.0))
+    row['slow_sap'] = slow_sap(z, t, f, qu)
     # non-stationarity and season dependence of the residual variability
     qamp, seas = [], {}
     for k in np.unique(qu):
@@ -250,15 +323,17 @@ def features(path):
         qamp.append(a)
         seas.setdefault(int(k) % 4, []).append(a)
     qamp = np.array(qamp)
-    # PDC ramp check: the straight-line change across each quarter, largest over the median of all quarters.
+    # PDC ramp check: the change between the first and last 3 days of each quarter, largest over the median of all quarters.
     # One quarter with a big ramp and the others flat is the usual sign of a cotrending failure.
     ramps = []
     for k in np.unique(qu):
         m = qu == k
         if m.sum() < 500:
             continue
-        cf = np.polyfit(t[m] - t[m].mean(), f[m], 1)
-        ramps.append(abs(cf[0]) * (t[m][-1] - t[m][0]))
+        tq, fq = t[m], f[m]
+        a0, a1 = fq[tq < tq[0] + 3], fq[tq > tq[-1] - 3]
+        if len(a0) > 20 and len(a1) > 20:   # endpoint medians: dips inside the quarter do not move them
+            ramps.append(abs(np.median(a1) - np.median(a0)))
     ramps = np.array(ramps)
     row['q_ramp'] = float(ramps.max() / max(np.median(ramps), s / 10)) if len(ramps) >= 4 else 1.0
     row['q_ramp_snr'] = float(ramps.max() / s) if len(ramps) else 0.0

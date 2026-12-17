@@ -119,17 +119,24 @@ def main():
     with open(a.out, 'w', newline='') as fh:
         w = csv.writer(fh)
         w.writerow(['rank', 'kic', 'category', 'weirdness', 'iforest_pct', 'extreme_pct', 'drivers', 'shared', 'rb', 'season',
-                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm'])
+                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm', 'dip_sap', 'brt_sap', 'q_ramp', 'edge', 'slow_sap'])
         for rk, i in enumerate(order, 1):
             r = rows[i]
             k = int(r['kic'])
             drv = ' '.join(f'{FEATS[j]}{Z[i, j]:+.1f}' for j in np.argsort(-np.abs(Z[i]))[:3])
             rb = max(float(r.get('dip_rb') or 0), float(r.get('brt_rb') or 0))
-            ramp = float(r.get('q_ramp') or 1) > 5 and float(r.get('q_ramp_snr') or 0) > 20
+            ramp = float(r.get('q_ramp') or 1) > 20 and float(r.get('q_ramp_snr') or 0) > 200
+            # PDC-only: the strongest events (of the stronger kind, dips or brightenings) are not in the SAP flux
+            strongest = 'dip' if float(r.get('dip_max') or 0) >= float(r.get('brt_max') or 0) else 'brt'
+            pdc_only = float(r.get(f'{strongest}_max') or 0) > 1.0 and float(r.get(f'{strongest}_sap') or 1) < 0.3
+            # slow structure that only PDC shows, when slow brightening is what makes the star stand out
+            pdc_only = pdc_only or (float(r.get('slow_brt') or 0) > 1.0 and float(r.get('slow_sap') or 1) < 0.3)
+            # gap-edge share is reported but not used to label: in testing it also fired on a real heartbeat star
             if k in known:
                 cat = 'answer_key'
-            elif shared[i] >= 0.5 or ramp or rb > 0.5:
-                cat = 'glitch?' + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + ('_rollband' if rb > 0.5 else '')
+            elif shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only:
+                cat = 'glitch?' + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
+                    ('_rollband' if rb > 0.5 else '') + ('_pdconly' if pdc_only else '')
             elif koi.get(k) or k in tce:
                 cat = 'known_signal'
             elif float(r['per_frac']) >= 0.8:
@@ -139,7 +146,9 @@ def main():
             w.writerow([rk, k, cat, f'{weird[i]:.2f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
                         f'{rb:.2f}', f'{float(r["season"]):.2f}', '|'.join(sorted(set(koi.get(k, [])))),
                         int(k in tce), ':'.join(known[k]) if k in known else '', r['dip_top'], r['brt_top'],
-                        f'{10 ** float(r["per_p"]):.3f}', f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}'])
+                        f'{10 ** float(r["per_p"]):.3f}', f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}',
+                        r.get('dip_sap', ''), r.get('brt_sap', ''), r.get('q_ramp', ''),
+                        r.get(f'{strongest}_edge', ''), r.get('slow_sap', '')])
     print(f'{n} stars ranked ({int(ref.sum())} in the reference sample)', file=sys.stderr)
 
 
