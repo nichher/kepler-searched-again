@@ -108,9 +108,10 @@ vs 25; SES 100–300, 25 vs 2 (`shortlist_ses20.csv`).
   published long-period single-transit lists (Herman et al. 2019, Kawahara & Masuda 2019,
   Foreman-Mackey et al. 2016; `data/known/known_longperiod_kics.csv`). Two are not in those lists:
   KIC 5125633 (8.4% deep, ~5 h, day 670.3) and KIC 9413755 (0.93% deep, ~12 h, day 1475.6). From the catalogue
-  star sizes both objects come out bigger than Jupiter (about 1.9 and 1.7 Jupiter radii), so they are most
-  likely single eclipses by small stars, or a brown dwarf or giant planet. One dip each; nothing more can be
-  said from Kepler alone.
+  star sizes both objects come out bigger than Jupiter (about 1.9 and 1.7 Jupiter radii, from the deepest point),
+  so they are most likely single eclipses by small stars, or a brown dwarf or giant planet. The star's light
+  centre does not move during either dip once the slow pointing drift is removed (shift under 0.03 pixel per unit
+  depth), so both dips are on the target star. One dip each; nothing more can be said from Kepler alone.
 
 So the full run found no new comet. It does show the search works at scale: it independently recovered the
 best-known odd dip in Kepler and five published single transits, and the false-alarm rate is now measured.
