@@ -1,0 +1,1336 @@
+Below are bug-fix commits (git diffs with context) to nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search. Each fixes a finding from an earlier automated audit. For each commit and each change in it, check:
+1. Is the fix correct (physics, statistics, code)? Does it fix the stated bug completely?
+2. Does it introduce a new bug: wrong sign or units, NaN/empty-array handling, off-by-one, a changed default that alters results silently, a shell error path that now leaves a paid cloud machine running or destroys one before results are copied, a Python/C/bash syntax or scoping error (e.g. a function used before it is defined, a variable not set on every path)?
+3. Edge cases the fix misses.
+Key physics: Kepler SAP flux keeps contaminating light; PDC removes it, so an on-target transit's fractional depth in SAP is CROWDSAP x the PDC depth, and the flux-weighted centroid (MOM_CENTR, same aperture as SAP) moves by about -(SAP fractional dip) x (source position - photocentre).
+Report only real problems, each with severity (HIGH/MED/LOW), confidence (sure/likely/check), the commit, file and line, a concrete failure and the fix. Then one line per commit: OK or PROBLEM. No style comments. At most about 1,200 words.
+
+
+===== FILE: llm/facts/fix2/01_13f4eb82.diff (182 lines) =====
+# branch vet-v24, commit 13f4eb82
+commit 13f4eb829f96cfef7e66d7356868e43816f2ce8d
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:33:59 2026 -0800
+
+    vet_periodic v2.4, DeepSeek audit: centroid offset fit uses the aperture's fractional dip (CROWDSAP x PDC depth), so crowded stars no longer underestimate a contaminating source's offset; season chi-square and min fraction about the mean of the transits the season groups use (cross-quarter transits were in the mean but in no group); comments: non-converged offset is untrusted, offset sign is minus the source direction; test
+
+diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+index 996d069f..c9da951b 100644
+--- a/tests/py/test_vet_v24.py
++++ b/tests/py/test_vet_v24.py
+@@ -336,12 +336,24 @@ def test_sap_ratio_judged_against_crowdsap():
+     """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
+     import importlib.util, pathlib
+     p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
+     spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(vp)
+     base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
+                 chi2_p_clip=0.5, max_frac=0.1)
+     for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
+                               (0.2, 1.0, True)):
+         o = dict(base, crowdsap=crowd, sap_ratio=ratio)
+         vp.verdict(o, 3)
+         assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
++
++
++def test_v24_crowded_offset_scaled_by_crowdsap():
++    """CROWDSAP 0.5: the aperture's fractional dip is half the PDC depth, so the photocentre moves by
++    0.5 x depth x offset; the fitted offset must still be the full offset (DeepSeek audit 2026-12-17)."""
++    true = (5.0, -3.0)
++    lc = kepler_lc(31, depth=2000e-6, offset_arcsec=(0.5 * true[0], 0.5 * true[1]))   # shift as for crowd 0.5
++    lc['crowd'] = np.full(lc['t'].size, 0.5)
++    o = run(lc)
++    assert o['cen_sig'] > 5, o
++    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
++        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.5, (got, want, o)
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 05e532b8..60b63015 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -261,39 +261,46 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+             continue
+         nq_wcs += 1
+         fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
+         it = intr & sel & fin
+         k = int(it.sum())
+         C3 = window_cov((rx, ry, res), oot & sel & fin, nin, t)
+         if k == 0 or C3 is None:
+             nq_short += int(k > 0)
+             continue
+         sd = np.array([rx[it].mean(), ry[it].mean()]); dq = float(-res[it].mean())
+         Cs = C3[:2, :2] * nin / k; vd = float(C3[2, 2]) * nin / k
+         cds_pix = C3[:2, 2] * nin / k * -1.0     # Cov(s, d): d is minus the residual mean
++        # the flux-weighted centroid (MOM_CENTR, same aperture as SAP) moves by the fractional dip of the WHOLE aperture,
++        # which is CROWDSAP x the PDC depth: scale the PDC depth so the fitted offset is the source's, not CROWDSAP x it
++        # (DeepSeek audit 2026-12-17). Missing or non-positive CROWDSAP -> 1.
++        cq = lc['crowd'][sel] if 'crowd' in lc else np.array([np.nan])
++        cq = float(np.nanmedian(cq)) if np.isfinite(cq).any() else np.nan
++        cq = cq if np.isfinite(cq) and cq > 0 else 1.0
++        dq *= cq; vd *= cq * cq; cds_pix = cds_pix * cq
+         vd_sel = vd                              # the depth error used to choose quarters
+         if fix_dq is not None:
+             # null epochs (review of 36954605, point 2): the depth is FIXED at the real epoch's quarterly depth, so the
+             # depth-error and shift-depth cross-covariance terms are dropped from the null likelihood (they belong to
+             # one epoch's noise; mixing two epochs' would be inconsistent). Quarters are still chosen on the real
+             # epoch's depth error. A quarter with no real transit (long periods: the null epoch falls in other
+             # quarters) gets the mission depth and this epoch's depth error for the choice. So a null fit can use
+             # quarters the real fit did not (review of 38eb7838, point 3): accepted, because the null scale measures the
+             # star's red-noise inflation of the centroid errors, which is set by the star and its pixels rather than by
+             # which quarters hold a transit; restricting nulls to the real fit's quarters leaves long-period signals
+             # (1-3 transit quarters) with too few null fits to calibrate at all.
+             if int(q) in fix_dq:
+                 dq, vd_sel = fix_dq[int(q)]
+             elif depth_ref is not None and np.isfinite(depth_ref):
+-                dq = float(depth_ref)
++                dq = float(depth_ref) * cq
+             else:
+                 continue
+             vd = 0.0; cds_pix = np.zeros(2)
+         try:
+             Wd = np.linalg.inv(Cs)
+         except np.linalg.LinAlgError:
+             continue
+         det_A += Wd; det_b += Wd @ sd
+         ss = cd @ sd; Cq = cd @ Cs @ cd.T
+         Wq = np.linalg.inv(Cq)
+         sky_A += Wq; sky_b += Wq @ ss
+         quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
+@@ -330,26 +337,27 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+             S = Cq + np.outer(o, o) * vd - np.outer(o, cds) - np.outer(cds, o)
+             sgn, ld = np.linalg.slogdet(S)
+             if sgn <= 0:
+                 return 1e300
+             r = ss - dq * o
+             tot += r @ np.linalg.solve(S, r) + ld
+         return tot
+     A0 = sum(dq ** 2 * np.linalg.inv(Cq) for dq, ss, Cq, vd, cds in Q)
+     b0 = sum(dq * np.linalg.inv(Cq) @ ss for dq, ss, Cq, vd, cds in Q)
+     o0 = np.linalg.solve(A0, b0)
+     from scipy.optimize import minimize
+     res_o = minimize(m2lnl, o0, method='Nelder-Mead', options=dict(xatol=1e-6, fatol=1e-8, maxiter=20000))
+-    # a finite optimum at the iteration limit is kept when the Hessian below is positive definite (a local minimum);
+-    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4)
++    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4);
++    # an optimum that did not converge (res_o.success False) is reported but not trusted: vet() treats it as
++    # indeterminate (review of 38eb7838, point 1)
+     out['offset_converged'] = bool(res_o.success)
+     if not np.all(np.isfinite(res_o.x)) or not np.isfinite(res_o.fun) or res_o.fun >= 1e299:
+         out['offset_indeterminate'] = True
+         return out
+     o = res_o.x
+     h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
+ 
+     def hessian(step):
+         Hs = np.zeros((2, 2))
+         for i in range(2):
+             for j in range(2):
+                 ei = np.eye(2)[i] * step; ej = np.eye(2)[j] * step
+@@ -589,24 +597,26 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+             out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
+             out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
+             out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale_shift, 2)
+             out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
+             out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
+             if 'offset_converged' in sky:
+                 out['cen_offset_converged'] = int(sky['offset_converged'])
+             # an optimiser that did not converge is not trusted (review of 38eb7838, point 1): indeterminate, so the
+             # pooled detector-frame rule decides in verdict()
+             if sky.get('offset_indeterminate') or 'offset' not in sky or not sky.get('offset_converged', True):
+                 out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
+             else:
++                # offset = in-transit centroid shift per unit fractional depth, i.e. MINUS the direction of a
++                # contaminating source relative to the target (the photocentre moves away from a dimming source)
+                 off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
+                 out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
+                 out['cen_offset_ra_err_arcsec'] = round(float(math.sqrt(cov[0, 0])), 3)
+                 out['cen_offset_dec_err_arcsec'] = round(float(math.sqrt(cov[1, 1])), 3)
+                 out['cen_offset_corr'] = round(float(cov[0, 1] / math.sqrt(cov[0, 0] * cov[1, 1])), 3)
+                 out['cen_offset_err_arcsec'] = round(float(math.sqrt(np.trace(cov))), 3)
+                 # the implied source offset from the photocentre, fitted per quarter (review findings 1, 4)
+                 out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
+                 out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
+                 out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
+                 out['cen_offset_indeterminate'] = 0
+             out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
+@@ -632,31 +642,34 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+             w = 1 / e_[sel] ** 2
+             return np.sum(w * d_[sel]) / np.sum(w), 1 / math.sqrt(np.sum(w))
+ 
+         def groups(sub):
+             # halves: split at the median time of the transits used (equal counts: the split with the most
+             # power against a depth that changes with time; a fixed calendar midpoint would leave one side
+             # nearly empty for stars observed in part of the mission)
+             sub = sub & usable
+             if sub.sum() < 2:
+                 return np.nan, np.nan, np.nan
+             h = np.median(tc[sub]); d1, e1 = wm(sub & (tc < h)); d2, e2 = wm(sub & (tc >= h)); dall, _ = wm(sub)
+             hz = abs(d1 - d2) / math.hypot(e1, e2) if np.isfinite(d1 + d2) else np.nan
++            # season chi-square about the weighted mean of the transits the season groups use: transits spanning two
++            # quarters (q_ < 0) are in no season, so they stay out of the mean too (DeepSeek audit 2026-12-17)
++            dsea, _ = wm(sub & (q_ >= 0))
+             chi, k, sd = 0.0, 0, []
+             for sn in range(4):
+                 ds, es = wm(sub & (q_ >= 0) & (q_ % 4 == sn))
+                 if np.isfinite(ds):
+-                    chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
++                    chi += ((ds - dsea) / es) ** 2; k += 1; sd.append(ds)
+             sp = float(stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+-            smf = min(sd) / dall if k >= 2 and dall > 0 else np.nan
++            smf = min(sd) / dsea if k >= 2 and dsea > 0 else np.nan
+             return hz, sp, smf
+         hz, sp, smf = groups(keep.copy())
+         hza, spa, _ = groups(np.ones(len(d_), bool))
+         r = lambda x, n: round(x, n) if np.isfinite(x) else np.nan
+         out['half_z'] = r(hz, 2); out['half_z_all'] = r(hza, 2)
+         out['season_p'] = float('%.3g' % sp) if np.isfinite(sp) else np.nan
+         out['season_p_all'] = float('%.3g' % spa) if np.isfinite(spa) else np.nan
+         out['season_minfrac'] = r(smf, 3)
+         c2 = dict(c); c2['epoch_mjd'] = ep + P / 2
+         o2, _ = vet(c2, files, others, _lc=raw, _sub=True)
+         # phase 0.5: the same transit selection and clip as the transit itself; ph05_n windows found there
+         out['ph05_n'] = int(o2.get('n_tr', 0)); out['ph05_nclip'] = int(o2.get('n_clip', 0))
+
+
+===== FILE: llm/facts/fix2/02_b7bb063d.diff (321 lines) =====
+# branch vet-scorecard, commit b7bb063d
+commit b7bb063de8343a431f8fa3d53f9993247a969ee5
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:35:58 2026 -0800
+
+    scorecard, DeepSeek audit: vetter fixes from vet-v24 13f4eb82 (crowding in the centroid offset fit, season test mean); off-target injection shift follows the aperture dip (dip x CROWDSAP); summary counts each expected (star, injection, kind, version) once and ignores other rows, SNR bins labelled; --fa-expected sanity check; workflow set -euo pipefail from the first line and fails on an empty star list
+
+diff --git a/.github/workflows/scorecard.yml b/.github/workflows/scorecard.yml
+index d588c39b..7bcb9b22 100644
+--- a/.github/workflows/scorecard.yml
++++ b/.github/workflows/scorecard.yml
+@@ -14,26 +14,28 @@ jobs:
+     timeout-minutes: 350
+     strategy:
+       fail-fast: false
+       matrix:
+         shard: [0, 1, 2, 3, 4, 5, 6, 7]
+     steps:
+       - uses: actions/checkout@v4
+         with:
+           persist-credentials: false
+       - run: pip install --quiet numpy scipy pandas astropy matplotlib
+       - name: Injections (this shard)
+         run: |
++          set -euo pipefail
+           grep -v '^#' data/lists/scorecard_quiet600.txt | awk -v n=8 -v i=${{ matrix.shard }} '(NR - 1) % n == i' > /tmp/stars.txt
+-          set -o pipefail; mkdir -p out
++          [ -s /tmp/stars.txt ]
++          mkdir -p out
+           python3 tools/analysis/vet_scorecard.py /tmp/stars.txt out/inj${{ matrix.shard }}.csv --seed $((20261216 + ${{ matrix.shard }})) \
+             --cache /tmp/lc_cache --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py 2>&1 | tail -3
+       - uses: actions/upload-artifact@v4
+         with:
+           name: inj${{ matrix.shard }}
+           path: out/
+   fa:
+     runs-on: ubuntu-24.04
+     timeout-minutes: 350
+     strategy:
+       fail-fast: false
+       matrix:
+diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+index 996d069f..c9da951b 100644
+--- a/tests/py/test_vet_v24.py
++++ b/tests/py/test_vet_v24.py
+@@ -336,12 +336,24 @@ def test_sap_ratio_judged_against_crowdsap():
+     """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
+     import importlib.util, pathlib
+     p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
+     spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
+     spec.loader.exec_module(vp)
+     base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
+                 chi2_p_clip=0.5, max_frac=0.1)
+     for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
+                               (0.2, 1.0, True)):
+         o = dict(base, crowdsap=crowd, sap_ratio=ratio)
+         vp.verdict(o, 3)
+         assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
++
++
++def test_v24_crowded_offset_scaled_by_crowdsap():
++    """CROWDSAP 0.5: the aperture's fractional dip is half the PDC depth, so the photocentre moves by
++    0.5 x depth x offset; the fitted offset must still be the full offset (DeepSeek audit 2026-12-17)."""
++    true = (5.0, -3.0)
++    lc = kepler_lc(31, depth=2000e-6, offset_arcsec=(0.5 * true[0], 0.5 * true[1]))   # shift as for crowd 0.5
++    lc['crowd'] = np.full(lc['t'].size, 0.5)
++    o = run(lc)
++    assert o['cen_sig'] > 5, o
++    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
++        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.5, (got, want, o)
+diff --git a/tools/analysis/scorecard_summary.py b/tools/analysis/scorecard_summary.py
+index 57087ccb..7e5a835a 100644
+--- a/tools/analysis/scorecard_summary.py
++++ b/tools/analysis/scorecard_summary.py
+@@ -22,48 +22,62 @@ def wilson(k, n, z=1.96):
+         return float('nan'), float('nan')
+     p = k / n; d = 1 + z * z / n; c = (p + z * z / (2 * n)) / d; h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+     return max(0.0, c - h), min(1.0, c + h)
+ 
+ 
+ known = set()
+ for r in csv.DictReader(open(a.known)):
+     try:
+         known.add(int(r['kic']))
+     except (KeyError, ValueError):
+         pass
+ stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
+-stars = [k for k in stars if int(k) not in known]
++stars = [str(int(k)) for k in stars if int(k) not in known]
+ rows = []
+ for f in sorted(glob.glob(a.inj)):
+     rows += list(csv.DictReader(open(f)))
+ versions = sorted({r['version'] for r in rows})
+-seen = {(r['kic'], r.get('inj', '0'), r['kind'], r['version']) for r in rows}
++# only expected (quiet star, injection, kind, version) keys count, once each: rows for other stars, extra injection
++# indices or duplicates would otherwise enter the numerators but not the denominators (DeepSeek audit 2026-12-17)
++expect = {(k, str(j)) for k in stars for j in range(a.per_star)}
++uniq = {}
++for r in rows:
++    key = (str(int(float(r['kic']))), r.get('inj', '0'), r['kind'], r['version'])
++    if key[:2] in expect:
++        uniq.setdefault(key, r)
++n_extra = len(rows) - len(uniq)
++rows = list(uniq.values())
++seen = set(uniq)
+ OUT = ('pass', 'pass-with-warning', 'fail', 'error', 'setup-error', 'missing')
+-print(f'quiet stars expected {len(stars)}, injections per star {a.per_star}, rows read {len(rows)}')
++print(f'quiet stars expected {len(stars)}, injections per star {a.per_star}, rows used {len(rows)} '
++      f'({n_extra} rows outside the expected set or duplicated, ignored)')
+ for v in versions:
+     for kind in ('on', 'off'):
+         cnt = collections.Counter(r.get('outcome', 'fail') for r in rows if r['version'] == v and r['kind'] == kind)
+         exp = len(stars) * a.per_star
+         cnt['missing'] = exp - sum(1 for k in stars for j in range(a.per_star) if (k, str(j), kind, v) in seen)
+         good = cnt['pass'] + cnt['pass-with-warning']
+         lo, hi = wilson(good, exp)
+         what = 'completeness (passes / expected)' if kind == 'on' else 'blends passed (should be ~0)'
+         print(f'{v} {kind:3s} {what}: {good}/{exp} = {good / exp:.3f} [{lo:.3f}, {hi:.3f}]  '
+               + ' '.join(f'{o}={cnt[o]}' for o in OUT))
+     bins = [(0, 7), (7, 10), (10, 20), (20, 1e9)]
+     line = []
+     for lo_, hi_ in bins:
+         sel = [r for r in rows if r['version'] == v and r['kind'] == 'on' and r.get('injected_snr') not in ('', None)
+                and lo_ <= float(r['injected_snr']) < hi_]
+         k = sum(r.get('outcome') in ('pass', 'pass-with-warning') for r in sel)
+         line.append(f'SNR {lo_:g}-{hi_ if hi_ < 1e9 else "inf"}: {k}/{len(sel)}')
+-    print(f'{v} on  completeness by injected SNR: ' + '; '.join(line))
++    print(f'{v} on  completeness by injected SNR (rows with a known injected SNR only; setup errors and missing '
++          f'rows have none and are in the totals above): ' + '; '.join(line))
+     paths = collections.Counter((r['kind'], r.get('cen_path', '')) for r in rows if r['version'] == v)
+     print(f'{v} centroid decision path: ' + ', '.join(f'{k}/{p}={n}' for (k, p), n in sorted(paths.items())))
+ if a.fa:
+     for f in sorted(glob.glob(a.fa)):
+         m = list(csv.DictReader(open(f)))
+         p = sum(r.get('pass') in ('1', 'True') for r in m)
+         exp = a.fa_expected or len(m)
++        if not 0 <= p <= exp:
++            raise SystemExit(f'{f}: {p} passes but {exp} expected: --fa-expected is per file')
+         lo, hi = wilson(p, exp)
+         print(f'inverted false-alarm sample {f}: {p} pass of {exp} expected ({len(m)} rows read, {exp - len(m)} missing) '
+               f'= {p / exp:.4f} [{lo:.4f}, {hi:.4f}]')
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 05e532b8..60b63015 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -261,39 +261,46 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+             continue
+         nq_wcs += 1
+         fin = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(res)
+         it = intr & sel & fin
+         k = int(it.sum())
+         C3 = window_cov((rx, ry, res), oot & sel & fin, nin, t)
+         if k == 0 or C3 is None:
+             nq_short += int(k > 0)
+             continue
+         sd = np.array([rx[it].mean(), ry[it].mean()]); dq = float(-res[it].mean())
+         Cs = C3[:2, :2] * nin / k; vd = float(C3[2, 2]) * nin / k
+         cds_pix = C3[:2, 2] * nin / k * -1.0     # Cov(s, d): d is minus the residual mean
++        # the flux-weighted centroid (MOM_CENTR, same aperture as SAP) moves by the fractional dip of the WHOLE aperture,
++        # which is CROWDSAP x the PDC depth: scale the PDC depth so the fitted offset is the source's, not CROWDSAP x it
++        # (DeepSeek audit 2026-12-17). Missing or non-positive CROWDSAP -> 1.
++        cq = lc['crowd'][sel] if 'crowd' in lc else np.array([np.nan])
++        cq = float(np.nanmedian(cq)) if np.isfinite(cq).any() else np.nan
++        cq = cq if np.isfinite(cq) and cq > 0 else 1.0
++        dq *= cq; vd *= cq * cq; cds_pix = cds_pix * cq
+         vd_sel = vd                              # the depth error used to choose quarters
+         if fix_dq is not None:
+             # null epochs (review of 36954605, point 2): the depth is FIXED at the real epoch's quarterly depth, so the
+             # depth-error and shift-depth cross-covariance terms are dropped from the null likelihood (they belong to
+             # one epoch's noise; mixing two epochs' would be inconsistent). Quarters are still chosen on the real
+             # epoch's depth error. A quarter with no real transit (long periods: the null epoch falls in other
+             # quarters) gets the mission depth and this epoch's depth error for the choice. So a null fit can use
+             # quarters the real fit did not (review of 38eb7838, point 3): accepted, because the null scale measures the
+             # star's red-noise inflation of the centroid errors, which is set by the star and its pixels rather than by
+             # which quarters hold a transit; restricting nulls to the real fit's quarters leaves long-period signals
+             # (1-3 transit quarters) with too few null fits to calibrate at all.
+             if int(q) in fix_dq:
+                 dq, vd_sel = fix_dq[int(q)]
+             elif depth_ref is not None and np.isfinite(depth_ref):
+-                dq = float(depth_ref)
++                dq = float(depth_ref) * cq
+             else:
+                 continue
+             vd = 0.0; cds_pix = np.zeros(2)
+         try:
+             Wd = np.linalg.inv(Cs)
+         except np.linalg.LinAlgError:
+             continue
+         det_A += Wd; det_b += Wd @ sd
+         ss = cd @ sd; Cq = cd @ Cs @ cd.T
+         Wq = np.linalg.inv(Cq)
+         sky_A += Wq; sky_b += Wq @ ss
+         quarters.append(dict(q=int(q), sd=sd, ss=ss, Cq=Cq, dq=dq, vd=vd, vd_sel=vd_sel, cds=cd @ cds_pix))
+@@ -330,26 +337,27 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+             S = Cq + np.outer(o, o) * vd - np.outer(o, cds) - np.outer(cds, o)
+             sgn, ld = np.linalg.slogdet(S)
+             if sgn <= 0:
+                 return 1e300
+             r = ss - dq * o
+             tot += r @ np.linalg.solve(S, r) + ld
+         return tot
+     A0 = sum(dq ** 2 * np.linalg.inv(Cq) for dq, ss, Cq, vd, cds in Q)
+     b0 = sum(dq * np.linalg.inv(Cq) @ ss for dq, ss, Cq, vd, cds in Q)
+     o0 = np.linalg.solve(A0, b0)
+     from scipy.optimize import minimize
+     res_o = minimize(m2lnl, o0, method='Nelder-Mead', options=dict(xatol=1e-6, fatol=1e-8, maxiter=20000))
+-    # a finite optimum at the iteration limit is kept when the Hessian below is positive definite (a local minimum);
+-    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4)
++    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4);
++    # an optimum that did not converge (res_o.success False) is reported but not trusted: vet() treats it as
++    # indeterminate (review of 38eb7838, point 1)
+     out['offset_converged'] = bool(res_o.success)
+     if not np.all(np.isfinite(res_o.x)) or not np.isfinite(res_o.fun) or res_o.fun >= 1e299:
+         out['offset_indeterminate'] = True
+         return out
+     o = res_o.x
+     h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
+ 
+     def hessian(step):
+         Hs = np.zeros((2, 2))
+         for i in range(2):
+             for j in range(2):
+                 ei = np.eye(2)[i] * step; ej = np.eye(2)[j] * step
+@@ -589,24 +597,26 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+             out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
+             out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
+             out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale_shift, 2)
+             out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
+             out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
+             if 'offset_converged' in sky:
+                 out['cen_offset_converged'] = int(sky['offset_converged'])
+             # an optimiser that did not converge is not trusted (review of 38eb7838, point 1): indeterminate, so the
+             # pooled detector-frame rule decides in verdict()
+             if sky.get('offset_indeterminate') or 'offset' not in sky or not sky.get('offset_converged', True):
+                 out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
+             else:
++                # offset = in-transit centroid shift per unit fractional depth, i.e. MINUS the direction of a
++                # contaminating source relative to the target (the photocentre moves away from a dimming source)
+                 off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
+                 out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
+                 out['cen_offset_ra_err_arcsec'] = round(float(math.sqrt(cov[0, 0])), 3)
+                 out['cen_offset_dec_err_arcsec'] = round(float(math.sqrt(cov[1, 1])), 3)
+                 out['cen_offset_corr'] = round(float(cov[0, 1] / math.sqrt(cov[0, 0] * cov[1, 1])), 3)
+                 out['cen_offset_err_arcsec'] = round(float(math.sqrt(np.trace(cov))), 3)
+                 # the implied source offset from the photocentre, fitted per quarter (review findings 1, 4)
+                 out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
+                 out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
+                 out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
+                 out['cen_offset_indeterminate'] = 0
+             out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
+@@ -632,31 +642,34 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+             w = 1 / e_[sel] ** 2
+             return np.sum(w * d_[sel]) / np.sum(w), 1 / math.sqrt(np.sum(w))
+ 
+         def groups(sub):
+             # halves: split at the median time of the transits used (equal counts: the split with the most
+             # power against a depth that changes with time; a fixed calendar midpoint would leave one side
+             # nearly empty for stars observed in part of the mission)
+             sub = sub & usable
+             if sub.sum() < 2:
+                 return np.nan, np.nan, np.nan
+             h = np.median(tc[sub]); d1, e1 = wm(sub & (tc < h)); d2, e2 = wm(sub & (tc >= h)); dall, _ = wm(sub)
+             hz = abs(d1 - d2) / math.hypot(e1, e2) if np.isfinite(d1 + d2) else np.nan
++            # season chi-square about the weighted mean of the transits the season groups use: transits spanning two
++            # quarters (q_ < 0) are in no season, so they stay out of the mean too (DeepSeek audit 2026-12-17)
++            dsea, _ = wm(sub & (q_ >= 0))
+             chi, k, sd = 0.0, 0, []
+             for sn in range(4):
+                 ds, es = wm(sub & (q_ >= 0) & (q_ % 4 == sn))
+                 if np.isfinite(ds):
+-                    chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
++                    chi += ((ds - dsea) / es) ** 2; k += 1; sd.append(ds)
+             sp = float(stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+-            smf = min(sd) / dall if k >= 2 and dall > 0 else np.nan
++            smf = min(sd) / dsea if k >= 2 and dsea > 0 else np.nan
+             return hz, sp, smf
+         hz, sp, smf = groups(keep.copy())
+         hza, spa, _ = groups(np.ones(len(d_), bool))
+         r = lambda x, n: round(x, n) if np.isfinite(x) else np.nan
+         out['half_z'] = r(hz, 2); out['half_z_all'] = r(hza, 2)
+         out['season_p'] = float('%.3g' % sp) if np.isfinite(sp) else np.nan
+         out['season_p_all'] = float('%.3g' % spa) if np.isfinite(spa) else np.nan
+         out['season_minfrac'] = r(smf, 3)
+         c2 = dict(c); c2['epoch_mjd'] = ep + P / 2
+         o2, _ = vet(c2, files, others, _lc=raw, _sub=True)
+         # phase 0.5: the same transit selection and clip as the transit itself; ph05_n windows found there
+         out['ph05_n'] = int(o2.get('n_tr', 0)); out['ph05_nclip'] = int(o2.get('n_clip', 0))
+diff --git a/tools/analysis/vet_scorecard.py b/tools/analysis/vet_scorecard.py
+index 93ce31f1..4778872e 100644
+--- a/tools/analysis/vet_scorecard.py
++++ b/tools/analysis/vet_scorecard.py
+@@ -139,25 +139,28 @@ for kic in stars:
+             if kind == 'off':
+                 for q in np.unique(lc['qt']):
+                     sel = (lc['qt'] == q) & intr
+                     if not sel.any():
+                         continue
+                     i0 = np.flatnonzero(lc['qt'] == q)[0]
+                     cd = np.array([[lc['cd11'][i0], lc['cd12'][i0]], [lc['cd21'][i0], lc['cd22'][i0]]])
+                     if not np.all(np.isfinite(cd)):
+                         continue
+                     # photocentre moves away from the dimming source, in proportion to the dip at each cadence
+                     # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
+                     upix = np.linalg.solve(cd, -src)
+-                    lc['cx'][sel] += dip[sel] * upix[0]; lc['cy'][sel] += dip[sel] * upix[1]
++                    # the flux-weighted centroid follows the WHOLE aperture's fractional dip, dip x CROWDSAP (the SAP
++                    # dip above), not the PDC depth (DeepSeek check of the fix, 2026-12-17)
++                    ap_dip = dip[sel] * crowd[sel]
++                    lc['cx'][sel] += ap_dip * upix[0]; lc['cy'][sel] += ap_dip * upix[1]
+             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
+             for name, m in vers:
+                 try:
+                     o, _ = m.vet(c, files, (), _lc={k: v.copy() for k, v in lc.items()}); m.verdict(o, 3)
+                 except Exception as ex:
+                     o = dict(fails=f'error: {str(ex)[:60]}', **{'pass': 0})
+                 r = dict(kic=kic, inj=j, kind=kind, version=name, period_d=round(P, 5), epoch_mjd=round(ep, 5),
+                          duration_h=round(dur_h, 2), depth_ppm=round(depth * 1e6, 1), off_arcsec=round(off, 2) if kind == 'off' else 0,
+                          pa_deg=round(math.degrees(pa), 1) if kind == 'off' else '')
+                 r.update(cov)
+                 r.update({('vet_' + k): o.get(k, '') for k in KEEP})
+                 fl = str(o.get('fails', '')); wn = str(o.get('warn', ''))
+
+
+===== FILE: llm/facts/fix2/03_532f4976.diff (170 lines) =====
+# branch audit-fixes, commit 532f4976
+commit 532f49762b7087720af6f4536abfaa873f427efa
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:37:22 2026 -0800
+
+    DeepSeek audit fixes: gapfill fpe buffer sized for the AR fallback path (nk can exceed 64 -> heap overflow); vast_gpu_test.sh exits (and destroys) on a failed copy or start instead of polling 190 min on a billed machine; diff_image_periodic position errors floored by pixel-noise refits (1-transit groups had error 0 and were dropped, 2-3 were overconfident), NaN depth errors no longer poison the combined depth
+
+diff --git a/scripts/vast_gpu_test.sh b/scripts/vast_gpu_test.sh
+index 67ac8fde..bd96c6e0 100644
+--- a/scripts/vast_gpu_test.sh
++++ b/scripts/vast_gpu_test.sh
+@@ -14,22 +14,24 @@ trap 'log "destroying $iid"; vastai destroy instance "$iid" -y >/dev/null 2>&1 |
+ S=""
+ for i in $(seq 150); do
+   st=$(vastai show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+   if [ "$st" = running ]; then
+     [ "${attached:-}" ] || { vastai attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+     url=$(vastai ssh-url "$iid" 2>/dev/null | tail -1); h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+     ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null && { S=$h; P=$p; break; }
+   fi
+   sleep 10
+ done
+ [ -n "$S" ] || { log "never reachable (status ${st:-?}; $(vastai ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
+ git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
+-for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && break; sleep 20; done
++ok=0; for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && { ok=1; break; }; sleep 20; done
++# a failed copy or start used to fall through to 190 minutes of polling on a billed machine (DeepSeek audit 2026-12-17)
++[ "$ok" = 1 ] || { log "copy failed"; exit 3; }
+ # run detached on the machine; poll with short connections so a dropped SSH session does not lose the run
+ SSHQ="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=20 -o ServerAliveInterval=15 -p $P $S"
+-$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || log "start failed"
++$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || { log "start failed"; exit 3; }
+ for i in $(seq 190); do
+   sleep 60
+   $SSHQ "test -f /root/test.done" 2>/dev/null && break
+ done
+ for t in 1 2 3 4 5; do $SSHQ "cat /root/test.log" 2>/dev/null > /tmp/$LABEL.out && break; sleep 20; done
+ sed "s/^/[$LABEL] /" /tmp/$LABEL.out
+diff --git a/src/gapfill.c b/src/gapfill.c
+index 34030695..fee57673 100644
+--- a/src/gapfill.c
++++ b/src/gapfill.c
+@@ -943,25 +943,26 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
+     if (!gaps[i]) { i++; continue; }
+     int j = i;
+     while (j + 1 < n && gaps[j + 1]) j++;
+     gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+     i = j + 1;
+   }
+   int firstFlipped = gst[0] == 1;
+   if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   {
+     int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+     if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   }
+-  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
++  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, n > 64 ? n : 64);   /* fallback path writes nk <= nar <= n values (DeepSeek audit 2026-12-17) */
++  ALLOC(cw, n); ALLOC(ar, n);
+   ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   ALLOC(aar, n);
+   int n_astro_set = 0, anyavail = 0;
+   for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   for (int g = 0; g < ng; g++) {
+     int gsize = gen[g] - gst[g] + 1;
+     int flip = g == 0 && firstFlipped;
+     int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+     int wasPart = 0, needNew = 0;
+     if (gsize > maxCWLimit) continue;
+     for (int s = 0; s < gsize; s++) {
+       int i = flip ? gen[g] - s : gst[g] + s;
+diff --git a/tools/analysis/diff_image_periodic.py b/tools/analysis/diff_image_periodic.py
+index dbf25cf9..bdb9727b 100644
+--- a/tools/analysis/diff_image_periodic.py
++++ b/tools/analysis/diff_image_periodic.py
+@@ -28,24 +28,25 @@ import argparse, json, os, re, sys
+ import numpy as np
+ from astropy.io import fits
+ from astropy.wcs import WCS
+ import matplotlib
+ matplotlib.use('Agg')
+ import matplotlib.pyplot as plt
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
+ from diff_image import KEPLER_PIX_ARCSEC, wmean  # noqa: E402
+ 
+ NBOOT = 300
++NOISE_DRAWS = 50        # pixel-noise refits of the mean difference image (position error floor)
+ 
+ 
+ def all_tpfs(kic, cache):
+     kp = f'{kic:09d}'
+     d = os.path.join(cache, 'tpf', kp)
+     os.makedirs(d, exist_ok=True)
+     keys = []
+     for top in ('tpf', 'target_pixel_files', 'tpfs'):
+         pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+         xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+         if '<IsTruncated>false</IsTruncated>' not in xml:
+             raise IOError('S3 listing truncated or malformed')
+@@ -207,30 +208,39 @@ def analyse_group(qs, rng):
+         boots_s.append(sky_offset(wcs, radec, *s))
+         boots_d.append(1e6 * dd[inap].sum() / img2[inap].sum())
+     # the block bootstrap needs a few transits; below 4 it understates the error, so keep the larger of it
+     # and the cadence-level error
+     depth_err_cad = 1e6 * np.sqrt((sig[inap] ** 2).sum()) / img2[inap].sum()
+     depth_err = max(float(np.std(boots_d, ddof=1)), depth_err_cad)
+     out = dict(quarters=[q['quarter'] for q in qs], module=q0['module'], output=q0['output'],
+                n_transits=int(sum(q['n_transits'] for q in qs)), n_in=int(len(rows)),
+                depth_ppm=round(float(depth), 1), depth_err_ppm=round(depth_err, 1),
+                depth_err_cadence_ppm=round(float(depth_err_cad), 1),
+                peak_snr=round(float(np.nanmax((diff / sig)[box])), 2), corr=round(corr, 3),
+                psf_width_px=round(width, 2))
+-    for name, (x, y), bs in (('centroid', (cxd, cyd), boots_c), ('psf', (sx, sy), boots_s)):
++    # the block bootstrap understates POSITION errors too with few transits (zero with one): keep the larger of it and
++    # a pixel-noise error from refitting the mean difference image with its own white noise added (DeepSeek audit
++    # 2026-12-17; before, a 1-transit group had error 0 and was dropped from the combination, 2-3 were overconfident)
++    sig0 = np.where(np.isfinite(sig), sig, 0.0)
++    noise_c, noise_s = [], []
++    for _ in range(NOISE_DRAWS):
++        c, s_ = est(diff + sig0 * rng.standard_normal(shape))
++        noise_c.append(sky_offset(wcs, radec, *c)); noise_s.append(sky_offset(wcs, radec, *s_))
++    for name, (x, y), bs, ns in (('centroid', (cxd, cyd), boots_c, noise_c), ('psf', (sx, sy), boots_s, noise_s)):
+         bs = np.array(bs)
+-        e = np.nanstd(bs, 0)
++        e = np.fmax(np.nan_to_num(np.nanstd(bs, 0)), np.nanstd(np.array(ns), 0))
+         out[name] = dict(east_arcsec=round(sky_offset(wcs, radec, x, y)[0], 3),
+                          north_arcsec=round(sky_offset(wcs, radec, x, y)[1], 3),
+-                         err_east=round(float(e[0]), 3), err_north=round(float(e[1]), 3))
++                         err_east=max(round(float(e[0]), 3), 0.001) if np.isfinite(e[0]) else np.nan,
++                         err_north=max(round(float(e[1]), 3), 0.001) if np.isfinite(e[1]) else np.nan)
+     out['image_centroid'] = dict(zip(('east_arcsec', 'north_arcsec'),
+                                      [round(v, 3) for v in sky_offset(wcs, radec, cx_o, cy_o)]))
+     return out, img2, diff, diff / sig, inap, (xt, yt), (cxd, cyd), (sx, sy)
+ 
+ 
+ def combine(groups, name):
+     E, N, wE, wN = [], [], [], []
+     for g in groups:
+         m = g[name]
+         if not (np.isfinite(m['east_arcsec']) and m['err_east'] > 0 and m['err_north'] > 0):
+             continue
+         E.append(m['east_arcsec']); N.append(m['north_arcsec'])
+@@ -264,25 +274,25 @@ def analyse_quarters(qs, neighbours=()):
+     res_groups = []
+     for key in sorted(groups, key=str):
+         members = groups[key]
+         # split further if the target is not on the same pixel to 0.05 px
+         sub = {}
+         for q in members:
+             sub.setdefault(tuple(np.round(np.array(q['target_px']) / 0.05).astype(int)), []).append(q)
+         for qq in sub.values():
+             g, img, diff, snr, inap, tg, cd, sh = analyse_group(qq, rng)
+             res_groups.append(g)
+             images.append((g, snr, inap, tg, cd, sh))
+     res = dict(groups=res_groups, centroid=combine(res_groups, 'centroid'), psf=combine(res_groups, 'psf'))
+-    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 for g in res_groups])
++    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 if np.isfinite(g['depth_err_ppm']) else 0.0 for g in res_groups])
+     res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
+     res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+     # positions mean nothing when the pixels show no dip: both methods then fit noise
+     res['pixel_detection_sigma'] = round(res['depth_ppm'] / max(res['depth_err_ppm'], 1e-9), 1)
+     res['positions_meaningful'] = bool(res['pixel_detection_sigma'] >= 3)
+     nb = []
+     for s in neighbours:
+         r, dc = map(float, s.split(','))
+         ra0, dec0 = qs[0]['radec']
+         e, n = (r - ra0) * np.cos(np.radians(dec0)) * 3600, (dc - dec0) * 3600
+         item = dict(radec=s, east_arcsec=round(e, 2), north_arcsec=round(n, 2))
+         for name in ('centroid', 'psf'):
+
+
+===== FILE: llm/facts/fix2/04_7a7af8b2.diff (217 lines) =====
+# branch audit-fixes, commit 7a7af8b2
+commit 7a7af8b2f823c88bef8a7524c8ddcf77cb23f27d
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:41:06 2026 -0800
+
+    DeepSeek audit fixes, cloud scripts: rp_pods fails on an API error and launch.sh/collect.sh stop instead of reading it as 'no pods' (duplicate launches); rp_ready off-by-one (a pod answering on the 60th try was deleted); rp_upload checks the exec exit status (a failed tar after a good hash passed); a pod whose deletion is not confirmed is reserved for its full HOURS, not 0.25 h; vet_live cache cleanup reads KICs as decimal
+
+diff --git a/scripts/collect.sh b/scripts/collect.sh
+index 037df8ae..20b181e2 100644
+--- a/scripts/collect.sh
++++ b/scripts/collect.sh
+@@ -8,25 +8,26 @@
+ #   4. a pod seen done before step 2 is complete once all its batches are here: its missing stars
+ #      (no result file: not started before STOP_NEW, or lost) go to missing.txt (the retry list).
+ # Everything is committed and pushed; only after a successful push are complete pods released
+ # (/root/collected) and deleted. Pods running the old result format (no pod_batch.sh) are not
+ # copied (the old collector did that); they are released once done.
+ set -u -o pipefail
+ # STOP_STAGES (env, or stop.conf in the repo root): stages to end now; their pods are collected like
+ # finished ones and then deleted, whatever their state (stars not yet done go to missing.txt)
+ [ -f stop.conf ] && source stop.conf
+ STOP_STAGES=${STOP_STAGES:-}
+ source scripts/runpod_lib.sh
+ source scripts/res_git.sh
+-pods=$(rp_pods | awk 'index($2, "kepler-pilot-") == 1')
++all_pods=$(rp_pods) || { echo "cannot list pods (API error)"; exit 1; }   # an error is not "no pods" (DeepSeek audit)
++pods=$(echo "$all_pods" | awk 'index($2, "kepler-pilot-") == 1')
+ echo "Runpod: $(rp_balance)"
+ [ -n "$pods" ] || { echo "no kepler-pilot pods"; exit 0; }
+ res_setup
+ : > /tmp/deletable; bad=0
+ while read -r id name cost status; do
+   stage=$(echo "$name" | sed 's/^kepler-pilot-//; s/-[0-9]*$//')
+   dir=res/results/$stage/$name-$id
+   echo "================ $name ($id) \$$cost/hr $status"
+   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
+   if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
+     echo "not reachable: $(echo "$r" | head -c 200)"
+     # a pod whose container has exited holds nothing we can still read: release it
+diff --git a/scripts/launch.sh b/scripts/launch.sh
+index 008d1776..40ce1aea 100644
+--- a/scripts/launch.sh
++++ b/scripts/launch.sh
+@@ -6,25 +6,26 @@
+ #   - hourly price at most MAX_RATE; every started pod is reserved at rate x HOURS in res/ledger.csv
+ #     (branch pilot-results) and no pod is created once the reservations under BUDGET_TAG would
+ #     exceed BUDGET (stopAt makes rate x HOURS the most a pod can cost);
+ #   - a pod counts as launched only when it answered, CUDA works on it, the code + its shard arrived intact
+ #     (sha256) and the runner wrote /root/started; otherwise it is deleted and the next offer tried;
+ #   - stopAt = now + HOURS, restarts NEVER; no star is started in the last STOP_MARGIN_MIN minutes;
+ #     the pod's main process releases it 2 h after a successful run, 30 min after a failed one,
+ #     and 30 min after start when the runner never started.
+ set -u -o pipefail
+ source pilot.conf; source scripts/runpod_lib.sh; source scripts/res_git.sh
+ MAX_RATE=${MAX_RATE:-0.40}; BUDGET=${BUDGET:-200}; BUDGET_TAG=${BUDGET_TAG:-main}; STOP_MARGIN_MIN=${STOP_MARGIN_MIN:-60}
+ echo "Runpod: $(rp_balance)"
+-existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
++all_pods=$(rp_pods) || { echo "cannot list pods (API error): not launching"; exit 1; }   # DeepSeek audit 2026-12-17
++existing=$(echo "$all_pods" | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
+ [ -z "$existing" ] || { echo "stage $STAGE already has pods; collect or delete them, or use a new STAGE:"; echo "$existing"; exit 1; }
+ res_setup
+ LEDGER=res/ledger.csv
+ [ -f "$LEDGER" ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > "$LEDGER"
+ reserved() { awk -F, -v t="$BUDGET_TAG" 'NR > 1 && $9 == t { s += $8 } END { printf "%.2f", s + 0 }' "$LEDGER"; }
+ git archive --format=tar -o base.tar HEAD
+ mkdir -p shards; rm -f shards/*
+ grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
+ CMD='s=$(date +%s); while [ ! -f /root/collected ]; do now=$(date +%s); if [ ! -f /root/started ] && [ $((now - s)) -gt 1800 ]; then break; fi; if [ -f /root/done ]; then lim=7200; [ "$(cat /root/exit_status 2>/dev/null)" = 0 ] || lim=1800; [ $((now - $(stat -c %Y /root/done))) -gt $lim ] && break; fi; sleep 60; done'
+ ARGS=$(jq -cn --arg c "$CMD" '{entrypoint:["/bin/bash","-c"], cmd:[$c]}')
+ # offers in order of preference: the fold is GPU-bound, so the most GPU per dollar first
+ SPECS=("COMMUNITY|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA GeForce RTX 4090" "COMMUNITY|NVIDIA RTX A5000"
+@@ -43,34 +44,39 @@ for k in $(seq 0 $((PODS - 1))); do
+         echo "budget: \$$(reserved) of \$$BUDGET reserved under '$BUDGET_TAG'; not launching $name"; break 3
+       fi
+       stop=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ); stop_new=$(( $(date -d "$stop" +%s) - STOP_MARGIN_MIN * 60 ))
+       body=$(jq -n --arg n "$name" --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg a "$ARGS" --argjson vc "$vc" \
+         '{name:$n, cloud:$cl, gpu:{id:$g, count:1, minVcpuCountPerGpu:$vc, minRamPerGpu:32}, image:"nvidia/cuda:12.6.3-devel-ubuntu24.04",
+           args:$a, disk:40, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+       pod=$(curl -s -m 60 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods")
+       id=$(echo "$pod" | jq -r '.id // empty' 2>/dev/null)
+       [ -n "$id" ] || { echo "  $cloud $gpu (>= $vc vCPU): $(echo "$pod" | jq -r '.detail // .message // .' 2>/dev/null | head -c 160)"; continue; }
+       rate=$(echo "$pod" | jq -r '.costPerHr // .cost // empty')
+       vcpu=$(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // 0')
+       echo "pod $name = $id ($cloud $gpu) \$${rate:-?}/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
++      ledger_pod() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
++                     res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
+       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
+-        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
++        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"
++        # a pod whose deletion is not confirmed may run to stopAt: reserve its full time (DeepSeek audit 2026-12-17)
++        rp_del "$id" || { echo "  DELETE NOT CONFIRMED: $id"; [ -n "$rate" ] && ledger_pod "$HOURS"; }; continue
+       fi
+       ledger() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
+                  res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
+       started=0
+       if rp_ready "$id"; then   # answers, and a CUDA allocation works
+         rp_ex "$id" 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
+         if rp_upload "$id" pod.tar.gz; then
+           r=$(rp_ex "$id" "cd /root/kepler && wc -l < stars.txt && (nohup bash scripts/pilot_pod_run.sh stars.txt $MODE ${PIPELINE:-v1} $stop_new $vcpu > /root/run.log 2>&1 &); sleep 5; test -f /root/started && echo started")
+           echo "$r" | jq -r .stdout; echo "$r" | jq -r .stdout | grep -qx started && started=1
+         else echo "  upload failed"; fi
+       else echo "  pod never answered, or CUDA does not work on it"; fi
+       if [ "$started" = 1 ]; then ledger "$HOURS"; ok=1; launched=$((launched + 1)); break 2; fi
+-      echo "  not started: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"
+-      ledger 0.25   # what a pod that never started may have cost (a quarter hour at most)
++      echo "  not started: deleting"
++      if rp_del "$id"; then ledger 0.25   # what a pod that never started may have cost (about a quarter hour)
++      else echo "  DELETE NOT CONFIRMED: $id"; ledger "$HOURS"; fi   # may run to stopAt (DeepSeek audit 2026-12-17)
+     done
+   done
+   [ "$ok" = 1 ] || echo "pod $name: not launched"
+ done
+ echo "$launched of $(ls shards | wc -l) pods launched; reserved \$$(reserved) of \$$BUDGET under '$BUDGET_TAG'"
+ [ "$launched" -gt 0 ]
+diff --git a/scripts/runpod_lib.sh b/scripts/runpod_lib.sh
+index 77be1696..118c4b99 100644
+--- a/scripts/runpod_lib.sh
++++ b/scripts/runpod_lib.sh
+@@ -1,23 +1,26 @@
+ # Shared Runpod helpers for the GitHub Actions jobs (source it). Needs KEY and API in the environment.
+ rp_ex()  { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+              -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" "$API/pods/$1/exec"; }
+ # rp_del ID -> 0 only when the API confirms the deletion (2xx)
+ rp_del() {
+   local c; c=$(curl -s -m 60 -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: Bearer $KEY" "$API/pods/$1")
+   echo "deleted $1: HTTP $c"; case "$c" in 2*) return 0;; *) return 1;; esac
+ }
+ # rp_pods -> one line per pod: ID NAME COST_PER_HR STATUS
++# exits non-zero when the API answer is not a pod list (an error must not read as "no pods": DeepSeek audit 2026-12-17)
+ rp_pods() {
+-  curl -s -m 60 -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '(if type == "array" then .[] else (.pods // [])[] end)
++  local r; r=$(curl -sf -m 60 -H "Authorization: Bearer $KEY" "$API/pods") || return 1
++  echo "$r" | jq -e 'type == "array" or (type == "object" and (.pods | type) == "array")' >/dev/null 2>&1 || return 1
++  echo "$r" | jq -r '(if type == "array" then .[] else .pods[] end)
+     | "\(.id) \(.name) \(.costPerHr // .cost // "?") \(.desiredStatus // "?")"'
+ }
+ # rp_balance -> "balance $X spend/hr $Y" (GraphQL; empty when unavailable)
+ rp_balance() {
+   local q='{"query":"query { myself { clientBalance currentSpendPerHr } }"}' r
+   r=$(curl -s -m 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" -d "$q" https://api.runpod.io/graphql)
+   echo "$r" | jq -e '.data.myself' >/dev/null 2>&1 \
+     || r=$(curl -s -m 30 -H 'Content-Type: application/json' -d "$q" "https://api.runpod.io/graphql?api_key=$KEY")
+   echo "$r" | jq -r '.data.myself // empty | "balance $\(.clientBalance) spend/hr $\(.currentSpendPerHr)"' 2>/dev/null
+ }
+ # rp_get ID REMOTE LOCAL -> 0 when LOCAL is a verified copy of REMOTE (base64 chunks of 60 kB through
+ # exec, each checked for its exit status and length, then sha256 of the whole file)
+@@ -44,33 +47,35 @@ rp_get() {
+ }
+ # rp_create CLOUD GPU_ID [old] -> prints pod JSON; pod stops by itself after 40 min and never restarts
+ rp_create() {
+   local stop; stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
+   local body; body=$(jq -n --arg g "$2" --arg s "$stop" --arg cl "$1" --arg cf "${3:-any}" '{name:"kepler-gpu", cloud:$cl,
+      gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
+      image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 2400\"]}",
+      disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+   curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods"
+ }
+ # rp_ready ID -> 0 when the container answers and a CUDA allocation works
+ rp_ready() {
+-  local i r; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+-  [ "$i" -lt 60 ] || return 1
++  local i r up=0; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && { up=1; break; }; sleep 10; done
++  [ "$up" = 1 ] || return 1   # (was [ $i -lt 60 ]: a pod answering on the 60th try counted as not ready)
+   printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > /tmp/hc.cu
+   r=$(rp_ex "$1" "echo $(base64 -w0 /tmp/hc.cu) | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc")
+   echo "$r" | jq -r .stdout; echo "$r" | jq -e '.exitCode == 0' >/dev/null
+ }
+ # rp_upload ID FILE.tgz -> 0 when the archive arrived intact and was unpacked in /root/kepler
+ rp_upload() {
+   local want; want=$(sha256sum "$2" | cut -d' ' -f1)
+   rp_ex "$1" 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
+   base64 -w0 "$2" | fold -w 3800 > /tmp/chunks.txt
+   while read -r ch || [ -n "$ch" ]; do rp_ex "$1" "printf %s '$ch' >> /root/src.b64" >/dev/null; done < /tmp/chunks.txt
+-  rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz" | jq -r .stdout | grep -q "$want"
++  # the hash AND the exit status of the whole command (a failed tar after a good hash was a success: DeepSeek audit)
++  local r; r=$(rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz")
++  echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && echo "$r" | jq -r .stdout | grep -q "$want"
+ }
+ # rp_run ID CMD MAXSEC -> runs CMD detached, waits for it, prints its log
+ rp_run() {
+   rp_ex "$1" "rm -f /root/done; nohup sh -c '$2; touch /root/done' > /root/run.log 2>&1 &" >/dev/null
+   local t=0; while [ $t -lt "$3" ]; do sleep 15; t=$((t + 15))
+     rp_ex "$1" 'test -f /root/done' | jq -e '.exitCode == 0' >/dev/null && break; done
+   rp_ex "$1" 'cat /root/run.log' | jq -r .stdout
+ }
+diff --git a/scripts/vet_live.sh b/scripts/vet_live.sh
+index dc3d7416..6eb294dc 100755
+--- a/scripts/vet_live.sh
++++ b/scripts/vet_live.sh
+@@ -116,25 +116,26 @@ rows, keys = [], []
+ for f in sorted(glob.glob(f'{d}/o*/metrics.csv')):
+     for r in csv.DictReader(open(f)):
+         rows.append(r); keys += [k for k in r if k not in keys]
+ err = sum(r.get('fails', '').startswith('error') for r in rows)
+ if len(rows) != n or (n and err > n / 2):
+     top = collections.Counter(r['fails'] for r in rows if r.get('fails', '').startswith('error')).most_common(1)
+     sys.exit(f'{len(rows)} of {n} rows vetted, {err} errors ({top[0][0] if top else "-"}): not published')
+ with open(out, 'w', newline='') as f:
+     w = csv.DictWriter(f, fieldnames=keys or ['kic', 'period_d', 'pass', 'fails', 'warn', 'vet_cfg']); w.writeheader(); w.writerows(rows)
+ print(n, sum(r.get('pass') == '1' for r in rows))
+ EOF
+   # drop this batch's light curves: every star is searched (so vetted) in one batch only
+-  for i in $(awk '{print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$i")"; done
++  # decimal, not octal: a zero-padded KIC with an 8 or 9 made printf fail (DeepSeek audit 2026-12-17)
++  for i in $(awk '$1 ~ /^[0-9]+$/ {print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$((10#$i))")"; done
+   echo "$(( $(date +%s) - t0 ))" > "$w/secs"
+ }
+ 
+ # --- main loop -------------------------------------------------------------------------------------
+ # Local mode (VL_LOCAL_OUT=DIR, e.g. on a rented Vast CPU machine that holds no GitHub token): branch vet-live is
+ # only read (to skip batches already vetted); claims and results go to DIR/claims and DIR/out, shared by the
+ # workers on this machine under a lock; scripts/vet_push_local.sh (run where pushing is allowed) publishes DIR/out.
+ if [ -n "${VL_LOCAL_OUT:-}" ]; then
+   mkdir -p "$VL_LOCAL_OUT/out" "$VL_LOCAL_OUT/claims"
+   fetch_live() { git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null || git rev-parse -q --verify refs/vl/live >/dev/null || return 0; }
+   live_commit() { local msg=$1; shift; ( flock 9; cd "$VL_LOCAL_OUT" && "$@" ) 9> "$VL_LOCAL_OUT/.lock"; }
+   do_result() { [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }; rm -f "claims/$1"; }
+
+
+===== FILE: llm/facts/fix2/05_130e4eb0.diff (94 lines) =====
+# branch audit-fixes, commit 130e4eb0
+commit 130e4eb0ac269608a979f42a9ea7342071d9d265
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:56:02 2026 -0800
+
+    DeepSeek audit fixes: octnum linear interp with fewer than 2 points no longer reads x[-1]; nearest interp returns NaN for a NaN query (as Octave), not y[0]; collect.sh stop command uses bracketed pkill patterns (the sh -c running it matched 'pilot_pod_run.sh' and killed itself before stopping the run)
+
+diff --git a/scripts/collect.sh b/scripts/collect.sh
+index 20b181e2..b7c0e77b 100644
+--- a/scripts/collect.sh
++++ b/scripts/collect.sh
+@@ -27,25 +27,26 @@ while read -r id name cost status; do
+   stage=$(echo "$name" | sed 's/^kepler-pilot-//; s/-[0-9]*$//')
+   dir=res/results/$stage/$name-$id
+   echo "================ $name ($id) \$$cost/hr $status"
+   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
+   if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
+     echo "not reachable: $(echo "$r" | head -c 200)"
+     # a pod whose container has exited holds nothing we can still read: release it
+     echo "$r" | grep -qi 'container is not running\|pod is not running' && { echo "container exited: deleting"; echo "$id" >> /tmp/deletable; }
+     continue
+   fi
+   state=$(echo "$r" | jq -r .stdout | head -n 1)
+   case " $STOP_STAGES " in *" $stage "*)
+-    rp_ex "$id" 'pkill -f pilot_pod_run.sh; pkill -f xargs; pkill -f search_star.sh; pkill -f octave-cli; pkill -f kr_search; touch /root/done' > /dev/null
++    # bracketed patterns: the sh -c running this line must not match them and kill itself (DeepSeek audit 2026-12-17)
++    rp_ex "$id" 'pkill -f "[p]ilot_pod_run.sh"; pkill -f "[x]args"; pkill -f "[s]earch_star.sh"; pkill -f "[o]ctave-cli"; pkill -f "[k]r_search"; touch /root/done' > /dev/null
+     state="done (stopped by STOP_STAGES)";;
+   esac
+   echo "state: $state"
+   rp_ex "$id" 'tail -n 8 /root/run.log 2>/dev/null; cd /root/out 2>/dev/null && { n=$(ls stars 2>/dev/null | wc -l);
+     echo "result files $n of $(wc -l < /root/stars_canon.txt 2>/dev/null || echo ?): ok $(grep -l "^status [0-9]* ok" -r stars 2>/dev/null | wc -l), fail $(grep -l "^status [0-9]* fail" -r stars 2>/dev/null | wc -l), fallback $(grep -l "^status [0-9]* fallback" -r stars 2>/dev/null | wc -l)";
+     ls -t stars 2>/dev/null | head -n 3 | while read -r f; do head -n 1 "stars/$f"; done; }
+     nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null; uptime; free -g | sed -n 2p' \
+     | jq -r .stdout
+   if [ "$(rp_ex "$id" 'test -f /root/kepler/scripts/pod_batch.sh' | jq -r '.exitCode // 1')" != 0 ]; then
+     # old result format (no pod_batch.sh): collected by the old collector; release it once done
+     if [ "$(rp_ex "$id" 'test -f /root/done' | jq -r '.exitCode // 1')" = 0 ]; then
+       echo "old result format, done: released without copying"; echo "$id" >> /tmp/deletable
+diff --git a/src/octnum.c b/src/octnum.c
+index 0f60a408..5413ee88 100644
+--- a/src/octnum.c
++++ b/src/octnum.c
+@@ -473,45 +473,49 @@ done:
+ 
+ /* ------------------------------------------------------------------ interpolation */
+ 
+ /* number of t[0..n-1] (ascending) that are <= v, i.e. Octave's lookup(t, v) */
+ static int lookup_count(const double *t, int n, double v) {
+   int lo = 0, hi = n;
+   while (lo < hi) { int mid = lo + (hi - lo) / 2; if (t[mid] <= v) lo = mid + 1; else hi = mid; }
+   return lo;
+ }
+ 
+ void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni, double extrap,
+                        double *yi) {
++  if (nx < 2) {   /* one point: no segment to interpolate on (x[-1] was read; DeepSeek audit 2026-12-17) */
++    for (int k = 0; k < ni; k++) yi[k] = (nx == 1 && xi[k] == x[0]) ? y[0] : (isnan(xi[k]) ? NAN : extrap);
++    return;
++  }
+   double minx = x[0] < x[nx - 1] ? x[0] : x[nx - 1], maxx = x[0] < x[nx - 1] ? x[nx - 1] : x[0];
+   for (int k = 0; k < ni; k++) {
+     double v = xi[k];
+     if (v < minx || !(v <= maxx)) { yi[k] = extrap; continue; }
+     int i = lookup_count(x, nx, v);                     /* lookup(x, v, "lr") */
+     if (i < 1) i = 1;
+     if (i > nx - 1) i = nx - 1;
+     i -= 1;
+     /* Octave 8.4 interp1 "linear": pp with coefs [dy./dx, y], evaluated by ppval */
+     double slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+     yi[k] = slope * (v - x[i]) + y[i];
+   }
+ }
+ 
+ void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const double *xi, int ni,
+                                double *yi) {
+   if (nx < 2) { for (int k = 0; k < ni; k++) yi[k] = nx == 1 ? y[0] : NAN; return; }
+   double *mid = malloc((size_t)(nx - 1) * sizeof(double));
+   if (!mid) return;
+   for (int i = 0; i < nx - 1; i++) mid[i] = 0.5 * (x[i] + x[i + 1]);
+-  for (int k = 0; k < ni; k++) yi[k] = y[lookup_count(mid, nx - 1, xi[k])];
++  for (int k = 0; k < ni; k++) yi[k] = isnan(xi[k]) ? NAN : y[lookup_count(mid, nx - 1, xi[k])];   /* NaN query -> NaN, as Octave */
+   free(mid);
+ }
+ 
+ /* spline.m (not-a-knot, Octave 8.4) followed by ppval at xi, extrapolating with the end pieces */
+ int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni, double *yi) {
+   if (n < 2) return -1;
+   /* spline.m repairs NaN ordinates first (not ported): unsupported, so the caller falls back */
+   for (int i = 0; i < n; i++) if (isnan(y[i])) return -1;
+   if (n == 2) {
+     double b = (y[1] - y[0]) / (x[1] - x[0]);
+     for (int k = 0; k < ni; k++) yi[k] = b * (xi[k] - x[0]) + y[0];
+     return 0;
+
+
+===== FILE: llm/facts/fix2/06_ce6903f7.diff (59 lines) =====
+# branch kbonus-vet, commit ce6903f7
+commit ce6903f74ffe30d7a96339d353ce166345991f6d
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:37:43 2026 -0800
+
+    DeepSeek audit fixes: gapfill fpe buffer sized for the AR fallback path (heap overflow when nk > 64); vet_pilot.sh exits 1 when any source could not be fetched (its rows were silently not vetted)
+
+diff --git a/src/gapfill.c b/src/gapfill.c
+index 2f0f169d..f196176e 100644
+--- a/src/gapfill.c
++++ b/src/gapfill.c
+@@ -988,25 +988,26 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
+     if (!gaps[i]) { i++; continue; }
+     int j = i;
+     while (j + 1 < n && gaps[j + 1]) j++;
+     gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+     i = j + 1;
+   }
+   int firstFlipped = gst[0] == 1;
+   if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   {
+     int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+     if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   }
+-  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
++  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, n > 64 ? n : 64);   /* fallback path writes nk <= nar <= n values (DeepSeek audit 2026-12-17) */
++  ALLOC(cw, n); ALLOC(ar, n);
+   ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   ALLOC(aar, n);
+   int n_astro_set = 0, anyavail = 0;
+   for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   for (int g = 0; g < ng; g++) {
+     int gsize = gen[g] - gst[g] + 1;
+     int flip = g == 0 && firstFlipped;
+     int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+     int wasPart = 0, needNew = 0;
+     if (gsize > maxCWLimit) continue;
+     for (int s = 0; s < gsize; s++) {
+       int i = flip ? gen[g] - s : gst[g] + s;
+diff --git a/tools/kbonus/vet_pilot.sh b/tools/kbonus/vet_pilot.sh
+index 0359f9fb..4ed26252 100755
+--- a/tools/kbonus/vet_pilot.sh
++++ b/tools/kbonus/vet_pilot.sh
+@@ -82,13 +82,15 @@ for j in range(n):
+ if fn:
+     with open(f'{o}/vet/metrics.csv', 'w', newline='') as f:
+         w = csv.DictWriter(f, fieldnames=fn, restval=''); w.writeheader(); w.writerows(rows)
+ print(len(rows), 'metric rows merged of', want, file=sys.stderr)
+ sys.exit(0 if len(rows) == want else 1)                # every vetted row must come back exactly once
+ PY
+   [ "$RC" = 0 ] && rm -rf "$O"/vet[0-9]* || true   # keep per-worker dirs and logs if anything failed
+ else
+   echo "vet_pilot: no candidates to vet" >&2; : > "$O/vet.log"
+ fi
+ rm -f "$O"/part[0-9]*.csv
+ [ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
++# sources that could not be fetched are not vetted, so the run is incomplete: not exit 0 (DeepSeek audit 2026-12-17)
++[ "$NF" = 0 ] || RC=1
+ exit $RC
+
+
+===== FILE: llm/facts/fix2/07_2b7cda97.diff (87 lines) =====
+# branch tess-check-run, commit 2b7cda97
+commit 2b7cda970e12307819947fce2d3e5486bd735cb7
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:38:31 2026 -0800
+
+    DeepSeek audit fixes: tess_check counts covered transits for an unknown phase as the fewest with in-transit data over the scanned phases (cycles spanned ignored gaps, so long-period signals could be called TESS-contradicts); lit_check period_in_text requires the written number to be our period rounded or truncated to its own precision ('24.255' no longer matches 24.2479)
+
+diff --git a/tools/analysis/lit_check.py b/tools/analysis/lit_check.py
+index 30998cf9..771f44fe 100644
+--- a/tools/analysis/lit_check.py
++++ b/tools/analysis/lit_check.py
+@@ -88,24 +88,30 @@ def sep_arcsec(ra1, de1, ra2, de2):
+     dra = (ra2 - ra1) * math.cos(math.radians((de1 + de2) / 2))
+     return math.hypot(dra, de2 - de1) * 3600
+ 
+ 
+ def period_in_text(P, text):
+     """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24') AND reads as a
+     period: followed by d/day(s) or preceded within 25 characters by 'P', 'period' or 'orbit'.
+     A bare '1.00' or '0.77' in a snippet is too common to mark a signal as known."""
+     if not P or not text:
+         return False
+     for s in {f'{P:.2f}', f'{int(P * 100) / 100:.2f}'}:
+         for m in re.finditer(r'(?<![\d.])' + re.escape(s) + r'\d*', text):
++            # the number as written must be our period rounded or truncated to ITS precision: '24.2479' and '24.25'
++            # match 24.2479, '24.255' does not (DeepSeek audit 2026-12-17)
++            tok = m.group(0); nd = len(tok.split('.')[1]) if '.' in tok else 0
++            x = float(tok)
++            if not (abs(round(P, nd) - x) < 1e-9 or abs(math.floor(P * 10 ** nd) / 10 ** nd - x) < 1e-9):
++                continue
+             after = text[m.end():m.end() + 8]
+             before = text[max(0, m.start() - 25):m.start()]
+             if re.match(r'\s*(?:\\,|~)?\s*(?:d\b|days?\b)', after) or \
+                     re.search(r'(?:\bP\b|period|orbit)', before, re.I):
+                 return True
+     return False
+ 
+ 
+ def verdict(P, entries, papers, ok, tried, tol):
+     """entries: [(source, label, period, is_eb)]; papers: [(where, ref, snippet)].
+     Returns (status, matches, papers_list)."""
+     matches, eb, known = [], False, False
+diff --git a/tools/analysis/tess_check.py b/tools/analysis/tess_check.py
+index 987f643a..100677be 100644
+--- a/tools/analysis/tess_check.py
++++ b/tools/analysis/tess_check.py
+@@ -247,27 +247,37 @@ def check(c, tois, cache):
+         if src != 'SPOC' and src != 'TESS-SPOC':
+             depth = depth / (1 + max(_finite(contra), 0)); res['depth_exp'] = depth
+         k = clip(f, depth); t, f = t[k], f[k]
+         res.update(have_tess=1, tess_source=src, sectors=nsec)
+         t0 = mjd_to_btjd(float(c['epoch_mjd']))
+         n_cyc = (np.median(t) - t0) / P
+         sp = period_sigma(P, dur_d * 24, ntr_k, float(c.get('span_d') or KEPLER_SPAN_D))  # K2: one ~80-d campaign
+         drift = abs(n_cyc) * sp
+         res['phase_known'] = int(drift < 0.5 * dur_d)
+         tc = t0 + round(n_cyc) * P
+         snr, _ = expected_snr(t, f, P, dur_d, depth)
+         d, e, n, ntr = box_depth(t, f, P, tc, dur_d)
+-        # transits covered at any phase: distinct cycles with data, scaled by duty cycle of the window
+-        cyc = np.unique(np.floor((t - t.min()) / P))
+-        res['ntr_cov'] = int(ntr) if res['phase_known'] else int(len(cyc))
++        # transits covered when the phase is unknown: the FEWEST transits with in-transit data over the phases scanned
++        # (distinct cycles spanned ignored sector and orbit gaps, so a long-period signal whose transits fell in gaps
++        # could be called TESS-contradicts; DeepSeek audit 2026-12-17)
++        if res['phase_known']:
++            res['ntr_cov'] = int(ntr)
++        else:
++            dt_cov = min(max(3 * drift, dur_d), P / 2)
++            cov = []
++            for tt in np.linspace(tc - dt_cov, tc + dt_cov, 41):
++                ph_ = ((t - tt) / P + 0.5) % 1.0 - 0.5
++                inn_ = np.abs(ph_ * P) < dur_d / 2
++                cov.append(len(np.unique(np.round((t[inn_] - tt) / P))))
++            res['ntr_cov'] = int(min(cov)) if cov else 0
+         res['snr_exp'] = round(float(snr), 2)
+         if np.isfinite(d) and e > 0:
+             res['sig_pred'], res['depth_pred'] = round(d / e, 2), d
+         dt_win = min(max(3 * drift, dur_d), P / 2)
+         dp_win = 0.0 if res['phase_known'] else 3 * sp
+         b = scan(t, f, P, tc, dur_d, dt_win, dp_win)
+         if np.isfinite(b[0]):
+             res['sig_best'], res['depth_best'] = round(b[0], 2), b[1]
+     res['label'], res['note'] = label(res)
+     return res
+ 
+ 
+
+
+===== FILE: llm/facts/fix2/08_f1c3d395.diff (127 lines) =====
+# branch k2/search, commit f1c3d395
+commit f1c3d395a380aafd8164b941677aceb2be325054
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:39:17 2026 -0800
+
+    K2, DeepSeek audit fixes: k2_deepcheck SIMBAD reference count joins has_ref on oidref (the object), not oidbibref; k2_vet2 single_event uses the first pass's absolute floor (mes_wo < 5) too; k2_pixcheck refuses signals with fewer than 2 events (bootstrap errors 0 -> huge SNRs; none of the 32 final signals affected)
+
+diff --git a/tools/k2/k2_deepcheck.py b/tools/k2/k2_deepcheck.py
+index ff53f111..bfced727 100644
+--- a/tools/k2/k2_deepcheck.py
++++ b/tools/k2/k2_deepcheck.py
+@@ -100,25 +100,25 @@ def k2lists(out):
+                 res[name] = by
+                 log(name, "ok via", base, len(by), "EPIC ids,", round(time.time() - t), "s")
+                 break
+             except Exception as ex:  # noqa: BLE001
+                 log(name, "failed via", base, str(ex)[:200])
+     return res
+ 
+ 
+ def simbad_refs(rows, out):
+     vot = votable(rows)
+     q = ("SELECT t.epic, b.main_id, COUNT(h.oidbibref) AS nref FROM basic AS b "
+          "JOIN TAP_UPLOAD.t AS t ON 1=CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', t.ra, t.dec, 5/3600.)) "
+-         "LEFT OUTER JOIN has_ref AS h ON h.oidbibref = b.oid GROUP BY t.epic, b.main_id")
++         "LEFT OUTER JOIN has_ref AS h ON h.oidref = b.oid GROUP BY t.epic, b.main_id")   # has_ref.oidref is the object (DeepSeek audit 2026-12-17; was oidbibref)
+     for url in SIMBAD:
+         try:
+             txt = tap_upload(url, q, vot, timeout=180); open(f"{out}/raw/simbad_refs.csv", "w").write(txt)
+             res = {}
+             for r in csv.DictReader(io.StringIO(txt)):
+                 res.setdefault(str(r["epic"]).strip(), []).append(f"{r['main_id']}:{r['nref']}")
+             log("SIMBAD refs ok via", url, len(res)); return res
+         except Exception as ex:  # noqa: BLE001
+             log("SIMBAD refs failed via", url, str(ex)[:200])
+     return None
+ 
+ 
+diff --git a/tools/k2/k2_pixcheck.py b/tools/k2/k2_pixcheck.py
+index 17a87275..c32c9810 100644
+--- a/tools/k2/k2_pixcheck.py
++++ b/tools/k2/k2_pixcheck.py
+@@ -129,24 +129,26 @@ def main():
+     for r in rows:
+         e = r["epic"]; P = float(r["P"]); t0 = float(r["t0"]); dur_d = float(r["dur"]) / 24; depth = float(r["depth"]) * 1e-6
+         files = glob.glob(f"{tdir}/ktwo{e}-c*_lpd-targ.fits.gz")
+         o = {"epic": e, "group": r.get("group", ""), "P": r["P"], "depth_ppm": r["depth"]}
+         try:
+             t, fl, W, AP, pix_ok, p1, p2 = read(files)
+             per_ev, O, n_in = diff_images(t, fl, P, t0, dur_d, p1, p2)
+             if per_ev is None:
+                 raise RuntimeError("no in-transit cadences")
+             ny, nx = O.shape
+             Dm = per_ev.mean(0)
+             nev = len(per_ev)
++            if nev < 2:   # bootstrap errors are zero with one event: SNRs would be ~1e12 (DeepSeek audit 2026-12-17)
++                raise RuntimeError("fewer than 2 events with pixel data")
+             ap = (AP & 2) > 0
+             o["n_events"] = nev; o["n_in"] = n_in
+             boot = np.array([per_ev[RNG.integers(0, nev, nev)].mean(0) for _ in range(200)])
+             ap_sum = boot[:, ap].sum(1)
+             o["tpf_depth_ppm"] = round(Dm[ap].sum() / O[ap].sum() * 1e6, 1)
+             o["diff_snr"] = round(Dm[ap].sum() / (ap_sum.std() + 1e-12), 1)
+             # sources in pixel coordinates (0-based)
+             srcs = []
+             tx, ty = W.all_world2pix([[float(r["ra"]), float(r["dec"])]], 0)[0]
+             gl = gaia.get(e, [])
+             tgt_G = None
+             if gl:
+diff --git a/tools/k2/k2_vet2.py b/tools/k2/k2_vet2.py
+index de96c835..57363050 100644
+--- a/tools/k2/k2_vet2.py
++++ b/tools/k2/k2_vet2.py
+@@ -30,24 +30,25 @@ def load(p):
+ 
+ def events(r):
+     P, t0, n = float(r["P"]), float(r["t0"]), int(r["n"])
+     return [t0 + k * P for k in range(max(n, 0))]
+ 
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--pop", action="append", required=True)
+     ap.add_argument("--bad-sigma", type=float, default=5.0)
+     ap.add_argument("--min-n", type=int, default=3)
+     ap.add_argument("--min-wo", type=float, default=0.6)
++    ap.add_argument("--min-wo-abs", type=float, default=5.0)   # as k2_summarize.py: MES without the largest event < 5
+     ap.add_argument("--min-mes", type=float, default=7.1)
+     ap.add_argument("--max-cdpp", type=float, default=2000.0)
+     ap.add_argument("--common", type=int, default=4)
+     ap.add_argument("tables", nargs="+")
+     a = ap.parse_args()
+ 
+     # distinct stars per 0.25 d bin of absolute time over the population (campaigns don't overlap in time,
+     # so no campaign label is needed); a bin is bad when its count is more than --bad-sigma robust standard
+     # deviations above the median of the non-empty bins within +-10 d
+     stars_in = defaultdict(set)
+     for p in a.pop:
+         for r in load(p):
+@@ -68,25 +69,26 @@ def main():
+         rows = load(p)
+         out = p.rsplit(".", 1)[0] + ".vet2.tsv"
+         keep = 0
+         for r in rows:
+             ev = events(r)
+             nbad = sum(int(math.floor(t / BIN)) in bad for t in ev)
+             fails = []
+             if ev and (nbad >= 0.5 * len(ev) or len(ev) - nbad < 3):
+                 fails.append("bad_times")
+             mes, n = float(r["mes"]), int(r["n"])
+             if n < a.min_n:
+                 fails.append("few_transits")
+-            if float(r["mes_wo"]) < a.min_wo * mes:
++            # same rule as the first pass, k2_summarize.py (DeepSeek audit 2026-12-17: the absolute floor was missing)
++            if float(r["mes_wo"]) < a.min_wo * mes or float(r["mes_wo"]) < a.min_wo_abs:
+                 fails.append("single_event")
+             if mes < a.min_mes:
+                 fails.append("low_mes")
+             cd = float(r["cdpp"]) if r["cdpp"] not in ("", "nan") else float("nan")
+             if not (cd <= a.max_cdpp):
+                 fails.append("noisy")
+             if int(r["ncommon"]) >= a.common:
+                 fails.append("common_mode")
+             if int(r["good"]) < 1000:
+                 fails.append("short_span")
+             r["nbad"] = nbad
+             r["vet2"] = ",".join(fails) or "-"
+
+
+===== FILE: llm/facts/fix2/09_a8d1def3.diff (46 lines) =====
+# branch claude/project-thread-oigg8e, commit a8d1def3
+commit a8d1def304be537fb26251014b881a26bfec0e89
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:40:14 2026 -0800
+
+    gaia_wobble, DeepSeek audit: DR3 NSS tables name the column nss_solution_type; renamed before use (any NSS row raised AttributeError)
+
+diff --git a/tools/gaia/gaia_wobble.py b/tools/gaia/gaia_wobble.py
+index 5205bfad..c653da22 100644
+--- a/tools/gaia/gaia_wobble.py
++++ b/tools/gaia/gaia_wobble.py
+@@ -86,30 +86,33 @@ def main():
+     b['f_aen'] = b.astrometric_excess_noise_sig > 2
+     b['f_ipd'] = (b.ipd_frac_multi_peak > 2) | ((b.ipd_gof_harmonic_amplitude > 0.1) & b.f_ruwe)
+     b['f_nss3'] = b.non_single_star > 0
+     b['rv_ts'] = b.rv_nb_transits >= 10
+     b['f_rvvar'] = b.rv_ts & (b.rv_chisq_pvalue < 0.01) & (b.rv_renormalised_gof > 4)
+     b['f_nb'] = b.n_nb2_dG3 > 0
+ 
+     # DR3 NSS solutions (any table) for the matched source
+     nss = []
+     for t in ('nss_two_body_orbit', 'nss_acceleration_astro', 'nss_non_linear_spectro', 'nss_vim_fl'):
+         d = rd(F, f'dr3_{t}.csv')
+         if d is not None and len(d):
++            # DR3 NSS tables call it nss_solution_type (DeepSeek audit 2026-12-17: r.solution_type raised on any row)
++            if 'solution_type' not in d and 'nss_solution_type' in d:
++                d = d.rename(columns={'nss_solution_type': 'solution_type'})
+             d = d[['source_id'] + [c for c in ('solution_type', 'period', 'significance', 'eccentricity') if c in d]]
+             d['table'] = t
+             nss.append(d)
+     nss = pd.concat(nss) if nss else pd.DataFrame(columns=['source_id', 'solution_type', 'period', 'table'])
+     nss_s = nss.groupby('source_id').apply(
+-        lambda g: '; '.join(f"{r.solution_type}" + (f" P={r.period:.1f}d" if 'period' in g and pd.notna(r.period) else '')
++        lambda g: '; '.join(f"{getattr(r, 'solution_type', '?')}" + (f" P={r.period:.1f}d" if 'period' in g and pd.notna(r.period) else '')
+                             for r in g.itertuples()), include_groups=False).rename('dr3_nss')
+     b = b.merge(nss_s, left_on='source_id', right_index=True, how='left')
+     vc = rd(F, 'dr3_vari_classifier_result.csv')
+     if vc is not None and len(vc) and 'best_class_name' in vc:
+         b = b.merge(vc[['source_id', 'best_class_name']].rename(columns={'best_class_name': 'dr3_vari_class'}),
+                     on='source_id', how='left')
+ 
+     # DR4: neighbourhood -> DR4 source, then whatever columns exist
+     d4 = rd(F, 'dr4_gaia_source.csv')
+     nbh = rd(F, 'dr4_dr3_neighbourhood.csv')
+     dr4_cols = []
+     if d4 is not None and len(d4) and nbh is not None and len(nbh):
