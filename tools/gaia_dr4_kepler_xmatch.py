@@ -42,13 +42,13 @@ def tap(url, query, fmt="csv", timeout=300, tries=3):
             with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=timeout) as r:
                 text = r.read().decode("utf-8", "replace")
             if text.lstrip().startswith("<"):
-                raise RuntimeError("TAP error: " + text[:300].replace("\n", " "))
+                raise RuntimeError("TAP returned an error document")
             rows = list(csv.DictReader(io.StringIO(text)))
             return [{k.lower(): v for k, v in row.items()} for row in rows]
         except Exception as e:  # network or TAP error: retry with backoff
             last = e
             time.sleep(5 * (i + 1))
-    raise RuntimeError(f"query failed after {tries} tries: {last}")
+    raise RuntimeError(f"TAP query failed after {tries} tries ({type(last).__name__})")
 
 
 def box_where(ra="ra", dec="dec"):
@@ -74,14 +74,14 @@ class Grid:
             ra, de = fnum(r.get("ra")), fnum(r.get("dec"))
             if ra is None or de is None:
                 continue
-            self.g.setdefault((int(ra / cell), int(de / cell)), []).append((ra, de, r))
+            self.g.setdefault((math.floor(ra / cell), math.floor(de / cell)), []).append((ra, de, r))
 
     def nearest(self, ra, de, radius_arcsec):
         cdec = math.cos(math.radians(de))
         # RA cells to scan must widen by 1/cos(dec)
         nra = int(math.ceil(radius_arcsec / 3600 / cdec / self.cell)) + 1
         nde = int(math.ceil(radius_arcsec / 3600 / self.cell)) + 1
-        i0, j0 = int(ra / self.cell), int(de / self.cell)
+        i0, j0 = math.floor(ra / self.cell), math.floor(de / self.cell)
         best = None
         for i in range(i0 - nra, i0 + nra + 1):
             for j in range(j0 - nde, j0 + nde + 1):
