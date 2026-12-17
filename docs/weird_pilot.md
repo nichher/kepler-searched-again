@@ -26,6 +26,8 @@ Branch `claude/project-thread-mmc472`. Not merged, nothing published.
    - `glitch?_pdconly`: the event is in the cotrended PDC flux but not in the raw SAP flux.
    - `glitch?_ramp`: one quarter has a huge start-to-end step and the others are flat (a PDC failure).
    - `glitch?_rollband`: the events sit on cadences flagged for rolling-band noise.
+   - `glitch?_q01`: most of the strongest events fall in Q0 or Q1, which carry early-mission settling (added Dec 17;
+     it removes 3 of the missed instrument cases below and flags 54 of 9,890 stars).
    - `known_signal`: a DR25 KOI or TCE already explains the star.
    - `periodic_variable`: one period explains 80% or more of the variability.
    - `unexplained`: none of the above.

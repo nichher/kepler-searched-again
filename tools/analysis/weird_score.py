@@ -146,12 +146,16 @@ def main():
             pdc_only = float(r.get(f'{strongest}_max') or 0) > 1.0 and float(r.get(f'{strongest}_sap') or 1) < 0.3
             # slow structure that only PDC shows, when slow brightening is what makes the star stand out
             pdc_only = pdc_only or (float(r.get('slow_brt') or 0) > 1.0 and float(r.get('slow_sap') or 1) < 0.3)
+            # early-mission settling: most of the strongest events sit in Q0/Q1 (before BKJD 165), which are
+            # known to carry thermal and pointing settling that the quality flags miss
+            ev = events_of(r)
+            early = len(ev) >= 2 and sum(t < 165.0 for t, _, _ in ev) >= 0.5 * len(ev)
             # gap-edge share is reported but not used to label: in testing it also fired on a real heartbeat star
             if k in known:
                 cat = 'answer_key'
-            elif shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only:
+            elif shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only or early:
                 cat = 'glitch?' + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
-                    ('_rollband' if rb > 0.5 else '') + ('_pdconly' if pdc_only else '')
+                    ('_rollband' if rb > 0.5 else '') + ('_pdconly' if pdc_only else '') + ('_q01' if early else '')
             elif koi.get(k) or k in tce:
                 cat = 'known_signal'
             elif float(r['per_frac']) >= 0.8:
