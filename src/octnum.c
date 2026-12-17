@@ -502,7 +502,7 @@ void on_interp1_linear(const double *x, const double *y, int nx, const double *x
 
 void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const double *xi, int ni,
                                double *yi) {
-  if (nx < 2) { for (int k = 0; k < ni; k++) yi[k] = nx == 1 ? y[0] : NAN; return; }
+  if (nx < 2) { for (int k = 0; k < ni; k++) yi[k] = (nx == 1 && !isnan(xi[k])) ? y[0] : NAN; return; }
   double *mid = malloc((size_t)(nx - 1) * sizeof(double));
   if (!mid) return;
   for (int i = 0; i < nx - 1; i++) mid[i] = 0.5 * (x[i] + x[i + 1]);

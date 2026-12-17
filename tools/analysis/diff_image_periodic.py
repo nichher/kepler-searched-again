@@ -284,10 +284,16 @@ def analyse_quarters(qs, neighbours=()):
             images.append((g, snr, inap, tg, cd, sh))
     res = dict(groups=res_groups, centroid=combine(res_groups, 'centroid'), psf=combine(res_groups, 'psf'))
     w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 if np.isfinite(g['depth_err_ppm']) else 0.0 for g in res_groups])
-    res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
-    res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+    dg = np.array([g['depth_ppm'] for g in res_groups], float)
+    w = np.where(np.isfinite(dg), w, 0.0)
+    if w.sum() > 0:
+        res['depth_ppm'] = round(float(np.sum(w * np.nan_to_num(dg)) / w.sum()), 1)
+        res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+    else:   # no group with a finite depth and error: no combined depth (DeepSeek second check)
+        res['depth_ppm'] = res['depth_err_ppm'] = float('nan')
     # positions mean nothing when the pixels show no dip: both methods then fit noise
-    res['pixel_detection_sigma'] = round(res['depth_ppm'] / max(res['depth_err_ppm'], 1e-9), 1)
+    res['pixel_detection_sigma'] = (round(res['depth_ppm'] / max(res['depth_err_ppm'], 1e-9), 1)
+                                    if np.isfinite(res['depth_ppm']) else float('nan'))
     res['positions_meaningful'] = bool(res['pixel_detection_sigma'] >= 3)
     nb = []
     for s in neighbours:

@@ -58,7 +58,8 @@ for k in $(seq 0 $((PODS - 1))); do
       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
         echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"
         # a pod whose deletion is not confirmed may run to stopAt: reserve its full time (DeepSeek audit 2026-12-17)
-        rp_del "$id" || { echo "  DELETE NOT CONFIRMED: $id"; [ -n "$rate" ] && ledger_pod "$HOURS"; }; continue
+        # unknown rate: reserve it at MAX_RATE (DeepSeek second check)
+        rp_del "$id" || { echo "  DELETE NOT CONFIRMED: $id"; rate=${rate:-$MAX_RATE}; ledger_pod "$HOURS"; }; continue
       fi
       ledger() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
                  res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
