@@ -31,14 +31,25 @@ for r in csv.DictReader(open(a.known)):
     except (KeyError, ValueError):
         pass
 stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
-stars = [k for k in stars if int(k) not in known]
+stars = [str(int(k)) for k in stars if int(k) not in known]
 rows = []
 for f in sorted(glob.glob(a.inj)):
     rows += list(csv.DictReader(open(f)))
 versions = sorted({r['version'] for r in rows})
-seen = {(r['kic'], r.get('inj', '0'), r['kind'], r['version']) for r in rows}
+# only expected (quiet star, injection, kind, version) keys count, once each: rows for other stars, extra injection
+# indices or duplicates would otherwise enter the numerators but not the denominators (DeepSeek audit 2026-12-17)
+expect = {(k, str(j)) for k in stars for j in range(a.per_star)}
+uniq = {}
+for r in rows:
+    key = (str(int(float(r['kic']))), r.get('inj', '0'), r['kind'], r['version'])
+    if key[:2] in expect:
+        uniq.setdefault(key, r)
+n_extra = len(rows) - len(uniq)
+rows = list(uniq.values())
+seen = set(uniq)
 OUT = ('pass', 'pass-with-warning', 'fail', 'error', 'setup-error', 'missing')
-print(f'quiet stars expected {len(stars)}, injections per star {a.per_star}, rows read {len(rows)}')
+print(f'quiet stars expected {len(stars)}, injections per star {a.per_star}, rows used {len(rows)} '
+      f'({n_extra} rows outside the expected set or duplicated, ignored)')
 for v in versions:
     for kind in ('on', 'off'):
         cnt = collections.Counter(r.get('outcome', 'fail') for r in rows if r['version'] == v and r['kind'] == kind)
@@ -56,7 +67,8 @@ for v in versions:
                and lo_ <= float(r['injected_snr']) < hi_]
         k = sum(r.get('outcome') in ('pass', 'pass-with-warning') for r in sel)
         line.append(f'SNR {lo_:g}-{hi_ if hi_ < 1e9 else "inf"}: {k}/{len(sel)}')
-    print(f'{v} on  completeness by injected SNR: ' + '; '.join(line))
+    print(f'{v} on  completeness by injected SNR (rows with a known injected SNR only; setup errors and missing '
+          f'rows have none and are in the totals above): ' + '; '.join(line))
     paths = collections.Counter((r['kind'], r.get('cen_path', '')) for r in rows if r['version'] == v)
     print(f'{v} centroid decision path: ' + ', '.join(f'{k}/{p}={n}' for (k, p), n in sorted(paths.items())))
 if a.fa:
@@ -64,6 +76,8 @@ if a.fa:
         m = list(csv.DictReader(open(f)))
         p = sum(r.get('pass') in ('1', 'True') for r in m)
         exp = a.fa_expected or len(m)
+        if not 0 <= p <= exp:
+            raise SystemExit(f'{f}: {p} passes but {exp} expected: --fa-expected is per file')
         lo, hi = wilson(p, exp)
         print(f'inverted false-alarm sample {f}: {p} pass of {exp} expected ({len(m)} rows read, {exp - len(m)} missing) '
               f'= {p / exp:.4f} [{lo:.4f}, {hi:.4f}]')

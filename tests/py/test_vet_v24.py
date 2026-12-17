@@ -345,3 +345,15 @@ def test_sap_ratio_judged_against_crowdsap():
         o = dict(base, crowdsap=crowd, sap_ratio=ratio)
         vp.verdict(o, 3)
         assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
+
+
+def test_v24_crowded_offset_scaled_by_crowdsap():
+    """CROWDSAP 0.5: the aperture's fractional dip is half the PDC depth, so the photocentre moves by
+    0.5 x depth x offset; the fitted offset must still be the full offset (DeepSeek audit 2026-12-17)."""
+    true = (5.0, -3.0)
+    lc = kepler_lc(31, depth=2000e-6, offset_arcsec=(0.5 * true[0], 0.5 * true[1]))   # shift as for crowd 0.5
+    lc['crowd'] = np.full(lc['t'].size, 0.5)
+    o = run(lc)
+    assert o['cen_sig'] > 5, o
+    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.5, (got, want, o)
