@@ -9,7 +9,8 @@ Runs on a free GitHub runner (the cloud sessions cannot reach IRSA or ASAS-SN). 
 and OUT/fetch_log.csv with one line per star and source (status, number of points, seconds).
 Nothing is filtered here; ground_check.py does the analysis.
 """
-import argparse, csv, os, sys, time, traceback, urllib.parse, urllib.request
+import argparse
+import sys, csv, os, sys, time, traceback, urllib.parse, urllib.request
 
 IRSA = 'https://irsa.ipac.caltech.edu/cgi-bin/ZTF/nph_light_curves'
 
@@ -31,13 +32,42 @@ def ztf(ra, dec, radius_arcsec):
 
 def asassn_client():
     from pyasassn.client import SkyPatrolClient
-    return SkyPatrolClient()
+    c = SkyPatrolClient()
+    # print what the server says its catalogs hold, so a schema change shows in the job log
+    try:
+        for name in ('master_list', 'stellar_main'):
+            df = c.catalogs.__dict__.get(name)
+            cols = list(df['col_names']) if df is not None and 'col_names' in df else None
+            print(f'ASAS-SN schema {name}: {cols if cols is None else cols[:40]}', file=sys.stderr)
+        print(f'ASAS-SN catalogs: {sorted(k for k in c.catalogs.__dict__ if k != "counts")}', file=sys.stderr)
+    except Exception as e:
+        print(f'ASAS-SN schema print failed: {e!r}', file=sys.stderr)
+    return c
+
+
+WANT = ['asas_sn_id', 'ra_deg', 'dec_deg']
 
 
 def asassn(client, ra, dec, radius_arcsec):
-    # cols given explicitly: the client's default for master_list asks for a column the server no longer has
-    lcs = client.cone_search(ra_deg=ra, dec_deg=dec, radius=radius_arcsec / 3600.0, units='deg',
-                             cols=['asas_sn_id', 'ra_deg', 'dec_deg'], download=True, threads=1)
+    """Cone search with light curves. The client checks the requested columns against the
+    schema the server reports before asking; that check has failed for every column we asked
+    for (Dec 2026), so if it fails we ask the server anyway with the same three columns and
+    let it decide."""
+    kw = dict(ra_deg=ra, dec_deg=dec, radius=radius_arcsec / 3600.0, units='deg',
+              cols=WANT, download=True, threads=1)
+    try:
+        lcs = client.cone_search(**kw)
+    except ValueError as e:
+        if 'not a column name' not in str(e):
+            raise
+        import pandas as pd
+        cat = client.catalogs.__dict__.get('master_list')
+        saved = cat
+        client.catalogs.__dict__['master_list'] = pd.DataFrame({'col_names': WANT})
+        try:
+            lcs = client.cone_search(**kw)
+        finally:
+            client.catalogs.__dict__['master_list'] = saved
     if lcs is None:
         return None, None
     return lcs.data, client.index

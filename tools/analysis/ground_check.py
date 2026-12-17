@@ -171,6 +171,12 @@ def lomb(df, pmin=0.2, pmax=60.0):
         ls = LombScargle(g.t.values, g.f.values, g.sig.values)
         fr = np.linspace(1 / pmax, 1 / pmin, 200000)
         pw = ls.power(fr)
+        # ground surveys observe once a night: peaks near 1, 2 and 3 cycles/day
+        # (periods ~1 d, 0.5 d, 0.33 d) are mostly the sampling, not the star
+        alias = np.zeros(fr.size, bool)
+        for k in (1, 2, 3):
+            alias |= np.abs(fr - k) < 0.02
+        pw = np.where(alias, 0.0, pw)
         i = np.argsort(pw)[::-1]
         top, used = [], []
         for j in i:
