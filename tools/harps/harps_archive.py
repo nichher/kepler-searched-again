@@ -123,7 +123,8 @@ for sid, (ra, de) in coords.items():
         note(sid, 'eso_reduced', 'error', e)
     try:
         q = ("select instrument,dp_id,date_obs,object,dp_cat,dp_type,exposure,release_date from dbo.raw "
-             "where 1=CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',%f,%f,%f)) and dp_cat='SCIENCE'" % (ra, de, R))
+             "where ra between %f and %f and dec between %f and %f and dp_cat='SCIENCE'"
+             % (ra - R / max(0.05, math.cos(math.radians(de))), ra + R / max(0.05, math.cos(math.radians(de))), de - R, de + R))
         t = tap_csv(ESO, q)
         rows = nrows(t)
         if rows:
@@ -134,6 +135,19 @@ for sid, (ra, de) in coords.items():
         note(sid, 'eso_raw', sum(v for k, v in ins.items() if k.upper().startswith(SPEC)), ins)
     except Exception as e:
         note(sid, 'eso_raw', 'error', e)
+
+# 2b. Gaia DR3: RUWE, RV and RV scatter (a binary companion shows up here first)
+section('gaia')
+for sid, (ra, de) in coords.items():
+    try:
+        q = ("select source_id,phot_g_mean_mag,ruwe,radial_velocity,radial_velocity_error,rv_nb_transits,"
+             "rv_amplitude_robust,rv_chisq_pvalue,non_single_star,"
+             "DISTANCE(POINT('ICRS',ra,dec),POINT('ICRS',%f,%f))*3600 as sep from gaiadr3.gaia_source "
+             "where 1=CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',%f,%f,%f)) order by sep" % (ra, de, ra, de, 3 / 3600))
+        rows = nrows(tap_csv('https://gea.esac.esa.int/tap-server/tap/sync', q))
+        note(sid, 'gaia_dr3', 'yes' if rows else 'no source', rows[0] if rows else '')
+    except Exception as e:
+        note(sid, 'gaia_dr3', 'error', e)
 
 # 3. DACE public spectroscopy (region search; RV time series for every object found)
 section('dace')
@@ -149,7 +163,11 @@ try:
             n = len(next(iter(r.values()))) if r else 0
             if n:
                 save(f'dace_region_{sid}.json', json.dumps({a: list(map(str, b))[:500] for a, b in r.items()}))
-            names = sorted({str(x) for x in r.get('obj_id_catname', [])}) if r else []
+            names = []
+            for key in ('obj_id_catname', 'target_catname', 'target_name'):
+                for x in (r.get(key, []) if r else []):
+                    if str(x) and str(x) not in names and str(x) != 'nan':
+                        names.append(str(x))
             ins = sorted({str(x) for x in r.get('ins_name', [])}) if r else []
             note(sid, 'dace_region', n, {'objects': names[:5], 'instruments': ins})
             for nm in names[:3]:
@@ -288,7 +306,9 @@ try:
                 continue
             k, sk, jit, n = fit_k(t[ok], y[ok], e[ok], [ins[i] for i in np.where(ok)[0]], P)
             k3 = k + 3 * sk
-            row = dict(id=sid, object=nm, n=n, instruments=';'.join(sorted(set(ins))), period_d=P, k_fit_ms=round(k, 2),
+            span = float(t[ok].max() - t[ok].min())
+            row = dict(id=sid, object=nm, n=n, span_d=round(span, 1), rv_rms_ms=round(float(np.std(y[ok])), 1),
+                       rv_med_err_ms=round(float(np.median(e[ok])), 2), instruments=';'.join(sorted(set(ins))), period_d=P, k_fit_ms=round(k, 2),
                        k_err_ms=round(sk, 2), k_3sigma_ms=round(k3, 2), jitter_ms=round(jit, 2),
                        rp_earth=round(rp, 2) if rp == rp else '', k_expected_ms=round(kexp, 2) if kexp == kexp else '')
             limits.append(row)
