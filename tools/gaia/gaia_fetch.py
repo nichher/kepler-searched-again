@@ -7,10 +7,11 @@ Output (all in $OUT): kic_coords.csv, dr3_cone4.csv (every DR3 source within 4" 
 dr3_nss_*.csv, dr4_* tables for the matched sources, dr4_columns.csv (column descriptions), log lines.
 Analysis is done separately (tools/gaia/gaia_wobble.py) so the archive is queried once.
 """
-import csv, io, os, sys, time, traceback, urllib.parse, urllib.request
+import csv, io, os, sys, time, urllib.parse, urllib.request
 
 import numpy as np
-from astropy.table import Table, vstack
+import pandas as pd
+from astropy.table import Table
 
 OUT = os.environ.get('OUT', '/tmp/out')
 TARGETS = sys.argv[1] if len(sys.argv) > 1 else 'data/lists/gaia_pilot_targets.csv'
@@ -51,6 +52,19 @@ def gaia(adql, tries=4):
     return None
 
 
+def save(t, name):
+    """Write an astropy Table (or None) to OUT/name as CSV; None/empty still leaves a marker line in the log."""
+    if t is None:
+        log('save: nothing for', name)
+        return
+    path = os.path.join(OUT, name)
+    if hasattr(t, 'to_csv'):
+        t.to_csv(path, index=False)
+    else:
+        t.write(path, format='csv', overwrite=True)
+    log('saved', name, len(t), 'rows')
+
+
 def by_ids(tmpl, ids, chunk=400):
     """Run tmpl.format(ids='1,2,3') over chunks of ids and stack the results."""
     parts, failed = [], 0
@@ -60,10 +74,10 @@ def by_ids(tmpl, ids, chunk=400):
             failed += 1
             log('chunk failed', lo)
         elif len(r):
-            parts.append(r)
+            parts.append(r.to_pandas())
     if parts:
-        return vstack(parts, metadata_conflicts='silent')
-    return None if failed else Table()
+        return pd.concat(parts, ignore_index=True)  # pandas: chunks may disagree on masked dtypes
+    return None if failed else pd.DataFrame()
 
 
 # 1. KIC positions and magnitudes (DR25 stellar table)
@@ -102,30 +116,24 @@ def cone1(row):
 
 
 t0 = time.time()
-with ThreadPoolExecutor(int(os.environ.get('THREADS', '6'))) as ex:
+with ThreadPoolExecutor(int(os.environ.get('THREADS', '10'))) as ex:
     res = list(ex.map(cone1, rows))
 bad = [r[0] for r, t in zip(rows, res) if t is None]
 log(f'cones: {len(rows)} in {time.time() - t0:.0f}s, failed {len(bad)}: {bad[:20]}')
-good = [t for t in res if t is not None and len(t)]
-for t in good:
-    t['kepmag'] = t['kepmag'].astype(float)
-cone = vstack(good, metadata_conflicts='silent') if good else None
-save(cone, 'dr3_cone4.csv')
-if cone is None:
+frames = [t.to_pandas() for t in res if t is not None and len(t)]
+if not frames:
     sys.exit('no DR3 cone')
+cone = pd.concat(frames, ignore_index=True)
+cone.to_csv(os.path.join(OUT, 'dr3_cone4.csv'), index=False)
+log('saved dr3_cone4.csv', len(cone), 'rows')
 
 # best match per KIC: closest source with |G - Kp| < 2 (fallback: closest); kept here only to choose the
 # ids passed to the NSS and DR4 queries. The analysis script re-derives the match with the same rule.
-best = {}
-for r in cone:
-    k = int(r['kic'])
-    g = float(r['phot_g_mean_mag']) if r['phot_g_mean_mag'] is not np.ma.masked else 99.0
-    dm = abs(g - float(r['kepmag'])) if np.isfinite(r['kepmag']) else 0.0
-    score = float(r['sep']) + (0.0 if dm < 2 else 10.0)
-    if k not in best or score < best[k][0]:
-        best[k] = (score, int(r['source_id']))
-ids3 = sorted({v[1] for v in best.values()})
-all3 = sorted({int(s) for s in cone['source_id']})
+G = pd.to_numeric(cone.phot_g_mean_mag, errors='coerce')
+dm = (G - pd.to_numeric(cone.kepmag, errors='coerce')).abs()
+cone['score'] = pd.to_numeric(cone.sep, errors='coerce') + np.where(dm < 2, 0.0, 10.0)
+best = cone.sort_values('score').groupby('kic').head(1)
+all3 = sorted({int(x) for x in cone.source_id})
 log('matched', len(best), 'of', len(rows), '; DR3 ids in cones', len(all3))
 
 # 3. DR3 non-single-star tables
@@ -160,7 +168,7 @@ ids4 = []
 if c3 and c4:
     nbt = by_ids(f"select * from gaiadr4.dr3_neighbourhood where {c3} in ({{ids}})", all3)
     save(nbt, 'dr4_dr3_neighbourhood.csv')
-    if nbt is not None:
+    if nbt is not None and len(nbt):
         ids4 = sorted({int(x) for x in nbt[c4]})
 if not ids4:
     log('no DR3->DR4 neighbourhood ids; DR4 tables skipped')

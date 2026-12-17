@@ -195,7 +195,7 @@ def main():
     if a.glow:
         gl = pd.read_csv(a.glow)
         gl = gl.merge(b, on='kic', how='inner', suffixes=('', '_g'))
-        teff = num(gl.teff)
+
         alpha = 1.0  # Kepler-band beaming factor ~0.8-1.2 for 4000-6500 K; +-20% on K
         gl['K_beam_kms'] = num(gl.A_beam_ppm).abs() * 1e-6 * C_KMS / (4 * alpha)
         n = num(gl.rv_nb_transits)
@@ -203,10 +203,16 @@ def main():
         gl['rv_sigma_epoch_kms'] = sig
         # expected chi2 excess of a sinusoid of amplitude K sampled N times with per-epoch error sigma
         gl['chi2_expected_excess'] = n * gl.K_beam_kms ** 2 / (2 * sig ** 2)
-        gl['rv_test'] = np.where(~(n >= 10), 'no RV series',
-                         np.where(gl.f_rvvar, 'RV varies (consistent)',
-                         np.where(gl.chi2_expected_excess > 30, 'companion ruled out by flat RV',
-                                  'too weak to test')))
+        pv = num(gl.rv_chisq_pvalue)
+        amp = num(gl.rv_amplitude_robust)
+        # rv_chisq_pvalue only exists for bright stars (grvs_mag <= 12) with >= 10 transits
+        has = (n >= 10) & pv.notna()
+        varies = has & (pv < 0.01)
+        flat_enough = has & (pv >= 0.01) & (gl.chi2_expected_excess > 30) & ~(amp >= 2 * gl.K_beam_kms)
+        gl['rv_test'] = np.where(~has, 'no RV series',
+                         np.where(varies, np.where(num(gl.rv_renormalised_gof) > 4, 'RV varies (consistent)',
+                                                   'RV varies weakly'),
+                         np.where(flat_enough, 'companion ruled out by flat RV', 'too weak to test')))
         gcols = ['kic', 'period_d', 'known', 'quiet', 'A_beam_ppm', 'm_beam_mj', 'm_ellip_mj', 'kepmag', 'grvs_mag',
                  'rv_nb_transits', 'radial_velocity_error', 'rv_sigma_epoch_kms', 'rv_amplitude_robust',
                  'rv_chisq_pvalue', 'rv_renormalised_gof', 'K_beam_kms', 'chi2_expected_excess', 'rv_test', 'ruwe']
