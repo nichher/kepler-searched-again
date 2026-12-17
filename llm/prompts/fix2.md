@@ -1,0 +1,6 @@
+Below are bug-fix commits (git diffs with context) to nichher/kepler-tps-rewrite, an independent rerun of NASA's Kepler planet search. Each fixes a finding from an earlier automated audit. For each commit and each change in it, check:
+1. Is the fix correct (physics, statistics, code)? Does it fix the stated bug completely?
+2. Does it introduce a new bug: wrong sign or units, NaN/empty-array handling, off-by-one, a changed default that alters results silently, a shell error path that now leaves a paid cloud machine running or destroys one before results are copied, a Python/C/bash syntax or scoping error (e.g. a function used before it is defined, a variable not set on every path)?
+3. Edge cases the fix misses.
+Key physics: Kepler SAP flux keeps contaminating light; PDC removes it, so an on-target transit's fractional depth in SAP is CROWDSAP x the PDC depth, and the flux-weighted centroid (MOM_CENTR, same aperture as SAP) moves by about -(SAP fractional dip) x (source position - photocentre).
+Report only real problems, each with severity (HIGH/MED/LOW), confidence (sure/likely/check), the commit, file and line, a concrete failure and the fix. Then one line per commit: OK or PROBLEM. No style comments. At most about 1,200 words.

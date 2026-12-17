@@ -1,0 +1,217 @@
+# branch audit-fixes, commit 7a7af8b2
+commit 7a7af8b2f823c88bef8a7524c8ddcf77cb23f27d
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:41:06 2026 -0800
+
+    DeepSeek audit fixes, cloud scripts: rp_pods fails on an API error and launch.sh/collect.sh stop instead of reading it as 'no pods' (duplicate launches); rp_ready off-by-one (a pod answering on the 60th try was deleted); rp_upload checks the exec exit status (a failed tar after a good hash passed); a pod whose deletion is not confirmed is reserved for its full HOURS, not 0.25 h; vet_live cache cleanup reads KICs as decimal
+
+diff --git a/scripts/collect.sh b/scripts/collect.sh
+index 037df8ae..20b181e2 100644
+--- a/scripts/collect.sh
++++ b/scripts/collect.sh
+@@ -8,25 +8,26 @@
+ #   4. a pod seen done before step 2 is complete once all its batches are here: its missing stars
+ #      (no result file: not started before STOP_NEW, or lost) go to missing.txt (the retry list).
+ # Everything is committed and pushed; only after a successful push are complete pods released
+ # (/root/collected) and deleted. Pods running the old result format (no pod_batch.sh) are not
+ # copied (the old collector did that); they are released once done.
+ set -u -o pipefail
+ # STOP_STAGES (env, or stop.conf in the repo root): stages to end now; their pods are collected like
+ # finished ones and then deleted, whatever their state (stars not yet done go to missing.txt)
+ [ -f stop.conf ] && source stop.conf
+ STOP_STAGES=${STOP_STAGES:-}
+ source scripts/runpod_lib.sh
+ source scripts/res_git.sh
+-pods=$(rp_pods | awk 'index($2, "kepler-pilot-") == 1')
++all_pods=$(rp_pods) || { echo "cannot list pods (API error)"; exit 1; }   # an error is not "no pods" (DeepSeek audit)
++pods=$(echo "$all_pods" | awk 'index($2, "kepler-pilot-") == 1')
+ echo "Runpod: $(rp_balance)"
+ [ -n "$pods" ] || { echo "no kepler-pilot pods"; exit 0; }
+ res_setup
+ : > /tmp/deletable; bad=0
+ while read -r id name cost status; do
+   stage=$(echo "$name" | sed 's/^kepler-pilot-//; s/-[0-9]*$//')
+   dir=res/results/$stage/$name-$id
+   echo "================ $name ($id) \$$cost/hr $status"
+   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
+   if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
+     echo "not reachable: $(echo "$r" | head -c 200)"
+     # a pod whose container has exited holds nothing we can still read: release it
+diff --git a/scripts/launch.sh b/scripts/launch.sh
+index 008d1776..40ce1aea 100644
+--- a/scripts/launch.sh
++++ b/scripts/launch.sh
+@@ -6,25 +6,26 @@
+ #   - hourly price at most MAX_RATE; every started pod is reserved at rate x HOURS in res/ledger.csv
+ #     (branch pilot-results) and no pod is created once the reservations under BUDGET_TAG would
+ #     exceed BUDGET (stopAt makes rate x HOURS the most a pod can cost);
+ #   - a pod counts as launched only when it answered, CUDA works on it, the code + its shard arrived intact
+ #     (sha256) and the runner wrote /root/started; otherwise it is deleted and the next offer tried;
+ #   - stopAt = now + HOURS, restarts NEVER; no star is started in the last STOP_MARGIN_MIN minutes;
+ #     the pod's main process releases it 2 h after a successful run, 30 min after a failed one,
+ #     and 30 min after start when the runner never started.
+ set -u -o pipefail
+ source pilot.conf; source scripts/runpod_lib.sh; source scripts/res_git.sh
+ MAX_RATE=${MAX_RATE:-0.40}; BUDGET=${BUDGET:-200}; BUDGET_TAG=${BUDGET_TAG:-main}; STOP_MARGIN_MIN=${STOP_MARGIN_MIN:-60}
+ echo "Runpod: $(rp_balance)"
+-existing=$(rp_pods | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
++all_pods=$(rp_pods) || { echo "cannot list pods (API error): not launching"; exit 1; }   # DeepSeek audit 2026-12-17
++existing=$(echo "$all_pods" | awk -v p="kepler-pilot-$STAGE-" 'index($2, p) == 1')
+ [ -z "$existing" ] || { echo "stage $STAGE already has pods; collect or delete them, or use a new STAGE:"; echo "$existing"; exit 1; }
+ res_setup
+ LEDGER=res/ledger.csv
+ [ -f "$LEDGER" ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > "$LEDGER"
+ reserved() { awk -F, -v t="$BUDGET_TAG" 'NR > 1 && $9 == t { s += $8 } END { printf "%.2f", s + 0 }' "$LEDGER"; }
+ git archive --format=tar -o base.tar HEAD
+ mkdir -p shards; rm -f shards/*
+ grep -E '^[0-9]+$' "$LIST" | sed -E 's/^0+([0-9])/\1/' | awk '!seen[$0]++' | awk -v p="$PODS" '{ print > ("shards/" (NR - 1) % p) }'
+ CMD='s=$(date +%s); while [ ! -f /root/collected ]; do now=$(date +%s); if [ ! -f /root/started ] && [ $((now - s)) -gt 1800 ]; then break; fi; if [ -f /root/done ]; then lim=7200; [ "$(cat /root/exit_status 2>/dev/null)" = 0 ] || lim=1800; [ $((now - $(stat -c %Y /root/done))) -gt $lim ] && break; fi; sleep 60; done'
+ ARGS=$(jq -cn --arg c "$CMD" '{entrypoint:["/bin/bash","-c"], cmd:[$c]}')
+ # offers in order of preference: the fold is GPU-bound, so the most GPU per dollar first
+ SPECS=("COMMUNITY|NVIDIA GeForce RTX 3090" "COMMUNITY|NVIDIA GeForce RTX 4090" "COMMUNITY|NVIDIA RTX A5000"
+@@ -43,34 +44,39 @@ for k in $(seq 0 $((PODS - 1))); do
+         echo "budget: \$$(reserved) of \$$BUDGET reserved under '$BUDGET_TAG'; not launching $name"; break 3
+       fi
+       stop=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ); stop_new=$(( $(date -d "$stop" +%s) - STOP_MARGIN_MIN * 60 ))
+       body=$(jq -n --arg n "$name" --arg g "$gpu" --arg s "$stop" --arg cl "$cloud" --arg a "$ARGS" --argjson vc "$vc" \
+         '{name:$n, cloud:$cl, gpu:{id:$g, count:1, minVcpuCountPerGpu:$vc, minRamPerGpu:32}, image:"nvidia/cuda:12.6.3-devel-ubuntu24.04",
+           args:$a, disk:40, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+       pod=$(curl -s -m 60 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods")
+       id=$(echo "$pod" | jq -r '.id // empty' 2>/dev/null)
+       [ -n "$id" ] || { echo "  $cloud $gpu (>= $vc vCPU): $(echo "$pod" | jq -r '.detail // .message // .' 2>/dev/null | head -c 160)"; continue; }
+       rate=$(echo "$pod" | jq -r '.costPerHr // .cost // empty')
+       vcpu=$(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // 0')
+       echo "pod $name = $id ($cloud $gpu) \$${rate:-?}/hr, vCPU $(echo "$pod" | jq -r '.gpu.vcpuCount // .vcpuCount // "?"'), stops by $stop"
++      ledger_pod() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
++                     res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
+       if [ -z "$rate" ] || [ "$(echo "$rate > $MAX_RATE" | bc)" = 1 ]; then
+-        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"; continue
++        echo "  rate unknown or over MAX_RATE \$$MAX_RATE: deleting"
++        # a pod whose deletion is not confirmed may run to stopAt: reserve its full time (DeepSeek audit 2026-12-17)
++        rp_del "$id" || { echo "  DELETE NOT CONFIRMED: $id"; [ -n "$rate" ] && ledger_pod "$HOURS"; }; continue
+       fi
+       ledger() { echo "$(date -u +%FT%TZ),$STAGE,$name,$id,$gpu,$rate,$1,$(echo "$rate * $1" | bc -l | xargs printf %.3f),$BUDGET_TAG,${GITHUB_SHA:-unknown}" >> "$LEDGER"
+                  res_push "ledger: $name $id" || echo "  ledger push failed (kept locally)"; }
+       started=0
+       if rp_ready "$id"; then   # answers, and a CUDA allocation works
+         rp_ex "$id" 'apt-get update -q >/dev/null 2>&1; apt-get install -y -q curl >/dev/null 2>&1; nproc; cat /sys/fs/cgroup/cpu.max' | jq -r .stdout
+         if rp_upload "$id" pod.tar.gz; then
+           r=$(rp_ex "$id" "cd /root/kepler && wc -l < stars.txt && (nohup bash scripts/pilot_pod_run.sh stars.txt $MODE ${PIPELINE:-v1} $stop_new $vcpu > /root/run.log 2>&1 &); sleep 5; test -f /root/started && echo started")
+           echo "$r" | jq -r .stdout; echo "$r" | jq -r .stdout | grep -qx started && started=1
+         else echo "  upload failed"; fi
+       else echo "  pod never answered, or CUDA does not work on it"; fi
+       if [ "$started" = 1 ]; then ledger "$HOURS"; ok=1; launched=$((launched + 1)); break 2; fi
+-      echo "  not started: deleting"; rp_del "$id" || echo "  DELETE NOT CONFIRMED: $id"
+-      ledger 0.25   # what a pod that never started may have cost (a quarter hour at most)
++      echo "  not started: deleting"
++      if rp_del "$id"; then ledger 0.25   # what a pod that never started may have cost (about a quarter hour)
++      else echo "  DELETE NOT CONFIRMED: $id"; ledger "$HOURS"; fi   # may run to stopAt (DeepSeek audit 2026-12-17)
+     done
+   done
+   [ "$ok" = 1 ] || echo "pod $name: not launched"
+ done
+ echo "$launched of $(ls shards | wc -l) pods launched; reserved \$$(reserved) of \$$BUDGET under '$BUDGET_TAG'"
+ [ "$launched" -gt 0 ]
+diff --git a/scripts/runpod_lib.sh b/scripts/runpod_lib.sh
+index 77be1696..118c4b99 100644
+--- a/scripts/runpod_lib.sh
++++ b/scripts/runpod_lib.sh
+@@ -1,23 +1,26 @@
+ # Shared Runpod helpers for the GitHub Actions jobs (source it). Needs KEY and API in the environment.
+ rp_ex()  { curl -s -m 40 -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+              -d "$(jq -n --arg c "$2" '{command:["sh","-c",$c], timeoutSeconds:25}')" "$API/pods/$1/exec"; }
+ # rp_del ID -> 0 only when the API confirms the deletion (2xx)
+ rp_del() {
+   local c; c=$(curl -s -m 60 -o /dev/null -w "%{http_code}" -X DELETE -H "Authorization: Bearer $KEY" "$API/pods/$1")
+   echo "deleted $1: HTTP $c"; case "$c" in 2*) return 0;; *) return 1;; esac
+ }
+ # rp_pods -> one line per pod: ID NAME COST_PER_HR STATUS
++# exits non-zero when the API answer is not a pod list (an error must not read as "no pods": DeepSeek audit 2026-12-17)
+ rp_pods() {
+-  curl -s -m 60 -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '(if type == "array" then .[] else (.pods // [])[] end)
++  local r; r=$(curl -sf -m 60 -H "Authorization: Bearer $KEY" "$API/pods") || return 1
++  echo "$r" | jq -e 'type == "array" or (type == "object" and (.pods | type) == "array")' >/dev/null 2>&1 || return 1
++  echo "$r" | jq -r '(if type == "array" then .[] else .pods[] end)
+     | "\(.id) \(.name) \(.costPerHr // .cost // "?") \(.desiredStatus // "?")"'
+ }
+ # rp_balance -> "balance $X spend/hr $Y" (GraphQL; empty when unavailable)
+ rp_balance() {
+   local q='{"query":"query { myself { clientBalance currentSpendPerHr } }"}' r
+   r=$(curl -s -m 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" -d "$q" https://api.runpod.io/graphql)
+   echo "$r" | jq -e '.data.myself' >/dev/null 2>&1 \
+     || r=$(curl -s -m 30 -H 'Content-Type: application/json' -d "$q" "https://api.runpod.io/graphql?api_key=$KEY")
+   echo "$r" | jq -r '.data.myself // empty | "balance $\(.clientBalance) spend/hr $\(.currentSpendPerHr)"' 2>/dev/null
+ }
+ # rp_get ID REMOTE LOCAL -> 0 when LOCAL is a verified copy of REMOTE (base64 chunks of 60 kB through
+ # exec, each checked for its exit status and length, then sha256 of the whole file)
+@@ -44,33 +47,35 @@ rp_get() {
+ }
+ # rp_create CLOUD GPU_ID [old] -> prints pod JSON; pod stops by itself after 40 min and never restarts
+ rp_create() {
+   local stop; stop=$(date -u -d '+40 min' +%Y-%m-%dT%H:%M:%SZ)
+   local body; body=$(jq -n --arg g "$2" --arg s "$stop" --arg cl "$1" --arg cf "${3:-any}" '{name:"kepler-gpu", cloud:$cl,
+      gpu:({id:$g, count:1} + (if $cf == "old" then {allowedCudaVersions:["12.6","12.8","12.9","13.0"]} else {} end)),
+      image:"nvidia/cuda:12.6.3-devel-ubuntu24.04", args:"{\"entrypoint\":[\"/bin/bash\",\"-c\"],\"cmd\":[\"sleep 2400\"]}",
+      disk:20, stopAt:$s, restarts:{policy:"NEVER", terminateOnExit:true}}')
+   curl -s -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$body" "$API/pods"
+ }
+ # rp_ready ID -> 0 when the container answers and a CUDA allocation works
+ rp_ready() {
+-  local i r; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && break; sleep 10; done
+-  [ "$i" -lt 60 ] || return 1
++  local i r up=0; for i in $(seq 60); do r=$(rp_ex "$1" true); echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && { up=1; break; }; sleep 10; done
++  [ "$up" = 1 ] || return 1   # (was [ $i -lt 60 ]: a pod answering on the 60th try counted as not ready)
+   printf '#include <cstdio>\nint main(){void*p;cudaError_t e=cudaMalloc(&p,1<<20);printf("cuda %%s\\n",cudaGetErrorString(e));return e!=cudaSuccess;}\n' > /tmp/hc.cu
+   r=$(rp_ex "$1" "echo $(base64 -w0 /tmp/hc.cu) | base64 -d > /root/hc.cu && cd /root && nvcc -o hc hc.cu && ./hc")
+   echo "$r" | jq -r .stdout; echo "$r" | jq -e '.exitCode == 0' >/dev/null
+ }
+ # rp_upload ID FILE.tgz -> 0 when the archive arrived intact and was unpacked in /root/kepler
+ rp_upload() {
+   local want; want=$(sha256sum "$2" | cut -d' ' -f1)
+   rp_ex "$1" 'rm -f /root/src.b64; mkdir -p /root/kepler' >/dev/null
+   base64 -w0 "$2" | fold -w 3800 > /tmp/chunks.txt
+   while read -r ch || [ -n "$ch" ]; do rp_ex "$1" "printf %s '$ch' >> /root/src.b64" >/dev/null; done < /tmp/chunks.txt
+-  rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz" | jq -r .stdout | grep -q "$want"
++  # the hash AND the exit status of the whole command (a failed tar after a good hash was a success: DeepSeek audit)
++  local r; r=$(rp_ex "$1" "cd /root/kepler && base64 -d /root/src.b64 > /root/src.tgz && sha256sum /root/src.tgz && tar xzf /root/src.tgz")
++  echo "$r" | jq -e '.exitCode == 0' >/dev/null 2>&1 && echo "$r" | jq -r .stdout | grep -q "$want"
+ }
+ # rp_run ID CMD MAXSEC -> runs CMD detached, waits for it, prints its log
+ rp_run() {
+   rp_ex "$1" "rm -f /root/done; nohup sh -c '$2; touch /root/done' > /root/run.log 2>&1 &" >/dev/null
+   local t=0; while [ $t -lt "$3" ]; do sleep 15; t=$((t + 15))
+     rp_ex "$1" 'test -f /root/done' | jq -e '.exitCode == 0' >/dev/null && break; done
+   rp_ex "$1" 'cat /root/run.log' | jq -r .stdout
+ }
+diff --git a/scripts/vet_live.sh b/scripts/vet_live.sh
+index dc3d7416..6eb294dc 100755
+--- a/scripts/vet_live.sh
++++ b/scripts/vet_live.sh
+@@ -116,25 +116,26 @@ rows, keys = [], []
+ for f in sorted(glob.glob(f'{d}/o*/metrics.csv')):
+     for r in csv.DictReader(open(f)):
+         rows.append(r); keys += [k for k in r if k not in keys]
+ err = sum(r.get('fails', '').startswith('error') for r in rows)
+ if len(rows) != n or (n and err > n / 2):
+     top = collections.Counter(r['fails'] for r in rows if r.get('fails', '').startswith('error')).most_common(1)
+     sys.exit(f'{len(rows)} of {n} rows vetted, {err} errors ({top[0][0] if top else "-"}): not published')
+ with open(out, 'w', newline='') as f:
+     w = csv.DictWriter(f, fieldnames=keys or ['kic', 'period_d', 'pass', 'fails', 'warn', 'vet_cfg']); w.writeheader(); w.writerows(rows)
+ print(n, sum(r.get('pass') == '1' for r in rows))
+ EOF
+   # drop this batch's light curves: every star is searched (so vetted) in one batch only
+-  for i in $(awk '{print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$i")"; done
++  # decimal, not octal: a zero-padded KIC with an 8 or 9 made printf fail (DeepSeek audit 2026-12-17)
++  for i in $(awk '$1 ~ /^[0-9]+$/ {print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$((10#$i))")"; done
+   echo "$(( $(date +%s) - t0 ))" > "$w/secs"
+ }
+ 
+ # --- main loop -------------------------------------------------------------------------------------
+ # Local mode (VL_LOCAL_OUT=DIR, e.g. on a rented Vast CPU machine that holds no GitHub token): branch vet-live is
+ # only read (to skip batches already vetted); claims and results go to DIR/claims and DIR/out, shared by the
+ # workers on this machine under a lock; scripts/vet_push_local.sh (run where pushing is allowed) publishes DIR/out.
+ if [ -n "${VL_LOCAL_OUT:-}" ]; then
+   mkdir -p "$VL_LOCAL_OUT/out" "$VL_LOCAL_OUT/claims"
+   fetch_live() { git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null || git rev-parse -q --verify refs/vl/live >/dev/null || return 0; }
+   live_commit() { local msg=$1; shift; ( flock 9; cd "$VL_LOCAL_OUT" && "$@" ) 9> "$VL_LOCAL_OUT/.lock"; }
+   do_result() { [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }; rm -f "claims/$1"; }

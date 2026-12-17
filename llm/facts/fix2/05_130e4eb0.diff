@@ -1,0 +1,94 @@
+# branch audit-fixes, commit 130e4eb0
+commit 130e4eb0ac269608a979f42a9ea7342071d9d265
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:56:02 2026 -0800
+
+    DeepSeek audit fixes: octnum linear interp with fewer than 2 points no longer reads x[-1]; nearest interp returns NaN for a NaN query (as Octave), not y[0]; collect.sh stop command uses bracketed pkill patterns (the sh -c running it matched 'pilot_pod_run.sh' and killed itself before stopping the run)
+
+diff --git a/scripts/collect.sh b/scripts/collect.sh
+index 20b181e2..b7c0e77b 100644
+--- a/scripts/collect.sh
++++ b/scripts/collect.sh
+@@ -27,25 +27,26 @@ while read -r id name cost status; do
+   stage=$(echo "$name" | sed 's/^kepler-pilot-//; s/-[0-9]*$//')
+   dir=res/results/$stage/$name-$id
+   echo "================ $name ($id) \$$cost/hr $status"
+   r=$(rp_ex "$id" 'if [ -f /root/done ]; then echo "done $(cat /root/exit_status 2>/dev/null || echo ?)"; elif [ -f /root/started ]; then echo running; else echo starting; fi')
+   if [ "$(echo "$r" | jq -r '.exitCode // 1' 2>/dev/null)" != 0 ]; then
+     echo "not reachable: $(echo "$r" | head -c 200)"
+     # a pod whose container has exited holds nothing we can still read: release it
+     echo "$r" | grep -qi 'container is not running\|pod is not running' && { echo "container exited: deleting"; echo "$id" >> /tmp/deletable; }
+     continue
+   fi
+   state=$(echo "$r" | jq -r .stdout | head -n 1)
+   case " $STOP_STAGES " in *" $stage "*)
+-    rp_ex "$id" 'pkill -f pilot_pod_run.sh; pkill -f xargs; pkill -f search_star.sh; pkill -f octave-cli; pkill -f kr_search; touch /root/done' > /dev/null
++    # bracketed patterns: the sh -c running this line must not match them and kill itself (DeepSeek audit 2026-12-17)
++    rp_ex "$id" 'pkill -f "[p]ilot_pod_run.sh"; pkill -f "[x]args"; pkill -f "[s]earch_star.sh"; pkill -f "[o]ctave-cli"; pkill -f "[k]r_search"; touch /root/done' > /dev/null
+     state="done (stopped by STOP_STAGES)";;
+   esac
+   echo "state: $state"
+   rp_ex "$id" 'tail -n 8 /root/run.log 2>/dev/null; cd /root/out 2>/dev/null && { n=$(ls stars 2>/dev/null | wc -l);
+     echo "result files $n of $(wc -l < /root/stars_canon.txt 2>/dev/null || echo ?): ok $(grep -l "^status [0-9]* ok" -r stars 2>/dev/null | wc -l), fail $(grep -l "^status [0-9]* fail" -r stars 2>/dev/null | wc -l), fallback $(grep -l "^status [0-9]* fallback" -r stars 2>/dev/null | wc -l)";
+     ls -t stars 2>/dev/null | head -n 3 | while read -r f; do head -n 1 "stars/$f"; done; }
+     nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null; uptime; free -g | sed -n 2p' \
+     | jq -r .stdout
+   if [ "$(rp_ex "$id" 'test -f /root/kepler/scripts/pod_batch.sh' | jq -r '.exitCode // 1')" != 0 ]; then
+     # old result format (no pod_batch.sh): collected by the old collector; release it once done
+     if [ "$(rp_ex "$id" 'test -f /root/done' | jq -r '.exitCode // 1')" = 0 ]; then
+       echo "old result format, done: released without copying"; echo "$id" >> /tmp/deletable
+diff --git a/src/octnum.c b/src/octnum.c
+index 0f60a408..5413ee88 100644
+--- a/src/octnum.c
++++ b/src/octnum.c
+@@ -473,45 +473,49 @@ done:
+ 
+ /* ------------------------------------------------------------------ interpolation */
+ 
+ /* number of t[0..n-1] (ascending) that are <= v, i.e. Octave's lookup(t, v) */
+ static int lookup_count(const double *t, int n, double v) {
+   int lo = 0, hi = n;
+   while (lo < hi) { int mid = lo + (hi - lo) / 2; if (t[mid] <= v) lo = mid + 1; else hi = mid; }
+   return lo;
+ }
+ 
+ void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni, double extrap,
+                        double *yi) {
++  if (nx < 2) {   /* one point: no segment to interpolate on (x[-1] was read; DeepSeek audit 2026-12-17) */
++    for (int k = 0; k < ni; k++) yi[k] = (nx == 1 && xi[k] == x[0]) ? y[0] : (isnan(xi[k]) ? NAN : extrap);
++    return;
++  }
+   double minx = x[0] < x[nx - 1] ? x[0] : x[nx - 1], maxx = x[0] < x[nx - 1] ? x[nx - 1] : x[0];
+   for (int k = 0; k < ni; k++) {
+     double v = xi[k];
+     if (v < minx || !(v <= maxx)) { yi[k] = extrap; continue; }
+     int i = lookup_count(x, nx, v);                     /* lookup(x, v, "lr") */
+     if (i < 1) i = 1;
+     if (i > nx - 1) i = nx - 1;
+     i -= 1;
+     /* Octave 8.4 interp1 "linear": pp with coefs [dy./dx, y], evaluated by ppval */
+     double slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
+     yi[k] = slope * (v - x[i]) + y[i];
+   }
+ }
+ 
+ void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const double *xi, int ni,
+                                double *yi) {
+   if (nx < 2) { for (int k = 0; k < ni; k++) yi[k] = nx == 1 ? y[0] : NAN; return; }
+   double *mid = malloc((size_t)(nx - 1) * sizeof(double));
+   if (!mid) return;
+   for (int i = 0; i < nx - 1; i++) mid[i] = 0.5 * (x[i] + x[i + 1]);
+-  for (int k = 0; k < ni; k++) yi[k] = y[lookup_count(mid, nx - 1, xi[k])];
++  for (int k = 0; k < ni; k++) yi[k] = isnan(xi[k]) ? NAN : y[lookup_count(mid, nx - 1, xi[k])];   /* NaN query -> NaN, as Octave */
+   free(mid);
+ }
+ 
+ /* spline.m (not-a-knot, Octave 8.4) followed by ppval at xi, extrapolating with the end pieces */
+ int on_interp1_spline_extrap(const double *x, const double *y, int n, const double *xi, int ni, double *yi) {
+   if (n < 2) return -1;
+   /* spline.m repairs NaN ordinates first (not ported): unsupported, so the caller falls back */
+   for (int i = 0; i < n; i++) if (isnan(y[i])) return -1;
+   if (n == 2) {
+     double b = (y[1] - y[0]) / (x[1] - x[0]);
+     for (int k = 0; k < ni; k++) yi[k] = b * (xi[k] - x[0]) + y[0];
+     return 0;

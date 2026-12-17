@@ -1,0 +1,59 @@
+# branch kbonus-vet, commit ce6903f7
+commit ce6903f74ffe30d7a96339d353ce166345991f6d
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:37:43 2026 -0800
+
+    DeepSeek audit fixes: gapfill fpe buffer sized for the AR fallback path (heap overflow when nk > 64); vet_pilot.sh exits 1 when any source could not be fetched (its rows were silently not vetted)
+
+diff --git a/src/gapfill.c b/src/gapfill.c
+index 2f0f169d..f196176e 100644
+--- a/src/gapfill.c
++++ b/src/gapfill.c
+@@ -988,25 +988,26 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
+     if (!gaps[i]) { i++; continue; }
+     int j = i;
+     while (j + 1 < n && gaps[j + 1]) j++;
+     gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+     i = j + 1;
+   }
+   int firstFlipped = gst[0] == 1;
+   if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   {
+     int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+     if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   }
+-  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
++  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, n > 64 ? n : 64);   /* fallback path writes nk <= nar <= n values (DeepSeek audit 2026-12-17) */
++  ALLOC(cw, n); ALLOC(ar, n);
+   ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   ALLOC(aar, n);
+   int n_astro_set = 0, anyavail = 0;
+   for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   for (int g = 0; g < ng; g++) {
+     int gsize = gen[g] - gst[g] + 1;
+     int flip = g == 0 && firstFlipped;
+     int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+     int wasPart = 0, needNew = 0;
+     if (gsize > maxCWLimit) continue;
+     for (int s = 0; s < gsize; s++) {
+       int i = flip ? gen[g] - s : gst[g] + s;
+diff --git a/tools/kbonus/vet_pilot.sh b/tools/kbonus/vet_pilot.sh
+index 0359f9fb..4ed26252 100755
+--- a/tools/kbonus/vet_pilot.sh
++++ b/tools/kbonus/vet_pilot.sh
+@@ -82,13 +82,15 @@ for j in range(n):
+ if fn:
+     with open(f'{o}/vet/metrics.csv', 'w', newline='') as f:
+         w = csv.DictWriter(f, fieldnames=fn, restval=''); w.writeheader(); w.writerows(rows)
+ print(len(rows), 'metric rows merged of', want, file=sys.stderr)
+ sys.exit(0 if len(rows) == want else 1)                # every vetted row must come back exactly once
+ PY
+   [ "$RC" = 0 ] && rm -rf "$O"/vet[0-9]* || true   # keep per-worker dirs and logs if anything failed
+ else
+   echo "vet_pilot: no candidates to vet" >&2; : > "$O/vet.log"
+ fi
+ rm -f "$O"/part[0-9]*.csv
+ [ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
++# sources that could not be fetched are not vetted, so the run is incomplete: not exit 0 (DeepSeek audit 2026-12-17)
++[ "$NF" = 0 ] || RC=1
+ exit $RC

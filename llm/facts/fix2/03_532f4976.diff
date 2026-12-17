@@ -1,0 +1,170 @@
+# branch audit-fixes, commit 532f4976
+commit 532f49762b7087720af6f4536abfaa873f427efa
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:37:22 2026 -0800
+
+    DeepSeek audit fixes: gapfill fpe buffer sized for the AR fallback path (nk can exceed 64 -> heap overflow); vast_gpu_test.sh exits (and destroys) on a failed copy or start instead of polling 190 min on a billed machine; diff_image_periodic position errors floored by pixel-noise refits (1-transit groups had error 0 and were dropped, 2-3 were overconfident), NaN depth errors no longer poison the combined depth
+
+diff --git a/scripts/vast_gpu_test.sh b/scripts/vast_gpu_test.sh
+index 67ac8fde..bd96c6e0 100644
+--- a/scripts/vast_gpu_test.sh
++++ b/scripts/vast_gpu_test.sh
+@@ -14,22 +14,24 @@ trap 'log "destroying $iid"; vastai destroy instance "$iid" -y >/dev/null 2>&1 |
+ S=""
+ for i in $(seq 150); do
+   st=$(vastai show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
+   if [ "$st" = running ]; then
+     [ "${attached:-}" ] || { vastai attach ssh "$iid" "$(cat ~/.ssh/id_ed25519.pub)" > /dev/null 2>&1; attached=1; sleep 5; }
+     url=$(vastai ssh-url "$iid" 2>/dev/null | tail -1); h=$(echo "$url" | sed -E 's#ssh://([^@]+)@([^:]+):([0-9]+).*#\1@\2#'); p=$(echo "$url" | sed -E 's#.*:([0-9]+)$#\1#')
+     ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "$p" "$h" true 2>/dev/null && { S=$h; P=$p; break; }
+   fi
+   sleep 10
+ done
+ [ -n "$S" ] || { log "never reachable (status ${st:-?}; $(vastai ssh-url "$iid" 2>&1 | tail -1); $(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=yes -p "${p:-22}" "${h:-x}" true 2>&1 | tail -1))"; exit 3; }
+ git archive --format=tar.gz -o /tmp/$LABEL.tgz HEAD
+-for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && break; sleep 20; done
++ok=0; for t in 1 2 3; do scp -q -o StrictHostKeyChecking=no -P "$P" /tmp/$LABEL.tgz "$S:/root/src.tgz" && { ok=1; break; }; sleep 20; done
++# a failed copy or start used to fall through to 190 minutes of polling on a billed machine (DeepSeek audit 2026-12-17)
++[ "$ok" = 1 ] || { log "copy failed"; exit 3; }
+ # run detached on the machine; poll with short connections so a dropped SSH session does not lose the run
+ SSHQ="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=20 -o ServerAliveInterval=15 -p $P $S"
+-$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || log "start failed"
++$SSHQ "mkdir -p /root/k && cd /root/k && tar xzf /root/src.tgz && (nohup bash -c 'timeout 9000 bash ${TEST_SCRIPT:-scripts/gpu_test.sh}; touch /root/test.done' > /root/test.log 2>&1 &)" || { log "start failed"; exit 3; }
+ for i in $(seq 190); do
+   sleep 60
+   $SSHQ "test -f /root/test.done" 2>/dev/null && break
+ done
+ for t in 1 2 3 4 5; do $SSHQ "cat /root/test.log" 2>/dev/null > /tmp/$LABEL.out && break; sleep 20; done
+ sed "s/^/[$LABEL] /" /tmp/$LABEL.out
+diff --git a/src/gapfill.c b/src/gapfill.c
+index 34030695..fee57673 100644
+--- a/src/gapfill.c
++++ b/src/gapfill.c
+@@ -943,25 +943,26 @@ int gf_fill_short_gaps(const double *ts_in, const unsigned char *gaps, int n, co
+     if (!gaps[i]) { i++; continue; }
+     int j = i;
+     while (j + 1 < n && gaps[j + 1]) j++;
+     gst[ng] = i + 1; gen[ng] = j + 1; ng++;
+     i = j + 1;
+   }
+   int firstFlipped = gst[0] == 1;
+   if (firstFlipped) for (int c = gst[0]; c <= gen[0]; c++) isEnd[c - 1] = 1;
+   {
+     int lastEnd = (ng == 1 && firstFlipped) ? gst[0] : gen[ng - 1];
+     if (lastEnd == n) for (int c = gst[ng - 1]; c <= gen[ng - 1]; c++) isEnd[c - 1] = 1;
+   }
+-  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, 64); ALLOC(cw, n); ALLOC(ar, n);
++  ALLOC(work, n); ALLOC(trcw, n); ALLOC(tscw, n); ALLOC(r, n); ALLOC(fpe, n > 64 ? n : 64);   /* fallback path writes nk <= nar <= n values (DeepSeek audit 2026-12-17) */
++  ALLOC(cw, n); ALLOC(ar, n);
+   ALLOC(lags, n); ALLOC(keep, n); ALLOC(steps, n); ALLOC(xa, n); ALLOC(ya, n); ALLOC(stp, n); ALLOC(dd, n);
+   ALLOC(aar, n);
+   int n_astro_set = 0, anyavail = 0;
+   for (int i = 0; i < n; i++) { n_astro_set += astro[i]; anyavail = anyavail || avail[i]; }
+   for (int g = 0; g < ng; g++) {
+     int gsize = gen[g] - gst[g] + 1;
+     int flip = g == 0 && firstFlipped;
+     int gfirst = flip ? gen[g] : gst[g], glast = flip ? gst[g] : gen[g];
+     int wasPart = 0, needNew = 0;
+     if (gsize > maxCWLimit) continue;
+     for (int s = 0; s < gsize; s++) {
+       int i = flip ? gen[g] - s : gst[g] + s;
+diff --git a/tools/analysis/diff_image_periodic.py b/tools/analysis/diff_image_periodic.py
+index dbf25cf9..bdb9727b 100644
+--- a/tools/analysis/diff_image_periodic.py
++++ b/tools/analysis/diff_image_periodic.py
+@@ -28,24 +28,25 @@ import argparse, json, os, re, sys
+ import numpy as np
+ from astropy.io import fits
+ from astropy.wcs import WCS
+ import matplotlib
+ matplotlib.use('Agg')
+ import matplotlib.pyplot as plt
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from vet_events import S3, BKJD_TO_MJD, _get  # noqa: E402
+ from diff_image import KEPLER_PIX_ARCSEC, wmean  # noqa: E402
+ 
+ NBOOT = 300
++NOISE_DRAWS = 50        # pixel-noise refits of the mean difference image (position error floor)
+ 
+ 
+ def all_tpfs(kic, cache):
+     kp = f'{kic:09d}'
+     d = os.path.join(cache, 'tpf', kp)
+     os.makedirs(d, exist_ok=True)
+     keys = []
+     for top in ('tpf', 'target_pixel_files', 'tpfs'):
+         pre = f'kepler/public/{top}/{kp[:4]}/{kp}/'
+         xml = _get(f'{S3}/?list-type=2&prefix={pre}').decode()
+         if '<IsTruncated>false</IsTruncated>' not in xml:
+             raise IOError('S3 listing truncated or malformed')
+@@ -207,30 +208,39 @@ def analyse_group(qs, rng):
+         boots_s.append(sky_offset(wcs, radec, *s))
+         boots_d.append(1e6 * dd[inap].sum() / img2[inap].sum())
+     # the block bootstrap needs a few transits; below 4 it understates the error, so keep the larger of it
+     # and the cadence-level error
+     depth_err_cad = 1e6 * np.sqrt((sig[inap] ** 2).sum()) / img2[inap].sum()
+     depth_err = max(float(np.std(boots_d, ddof=1)), depth_err_cad)
+     out = dict(quarters=[q['quarter'] for q in qs], module=q0['module'], output=q0['output'],
+                n_transits=int(sum(q['n_transits'] for q in qs)), n_in=int(len(rows)),
+                depth_ppm=round(float(depth), 1), depth_err_ppm=round(depth_err, 1),
+                depth_err_cadence_ppm=round(float(depth_err_cad), 1),
+                peak_snr=round(float(np.nanmax((diff / sig)[box])), 2), corr=round(corr, 3),
+                psf_width_px=round(width, 2))
+-    for name, (x, y), bs in (('centroid', (cxd, cyd), boots_c), ('psf', (sx, sy), boots_s)):
++    # the block bootstrap understates POSITION errors too with few transits (zero with one): keep the larger of it and
++    # a pixel-noise error from refitting the mean difference image with its own white noise added (DeepSeek audit
++    # 2026-12-17; before, a 1-transit group had error 0 and was dropped from the combination, 2-3 were overconfident)
++    sig0 = np.where(np.isfinite(sig), sig, 0.0)
++    noise_c, noise_s = [], []
++    for _ in range(NOISE_DRAWS):
++        c, s_ = est(diff + sig0 * rng.standard_normal(shape))
++        noise_c.append(sky_offset(wcs, radec, *c)); noise_s.append(sky_offset(wcs, radec, *s_))
++    for name, (x, y), bs, ns in (('centroid', (cxd, cyd), boots_c, noise_c), ('psf', (sx, sy), boots_s, noise_s)):
+         bs = np.array(bs)
+-        e = np.nanstd(bs, 0)
++        e = np.fmax(np.nan_to_num(np.nanstd(bs, 0)), np.nanstd(np.array(ns), 0))
+         out[name] = dict(east_arcsec=round(sky_offset(wcs, radec, x, y)[0], 3),
+                          north_arcsec=round(sky_offset(wcs, radec, x, y)[1], 3),
+-                         err_east=round(float(e[0]), 3), err_north=round(float(e[1]), 3))
++                         err_east=max(round(float(e[0]), 3), 0.001) if np.isfinite(e[0]) else np.nan,
++                         err_north=max(round(float(e[1]), 3), 0.001) if np.isfinite(e[1]) else np.nan)
+     out['image_centroid'] = dict(zip(('east_arcsec', 'north_arcsec'),
+                                      [round(v, 3) for v in sky_offset(wcs, radec, cx_o, cy_o)]))
+     return out, img2, diff, diff / sig, inap, (xt, yt), (cxd, cyd), (sx, sy)
+ 
+ 
+ def combine(groups, name):
+     E, N, wE, wN = [], [], [], []
+     for g in groups:
+         m = g[name]
+         if not (np.isfinite(m['east_arcsec']) and m['err_east'] > 0 and m['err_north'] > 0):
+             continue
+         E.append(m['east_arcsec']); N.append(m['north_arcsec'])
+@@ -264,25 +274,25 @@ def analyse_quarters(qs, neighbours=()):
+     res_groups = []
+     for key in sorted(groups, key=str):
+         members = groups[key]
+         # split further if the target is not on the same pixel to 0.05 px
+         sub = {}
+         for q in members:
+             sub.setdefault(tuple(np.round(np.array(q['target_px']) / 0.05).astype(int)), []).append(q)
+         for qq in sub.values():
+             g, img, diff, snr, inap, tg, cd, sh = analyse_group(qq, rng)
+             res_groups.append(g)
+             images.append((g, snr, inap, tg, cd, sh))
+     res = dict(groups=res_groups, centroid=combine(res_groups, 'centroid'), psf=combine(res_groups, 'psf'))
+-    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 for g in res_groups])
++    w = np.array([1 / max(g['depth_err_ppm'], 1e-3) ** 2 if np.isfinite(g['depth_err_ppm']) else 0.0 for g in res_groups])
+     res['depth_ppm'] = round(float(np.sum(w * [g['depth_ppm'] for g in res_groups]) / w.sum()), 1)
+     res['depth_err_ppm'] = round(float(1 / np.sqrt(w.sum())), 1)
+     # positions mean nothing when the pixels show no dip: both methods then fit noise
+     res['pixel_detection_sigma'] = round(res['depth_ppm'] / max(res['depth_err_ppm'], 1e-9), 1)
+     res['positions_meaningful'] = bool(res['pixel_detection_sigma'] >= 3)
+     nb = []
+     for s in neighbours:
+         r, dc = map(float, s.split(','))
+         ra0, dec0 = qs[0]['radec']
+         e, n = (r - ra0) * np.cos(np.radians(dec0)) * 3600, (dc - dec0) * 3600
+         item = dict(radec=s, east_arcsec=round(e, 2), north_arcsec=round(n, 2))
+         for name in ('centroid', 'psf'):

@@ -1,0 +1,127 @@
+# branch k2/search, commit f1c3d395
+commit f1c3d395a380aafd8164b941677aceb2be325054
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:39:17 2026 -0800
+
+    K2, DeepSeek audit fixes: k2_deepcheck SIMBAD reference count joins has_ref on oidref (the object), not oidbibref; k2_vet2 single_event uses the first pass's absolute floor (mes_wo < 5) too; k2_pixcheck refuses signals with fewer than 2 events (bootstrap errors 0 -> huge SNRs; none of the 32 final signals affected)
+
+diff --git a/tools/k2/k2_deepcheck.py b/tools/k2/k2_deepcheck.py
+index ff53f111..bfced727 100644
+--- a/tools/k2/k2_deepcheck.py
++++ b/tools/k2/k2_deepcheck.py
+@@ -100,25 +100,25 @@ def k2lists(out):
+                 res[name] = by
+                 log(name, "ok via", base, len(by), "EPIC ids,", round(time.time() - t), "s")
+                 break
+             except Exception as ex:  # noqa: BLE001
+                 log(name, "failed via", base, str(ex)[:200])
+     return res
+ 
+ 
+ def simbad_refs(rows, out):
+     vot = votable(rows)
+     q = ("SELECT t.epic, b.main_id, COUNT(h.oidbibref) AS nref FROM basic AS b "
+          "JOIN TAP_UPLOAD.t AS t ON 1=CONTAINS(POINT('ICRS', b.ra, b.dec), CIRCLE('ICRS', t.ra, t.dec, 5/3600.)) "
+-         "LEFT OUTER JOIN has_ref AS h ON h.oidbibref = b.oid GROUP BY t.epic, b.main_id")
++         "LEFT OUTER JOIN has_ref AS h ON h.oidref = b.oid GROUP BY t.epic, b.main_id")   # has_ref.oidref is the object (DeepSeek audit 2026-12-17; was oidbibref)
+     for url in SIMBAD:
+         try:
+             txt = tap_upload(url, q, vot, timeout=180); open(f"{out}/raw/simbad_refs.csv", "w").write(txt)
+             res = {}
+             for r in csv.DictReader(io.StringIO(txt)):
+                 res.setdefault(str(r["epic"]).strip(), []).append(f"{r['main_id']}:{r['nref']}")
+             log("SIMBAD refs ok via", url, len(res)); return res
+         except Exception as ex:  # noqa: BLE001
+             log("SIMBAD refs failed via", url, str(ex)[:200])
+     return None
+ 
+ 
+diff --git a/tools/k2/k2_pixcheck.py b/tools/k2/k2_pixcheck.py
+index 17a87275..c32c9810 100644
+--- a/tools/k2/k2_pixcheck.py
++++ b/tools/k2/k2_pixcheck.py
+@@ -129,24 +129,26 @@ def main():
+     for r in rows:
+         e = r["epic"]; P = float(r["P"]); t0 = float(r["t0"]); dur_d = float(r["dur"]) / 24; depth = float(r["depth"]) * 1e-6
+         files = glob.glob(f"{tdir}/ktwo{e}-c*_lpd-targ.fits.gz")
+         o = {"epic": e, "group": r.get("group", ""), "P": r["P"], "depth_ppm": r["depth"]}
+         try:
+             t, fl, W, AP, pix_ok, p1, p2 = read(files)
+             per_ev, O, n_in = diff_images(t, fl, P, t0, dur_d, p1, p2)
+             if per_ev is None:
+                 raise RuntimeError("no in-transit cadences")
+             ny, nx = O.shape
+             Dm = per_ev.mean(0)
+             nev = len(per_ev)
++            if nev < 2:   # bootstrap errors are zero with one event: SNRs would be ~1e12 (DeepSeek audit 2026-12-17)
++                raise RuntimeError("fewer than 2 events with pixel data")
+             ap = (AP & 2) > 0
+             o["n_events"] = nev; o["n_in"] = n_in
+             boot = np.array([per_ev[RNG.integers(0, nev, nev)].mean(0) for _ in range(200)])
+             ap_sum = boot[:, ap].sum(1)
+             o["tpf_depth_ppm"] = round(Dm[ap].sum() / O[ap].sum() * 1e6, 1)
+             o["diff_snr"] = round(Dm[ap].sum() / (ap_sum.std() + 1e-12), 1)
+             # sources in pixel coordinates (0-based)
+             srcs = []
+             tx, ty = W.all_world2pix([[float(r["ra"]), float(r["dec"])]], 0)[0]
+             gl = gaia.get(e, [])
+             tgt_G = None
+             if gl:
+diff --git a/tools/k2/k2_vet2.py b/tools/k2/k2_vet2.py
+index de96c835..57363050 100644
+--- a/tools/k2/k2_vet2.py
++++ b/tools/k2/k2_vet2.py
+@@ -30,24 +30,25 @@ def load(p):
+ 
+ def events(r):
+     P, t0, n = float(r["P"]), float(r["t0"]), int(r["n"])
+     return [t0 + k * P for k in range(max(n, 0))]
+ 
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--pop", action="append", required=True)
+     ap.add_argument("--bad-sigma", type=float, default=5.0)
+     ap.add_argument("--min-n", type=int, default=3)
+     ap.add_argument("--min-wo", type=float, default=0.6)
++    ap.add_argument("--min-wo-abs", type=float, default=5.0)   # as k2_summarize.py: MES without the largest event < 5
+     ap.add_argument("--min-mes", type=float, default=7.1)
+     ap.add_argument("--max-cdpp", type=float, default=2000.0)
+     ap.add_argument("--common", type=int, default=4)
+     ap.add_argument("tables", nargs="+")
+     a = ap.parse_args()
+ 
+     # distinct stars per 0.25 d bin of absolute time over the population (campaigns don't overlap in time,
+     # so no campaign label is needed); a bin is bad when its count is more than --bad-sigma robust standard
+     # deviations above the median of the non-empty bins within +-10 d
+     stars_in = defaultdict(set)
+     for p in a.pop:
+         for r in load(p):
+@@ -68,25 +69,26 @@ def main():
+         rows = load(p)
+         out = p.rsplit(".", 1)[0] + ".vet2.tsv"
+         keep = 0
+         for r in rows:
+             ev = events(r)
+             nbad = sum(int(math.floor(t / BIN)) in bad for t in ev)
+             fails = []
+             if ev and (nbad >= 0.5 * len(ev) or len(ev) - nbad < 3):
+                 fails.append("bad_times")
+             mes, n = float(r["mes"]), int(r["n"])
+             if n < a.min_n:
+                 fails.append("few_transits")
+-            if float(r["mes_wo"]) < a.min_wo * mes:
++            # same rule as the first pass, k2_summarize.py (DeepSeek audit 2026-12-17: the absolute floor was missing)
++            if float(r["mes_wo"]) < a.min_wo * mes or float(r["mes_wo"]) < a.min_wo_abs:
+                 fails.append("single_event")
+             if mes < a.min_mes:
+                 fails.append("low_mes")
+             cd = float(r["cdpp"]) if r["cdpp"] not in ("", "nan") else float("nan")
+             if not (cd <= a.max_cdpp):
+                 fails.append("noisy")
+             if int(r["ncommon"]) >= a.common:
+                 fails.append("common_mode")
+             if int(r["good"]) < 1000:
+                 fails.append("short_span")
+             r["nbad"] = nbad
+             r["vet2"] = ",".join(fails) or "-"

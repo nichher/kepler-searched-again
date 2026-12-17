@@ -1,0 +1,87 @@
+# branch tess-check-run, commit 2b7cda97
+commit 2b7cda970e12307819947fce2d3e5486bd735cb7
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 08:38:31 2026 -0800
+
+    DeepSeek audit fixes: tess_check counts covered transits for an unknown phase as the fewest with in-transit data over the scanned phases (cycles spanned ignored gaps, so long-period signals could be called TESS-contradicts); lit_check period_in_text requires the written number to be our period rounded or truncated to its own precision ('24.255' no longer matches 24.2479)
+
+diff --git a/tools/analysis/lit_check.py b/tools/analysis/lit_check.py
+index 30998cf9..771f44fe 100644
+--- a/tools/analysis/lit_check.py
++++ b/tools/analysis/lit_check.py
+@@ -88,24 +88,30 @@ def sep_arcsec(ra1, de1, ra2, de2):
+     dra = (ra2 - ra1) * math.cos(math.radians((de1 + de2) / 2))
+     return math.hypot(dra, de2 - de1) * 3600
+ 
+ 
+ def period_in_text(P, text):
+     """True if our period appears in text to 2 decimals (e.g. 24.2479 -> '24.25' or '24.24') AND reads as a
+     period: followed by d/day(s) or preceded within 25 characters by 'P', 'period' or 'orbit'.
+     A bare '1.00' or '0.77' in a snippet is too common to mark a signal as known."""
+     if not P or not text:
+         return False
+     for s in {f'{P:.2f}', f'{int(P * 100) / 100:.2f}'}:
+         for m in re.finditer(r'(?<![\d.])' + re.escape(s) + r'\d*', text):
++            # the number as written must be our period rounded or truncated to ITS precision: '24.2479' and '24.25'
++            # match 24.2479, '24.255' does not (DeepSeek audit 2026-12-17)
++            tok = m.group(0); nd = len(tok.split('.')[1]) if '.' in tok else 0
++            x = float(tok)
++            if not (abs(round(P, nd) - x) < 1e-9 or abs(math.floor(P * 10 ** nd) / 10 ** nd - x) < 1e-9):
++                continue
+             after = text[m.end():m.end() + 8]
+             before = text[max(0, m.start() - 25):m.start()]
+             if re.match(r'\s*(?:\\,|~)?\s*(?:d\b|days?\b)', after) or \
+                     re.search(r'(?:\bP\b|period|orbit)', before, re.I):
+                 return True
+     return False
+ 
+ 
+ def verdict(P, entries, papers, ok, tried, tol):
+     """entries: [(source, label, period, is_eb)]; papers: [(where, ref, snippet)].
+     Returns (status, matches, papers_list)."""
+     matches, eb, known = [], False, False
+diff --git a/tools/analysis/tess_check.py b/tools/analysis/tess_check.py
+index 987f643a..100677be 100644
+--- a/tools/analysis/tess_check.py
++++ b/tools/analysis/tess_check.py
+@@ -247,27 +247,37 @@ def check(c, tois, cache):
+         if src != 'SPOC' and src != 'TESS-SPOC':
+             depth = depth / (1 + max(_finite(contra), 0)); res['depth_exp'] = depth
+         k = clip(f, depth); t, f = t[k], f[k]
+         res.update(have_tess=1, tess_source=src, sectors=nsec)
+         t0 = mjd_to_btjd(float(c['epoch_mjd']))
+         n_cyc = (np.median(t) - t0) / P
+         sp = period_sigma(P, dur_d * 24, ntr_k, float(c.get('span_d') or KEPLER_SPAN_D))  # K2: one ~80-d campaign
+         drift = abs(n_cyc) * sp
+         res['phase_known'] = int(drift < 0.5 * dur_d)
+         tc = t0 + round(n_cyc) * P
+         snr, _ = expected_snr(t, f, P, dur_d, depth)
+         d, e, n, ntr = box_depth(t, f, P, tc, dur_d)
+-        # transits covered at any phase: distinct cycles with data, scaled by duty cycle of the window
+-        cyc = np.unique(np.floor((t - t.min()) / P))
+-        res['ntr_cov'] = int(ntr) if res['phase_known'] else int(len(cyc))
++        # transits covered when the phase is unknown: the FEWEST transits with in-transit data over the phases scanned
++        # (distinct cycles spanned ignored sector and orbit gaps, so a long-period signal whose transits fell in gaps
++        # could be called TESS-contradicts; DeepSeek audit 2026-12-17)
++        if res['phase_known']:
++            res['ntr_cov'] = int(ntr)
++        else:
++            dt_cov = min(max(3 * drift, dur_d), P / 2)
++            cov = []
++            for tt in np.linspace(tc - dt_cov, tc + dt_cov, 41):
++                ph_ = ((t - tt) / P + 0.5) % 1.0 - 0.5
++                inn_ = np.abs(ph_ * P) < dur_d / 2
++                cov.append(len(np.unique(np.round((t[inn_] - tt) / P))))
++            res['ntr_cov'] = int(min(cov)) if cov else 0
+         res['snr_exp'] = round(float(snr), 2)
+         if np.isfinite(d) and e > 0:
+             res['sig_pred'], res['depth_pred'] = round(d / e, 2), d
+         dt_win = min(max(3 * drift, dur_d), P / 2)
+         dp_win = 0.0 if res['phase_known'] else 3 * sp
+         b = scan(t, f, P, tc, dur_d, dt_win, dp_win)
+         if np.isfinite(b[0]):
+             res['sig_best'], res['depth_best'] = round(b[0], 2), b[1]
+     res['label'], res['note'] = label(res)
+     return res
+ 
+ 
