@@ -1,0 +1,84 @@
+commit d9e3b07ee4914d00556664cf7f5bace3e82f40cb
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 07:58:40 2026 -0800
+
+    DeepSeek Flash review fixes: SAP/PDC depth ratio judged against CROWDSAP (true planets on crowded stars failed sap-pdc); off-target injection centroid shift follows the per-cadence dip, not the central depth; scorecard injection jobs create out/ and use pipefail (run 50070091255 wrote no injection rows); test
+
+diff --git a/.github/workflows/scorecard.yml b/.github/workflows/scorecard.yml
+index 4e6d9a98..d588c39b 100644
+--- a/.github/workflows/scorecard.yml
++++ b/.github/workflows/scorecard.yml
+@@ -24,6 +24,7 @@ jobs:
+       - name: Injections (this shard)
+         run: |
+           grep -v '^#' data/lists/scorecard_quiet600.txt | awk -v n=8 -v i=${{ matrix.shard }} '(NR - 1) % n == i' > /tmp/stars.txt
++          set -o pipefail; mkdir -p out
+           python3 tools/analysis/vet_scorecard.py /tmp/stars.txt out/inj${{ matrix.shard }}.csv --seed $((20261216 + ${{ matrix.shard }})) \
+             --cache /tmp/lc_cache --versions v23=tools/analysis/vet_periodic_v23.py,v24=tools/analysis/vet_periodic.py 2>&1 | tail -3
+       - uses: actions/upload-artifact@v4
+diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+index 656fcc69..996d069f 100644
+--- a/tests/py/test_vet_v24.py
++++ b/tests/py/test_vet_v24.py
+@@ -330,3 +330,18 @@ if __name__ == '__main__':
+     for name, f in list(globals().items()):
+         if name.startswith('test_v24'):
+             f(); print('ok', name)
++
++
++def test_sap_ratio_judged_against_crowdsap():
++    """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
++    import importlib.util, pathlib
++    p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
++    spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(vp)
++    base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
++                chi2_p_clip=0.5, max_frac=0.1)
++    for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
++                              (0.2, 1.0, True)):
++        o = dict(base, crowdsap=crowd, sap_ratio=ratio)
++        vp.verdict(o, 3)
++        assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 12d72abe..05e532b8 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -700,7 +700,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
+         # tests the neighbour, not this source
+         pass
+-    elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
++    else:
++        # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
++        # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
++        # CROWDSAP 0.4 gave sap_ratio ~0.4 and failed). Missing or non-positive CROWDSAP -> 1 as before.
++        cw = g('crowdsap'); cw = cw if np.isfinite(cw) and cw > 0 else 1.0
++        if not 0.5 < g('sap_ratio') / cw < 2: f.append('sap-pdc')
+     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
+     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
+     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
+diff --git a/tools/analysis/vet_scorecard.py b/tools/analysis/vet_scorecard.py
+index 161093a4..93ce31f1 100644
+--- a/tools/analysis/vet_scorecard.py
++++ b/tools/analysis/vet_scorecard.py
+@@ -145,8 +145,10 @@ for kic in stars:
+                     cd = np.array([[lc['cd11'][i0], lc['cd12'][i0]], [lc['cd21'][i0], lc['cd22'][i0]]])
+                     if not np.all(np.isfinite(cd)):
+                         continue
+-                    dpix = np.linalg.solve(cd, -depth * src)          # photocentre moves away from the dimming source
+-                    lc['cx'][sel] += dpix[0]; lc['cy'][sel] += dpix[1]
++                    # photocentre moves away from the dimming source, in proportion to the dip at each cadence
++                    # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
++                    upix = np.linalg.solve(cd, -src)
++                    lc['cx'][sel] += dip[sel] * upix[0]; lc['cy'][sel] += dip[sel] * upix[1]
+             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
+             for name, m in vers:
+                 try:
+@@ -170,6 +172,7 @@ for kic in stars:
+                     r['vet_' + k] = o.get(k, '')
+                 rows.append(r)
+     print(kic, 'done', flush=True)
++os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
+ with open(a.out, 'w', newline='') as f:
+     cols = []
+     for r in rows:

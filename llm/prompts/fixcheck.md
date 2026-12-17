@@ -1,0 +1,6 @@
+Below is a git commit with bug fixes to a Kepler planet-vetting tool (vet_periodic.py verdict) and its scorecard (vet_scorecard.py injects synthetic transits into quiet stars; an off-target variant also adds the photocentre shift a contaminating source 4-15 arcsec away would cause; the vetter must reject those). The fixes were:
+1. The SAP/PDC depth ratio check now compares with CROWDSAP: PDC removes contaminating flux that SAP keeps, so an on-target transit's fractional depth in SAP is depth * CROWDSAP. New rule: 0.5 < sap_ratio / crowdsap < 2, crowdsap missing or <= 0 -> 1.
+2. The injected centroid shift now follows the per-cadence dip (dip[sel] * unit shift) instead of the central depth at every in-transit cadence.
+3. The workflow creates out/ and uses pipefail.
+Also the full vet_scorecard.py after the fix.
+Check: are the fixes correct physics and code? Any new bug introduced? Edge cases (CROWDSAP near 0, NaN sap_ratio, per-quarter crowding varying, sign of the photocentre shift relative to the source direction, pipefail with tail)? Is the photocentre shift for a dimming source at offset s from the target really -dip * s (to first order, in which frame, and does it need dilution by the target's flux share)? Report real problems only, with the fix. If all correct, say so in one line per fix.
