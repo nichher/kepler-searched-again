@@ -2,35 +2,51 @@
 """Summarise a KBonus pilot run (docs/background_stars.md).
 
 Usage: pilot_summary.py LIST RESULTS_DIR [--invert DIR] [--known data/known/all_known_signals.csv]
-                        [--betka compact-signals.csv.gz] [--out candidates.csv] [--min-mes 7.1]
+                        [--betka compact-signals.csv.gz] [--targets LIST[,LIST...]] [--out candidates.csv] [--min-mes 7.1]
 
 RESULTS_DIR (and --invert) hold stars/<pid>.txt from scripts/kbonus_star.sh.
 For every detection the search acted on (det 1) with MES >= --min-mes:
-  leak     the period (or 1/2, 2x, 1/3, 3x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
+  leak     the period (or 1/2, 2x, 1/3, 3x, 1/4, 4x) matches within 0.3 % a known signal (KOI, TCE, Kirk EB) of the
+           source itself (when its KBonus file is named by a KIC ID: leak_match then reads 'self'), of the
            stamp's own target or of the KOI host the source neighbours, AND the epochs agree within
-           max(2 durations, 0.1 d) after folding: the target's signal leaking into the background source
+           max(2 durations, 0.1 d) after folding: a known signal, or the target's signal leaking into the source
+  target   the source's own KIC ID is in a --targets list (a DR25 target the main run searches directly)
   betka    the source has a Betka v1 signal at the same period (0.3 %, harmonics as above)
   new      neither
 Inverted runs give the false-alarm count at the same threshold (the control).
 """
-import argparse, collections, csv, glob, gzip, math, os
+import argparse, bisect, collections, csv, glob, gzip, math, os, re
 
 BKJD_TO_MJD = 54832.5
-HARM = (1, 2, 0.5, 3, 1 / 3)
+HARM = (1, 2, 0.5, 3, 1 / 3, 4, 0.25)   # 4P and P/4 too (KOI-5513 found at P/4, KOI-2475 at 4P; 2026-12-16)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('list'); ap.add_argument('res')
 ap.add_argument('--invert'); ap.add_argument('--known', default='data/known/all_known_signals.csv')
 ap.add_argument('--betka'); ap.add_argument('--out', default='kbonus_pilot_candidates.csv')
 ap.add_argument('--min-mes', type=float, default=7.1)
+ap.add_argument('--chance-coinc', action='store_true',
+                help='systematic only when the coincidence count is unlikely by chance (p < 1e-3, exact Poisson-binomial '
+                     'null: each other source in the period window matches the epoch with p = 1 - (1 - min(1, 1 d / P))^k, '
+                     'k its detections in the window), or the detection sits in a period pile-up (a log-period bin over '
+                     '0.5-30 d > 3x its 31-bin running median, reflected at the edges, and >= 20 detections). For runs of '
+                     'tens of thousands of sources, where >= 2 chance coincidences are the norm (full run 2026-12-17)')
+ap.add_argument('--targets', default='', help='comma-separated files of KIC IDs the main run searches (first column)')
 a = ap.parse_args()
 
 src = {}
 for line in open(a.list):
     if line.startswith('#'): continue
     f = line.split()
+    m = re.search(r'_kic-(\d+)_', f[2])   # KBonus names a source's file by its own KIC ID when it has one
     src[int(f[0])] = dict(pid=int(f[0]), gaia=f[1], G=float(f[3]), role=f[4], tpf=int(f[5]), nn=int(f[6]),
-                          nn_dist=float(f[7]), psffrac=float(f[8]))
+                          nn_dist=float(f[7]), psffrac=float(f[8]), own=int(m.group(1)) if m else 0)
+
+targets = set()
+for fn in filter(None, a.targets.split(',')):
+    for line in open(fn):
+        f = line.split()
+        if f and f[0].isdigit(): targets.add(int(f[0]))
 
 known = collections.defaultdict(list)
 for r in csv.DictReader(open(a.known)):
@@ -58,11 +74,13 @@ def leak_match(d, kics):
         for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
             if not pmatch(d['P'], P): continue
             tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
-            ph = ((d['E'] - E) / P) % 1.0
-            dt = min(ph, 1 - ph) * P
-            # harmonic matches: accept the period match alone (epoch of a 2x/0.5x alias is ambiguous)
-            if dt < tol or abs(d['P'] / P - 1) >= 0.003:
-                return f'{lab}:{srcn}:{disp}:kic{k}'
+            # epochs must agree modulo the SHORTER of the two periods: for an alias (2x, 0.5x, 3x, ...) every event of
+            # the longer-period signal falls on an event of the shorter one (review 2026-12-16: harmonics used to be
+            # accepted on period alone, so any signal at 2x a neighbour KOI's period was called leakage unvetted)
+            base = min(d['P'], P)
+            ph = ((d['E'] - E) / base) % 1.0
+            if min(ph, 1 - ph) * base < tol:
+                return f'{lab}:{srcn}:{disp}:kic{k}' + (':self' if k == kics[0] and k else '')
     return ''
 
 
@@ -84,39 +102,92 @@ def read(d):
 
 st, det = read(a.res)
 rows = []
+leaks_by_pid = collections.defaultdict(list)   # earlier leak rows per source (was a scan of all rows: O(n^2))
 for pid, ds in det.items():
     s = src[pid]
     for d in sorted(ds, key=lambda d: d['ps']):
-        lk = leak_match(d, [s['tpf']] + ([s['nn']] if s['nn'] else []))
+        # the source's own KIC first (review 2026-12-16: 900488157 = KIC 9279669 = KOI-585.01 was called new because
+        # only the stamp target and the neighbour KOI were checked)
+        lk = leak_match(d, [s['own']] + [s['tpf']] + ([s['nn']] if s['nn'] else []))
         bk = [x for x in betka.get(s['gaia'], ()) if pmatch(d['P'], x[0])]
         if not lk:   # a later pass re-finding an earlier pass's leaked signal (deep eclipses survive 1.5x masking)
-            for r0 in rows:
-                if r0['pid'] == pid and r0['cls'] == 'leak' and pmatch(d['P'], r0['period_d']):
-                    lk = 'repeat:' + r0['leak']; break
-        cls = 'leak' if lk else ('betka' if bk else 'new')
-        rows.append(dict(pid=pid, gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
+            for r0 in leaks_by_pid[pid]:
+                if pmatch(d['P'], r0['period_d']):
+                    base = min(d['P'], r0['period_d']); ph = ((d['E'] - r0['epoch_mjd']) / base) % 1.0
+                    tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
+                    if min(ph, 1 - ph) * base < tol:   # same events as the earlier leak, not just a period alias
+                        lk = 'repeat:' + r0['leak']; break
+        cls = 'leak' if lk else ('betka' if bk else ('target' if s['own'] in targets else 'new'))
+        rows.append(dict(pid=pid, own=s['own'], gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
                          cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
+        if cls == 'leak': leaks_by_pid[pid].append(rows[-1])
 # systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
 def _same(a, b):
     if abs(a['period_d'] / b['period_d'] - 1) > 0.005: return False
     dd = (a['epoch_mjd'] - b['epoch_mjd']) % a['period_d']
     return min(dd, a['period_d'] - dd) < 0.5
+# rows sorted by period; _same(r, o) needs o's period within [P / 1.005, P / 0.995] (a window search, not O(n^2))
+_byP = sorted(rows, key=lambda o: o['period_d']); _Ps = [o['period_d'] for o in _byP]
 for r in rows:
-    r['coinc'] = sum(1 for o in rows if o['pid'] != r['pid'] and _same(r, o))
-    if r['cls'] == 'new' and r['coinc'] >= 2: r['cls'] = 'systematic'
+    lo = bisect.bisect_left(_Ps, r['period_d'] / 1.0051); hi = bisect.bisect_right(_Ps, r['period_d'] / 0.9949)
+    r['coinc'] = len({o['pid'] for o in _byP[lo:hi] if o['pid'] != r['pid'] and _same(r, o)})   # distinct other sources
+    r['coinc_exp'] = ''; r['pileup'] = ''
+    if r['cls'] == 'new' and r['coinc'] >= 2 and not a.chance_coinc: r['cls'] = 'systematic'
+if a.chance_coinc and rows:
+    # Chance null, analytic (DeepSeek review 2026-12-17: a mean of 3 shuffled counts was too noisy for a 1e-3 tail).
+    # For row r, every other source with a detection in r's period window matches r's epoch by chance with
+    # p = 1 - (1 - q)^k, q = min(1, 1 d / P_r) (epochs within +-0.5 d modulo P_r) and k its rows in the window;
+    # the count of matching sources is Poisson-binomial; its exact tail is _pb_sf below.
+    import numpy as np
+    from scipy.stats import binom
+
+    def _pb_sf(c, groups, q):
+        # P(X >= c) for X = sum of independent Bernoulli(1 - (1 - q)^k), m_k sources with k detections in the window:
+        # exact Poisson-binomial, as a convolution of Binomial(m_k, p_k) truncated at c - 1 (DeepSeek review 2026-12-17:
+        # Binomial(n, mean p) is only an approximation when k varies)
+        dist = np.zeros(c); dist[0] = 1.0
+        for k, m in groups.items():
+            pk = binom.pmf(np.arange(c), m, 1 - (1 - q) ** k)
+            dist = np.convolve(dist, pk)[:c]
+        return max(0.0, 1.0 - float(dist.sum()))
+
+    for r in rows:
+        lo = bisect.bisect_left(_Ps, r['period_d'] / 1.0051); hi = bisect.bisect_right(_Ps, r['period_d'] / 0.9949)
+        k = collections.Counter(o['pid'] for o in _byP[lo:hi]
+                                if o['pid'] != r['pid'] and abs(r['period_d'] / o['period_d'] - 1) <= 0.005)
+        q = min(1.0, 1.0 / r['period_d'])
+        ps = [1 - (1 - q) ** m for m in k.values()]
+        r['coinc_exp'] = round(sum(ps), 3)
+        r['_chance'] = r['coinc'] >= 2 and bool(ps) and _pb_sf(r['coinc'], collections.Counter(k.values()), q) < 1e-3
+    # period pile-up: log-period histogram over 0.5-30 d; reflect at the edges (mode='nearest' made the edge bins
+    # their own median, so a spike against the 30-d cap could never be flagged); periods outside the range are not
+    # in any pile-up (they were clipped into the edge bins)
+    from scipy.ndimage import median_filter
+    lb = np.linspace(math.log(0.5), math.log(30), 301)
+    h, _ = np.histogram([math.log(o['period_d']) for o in rows if 0.5 <= o['period_d'] <= 30], lb)
+    base = median_filter(h.astype(float), size=31, mode='reflect')
+    pile = (h > 3 * np.maximum(base, 1)) & (h >= 20)
+    for r in rows:
+        inr = 0.5 <= r['period_d'] <= 30
+        b = min(int(np.searchsorted(lb, math.log(r['period_d']), side='right')) - 1, len(h) - 1) if inr else -1
+        r['pileup'] = int(inr and bool(pile[b]))
+        if r['cls'] == 'new' and (r.pop('_chance') or r['pileup']): r['cls'] = 'systematic'
+        r.pop('_chance', None)
 rows.sort(key=lambda r: (r['cls'], -r['mes']))
 with open(a.out, 'w', newline='') as fh:
     w = csv.writer(fh)
     w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
-                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources'])
+                'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources', 'own_kic', 'dr25_target']
+               + (['coincident_expected', 'period_pileup'] if a.chance_coinc else []))
     for r in rows:
         w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
-                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc']])
+                    r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc'],
+                    r['own'] or '', int(r['own'] in targets)] + ([r['coinc_exp'], r['pileup']] if a.chance_coinc else []))
 
 ok = collections.Counter(v for v in st.values())
 print(f'status: {dict(ok)}  (of {len(src)} listed)')
-for role in ('nn', 'field'):
+for role in sorted({s['role'] for s in src.values()}):   # nn, field, or 'stage' for stage lists
     n_ok = sum(1 for p, v in st.items() if v == 'ok' and src[p]['role'] == role)
     c = collections.Counter(r['cls'] for r in rows if r['role'] == role)
     stars = len({r['pid'] for r in rows if r['role'] == role})

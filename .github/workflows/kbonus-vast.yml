@@ -56,13 +56,19 @@ jobs:
           echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
           mkdir -p res
           [ -f res/ledger.csv ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > res/ledger.csv
-          export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG PULL_MIN NUM_GPUS
+          export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG PULL_MIN NUM_GPUS; export MIN_INET="${MIN_INET:-200}" MIN_DISK="${MIN_DISK:-40}"
           n=$(echo $GPUS | wc -w); i=0
           declare -A rank
           for g in $GPUS; do                      # a type listed k times gets its k cheapest offers
             r=${rank[$g]:-0}; rank[$g]=$((r + 1))
             awk -v n="$n" -v i="$i" '(NR - 1) % n == i' "$LIST" > /tmp/list_$i.txt
-            bash scripts/kbonus_vast_machine.sh "$g" /tmp/list_$i.txt "$r" > /tmp/bench_$i.log 2>&1 &
+            ( skip="${SKIP_IPS:-137.175.22.196 38.34.175.110}"   # a host that never answers SSH or a lost offer: rent another (kbprof, 2026-12-16)
+              for t in 1 2 3; do
+                SKIP_IPS="$skip" bash scripts/kbonus_vast_machine.sh "$g" /tmp/list_$i.txt "$r" >> /tmp/bench_$i.log 2>&1; rc=$?
+                [ $rc = 2 ] || [ $rc = 3 ] || break
+                ip=$(grep -oE 'ssh://root@[0-9.]+' /tmp/bench_$i.log | tail -1 | cut -d@ -f2); skip="$skip $ip"
+                echo "[machine $i] attempt $t ended with exit $rc; retrying with another offer (skip $ip)" >> /tmp/bench_$i.log; sleep 15
+              done ) &
             i=$((i + 1)); sleep 20
           done
           wait
@@ -70,6 +76,7 @@ jobs:
           # retry list: listed stars with no result file on any machine (live pulls or final batches)
           mkdir -p /tmp/got; for b in res/results/$STAGE/*/batches/*.tgz; do [ -f "$b" ] && tar xzf "$b" -C /tmp/got 2>/dev/null; done
           { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*stars/*.txt'; } | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/got.txt
+          mkdir -p res/results/$STAGE                     # exists even when no machine returned anything
           grep -E '^[0-9]+$' "$LIST" | sort -u | comm -23 - /tmp/got.txt > res/results/$STAGE/retry.txt
           echo "results $(wc -l < /tmp/got.txt) of $(grep -cE '^[0-9]+$' "$LIST"); retry list $(wc -l < res/results/$STAGE/retry.txt) -> res/results/$STAGE/retry.txt"
       - name: Keep results as an artifact too (if the push failed, nothing is lost)

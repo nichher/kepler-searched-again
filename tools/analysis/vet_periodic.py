@@ -788,6 +788,10 @@ def round_row(o):
 V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
 
 
+# --kbonus only: flipped-control false alarms on KBonus PSF light curves have weak seasons, secondaries and clipped snr
+KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+
+
 def verdict(o, min_events, min_snr=7.0, cuts=None):
     cu = dict(V22_CUTS, **(cuts or {}))
     if o.get('fails') == 'no-data':
@@ -813,8 +817,14 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     elif not sc >= min_snr: f.append('snr-clipped')
     if cu.get('kbonus'):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
-        # tests the neighbour, not this source
-        pass
+        # tests the neighbour, not this source. The clipped-snr floor is applied above for every mode (v2.4).
+        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes as
+        # negatives and 193 confirmed planets as positives; held-out pilot flipped passes 3 -> 0. All three only
+        # with --kbonus, so main-run verdicts are unaffected (tests/py/test_vet_kbonus_cuts.py).
+        if np.isfinite(sc) and min_snr <= sc < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
+        if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
+        if (g('sec_sig') / math.sqrt(scale) >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+                and 'secondary' not in f): f.append('kb-secondary')
     else:
         # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
         # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
@@ -977,6 +987,7 @@ def main():
                 season_p=a.season_max_p, season_frac=a.season_min_frac)
     if a.kbonus:
         cuts['kbonus'] = 1
+        cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
     if a.legacy_rows:
         cuts['legacy'] = 1
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
