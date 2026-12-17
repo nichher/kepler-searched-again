@@ -209,6 +209,60 @@ def test_v24_centroid_warnings():
     assert 'centroid-disagree' not in o['warn'], o
 
 
+def test_v24_pooled_centroid_fallback():
+    # where the per-quarter offset cannot decide, v2.3's pooled detector-frame rule does (centroid-offset-pooled)
+    base = dict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_offset_pix=float('nan'))
+    for flag in (dict(cen_indeterminate=0, cen_offset_indeterminate=1), dict(cen_indeterminate=1),
+                 dict(cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1)):
+        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=4.0)
+        assert 'centroid-offset-pooled' in o['fails'] and o['pass'] == 0, (flag, o)
+        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=2.0)
+        assert o['pass'] == 1 and 'centroid-check' in o['warn'], (flag, o)
+        o = verdict(**base, **flag, cen_sig_det=2.0, cen_offset_pix_det=9.0)
+        assert o['pass'] == 1 and 'centroid-check' not in o['warn'], (flag, o)
+    # a determinate, calibrated offset is judged by the per-quarter rule, not the pooled one
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_sig=1.0,
+                cen_offset_pix=0.5, cen_sig_det=9.0, cen_offset_pix_det=5.0)
+    assert o['pass'] == 1 and 'centroid-offset-pooled' not in o['fails'], o
+
+
+def test_v24_unconverged_or_singular_offset_is_indeterminate():
+    # optimiser not converged -> indeterminate (review of 38eb7838, point 1); near-singular Hessian -> indeterminate
+    import scipy.optimize as so
+    real_min = so.minimize
+    def fake(f, x0, **k):
+        r = real_min(f, x0, **k); r.success = False; return r
+    so.minimize = fake
+    try:
+        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    finally:
+        so.minimize = real_min
+    assert o.get('cen_offset_converged') == 0 and o['cen_offset_indeterminate'] == 1 and not np.isfinite(o['cen_sig']), o
+    assert 'centroid-indeterminate' in o['warn'], o
+    o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    assert o.get('cen_offset_converged') == 1 and o['cen_offset_indeterminate'] == 0, o
+
+
+
+def test_v24_unstable_hessian_is_indeterminate():
+    # MAI-2 review (scorecard branch, point 6): the covariance is trusted only when the finite-difference Hessian's
+    # eigenvalues agree between steps h and 4h. A normal fit reports the agreement; a forced 50 % disagreement makes the
+    # offset indeterminate.
+    o = run(kepler_lc(71, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    assert o['cen_offset_indeterminate'] == 0 and np.isfinite(o['cen_sig']), o
+    real_eig = np.linalg.eigvalsh
+    calls = {'n': 0}
+    def fake(a, *k, **kw):
+        calls['n'] += 1
+        ev = real_eig(a, *k, **kw)
+        return ev * 1.5 if calls['n'] % 2 == 0 else ev          # the 4h Hessian disagrees by 50 %
+    np.linalg.eigvalsh = fake
+    try:
+        o = run(kepler_lc(71, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    finally:
+        np.linalg.eigvalsh = real_eig
+    assert o['cen_offset_indeterminate'] == 1 and 'centroid-indeterminate' in o['warn'], o
+
 def test_v24_load_lc_reads_real_aperture_wcs():
     # end to end through load_lc: a temporary Kepler-format LLC file whose APERTURE header carries the real
     # KIC 11259686 Q2 keywords; the expected pixel -> sky derivative comes independently from astropy.wcs
@@ -276,3 +330,18 @@ if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_v24'):
             f(); print('ok', name)
+
+
+def test_sap_ratio_judged_against_crowdsap():
+    """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
+    import importlib.util, pathlib
+    p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
+    spec = importlib.util.spec_from_file_location('vp_sap', p); vp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vp)
+    base = dict(snr=20.0, snr_clip=20.0, n_tr=10, odd_even_sig=0.5, sec_sig=0.0, sec_depth_ppm=0.0, depth_ppm=500.0,
+                chi2_p_clip=0.5, max_frac=0.1)
+    for crowd, ratio, bad in ((0.4, 0.4, False), (1.0, 0.4, True), (float('nan'), 0.4, True), (0.4, 1.0, True), (0.4, 0.6, False),
+                              (0.2, 1.0, True)):
+        o = dict(base, crowdsap=crowd, sap_ratio=ratio)
+        vp.verdict(o, 3)
+        assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))

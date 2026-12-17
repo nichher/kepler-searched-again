@@ -89,7 +89,7 @@ def load_lc(files):
                 cols[k].append(np.asarray(d[c], float) if c in d.columns.names else np.full(t.size, np.nan))
             cols['t'].append(t); cols['q'].append(np.asarray(d['SAP_QUALITY'], int)); cols['qt'].append(np.full(t.size, qn))
             # v2.4: this quarter's pixel -> sky matrix (deg per pixel; CD_ij = CDELT_i PC_ij) from the aperture
-            # image's WCS, so centroid shifts can be combined on the sky (the field rotates 90 deg each season)
+            # image's WCS, so centroid shifts can be combined on the sky (each quarter's own CD matrix; module 13 mirrors between seasons)
             cd = [np.nan] * 4
             try:
                 a = h[2].header
@@ -276,7 +276,11 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
             # depth-error and shift-depth cross-covariance terms are dropped from the null likelihood (they belong to
             # one epoch's noise; mixing two epochs' would be inconsistent). Quarters are still chosen on the real
             # epoch's depth error. A quarter with no real transit (long periods: the null epoch falls in other
-            # quarters) gets the mission depth and this epoch's depth error for the choice.
+            # quarters) gets the mission depth and this epoch's depth error for the choice. So a null fit can use
+            # quarters the real fit did not (review of 38eb7838, point 3): accepted, because the null scale measures the
+            # star's red-noise inflation of the centroid errors, which is set by the star and its pixels rather than by
+            # which quarters hold a transit; restricting nulls to the real fit's quarters leaves long-period signals
+            # (1-3 transit quarters) with too few null fits to calibrate at all.
             if int(q) in fix_dq:
                 dq, vd_sel = fix_dq[int(q)]
             elif depth_ref is not None and np.isfinite(depth_ref):
@@ -304,7 +308,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
                                f"{x['ss'][1] * 3.6e6:.4g}:{x['dq'] * 1e6:.4g}" for x in quarters)
     # Source offset o (arcsec on the sky) from s_q = d_q o: maximum likelihood with each quarter's residual covariance
     #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
-    # (centroid-depth cross-covariance kept), over quarters whose depth is positive at >= 2 sigma; the covariance of o
+    # (centroid-depth cross-covariance kept), over quarters chosen by EXPECTED depth snr (below); the covariance of o
     # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
     out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}
     # quarter selection on the EXPECTED depth snr (the mission depth over this quarter's depth error), not on the
@@ -343,14 +347,30 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
         return out
     o = res_o.x
     h = max(1e-4, 1e-3 * float(np.hypot(*o)), 1e-3 * float(np.sqrt(np.trace(np.linalg.inv(A0)))))
-    H = np.zeros((2, 2)); f0 = m2lnl(o)
-    for i in range(2):
-        for j in range(2):
-            ei = np.eye(2)[i] * h; ej = np.eye(2)[j] * h
-            H[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej) + m2lnl(o - ei - ej)) / (4 * h * h)
+
+    def hessian(step):
+        Hs = np.zeros((2, 2))
+        for i in range(2):
+            for j in range(2):
+                ei = np.eye(2)[i] * step; ej = np.eye(2)[j] * step
+                Hs[i, j] = (m2lnl(o + ei + ej) - m2lnl(o + ei - ej) - m2lnl(o - ei + ej)
+                            + m2lnl(o - ei - ej)) / (4 * step * step)
+        return 0.5 * (Hs + Hs.T)
+    H = hessian(h)
     try:
+        # positive definite with a scaled tolerance (review of 38eb7838, point 2): a near-singular Hessian is not a result
+        ev = np.linalg.eigvalsh(H) if np.all(np.isfinite(H)) else np.array([np.nan])
+        if not np.all(np.isfinite(ev)) or ev.max() <= 0 or ev.min() <= 1e-8 * ev.max():
+            raise np.linalg.LinAlgError
+        # finite-difference stability (MAI-2 review of the scorecard branch, point 6): the eigenvalues must agree
+        # within 25 % between steps h and 4h, or the covariance is not trusted (a likelihood with structure on the
+        # scale of the step, or a step lost in round-off)
+        ev4 = np.linalg.eigvalsh(hessian(4 * h))
+        out['offset_hess_rel'] = float(np.max(np.abs(ev4 - ev) / ev))
+        if not np.all(np.isfinite(ev4)) or out['offset_hess_rel'] > 0.25:
+            raise np.linalg.LinAlgError
         cov = 2.0 * np.linalg.inv(H)
-        if not np.all(np.isfinite(cov)) or np.any(np.linalg.eigvalsh(cov) <= 0):
+        if not np.all(np.isfinite(cov)):
             raise np.linalg.LinAlgError
     except np.linalg.LinAlgError:
         out['offset_indeterminate'] = True                 # a non-positive-definite Hessian is not a result
@@ -546,7 +566,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
                                  fix_dq=sky.get('qdq'))
             if sk is not None and not sk['indeterminate']:
                 nulls.append(sk['shift_sig'] ** 2)
-                if 'offset_sig' in sk and not sk.get('offset_indeterminate'):
+                if 'offset_sig' in sk and not sk.get('offset_indeterminate') and sk.get('offset_converged', True):
                     nulls_off.append(sk['offset_sig'] ** 2)
         m2 = 2 * math.log(2)                     # median of chi2 with 2 dof
         if len(nulls) >= 3:
@@ -571,7 +591,11 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale_shift, 2)
             out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
             out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
-            if sky.get('offset_indeterminate') or 'offset' not in sky:
+            if 'offset_converged' in sky:
+                out['cen_offset_converged'] = int(sky['offset_converged'])
+            # an optimiser that did not converge is not trusted (review of 38eb7838, point 1): indeterminate, so the
+            # pooled detector-frame rule decides in verdict()
+            if sky.get('offset_indeterminate') or 'offset' not in sky or not sky.get('offset_converged', True):
                 out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
             else:
                 off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
@@ -676,11 +700,26 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
         # tests the neighbour, not this source
         pass
-    elif not 0.5 < g('sap_ratio') < 2: f.append('sap-pdc')
+    else:
+        # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
+        # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
+        # CROWDSAP 0.4 gave sap_ratio ~0.4 and failed). Missing or non-positive CROWDSAP -> 1 as before.
+        cw = g('crowdsap'); cw = cw if np.isfinite(cw) and cw > 0 else 1.0
+        if not 0.5 < g('sap_ratio') / cw < 2: f.append('sap-pdc')
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
-    if g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
+    # v2.4 pooled fallback (2026-12-17, agreed with Duet): where the per-quarter offset is indeterminate (no quarter
+    # passes the expected-snr cut, optimiser not converged, Hessian not positive definite), uncalibrated (< 3 null
+    # offsets) or the shift itself is indeterminate, v2.3's pooled detector-frame rule decides (cen_sig_det,
+    # cen_offset_pix_det), named centroid-offset-pooled. Without it, weak near-threshold signals could no longer fail
+    # the centroid test (568 of 2,246 snr >= 7 rows in the full main06-09 re-vet at 38eb7838).
+    pooled = (o.get('cen_indeterminate') == 1 or o.get('cen_offset_indeterminate') == 1
+              or o.get('cen_offset_uncalibrated') == 1)
+    if pooled:
+        if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0: f.append('centroid-offset-pooled')
+        elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
+    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
     elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
     # v2.4: a strong shift with a small implied offset still asks for a difference image (KIC 9412623 cen_sig 7.8 at
     # 0.80 px, KIC 10121344 5.1 at 0.93 px in main06-09)
