@@ -18,7 +18,7 @@ Code Router review of PR #13 (2026-12-17): draws are seeded per star (SeedSequen
 repeat the same parameter sequence (S2); --photocentre neighbour (default) puts the out-of-transit photocentre off the
 target where the star is crowded: the neighbours' light (1 - CROWDSAP of the aperture) is placed at a random 4-15
 arcsec, the photocentre sits at (1 - CROWDSAP) x that point, and every in-transit shift is measured from it: on-target
-transits move the photocentre by +aperture dip x photocentre (towards the target) and blends by -aperture dip x
+transits move the photocentre by +aperture dip x photocentre (away from the dimming target, towards the neighbours) and blends by -aperture dip x
 (source - photocentre). That is the crowded-star case the vetter meets in real data (S1); --photocentre target keeps
 the old idealised model. The neighbours' position is drawn, not read from Gaia, so this tests the vetter's response
 to crowding geometry, not any particular star.
@@ -135,7 +135,8 @@ for kic in stars:
         intr = model < 1 - 1e-9                                                     # cadences touched by the transit
         # PDC removes the crowding (CROWDSAP) that SAP keeps, so a transit on the target is shallower in SAP by
         # CROWDSAP (review of the scorecard, point 3); per-quarter values, NaN -> 1
-        crowd = np.where(np.isfinite(base['crowd']), base['crowd'], 1.0) if 'crowd' in base else np.ones_like(t)
+        crowd_raw = base['crowd'] if 'crowd' in base else np.full(t.size, np.nan)
+        crowd = np.where(np.isfinite(crowd_raw), crowd_raw, 1.0)
         dip = 1 - model
         oot = np.isfinite(base['pdc']) & ~box(t, P, ep, 3 * dur_h / 24)
         sig = 1.4826 * np.nanmedian(np.abs(base['pdc'][oot] - np.nanmedian(base['pdc'][oot]))) if oot.any() else np.nan
@@ -143,8 +144,12 @@ for kic in stars:
         # out-of-transit photocentre relative to the target, sky deg, per cadence (crowding differs by quarter)
         nb = np.array([nb_off * math.sin(nb_pa), nb_off * math.cos(nb_pa)]) / 3600.0
         pc_frac = (1 - crowd) if a.photocentre == 'neighbour' else np.zeros_like(crowd)
-        cov = dict(crowd_med=round(float(np.nanmedian(crowd)), 4), n_quarters=int(len(np.unique(base['q'][np.isfinite(t)]))),
-                   impact_b=round(b, 3), photocentre_arcsec=round(float(np.nanmedian(pc_frac)) * nb_off, 2),
+        # what the vetter can see of a blend: the source's offset from the out-of-transit photocentre, not from the target
+        # (median over in-transit cadences); bins use it (DeepSeek re-review of the summary)
+        pcm = np.outer(pc_frac[intr], nb) if intr.any() else np.zeros((1, 2))
+        eff_off = float(np.median(np.hypot(*(src[None, :] - pcm).T))) * 3600.0
+        cov = dict(crowd_med=round(float(np.nanmedian(crowd_raw)), 4) if np.isfinite(crowd_raw).any() else '', n_quarters=int(len(np.unique(base['q'][np.isfinite(t)]))),
+                   impact_b=round(b, 3), photocentre_arcsec=round(float(np.nanmedian(pc_frac)) * nb_off, 2), off_from_photocentre_arcsec=round(eff_off, 2),
                    injected_snr=round(inj_snr, 2) if np.isfinite(inj_snr) else '')
         for kind in ('on', 'off'):
             lc = {k: v.copy() for k, v in base.items()}
