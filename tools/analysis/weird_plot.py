@@ -64,7 +64,7 @@ def main():
                 bad = w2 & ((qs & wf.HARD) != 0)
                 ax[3].plot(ts[bad], sap[bad] / np.nanmedian(sap[w2]) * 1e3 - 1e3, 'x', ms=3, color='m')
             ax[3].set_title('SAP (raw aperture) flux around the same event; magenta x = flagged cadences', fontsize=9)
-        P = float(r['per_p_d'])
+        P = float(r['per_p_d'] or 'nan')
         if np.isfinite(P) and P > 0:
             ph = ((t - t[0]) / P) % 1.0
             ax[2].plot(ph, f * 1e3, ',', color='0.5')
