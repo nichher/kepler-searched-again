@@ -74,21 +74,24 @@ def _asassn_pick(a, path, ra, dec):
     else the one with the most points. The old rule (most points) picks a brighter neighbour, which has more
     good-quality epochs, over a faint target."""
     pos = None
+    a = a.assign(asas_sn_id=a.asas_sn_id.astype(str))
     if {'ra_deg', 'dec_deg'} <= set(a.columns):
         pos = a.groupby('asas_sn_id')[['ra_deg', 'dec_deg']].first()
     else:
-        for side in (path.replace('.csv.gz', '_cat.csv').replace('.csv', '_index.csv'),
-                     path.replace('.csv', '_cat.csv')):
-            if side != path and os.path.exists(side):
+        stem = path[:-7] if path.endswith('.csv.gz') else path[:-4] if path.endswith('.csv') else path
+        for side in (stem + '_index.csv', stem + '_cat.csv'):
+            if os.path.exists(side):
                 c = pd.read_csv(side)
                 if {'asas_sn_id', 'ra_deg', 'dec_deg'} <= set(c.columns):
+                    c = c.assign(asas_sn_id=c.asas_sn_id.astype(str))
                     pos = c.drop_duplicates('asas_sn_id').set_index('asas_sn_id')[['ra_deg', 'dec_deg']]
                     break
     counts = a.asas_sn_id.value_counts()
     if pos is not None and ra is not None and dec is not None:
-        pos = pos[pos.index.isin(counts.index)]
+        pos = pos[pos.index.isin(counts.index)].dropna()
         if len(pos):
-            d = np.hypot((pos.ra_deg - ra) * np.cos(np.radians(dec)), pos.dec_deg - dec) * 3600
+            dra = ((pos.ra_deg - ra + 180.0) % 360.0) - 180.0
+            d = np.hypot(dra * np.cos(np.radians(dec)), pos.dec_deg - dec) * 3600
             best = d.idxmin()
             return best, f'{len(counts)} sources in cone; kept nearest {best} ({d[best]:.1f} arcsec, {counts[best]} points)'
     return counts.index[0], f'{len(counts)} sources in cone; kept {counts.index[0]} ({counts.iloc[0]} points; no positions, most points)'
@@ -106,7 +109,7 @@ def load_asassn(path, min_n=20, ra=None, dec=None):
     if 'asas_sn_id' in a.columns and a.asas_sn_id.nunique() > 1:
         best, why = _asassn_pick(a, path, ra, dec)
         notes.append(why)
-        a = a[a.asas_sn_id == best]
+        a = a[a.asas_sn_id.astype(str) == str(best)]
     q = a['quality'].astype(str).str.upper() == 'G' if 'quality' in a.columns else np.ones(len(a), bool)
     a = a[q & np.isfinite(a.mag_err) & (a.mag_err > 0) & (a.mag_err < 0.25) & (a.mag < 30)]
     out = []

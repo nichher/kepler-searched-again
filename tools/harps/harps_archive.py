@@ -203,7 +203,7 @@ for base in IA2:
         save('ia2_tables.csv', t)
         if t.lstrip().startswith('<'):
             raise RuntimeError('TAP returned HTML, not a table list')
-        tabs = [l.split(',')[0].strip().strip('"') for l in t.splitlines()[1:]]
+        tabs = [r.get('table_name', '') for r in csv.DictReader(io.StringIO(t))]
         cand = [x for x in tabs if any(k in x.lower() for k in ('tng', 'harps'))]
         print('IA2 tng tables', cand)
         for x in cand:
@@ -255,7 +255,7 @@ for sid, (ra, de) in coords.items():
         # https, short timeout: the archive answers 403 to automated clients (Dec 2026) rather than timing out;
         # SOPHIE RVs also come through DACE (section 3)
         t = get(f'https://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 30)
-        n = len([l for l in t.splitlines() if l.strip() and not l.startswith('#')])
+        n = 0 if t.lstrip().startswith('<') else len([l for l in t.splitlines() if l.strip() and not l.startswith('#')])
         if n:
             save(f'sophie_{sid}.txt', t)
         note(sid, 'sophie', n, t[:160].replace('\n', ' | '))

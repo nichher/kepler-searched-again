@@ -46,76 +46,112 @@ def tap(base, q, timeout=300):
     return get(base.rstrip('/') + '/sync', timeout=timeout, data=d)
 
 
-def cones():
-    """Cone centres (radius 1.6 deg) on a 2-deg grid over the field box."""
-    out, dec = [], FIELD['dec0'] + 1.0
-    while dec < FIELD['dec1']:
-        import math
-        step = 2.0 / max(math.cos(math.radians(dec)), 0.3)
-        ra = FIELD['ra0'] + step / 2
-        while ra < FIELD['ra1']:
-            out.append((ra, dec))
-            ra += step
-        dec += 2.0
+def cones(radius=1.6, step=2.0):
+    """Cone centres on a grid of spacing STEP (deg on the sky) that runs from one box edge past the other, so
+    every point of the box is within STEP/sqrt(2) < RADIUS of a centre, corners included."""
+    import math
+    out, dec = [], FIELD['dec0']
+    while dec <= FIELD['dec1'] + step:
+        dra = step / max(math.cos(math.radians(min(abs(dec) + step, 89.0))), 0.05)
+        ra = FIELD['ra0']
+        while ra <= FIELD['ra1'] + dra:
+            out.append((ra, dec, radius))
+            ra += dra
+        dec += step
     return out
 
 
-def step_dace(out):
+def _region(Spectroscopy, ra, dec, rad, limit=10000, depth=0):
+    """query_region with the server's 10 000-row cap: a cone that comes back full is split into four."""
     from astropy.coordinates import SkyCoord, Angle
     import astropy.units as u
+    import math
+    r = Spectroscopy.query_region(SkyCoord(ra * u.deg, dec * u.deg), Angle(rad, u.deg), limit=limit,
+                                  output_format='pandas')
+    if len(r) < limit or depth >= 4:
+        if len(r) >= limit:
+            log('dace: a cone is still full at the finest split; some frames may be missing')
+        return [r]
+    h = rad / math.sqrt(2)
+    c = max(math.cos(math.radians(dec)), 0.05)
+    out = []
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            out += _region(Spectroscopy, ra + sx * h / 2 / c, dec + sy * h / 2, h, limit, depth + 1)
+    return out
+
+
+def _safe(name):
+    import hashlib
+    base = ''.join(ch if ch.isalnum() or ch in '-_.+' else '_' for ch in name)[:60]
+    return base + '_' + hashlib.sha1(name.encode()).hexdigest()[:8]
+
+
+def step_dace(out):
+    import pandas as pd
     from dace_query.spectroscopy import Spectroscopy
     os.makedirs(f'{out}/dace', exist_ok=True)
-    frames, nerr = {}, 0
-    for k, (ra, dec) in enumerate(cones()):
+    parts, nerr = [], 0
+    for ra, dec, rad in cones():
         try:
-            r = Spectroscopy.query_region(SkyCoord(ra * u.deg, dec * u.deg), Angle(1.6, u.deg), limit=100000,
-                                          output_format='pandas')
-            for _, row in r.iterrows():
-                key = row.get('file_rootpath', None) or f'{k}_{_}'
-                frames[key] = row.to_dict()
+            parts += _region(Spectroscopy, ra, dec, rad)
         except Exception as e:
             nerr += 1
-            log(f'dace cone {k}: {type(e).__name__}')
-    log(f'dace: {len(frames)} frames, {nerr} cone errors')
-    if not frames:
+            log(f'dace cone: {type(e).__name__}')
+    parts = [p for p in parts if p is not None and len(p)]
+    log(f'dace: {sum(len(p) for p in parts)} rows before dedupe, {nerr} cone errors')
+    if not parts:
         return
-    import pandas as pd
-    df = pd.DataFrame(list(frames.values()))
+    df = pd.concat(parts, ignore_index=True)
+    key = [c for c in ('file_rootpath', 'file_name', 'obj_id_daceid', 'ins_name', 'obj_date_bjd') if c in df.columns]
+    df = df.astype({c: str for c in key}).drop_duplicates(subset=key or None)
     df.to_csv(f'{out}/dace/frames.csv.gz', index=False)
-    namecol = next((c for c in ('obj_id_catname', 'obj_id_daceid', 'obj_id') if c in df.columns), None)
-    log(f'dace: frame columns {list(df.columns)[:50]}')
-    if namecol is None:
-        return
-    names = sorted(set(str(x) for x in df[namecol].dropna()))
-    log(f'dace: {len(names)} objects with frames; fetching public RV time series')
+    log(f'dace: {len(df)} frames; columns {list(df.columns)[:60]}')
+    names = set()
+    for c in ('obj_id_catname', 'obj_id_daceid'):
+        if c in df.columns:
+            names |= {str(x) for x in df[c].dropna() if str(x) not in ('', 'nan', 'None')}
+    log(f'dace: {len(names)} object names with frames; fetching public RV time series')
     ok = 0
-    for n in names:
+    for n in sorted(names):
         try:
             ts = Spectroscopy.get_timeseries(n, sorted_by_instrument=False, output_format='pandas')
             if ts is not None and len(ts):
-                safe = ''.join(ch if ch.isalnum() or ch in '-_.+' else '_' for ch in n)[:80]
-                ts.to_csv(f'{out}/dace/ts_{safe}.csv.gz', index=False)
+                ts.to_csv(f'{out}/dace/ts_{_safe(n)}.csv.gz', index=False)
                 ok += 1
         except Exception as e:
             log(f'dace ts: {type(e).__name__}')
-    log(f'dace: {ok} objects with RV time series')
+    log(f'dace: {ok} names with RV time series')
+
+
+def _csv_rows(st, b):
+    txt = b.decode('utf-8', 'replace')
+    if st != 200 or txt.lstrip().startswith('<'):
+        return None
+    return list(csv.DictReader(io.StringIO(txt)))
 
 
 def step_ia2(out):
+    import re
     os.makedirs(f'{out}/ia2', exist_ok=True)
-    st, b = tap(IA2, "select schema_name, table_name, description from TAP_SCHEMA.tables")
+    st, b = tap(IA2, "select schema_name, table_name from TAP_SCHEMA.tables")
     open(f'{out}/ia2/tables.csv', 'wb').write(b)
-    txt = b.decode('utf-8', 'replace')
-    log(f'ia2 tables: HTTP {st}, {len(txt.splitlines())} lines, html={txt.lstrip().startswith("<")}')
+    rows = _csv_rows(st, b)
+    log(f'ia2 tables: HTTP {st}, parsed={rows is not None}, n={len(rows or [])}')
     if st in (401, 403):
         log('ia2: authentication required for TAP (anonymous access refused)')
+    if not rows:
         return
-    tabs = [r.get('table_name', '') for r in csv.DictReader(io.StringIO(txt))]
-    want = [t for t in tabs if any(k in t.lower() for k in ('tng', 'harps', 'hn', 'giano'))]
-    log(f'ia2 candidate tables: {want[:20]}')
-    for t in want[:8]:
+    tabs = [r.get('table_name', '') for r in rows]
+    tok = lambda t: set(re.split(r'[^a-z0-9]+', t.lower()))
+    want = [t for t in tabs if tok(t) & {'tng', 'harps', 'harpsn', 'harps_n', 'giano'} or 'harps' in t.lower()]
+    log(f'ia2 candidate tables: {want}')
+    for t in want:
+        if not re.fullmatch(r'[A-Za-z0-9_.]+', t):
+            log('ia2: skipped a table with an unusual name'); continue
         st, b = tap(IA2, f"select column_name from TAP_SCHEMA.columns where table_name='{t}'")
-        cols = [c.strip().strip('"') for c in b.decode('utf-8', 'replace').splitlines()[1:]]
+        crow = _csv_rows(st, b) or []
+        cols = [r.get('column_name', '') for r in crow]
         open(f'{out}/ia2/cols_{t.replace(".", "_")}.txt', 'w').write('\n'.join(cols))
         lc = {c.lower(): c for c in cols}
         ra = next((lc[c] for c in ('s_ra', 'ra', 'ra_deg', 'ra_targ', 'tel_targ_alpha') if c in lc), None)
@@ -123,11 +159,12 @@ def step_ia2(out):
         if not (ra and de):
             log(f'ia2 {t}: no ra/dec columns among {len(cols)}')
             continue
-        q = (f"select * from {t} where {ra} between {FIELD['ra0']} and {FIELD['ra1']} "
-             f"and {de} between {FIELD['dec0']} and {FIELD['dec1']}")
+        q = (f'select * from {t} where "{ra}" between {FIELD["ra0"]} and {FIELD["ra1"]} '
+             f'and "{de}" between {FIELD["dec0"]} and {FIELD["dec1"]}')
         st, b = tap(IA2, q, timeout=900)
         open(f'{out}/ia2/rows_{t.replace(".", "_")}.csv', 'wb').write(b)
-        log(f'ia2 {t}: HTTP {st}, {max(0, b.count(chr(10).encode()) - 1)} rows')
+        r = _csv_rows(st, b)
+        log(f'ia2 {t}: HTTP {st}, rows={len(r) if r is not None else "unparsed"}')
 
 
 def step_sophie(out):
@@ -169,20 +206,22 @@ def step_asassn(out, coords):
         log('asassn: no --coords file'); return
     from pyasassn.client import SkyPatrolClient
     client = SkyPatrolClient()
-    rows = list(csv.DictReader(open(coords)))
+    with open(coords) as fh:
+        rows = list(csv.DictReader(fh))
     ok = 0
     for r in rows:
         try:
             lcs, cat = asassn_cone(client, float(r['ra']), float(r['dec']), 8.0 / 3600)
             if lcs is not None and len(lcs.data):
-                lcs.data.to_csv(f"{out}/asassn/{r['row']}.csv.gz", index=False)
+                rid = str(int(r['row']))
+                lcs.data.to_csv(f"{out}/asassn/{rid}.csv.gz", index=False)
                 try:
-                    lcs.catalog_info.to_csv(f"{out}/asassn/{r['row']}_cat.csv", index=False)
+                    lcs.catalog_info.reset_index(drop=False).to_csv(f"{out}/asassn/{rid}_cat.csv", index=False)
                 except Exception:
                     pass
                 ok += 1
         except Exception as e:
-            log(f'asassn row: {type(e).__name__}: {str(e)[:120]}')
+            log(f'asassn row: {type(e).__name__}')
     log(f'asassn: {ok}/{len(rows)} positions with light curves')
 
 
@@ -198,8 +237,8 @@ def main():
         try:
             {'dace': lambda: step_dace(a.out), 'ia2': lambda: step_ia2(a.out), 'sophie': lambda: step_sophie(a.out),
              'asassn': lambda: step_asassn(a.out, a.coords)}[s]()
-        except Exception:
-            traceback.print_exc()
+        except Exception as e:  # type only: messages can carry object names or positions
+            log(f'step {s} failed: {type(e).__name__}')
         log(f'step {s}: {time.time() - t0:.0f} s')
 
 

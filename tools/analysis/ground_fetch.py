@@ -118,7 +118,7 @@ def main():
         try:
             df, idx = asassn(client, ra, dec, a.radius_asassn)
             if idx is not None:
-                idx.to_csv(f'{a.out}/asassn/{kic}_index.csv', index=False)
+                idx.reset_index(drop=False).to_csv(f'{a.out}/asassn/{kic}_index.csv', index=False)
             if df is None or len(df) == 0:
                 log.write(f'{kic},asassn,none,0,{time.time()-t0:.1f},\n')
             else:
