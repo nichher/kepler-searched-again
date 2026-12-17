@@ -91,4 +91,6 @@ else
 fi
 rm -f "$O"/part[0-9]*.csv
 [ -n "${KEEP_CACHE:-}" ] || rm -rf "$O/cache"
+# sources that could not be fetched are not vetted, so the run is incomplete: not exit 0 (DeepSeek audit 2026-12-17)
+[ "$NF" = 0 ] || RC=1
 exit $RC
