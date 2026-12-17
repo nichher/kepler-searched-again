@@ -326,9 +326,7 @@ def test_v24_offset_coverage_over_seeds():
     assert hits >= 52, hits
 
 
-
-
-def test_sap_ratio_judged_against_crowdsap():
+def test_v24_sap_ratio_judged_against_crowdsap():
     """A transit on a crowded target is shallower in SAP by CROWDSAP (DeepSeek review 2026-12-17)."""
     import importlib.util, pathlib
     p = pathlib.Path(__file__).resolve().parents[2] / 'tools/analysis/vet_periodic.py'
@@ -355,8 +353,98 @@ def test_v24_crowded_offset_scaled_by_crowdsap():
         assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.5, (got, want, o)
 
 
+def test_v24_sap_ratio_uses_in_transit_crowding():
+    """Crowding that differs by quarter: the SAP depth is the mean over the in-transit cadences, so a transit on the
+    target gives sap_ratio = the in-transit mean CROWDSAP, not the cadence median (Code Router review, B3)."""
+    lc = kepler_lc(41, depth=1500e-6)
+    crowd = np.choose(lc['qt'].astype(int), [0.1, 0.1, 0.1, 0.9]).astype(float)
+    lc['crowd'] = crowd
+    lc['sap'] = 1 + (lc['pdc'] - 1) * crowd                # the target's dip seen through each quarter's crowding
+    o = run(lc)
+    ph = (lc['t'] - EP + 0.5 * P) % P - 0.5 * P
+    want = crowd[np.abs(ph) < 0.5 * DUR_H / 24].mean()
+    assert abs(o['crowd_intr'] - want) < 0.02, (o['crowd_intr'], want)
+    assert abs(o['sap_ratio'] / o['crowd_intr'] - 1) < 0.2, o
+    assert o['crowdsap'] == 0.1 and 'sap-pdc' not in o['fails'], o      # the median rule would have failed it (ratio/0.1 ~ 3)
+    # verdict prefers crowd_intr; rows without it fall back to crowdsap
+    assert 'sap-pdc' not in verdict(sap_ratio=0.3, crowd_intr=0.3, crowdsap=0.1)['fails']
+    assert 'sap-pdc' in verdict(sap_ratio=0.3, crowdsap=0.1)['fails']
+
+
+def test_v24_crowdsap_zero_is_indeterminate():
+    """CROWDSAP 0 leaves no target dip: the SAP test cannot be made (warning, not a pass by mapping to 1) and the
+    centroid fit cannot scale the depth (quarter unusable), Code Router review M1."""
+    o = verdict(snr_clip=20.0, snr=20.0, sap_ratio=0.0, crowd_intr=0.0)
+    assert 'sap-pdc' not in o['fails'] and 'sap-pdc-indeterminate' in o['warn'].split(), o
+    lc = kepler_lc(42, depth=1500e-6, offset_arcsec=(6.0, 0.0))
+    lc['crowd'] = np.zeros(lc['t'].size)
+    o = run(lc)
+    assert o.get('cen_indeterminate') == 1, o                 # every quarter unusable: no per-quarter result
+
+
+def test_v24_one_quarter_offset_only_warns():
+    """A per-quarter offset fitted from ONE quarter cannot fail the star (Code Router review, S3)."""
+    kw = dict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_sig=8.0, cen_offset_pix=4.0)
+    o = verdict(cen_n_quarters_fit=1, **kw)
+    assert 'centroid-offset' not in o['fails'], o
+    assert {'centroid-check', 'centroid-one-quarter'} <= set(o['warn'].split()), o
+    assert 'centroid-offset' in verdict(cen_n_quarters_fit=2, **kw)['fails'].split()
+
+
+def test_v24_no_wcs_is_named():
+    """No quarter has the aperture WCS: the sky test did not run, which is named in warn (S3)."""
+    o = run(fake_lc(43, depth=800e-6))                      # fake_lc has no WCS columns
+    assert o.get('cen_no_wcs') == 1 and 'no-wcs' in o['warn'].split(), o
+    lc = kepler_lc(44, depth=800e-6)
+    o = run(lc)
+    assert o.get('cen_no_wcs') is None and 'no-wcs' not in o['warn'].split(), o
+
+
+def test_v24_load_lc_reads_cd_matrix_keywords():
+    """An aperture header written with CDi_j (no CDELT/PC) gives the same matrix (S3)."""
+    import tempfile
+    from astropy.io import fits
+    n = 50
+    cols = [fits.Column(name=c, format='D', array=v) for c, v in (
+        ('TIME', 200.0 + np.arange(n) * vp.CAD), ('PDCSAP_FLUX', np.ones(n)), ('SAP_FLUX', np.ones(n)),
+        ('MOM_CENTR1', np.full(n, 500.0)), ('MOM_CENTR2', np.full(n, 300.0)))] + \
+        [fits.Column(name='SAP_QUALITY', format='J', array=np.zeros(n, int))]
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, 'kplr011259686-2009259160929_llc.fits')
+        ap = fits.ImageHDU(np.ones((8, 7), np.int32), name='APERTURE')
+        for k, v in zip(('CD1_1', 'CD1_2', 'CD2_1', 'CD2_2'), KEPLER_CD.ravel()):
+            ap.header[k] = float(v)
+        fits.HDUList([fits.PrimaryHDU(header=fits.Header([('QUARTER', 2)])),
+                      fits.BinTableHDU.from_columns(cols, name='LIGHTCURVE'), ap]).writeto(f)
+        lc = REAL_LOAD_LC([f])
+        cd = np.array([[lc['cd11'][0], lc['cd12'][0]], [lc['cd21'][0], lc['cd22'][0]]])
+        assert np.allclose(cd, KEPLER_CD), cd
+
+
+def test_v24_verdict_uses_raw_values():
+    """Thresholds apply to full-precision values; rounding happens only when a row is written (S4)."""
+    kw = dict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_n_quarters_fit=4)
+    assert 'centroid-offset' not in verdict(cen_sig=2.996, cen_offset_pix=5.0, **kw)['fails']   # round(.,2) gave 3.00
+    assert 'centroid-offset' not in verdict(cen_sig=8.0, cen_offset_pix=2.9996, **kw)['fails']
+    assert 'centroid-offset' in verdict(cen_sig=8.0, cen_offset_pix=3.0004, **kw)['fails']      # round(.,3) gave 3.000
+    assert 'snr' in verdict(snr=6.9996, snr_clip=20.0)['fails'].split()
+    o = run(fake_lc(45, depth=600e-6))
+    assert o['snr'] != round(o['snr'], 2) or o['cen_sig'] != round(o['cen_sig'], 2), o   # raw floats reach the verdict
+    r = vp.round_row(dict(o))
+    assert r['snr'] == round(o['snr'], 2) and r['cen_sig'] == round(o['cen_sig'], 2), r
+
+
+def test_v24_pooled_strong_shift_warns():
+    """A strong pooled (detector-frame) shift with a small offset still asks for a difference image (S5)."""
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=1, cen_sig_det=6.0, cen_offset_pix_det=0.5)
+    assert 'centroid-check' in o['warn'].split() and 'centroid' not in o['fails'], o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=1, cen_sig_det=4.0, cen_offset_pix_det=0.5)
+    assert 'centroid-check' not in o['warn'].split(), o
+
+
 if __name__ == '__main__':
-    # every test_ function, defined above (CI runs pytest; this is for a direct run)
-    for name, f in list(globals().items()):
-        if name.startswith('test_') and callable(f):
-            f(); print('ok', name)
+    names = [n for n in list(globals()) if n.startswith('test_')]
+    for name in names:
+        globals()[name](); print('ok', name)
+    assert len(names) == 24 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
+    print(f'{len(names)} tests ok')
