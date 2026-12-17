@@ -1,0 +1,1405 @@
+You are porting the sliding time-window robust detrenders of the Python package `wotan` 2.1.2 (MIT licence, Michael Hippke) to C99 + OpenMP and to CUDA, for the repository `nichher/kepler-tps-rewrite` (a rewrite of NASA's Kepler transit search). The wotan source files are attached below, with one header from the repository (`style_whiten.h`) to show the house style.
+
+## What to write
+
+Write exactly these files, each as a fenced code block preceded by a line `===== FILE: <path> =====`:
+
+1. `src/wt_slide.h` and `src/wt_slide.c`: C99 with optional OpenMP (compile with and without `-fopenmp`).
+   - `int wt_flatten(const double *time, const double *flux, const unsigned char *mask, size_t n, double window_length, double edge_cutoff, double break_tolerance, double cval, int method, double *trend);`
+     Same result as `wotan.flatten(time, flux, method=..., window_length=..., edge_cutoff=..., break_tolerance=..., cval=..., return_trend=True, mask=...)` for the methods below. Handle everything `flatten()` does before the slider: NaN/inf points in time or flux are skipped and get trend NaN; unsorted time is sorted (stable) and the trend is returned in the input order; `break_tolerance` defaults (negative value passed = use window_length/2; 0 = infinity); segments split at gaps exactly as `get_gaps_indexes`; `edge_cutoff` exactly as `running_segment`; masked points (mask==0, as wotan's mask semantics in `running_segment`) handled exactly as wotan does. `cval <= 0` means "wotan's default for this method".
+   - Methods (use wotan's integer codes): 1 biweight, 2 andrewsinewave, 3 welsch, 5 median, 6 mean, 9 hampelfilt, 10 huber_psi. Reproduce `location_iter` / `location_iter_core` exactly, including `constants.FTOL`, the 1000-iteration cap, the convergence test relative to the MAD, and the Aitken extrapolation for the biweight, so that results match wotan to about 1e-12 relative. Reproduce wotan's window bounds (`_window_bounds`) and median/MAD conventions (even counts) exactly. Use a sorted sliding window (insert/remove) like wotan's `_sliding_chunk` so a window update is O(window), not a full sort.
+   - `int wt_flatten_batch(...)`: many light curves concatenated with an offsets array (`size_t nstar, const size_t *offset` of length nstar+1), parallel over stars with OpenMP, same per-star arguments. Return 0 on success, a negative code on bad input (document the codes in the header). No global state, no allocation failures ignored.
+2. `src/wt_slide_cuda.h` and `src/wt_slide_cuda.cu`: a CUDA version of `wt_flatten_batch` for many stars at once (FP64). Host code does the NaN removal, sorting, gap splitting and edge cutoff bookkeeping (reuse `wt_slide.c` helpers through the header, or duplicate small static helpers); the kernel computes the location estimate for each output point. One thread per output point is fine: each thread finds its window with binary search on the segment's times, copies the window's unmasked fluxes into a per-thread scratch area (global memory, sized from the largest window; no fixed small maximum), finds median and MAD by selection, then runs the same IRLS iteration as the C code. Check every CUDA call; report errors through the return code; free everything on every path. Results must match the C version to 1e-10 relative.
+3. `tools/wt_detrend.c`: a command-line tool. Input: a binary file of little-endian doubles per star (or a simple text CSV with columns time,flux[,mask]; pick one, document it in the usage text), plus `--method`, `--window`, `--edge-cutoff`, `--break-tolerance`, `--cval`, `--threads`. Output: CSV time,flux,trend,flat with flat = flux / trend. Also a `--bench N` option that times N repeats and prints points per second.
+4. `tools/wt_detrend_cuda.cu`: the same CLI for the CUDA version, reading many stars at once (a directory of CSVs or one file with a star column), plus `--bench`.
+5. `tests/golden/wt_golden.py`: a Python script that builds synthetic light curves (Kepler-like 29.4-min cadence and 1-min cadence, 1 to 4 years, sinusoidal spot variability with amplitude 1-3 %, a few box and limb-darkened transits, white noise, NaNs, two or three gaps longer than the break tolerance, an unsorted chunk, short segments shorter than one window, a masked transit, and a constant-flux segment where the MAD is 0), runs `wotan.flatten` and the C tool through `ctypes` (build `src/wt_slide.c` as a shared library), and reports the maximum relative difference per method and case; exit status 1 if any exceeds 1e-10. It must also run the CUDA tool when `nvcc` and a GPU are present and compare it to the C result.
+6. `Makefile.wt`: targets `lib`, `tool`, `cuda`, `test`, using `gcc -O3 -march=native -fopenmp` and `nvcc -O3 -arch=native`.
+
+## Rules
+
+- Keep the code readable: short functions, comments where the wotan behaviour is subtle, credit wotan (MIT) in each file header.
+- Do not invent wotan behaviour. Where the attached Python leaves a detail ambiguous, say so in a short `NOTES` section at the end of your answer rather than guessing silently.
+- No placeholders, no "rest omitted": every file complete and compilable.
+- After the files, a `NOTES` section: what you could not match exactly and why, and the expected speed-up over wotan's numba version.
+
+
+===== FILE: llm/facts/ports/location_estimates.py (193 lines) =====
+from __future__ import print_function, division
+from numba import jit
+import numpy
+from numpy import mean, median, inf, sin, exp, pi, array, sort
+import wotan.constants as constants
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def location_iter(data, cval, method_code):
+    """Robust location estimators"""
+
+    # Numba can't handle strings, so we're passing the location estimator as an int:
+    # 1 : biweight
+    # 2 : andrewsinewave
+    # 3 : welsch
+    # (the others are not relevant for location_iter)
+
+    median_data = median(data)
+    mad = median(numpy.abs(data - median_data))
+    return location_iter_core(data, median_data, mad, cval, method_code)
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def location_iter_core(data, median_data, mad, cval, method_code):
+    """Iteration of ``location_iter`` for a given median and MAD of ``data``"""
+    # Initial estimate for the central location
+    center = median_data
+
+    # Neglecting this case was a bug in scikit-learn
+    if mad == 0:
+        return center
+
+    # one expensive division here, instead of two per loop later
+    cmad = 1 / (cval * mad)
+
+    # Convergence tolerance relative to the scale of the data (the MAD), so that the
+    # estimate does not depend on the flux unit or offset
+    tol = constants.FTOL * mad
+    n_iter = 0
+
+    # Fixed-point iteration center <- g(center) (iteratively reweighted mean), which
+    # stops when a step moves the center by less than ``tol``. For the biweight, every
+    # second step is followed by an Aitken extrapolation (Steffensen's method), which converges to
+    # the same fixed point in fewer steps. The result is always a plain step g(c)
+    # with |g(c) - c| <= tol, as without the extrapolation.
+    while n_iter < 1000:
+        c1 = _irls_step(data, center, cmad, method_code)
+        n_iter += 1
+        if numpy.abs(c1 - center) <= tol or n_iter >= 1000:
+            return c1
+        c2 = _irls_step(data, c1, cmad, method_code)
+        n_iter += 1
+        if numpy.abs(c2 - c1) <= tol:
+            return c2
+        # Extrapolate only for a steady, monotone approach (0 < rate < 0.9), where
+        # the Aitken limit lies just ahead on the same path; otherwise plain steps
+        # Biweight only: its weights fall smoothly to zero at the cut-off. Welsch's
+        # weights jump at the cut-off, so it can have several nearby fixed points,
+        # and an extrapolated step may land on a different one.
+        step1 = c1 - center
+        step2 = c2 - c1
+        center = c2
+        if method_code == 1 and step1 != 0:
+            rate = step2 / step1
+            if 0 < rate < 0.9:
+                center = c2 + step2 * rate / (1 - rate)
+    return center
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _irls_step(data, center, cmad, method_code):
+    """One reweighting step: center + sum(d*w) / sum(w), fused into one loop"""
+    sum_dw = 0.0
+    sum_w = 0.0
+    for j in range(len(data)):
+        distance = data[j] - center
+        dmad = distance * cmad
+        # biweight
+        if method_code == 1:
+            if numpy.abs(dmad) >= 1:
+                continue
+            weight = (1 - dmad ** 2) ** 2
+        # andrewsinewave
+        elif method_code == 2:
+            if dmad == 0:
+                dmad = 1e-10  # avoid division by zero
+            if numpy.abs(dmad) >= pi:
+                continue
+            weight = sin(dmad) / dmad
+        # welsch
+        else:
+            if numpy.abs(dmad) >= 1:
+                continue
+            weight = exp(-(dmad ** 2) / 2)
+        sum_dw += distance * weight
+        sum_w += weight
+    return center + sum_dw / sum_w
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def tau(x, cval):
+    """Robust estimators of location and scale, with breakdown points of 50%.
+    Also referred to as: Tau measure of location by Yohai and Zamar
+    Source: Yohai and Zamar JASA, vol 83 (1988), pp 406-413 and 
+            Maronna and Zamar Technometrics, vol 44 (2002), pp. 307-317"""
+
+    med = median(x)
+    mad = median(numpy.abs(x - med))
+    if mad == 0:
+        return med
+    zscore = 0.6745  # Z-score of the 75th percentile of the normal distribution
+    s = mad / zscore  # normal-consistent scale
+    wnom = 0
+    wden = 0
+    for i in range(len(x)):
+        y = (x[i] - med) / s
+        # Biweight-type weight, zero for outliers beyond ``cval`` scale units
+        if abs(y) < cval:
+            temp = (1 - (y / cval)**2)**2
+            wnom += temp * x[i]
+            wden += temp
+    if wden == 0:
+        return med
+    return wnom / wden
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def huber_psi(x, cval):
+    """One-step M-estimator of location using Huber's psi"""
+    med = median(x)
+    mad = median(numpy.abs(x - med))
+    if mad == 0:
+        return med
+    y = (x - med) / mad
+    b = (numpy.abs(y) <= cval).sum()  # number of unclipped values (before clipping!)
+    if b == 0:
+        return med
+    y[y > cval] = cval
+    y[y < -cval] = -cval
+    a = numpy.sum(y)
+    return med + mad * a / b
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def hampelfilt(data, cval):
+    """Values beyond (cval * mad {=median absolute deviation}) are replaced with the 
+    median. Source: Ronald K. Pearson, Moncef Gabbouj (p. 147), "Nonlinear Digital 
+    Filtering with Python: An Introduction" recommend cval=3"""
+    
+    flux = data.copy()
+    median_data = median(flux)
+    diff = numpy.abs(flux - median_data)
+    mad = median(diff)
+    flux[diff >= cval * mad] = median_data
+
+    return mean(flux)
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def trim_mean(data, proportiontocut):
+    """Mean of array after trimming `proportiontocut` from both tails."""
+    len_data = len(data)
+    sorted_data = sort(data)
+    cut_idx = int(len_data * proportiontocut)
+    return mean(sorted_data[cut_idx:len_data-cut_idx])
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def winsorize_mean(data, proportiontocut):
+    """Mean of array after winsorizing `proportiontocut` from both tails."""
+    sorted_data = sort(data)
+    n = len(sorted_data)
+    k = int(proportiontocut * n)  # number of values replaced in each tail
+    if k > 0:
+        sorted_data[:k] = sorted_data[k]
+        sorted_data[n - k:] = sorted_data[n - k - 1]
+    return mean(sorted_data)
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def hodges(data):
+    """Hodges-Lehmann-Sen robust location estimator"""
+    i = 0
+    j = 0
+    len_data = len(data)
+    hodges = []
+    while i < len_data:
+        while j < len_data:
+            hodges.append((data[i] + data[j]) / 2)
+            j += 1
+        i += 1
+        j = i
+    return median(array(hodges))
+
+
+===== FILE: llm/facts/ports/slider.py (454 lines) =====
+from __future__ import print_function, division
+from numba import jit, prange
+import numpy as np
+from numpy import mean, median, full, nan
+from wotan.location_estimates import (
+    location_iter, location_iter_core, hodges, trim_mean, winsorize_mean, hampelfilt, huber_psi, tau
+    )
+import wotan.constants as constants
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _location(f, cval, method_code):
+    """Location estimate of the (unmasked) window values ``f``"""
+    # Numba can't handle strings, so we're passing the location estimator as an int:
+    # 1 : biweight
+    # 2 : andrewsinewave
+    # 3 : welsch
+    # 4 : hodges
+    # 5 : median
+    # 6 : mean
+    # 7 : trim_mean
+    # 8 : winsorize
+    # 9 : hampelfilt
+    # 10: huber_one
+    # 11: tau
+    if len(f) == 0:
+        return np.nan
+    # iterative method for: biweight, andrewsinewave, welsch
+    if method_code == 1 or method_code == 2 or method_code == 3:
+        return location_iter(f, cval, method_code)
+    elif method_code == 4:
+        return hodges(f)
+    elif method_code == 5:
+        return median(f)
+    elif method_code == 6:
+        return mean(f)
+    elif method_code == 7:
+        return trim_mean(f, proportiontocut=cval)
+    elif method_code == 8:
+        return winsorize_mean(f, proportiontocut=cval)
+    elif method_code == 9:
+        return hampelfilt(f, cval=cval)
+    elif method_code == 10:
+        return huber_psi(f, cval=cval)
+    elif method_code == 11:
+        return tau(f, cval=cval)
+    return np.nan
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _window_bounds(time, half_window):
+    """First indexes with time >= time[i] - half_window and >= time[i] + half_window,
+    as np.searchsorted(time, time -/+ half_window), by one linear sweep (the queries
+    are sorted as well)"""
+    size = len(time)
+    idx_start = np.empty(size, dtype=np.int64)
+    idx_end = np.empty(size, dtype=np.int64)
+    lo = 0
+    hi = 0
+    for i in range(size):
+        t_lo = time[i] - half_window
+        t_hi = time[i] + half_window
+        while lo < size and time[lo] < t_lo:
+            lo += 1
+        while hi < size and time[hi] < t_hi:
+            hi += 1
+        idx_start[i] = lo
+        idx_end[i] = hi
+    return idx_start, idx_end
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _insert(buf, n, value):
+    """Insert ``value`` into the sorted ``buf[:n]``; returns the new length"""
+    pos = np.searchsorted(buf[:n], value)
+    for k in range(n, pos, -1):
+        buf[k] = buf[k - 1]
+    buf[pos] = value
+    return n + 1
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _remove(buf, n, value):
+    """Remove one occurrence of ``value`` from the sorted ``buf[:n]``; returns new length"""
+    pos = np.searchsorted(buf[:n], value)
+    for k in range(pos, n - 1):
+        buf[k] = buf[k + 1]
+    return n - 1
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _replace(buf, n, old, new):
+    """Replace one occurrence of ``old`` by ``new`` in the sorted ``buf[:n]``, moving
+    only the elements between the two positions"""
+    k = np.searchsorted(buf[:n], old)
+    if new >= old:
+        while k + 1 < n and buf[k + 1] < new:
+            buf[k] = buf[k + 1]
+            k += 1
+    else:
+        while k > 0 and buf[k - 1] > new:
+            buf[k] = buf[k - 1]
+            k -= 1
+    buf[k] = new
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _median_mad_sorted(s):
+    """Median and median absolute deviation of the sorted array ``s`` in O(n)"""
+    n = len(s)
+    if n % 2 == 1:
+        med = s[n // 2]
+    else:
+        med = (s[n // 2 - 1] + s[n // 2]) / 2
+    # |s - med| are two ascending runs: A[i] = med - s[r-1-i] (left of the median,
+    # walking outward) and B[j] = s[r+j] - med (right). The MAD is the median of their
+    # union: find the K smallest by binary search over how many come from A (O(log n))
+    r = np.searchsorted(s, med)
+    na = r
+    nb = n - r
+    K = (n - 1) // 2 + 1  # count up to the (lower) middle element
+    lo = max(0, K - nb)
+    hi = min(K, na)
+    inf = np.inf
+    v1 = 0.0
+    v2 = 0.0
+    while lo <= hi:
+        i = (lo + hi) // 2
+        j = K - i
+        a_left = med - s[r - i] if i > 0 else -inf  # A[i-1]
+        a_right = med - s[r - 1 - i] if i < na else inf  # A[i]
+        b_left = s[r + j - 1] - med if j > 0 else -inf  # B[j-1]
+        b_right = s[r + j] - med if j < nb else inf  # B[j]
+        if a_left > b_right:
+            hi = i - 1
+        elif b_left > a_right:
+            lo = i + 1
+        else:
+            v1 = max(a_left, b_left)  # K-th smallest
+            v2 = min(a_right, b_right) if n % 2 == 0 else v1  # (K+1)-th for even n
+            break
+    return med, (v1 + v2) / 2
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _sliding_chunk(time, flux, mask, idx_start, idx_end, i0, i1, low_index, hi_index,
+                   cval, method_code, buf, out):
+    """Points i0..i1-1 with a sorted window buffer that is updated as the window slides
+    (instead of copying and partially sorting every window twice for median and MAD)"""
+    n = 0
+    cur_lo = -1
+    cur_hi = -1
+    for i in range(i0, i1):
+        if not (time[i] >= low_index and time[i] <= hi_index):
+            continue
+        lo = idx_start[i]
+        hi = idx_end[i]
+        if cur_lo < 0 or lo >= cur_hi:  # (re)build the buffer from scratch
+            n = 0
+            for j in range(lo, hi):
+                if mask[j] > 0:
+                    buf[n] = flux[j]
+                    n += 1
+            buf[:n].sort()
+        else:  # windows only move forward: swap leaving for entering values
+            j_out = cur_lo
+            j_in = cur_hi
+            while True:
+                while j_out < lo and mask[j_out] <= 0:
+                    j_out += 1
+                while j_in < hi and mask[j_in] <= 0:
+                    j_in += 1
+                if j_out < lo and j_in < hi:
+                    _replace(buf, n, flux[j_out], flux[j_in])
+                    j_out += 1
+                    j_in += 1
+                elif j_out < lo:
+                    n = _remove(buf, n, flux[j_out])
+                    j_out += 1
+                elif j_in < hi:
+                    n = _insert(buf, n, flux[j_in])
+                    j_in += 1
+                else:
+                    break
+        cur_lo = lo
+        cur_hi = hi
+        if n == 0:
+            continue  # stays NaN
+        if method_code == 5:  # median: a lookup in the sorted buffer, no MAD needed
+            if n % 2 == 1:
+                out[i] = buf[n // 2]
+            else:
+                out[i] = (buf[n // 2 - 1] + buf[n // 2]) / 2
+            continue
+        med, mad = _median_mad_sorted(buf[:n])
+        if mad == 0:
+            out[i] = med
+        else:
+            out[i] = location_iter_core(buf[:n], med, mad, cval, method_code)
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _thin_points(time, step, low_index, hi_index):
+    """Indexes of the points to evaluate: the first of each bin of width ``step``, and
+    the points on both sides of a longer time step, so that the interpolation
+    between them never crosses a gap with a value from far before it"""
+    size = len(time)
+    keep = np.zeros(size, dtype=np.bool_)
+    last_bin = -1
+    last = -1  # the last point in the evaluated range
+    for i in range(size):
+        if time[i] < low_index or time[i] > hi_index:
+            continue
+        b = int((time[i] - low_index) / step)
+        long_step = last >= 0 and time[i] - time[last] > step
+        if b != last_bin or long_step:
+            keep[i] = True
+            last_bin = b
+        if long_step:
+            keep[last] = True
+        last = i
+    if last >= 0:
+        keep[last] = True
+    return np.flatnonzero(keep)
+
+
+@jit(fastmath=True, nopython=True, cache=True)
+def _thin_chunk(flux, mask, idx_start, idx_end, points, p0, p1, cval, method_code, buf, tmp, out):
+    """_sliding_chunk at some points only: between two of them, the sorted window changes
+    in one merge pass, so a point costs O(window + moved points log moved points)"""
+    n = 0
+    cur_lo = -1
+    cur_hi = -1
+    for p in range(p0, p1):
+        i = points[p]
+        lo = idx_start[i]
+        hi = idx_end[i]
+        if cur_lo < 0 or lo >= cur_hi:  # (re)build the buffer from scratch
+            n = 0
+            for j in range(lo, hi):
+                if mask[j] > 0:
+                    buf[n] = flux[j]
+                    n += 1
+            buf[:n].sort()
+        else:  # windows only move forward
+            leave = np.sort(flux[cur_lo:lo][mask[cur_lo:lo] > 0])
+            enter = np.sort(flux[cur_hi:hi][mask[cur_hi:hi] > 0])
+            a = 0
+            k = 0
+            il = 0
+            ie = 0
+            while a < n or ie < len(enter):
+                if a < n and il < len(leave) and buf[a] == leave[il]:
+                    a += 1
+                    il += 1
+                elif ie < len(enter) and (a >= n or enter[ie] <= buf[a]):
+                    tmp[k] = enter[ie]
+                    ie += 1
+                    k += 1
+                else:
+                    tmp[k] = buf[a]
+                    a += 1
+                    k += 1
+            n = k
+            buf, tmp = tmp, buf
+        cur_lo = lo
+        cur_hi = hi
+        if n == 0:
+            continue  # stays NaN
+        if method_code == 5:
+            if n % 2 == 1:
+                out[i] = buf[n // 2]
+            else:
+                out[i] = (buf[n // 2 - 1] + buf[n // 2]) / 2
+            continue
+        med, mad = _median_mad_sorted(buf[:n])
+        if mad == 0:
+            out[i] = med
+        else:
+            out[i] = location_iter_core(buf[:n], med, mad, cval, method_code)
+
+
+@jit(fastmath=True, nopython=True, cache=True, parallel=True)
+def running_segment_thin(time, flux, mask, window_length, edge_cutoff, cval, method_code, step):
+    """running_segment for the sliding sorted window methods, evaluated at points about
+    ``step`` apart and linearly interpolated in time between them. A window much longer
+    than the cadence changes little from one point to the next. Points between two
+    evaluated ones get NaN if either of those is NaN (no usable point in its window)."""
+    size = len(time)
+    mean_all = full(size, nan)
+    half_window = window_length / 2
+    if edge_cutoff > half_window:
+        edge_cutoff = half_window
+    low_index = np.min(time) + edge_cutoff
+    hi_index = np.max(time) - edge_cutoff
+    points = _thin_points(time, step, low_index, hi_index)
+    npts = len(points)
+    if npts == 0:
+        return mean_all
+    idx_start, idx_end = _window_bounds(time, half_window)
+    max_window = 1
+    for p in range(npts):
+        max_window = max(max_window, idx_end[points[p]] - idx_start[points[p]])
+    n_chunks = max(1, min(256, npts // 16))
+    for c in prange(n_chunks):
+        p0 = c * npts // n_chunks
+        p1 = (c + 1) * npts // n_chunks
+        _thin_chunk(flux, mask, idx_start, idx_end, points, p0, p1, cval, method_code,
+                    np.empty(max_window), np.empty(max_window), mean_all)
+    for p in range(npts - 1):
+        i0 = points[p]
+        i1 = points[p + 1]
+        if i1 > i0 + 1 and mean_all[i0] == mean_all[i0] and mean_all[i1] == mean_all[i1]:
+            slope = (mean_all[i1] - mean_all[i0]) / (time[i1] - time[i0])
+            for i in range(i0 + 1, i1):
+                mean_all[i] = mean_all[i0] + slope * (time[i] - time[i0])
+    return mean_all
+
+
+@jit(fastmath=True, nopython=True, cache=True, parallel=True)
+def running_segment(time, flux, mask, window_length, edge_cutoff, cval, method_code):
+    """Iterator for a single time-series segment using time-series window sliders.
+    Each point is independent, so the points are processed in parallel threads."""
+    size = len(time)
+    mean_all = full(size, nan)
+    half_window = window_length / 2
+    # 0 < Edge cutoff < half_window:
+    if edge_cutoff > half_window:
+        edge_cutoff = half_window
+
+    # Pre-calculate border checks before entering the loop (reason: large speed gain)
+    low_index = np.min(time) + edge_cutoff
+    hi_index = np.max(time) - edge_cutoff
+
+    # Window of point i: time[i] - half_window <= time < time[i] + half_window
+    # (``time`` is sorted, so these are the first indexes at/above the window edges)
+    idx_start, idx_end = _window_bounds(time, half_window)
+
+    # ``mask`` holds 1 for usable and 0 for masked samples. It is applied by selecting
+    # (not by manipulating the flux), so any flux value, including <= 0, is valid.
+
+    # biweight, andrewsinewave, welsch, median: sliding sorted window, in parallel chunks
+    if method_code == 1 or method_code == 2 or method_code == 3 or method_code == 5:
+        max_window = 1
+        for i in range(size):
+            max_window = max(max_window, idx_end[i] - idx_start[i])
+        # Independent chunks of >= 4 windows (each chunk starts with one full sort);
+        # the count does not depend on the thread count, so results are reproducible
+        n_chunks = max(1, min(256, size // (4 * max_window)))
+        for c in prange(n_chunks):
+            i0 = c * size // n_chunks
+            i1 = (c + 1) * size // n_chunks
+            buf = np.empty(max_window)
+            _sliding_chunk(time, flux, mask, idx_start, idx_end, i0, i1, low_index,
+                           hi_index, cval, method_code, buf, mean_all)
+        return mean_all
+
+    # mean: running sums (prefix sums of the unmasked flux and of the counts), O(1)
+    # per point. Sums relative to a reference value keep the round-off small.
+    if method_code == 6:
+        ref = flux[0]
+        csum = np.zeros(size + 1)
+        ccount = np.zeros(size + 1)
+        for j in range(size):
+            use = mask[j] > 0
+            csum[j + 1] = csum[j] + (flux[j] - ref if use else 0.0)
+            ccount[j + 1] = ccount[j] + (1.0 if use else 0.0)
+        for i in prange(size):
+            if time[i] >= low_index and time[i] <= hi_index:
+                count = ccount[idx_end[i]] - ccount[idx_start[i]]
+                if count > 0:
+                    mean_all[i] = ref + (csum[idx_end[i]] - csum[idx_start[i]]) / count
+        return mean_all
+
+    for i in prange(size):
+        if time[i] >= low_index and time[i] <= hi_index:
+            lo = idx_start[i]
+            hi = idx_end[i]
+            f = flux[lo:hi][mask[lo:hi] > 0]
+            mean_all[i] = _location(f, cval, method_code)
+    return mean_all
+
+
+def running_segment_slow(time, flux, mask, window_length, edge_cutoff, cval, method):
+    """With the import, we can't use numba. Thus this here is separate and slower"""
+    try:
+        from statsmodels.api import robust, RLM
+    except ImportError:
+        raise ImportError('Could not import statsmodels')
+    size = len(time)
+    mean_all = full(size, nan)
+    half_window = window_length / 2
+    # 0 < Edge cutoff < half_window:
+    if edge_cutoff > half_window:
+        edge_cutoff = half_window
+
+    # Flat regression for ``hampel```and ``ramsay``
+    flat = np.ones(len(flux))
+
+    # Pre-calculate border checks before entering the loop (reason: large speed gain)
+    low_index = np.min(time) + edge_cutoff
+    hi_index = np.max(time) - edge_cutoff
+    idx_start = 0
+    idx_end = 0
+
+    # Set masked values to nan (on a copy). Filter out NaNs later.
+    masked_flux = np.where(mask == 0, np.nan, flux)
+
+    for i in range(size):
+        if time[i] >= low_index and time[i] <= hi_index:
+            # Nice style would be:
+            #   idx_start = np.argmax(time > time[i] - window_length/2)
+            #   idx_end = np.argmax(time > time[i] + window_length/2)
+            # But that's too slow (factor 10). Instead, we write:
+            while time[idx_start] < time[i] - half_window:
+                idx_start += 1
+            while idx_end < size and time[idx_end] < time[i] + half_window:
+                idx_end += 1
+
+            # drop the masked values
+            f = masked_flux[idx_start:idx_end]
+            f = f[~np.isnan(f)]
+            if len(f) <= 1:
+                mean_all[i] = np.nan
+            else:
+                if method == 'huber':
+                    try:
+                        huber = robust.scale.Huber(
+                            maxiter=constants.MAXITER_HUBER,
+                            tol=constants.FTOL,
+                            c=cval
+                            )
+                        mean_all[i], error = huber(f)
+                    # Huber is not numerically stable
+                    # If it does not converge, we fall back to the median
+                    except Exception:
+                        mean_all[i] = median(f)
+                elif method == 'hampel':
+                    mean_all[i] = RLM(
+                        f,
+                        flat[:len(f)],
+                        M=robust.norms.Hampel(
+                            a=cval[0],
+                            b=cval[1],
+                            c=cval[2])
+                        ).fit().params[0]
+                elif method == 'ramsay': 
+                    mean_all[i] = RLM(
+                        f,
+                        flat[:len(f)],
+                        M=robust.norms.RamsayE(
+                            a=cval)
+                        ).fit().params[0]
+    return mean_all
+
+
+===== FILE: llm/facts/ports/flatten.py (468 lines) =====
+"""Wotan is a free and open source algorithm to automagically remove stellar trends
+from light curves for exoplanet transit detection.
+"""
+
+from __future__ import print_function, division
+import warnings
+import numpy as np
+from numpy import array, isnan, float64, append, full, where, nan, ones, inf, median
+from scipy.signal import savgol_filter, medfilt
+
+# wotan
+import wotan.constants as constants
+from wotan.cofiam import detrend_cofiam, detrend_cosine
+from wotan.gp import make_gp
+from wotan.huber_spline import detrend_huber_spline
+from wotan.slider import running_segment, running_segment_slow, running_segment_thin
+from wotan.gaps import get_gaps_indexes
+from wotan.t14 import t14
+from wotan.pspline import pspline
+from wotan.iter_spline import iter_spline
+from wotan.regression import regression
+from wotan.lowess import lowess
+
+
+def _as_1d(values, name):
+    """Convert input to a 1-d float array; accepts column vectors of shape (n, 1)."""
+    values = np.asarray(values, dtype=float64)
+    if values.ndim == 2 and 1 in values.shape:
+        values = values.ravel()
+    if values.ndim != 1:
+        raise ValueError("%s must be one-dimensional" % name)
+    return values
+
+
+def flatten(
+    time,
+    flux,
+    window_length=None,
+    edge_cutoff=0,
+    break_tolerance=None,
+    cval=None,
+    return_trend=False,
+    method="biweight",
+    kernel=None,
+    kernel_size=None,
+    kernel_period=None,
+    proportiontocut=constants.PROPORTIONTOCUT,
+    robust=False,
+    max_splines=constants.PSPLINES_MAX_SPLINES,
+    stdev_cut=constants.PSPLINES_STDEV_CUT,
+    return_nsplines=False,
+    mask=None,
+    verbose=False,
+    step=None,
+):
+    """
+    ``flatten`` removes low frequency trends in time-series data.
+
+    Parameters
+    ----------
+    time : array-like
+        Time values
+    flux : array-like
+        Flux values for every time point
+    window_length : float
+        The length of the filter window in units of ``time`` (usually days), or in
+        cadences (for cadence-based sliders ``savgol`` and ``medfilt``).
+    method : string, default: ``biweight``
+        Detrending method. Time-windowed sliders: ``median``, ``biweight``, ``hodges``,
+        ``tau``, ``welsch``, ``huber``, ``huber_psi``, ``andrewsinewave``, ``mean``,
+        ``hampel``, ``ramsay``, ``trim_mean``, ``hampelfilt``, ``winsorize``. Cadence
+        based slider: ``medfilt``. Splines: ``hspline``, ``rspline``, ``pspline``.
+        Locally weighted scatterplot smoothing: ``lowess``. Savitzky-Golay filter:
+        ``savgol``. Gaussian processes: ``gp``. Cosine Filtering with Autocorrelation
+        Minimization: ``cofiam``.  Cosine fitting: ``cosine``, Friedman's Super-Smoother:
+        ``supersmoother``. Gaussian regressions: ``ridge``, ``lasso``, ``elasticnet``.
+    break_tolerance : float, default: window_length/2
+        If there are large gaps in time (larger than ``window_length``/2), flatten will
+        split the flux into several sub-lightcurves and apply the filter to each
+        individually. ``break_tolerance`` must be in the same unit as ``time`` (usually
+        days). To disable this feature, set ``break_tolerance`` to 0. If the method is
+        ``supersmoother`` and no ``break_tolerance`` is provided, it will be taken as
+        `1` in units of ``time``.
+    edge_cutoff : float, default: 0
+        Trends near edges are less robust. Depending on the data, it may be beneficial
+        to remove edges. The ``edge_cutoff`` defines the length (in units of time) to be
+        cut off each edge. Default: Zero. Cut off is maximally ``window_length``/2, as
+        this fills the window completely. Applicable only for time-windowed sliders.
+    cval : float or int
+        Tuning parameter for the robust estimators. See documentation for defaults.
+        Larger values for make the estimate more efficient but less robust. For the
+        super-smoother, cval determines the bass enhancement (smoothness) and can be
+        `None` or in the range 0 < ``cval`` < 10. For the ``savgol``, ``cval``
+        determines the (integer) polynomial order (default: 2). For ``hspline``, ``cval``
+        is the epsilon of the Huber regressor (default: 1.35). For ``lowess``, ``cval``
+        is the cut-off of the bisquare robustness weights in units of the median
+        absolute residual (default: 6, Cleveland 1979).
+    proportiontocut : float, default: 0.1
+        Fraction to cut off (or filled) of both tails of the distribution using methods
+        ``trim_mean`` (or ``winsorize``)
+    kernel : str, default: `squared_exp`
+        Choice of `squared_exp` (squared exponential), `matern`, `periodic`,
+        `periodic_auto`.
+    kernel_size : float, default: 1
+        The length scale of the Gaussian Process kernel.
+    kernel_period : float
+        The periodicity of the Gaussian Process kernel (in units of ``time``). Must be
+        provided for the kernel `periodic`. Can not be specified for the
+        `periodic_auto`, for which it is determined automatically using a Lomb-Scargle
+        periodogram pre-search.
+    robust : bool, default: False
+        If `True`, the fitting process will be run iteratively. In each iteration,
+        2-sigma outliers from the fitted trend will be  clipped until convergence.
+        Supported by the Gaussian Process kernels `squared_exp` and `matern`, as well as
+        `cosine` fitting. Outliers are clipped on both sides of the trend (dips and
+        flares).
+    max_splines : int, default: 100
+        Maximum number of splines for the method ``pspline``. The optimum is searched
+        between 1 and ``max_splines``.
+    stdev_cut : float, default: 2
+        Sigma threshold for the iterative outlier clipping of ``pspline``
+        (``rspline`` and ``cosine`` with ``robust`` use the same default).
+    return_nsplines : bool, default: False
+        If `True`, the number of splines chosen for each segment by ``pspline`` is
+        returned as an additional output (after ``trend_flux`` if ``return_trend`` is
+        also `True`, otherwise directly after ``flatten_flux``).
+    mask : array-like of bool, default: None
+        Boolean array of the same length as ``time``. Points where ``mask`` is `True`
+        are excluded from the trend fit (e.g. known transits); the trend is still
+        evaluated at these points. Honoured by all methods except the cadence-based
+        filters ``savgol`` and ``medfilt``, which emit a warning if a mask is given.
+    verbose : bool, default: False
+        If `True`, print progress information of the iterative methods.
+    step : float, default: None
+        Evaluate the trend only at points about ``step`` apart (in units of ``time``) and
+        interpolate linearly between them. For the sliding window methods ``biweight``,
+        ``andrewsinewave``, ``welsch`` and ``median``. Much faster when the cadence is short
+        against the window, as the trend changes little between neighbouring points. At 25 s
+        cadence ``window_length / 72`` is 4-6x faster, and its trend differs from every point's
+        by 0.002-0.02 of the noise per point (rms), at most 0.3 next to flares. Default: every
+        point. A ``step`` up to the cadence gives exactly the result of every point.
+
+    return_trend : bool, default: False
+        If `True`, the method will return a tuple of two elements
+        (``flattened_flux``, ``trend_flux``) where ``trend_flux`` is the removed trend.
+
+    Returns
+    -------
+    flatten_flux : array-like
+        Flattened flux.
+    trend_flux : array-like
+        Trend in the flux. Only returned if ``return_trend`` is `True`.
+
+    Notes
+    -----
+    The flattened flux is ``flux / trend``. The flux therefore has to be positive and
+    roughly normalised; a warning is issued if the trend is zero or negative. ``time``
+    does not have to be sorted: the output is aligned with the input order. Non-finite
+    values (NaN, inf) in ``time`` or ``flux`` are ignored and receive a NaN trend.
+    """
+    if method not in constants.methods:
+        raise ValueError("Unknown detrending method")
+
+    if window_length is not None:
+        try:
+            valid_window = np.isfinite(window_length) and window_length > 0
+        except TypeError:
+            valid_window = False
+        if not valid_window:
+            raise ValueError("window_length must be a positive, finite number")
+
+    # Numba can't handle strings, so we're passing the location estimator as an int:
+    if method == "biweight":
+        method_code = 1
+    elif method == "andrewsinewave":
+        method_code = 2
+    elif method == "welsch":
+        method_code = 3
+    elif method == "hodges":
+        method_code = 4
+    elif method == "median":
+        method_code = 5
+    elif method == "mean":
+        method_code = 6
+    elif method == "trim_mean":
+        method_code = 7
+    elif method == "winsorize":
+        method_code = 8
+    elif method == "hampelfilt":
+        method_code = 9
+    elif method == "huber_psi":
+        method_code = 10
+    elif method == "tau":
+        method_code = 11
+
+    error_text = "proportiontocut must be >0 and <0.5"
+    if not isinstance(proportiontocut, float):
+        raise ValueError(error_text)
+    if proportiontocut >= 0.5 or proportiontocut <= 0:
+        raise ValueError(error_text)
+
+    # Default cval values for robust location estimators
+    if cval is None:
+        if method == "biweight":
+            cval = 5
+        elif method == "andrewsinewave":
+            cval = 1.339
+        elif method == "welsch":
+            cval = 2.11
+        elif method == "huber":
+            cval = 1.5
+        elif method == "huber_psi":
+            cval = 1.28
+        elif method in ["trim_mean", "winsorize"]:
+            cval = proportiontocut
+        elif method == "hampelfilt":
+            cval = 3
+        elif method == "tau":
+            cval = 4.5
+        elif method == "hampel":
+            cval = (1.7, 3.4, 8.5)
+        elif method == "ramsay":
+            cval = 0.3
+        elif method == "savgol":  # polyorder
+            cval = 2  # int
+        elif method == "hspline":  # epsilon of the Huber regressor
+            cval = 1.35
+        elif method == "lowess":  # bisquare cut-off in units of the median abs. residual
+            cval = 6.0
+        elif method in "ridge lasso elasticnet":
+            cval = 1
+        else:
+            cval = 0  # avoid numba type inference error: None type multi with float
+
+    if cval is not None and method == "supersmoother":
+        if cval > 0 and cval < 10:
+            supersmoother_alpha = cval
+        else:
+            supersmoother_alpha = None
+
+    # Maximum gap in time should be half a window size.
+    # Any larger is nonsense,  because then the array has a full window of data
+    if window_length is None:
+        window_length = 2  # so that break_tolerance = 1 in the supersmoother case
+    if break_tolerance is None:
+        break_tolerance = window_length / 2
+    if break_tolerance == 0:
+        break_tolerance = inf
+
+    # Numba is very fast, but doesn't play nicely with NaN values
+    # Therefore, we make new time-flux arrays with only the floating point values
+    # All calculations are done within these arrays
+    # Afterwards, the trend is transplanted into the original arrays (with the NaNs)
+    time = _as_1d(time, "time")
+    flux = _as_1d(flux, "flux")
+    if len(time) != len(flux):
+        raise ValueError("time and flux must have the same length")
+    if len(time) == 0:
+        raise ValueError("time and flux must not be empty")
+    mask_given = mask is not None
+    if mask is None:
+        mask = np.ones(len(time))
+    else:
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != time.shape:
+            raise ValueError("mask must have the same length as time")
+        mask = array(~mask, dtype=float64)  # Invert to stay consistent with TLS
+    if mask_given and method in ("savgol", "medfilt"):
+        warnings.warn(
+            "The mask is ignored by the cadence-based filter '%s'" % method, UserWarning
+        )
+
+    if step is not None:
+        if method not in ("biweight", "andrewsinewave", "welsch", "median"):
+            raise ValueError("step works with biweight, andrewsinewave, welsch and median")
+        if not step > 0:
+            raise ValueError("step must be positive")
+
+    # The sliders need ascending time. Sort internally, restore the order at the end
+    order = None
+    finite_time = time[np.isfinite(time)]
+    if len(finite_time) > 1 and np.any(np.diff(finite_time) < 0):
+        order = np.argsort(time, kind="stable")
+        time, flux, mask = time[order], flux[order], mask[order]
+
+    # Non-finite values (NaN or inf) in time or flux are invalid
+    mask_nans = ~(np.isfinite(time) & np.isfinite(flux))
+    if mask_nans.all():
+        raise ValueError("time and flux contain no finite values")
+    if mask_nans.any():
+        valid = ~mask_nans
+        time_compressed, flux_compressed, mask_compressed = (
+            time[valid], flux[valid], mask[valid])
+    else:  # nothing to remove: no copies
+        time_compressed, flux_compressed, mask_compressed = time, flux, mask
+
+    # Get the indexes of the gaps
+    gaps_indexes = get_gaps_indexes(time_compressed, break_tolerance=break_tolerance)
+    trend_parts = []  # trend of each segment, joined once at the end
+    trend_segment = array([])
+    nsplines = array([])  # Chosen number of splines per segment for method "pspline"
+
+    # Iterate over all segments
+    for i in range(len(gaps_indexes) - 1):
+        time_view = time_compressed[gaps_indexes[i] : gaps_indexes[i + 1]]
+        flux_view = flux_compressed[gaps_indexes[i] : gaps_indexes[i + 1]]
+        mask_view = mask_compressed[gaps_indexes[i] : gaps_indexes[i + 1]]
+        methods = [
+            "biweight",
+            "andrewsinewave",
+            "welsch",
+            "hodges",
+            "median",
+            "mean",
+            "trim_mean",
+            "winsorize",
+            "huber_psi",
+            "hampelfilt",
+            "tau",
+        ]
+        if step is not None:
+            trend_segment = running_segment_thin(
+                time_view,
+                flux_view,
+                mask_view,
+                window_length,
+                edge_cutoff,
+                cval,
+                method_code,
+                float(step),
+            )
+        elif method in methods:
+            trend_segment = running_segment(
+                time_view,
+                flux_view,
+                mask_view,
+                window_length,
+                edge_cutoff,
+                cval,
+                method_code,
+            )
+        elif method in ["huber", "hampel", "ramsay"]:
+            trend_segment = running_segment_slow(
+                time_view,
+                flux_view,
+                mask_view,
+                window_length,
+                edge_cutoff,
+                cval,
+                method,
+            )
+        elif method == "lowess":
+            trend_segment = lowess(
+                time_view, flux_view, mask_view, window_length, float(cval)
+            )
+        elif method == "hspline":
+            trend_segment = detrend_huber_spline(
+                time_view, flux_view, mask_view, knot_distance=window_length, cval=cval
+            )
+        elif method == "supersmoother":
+            try:
+                from supersmoother import SuperSmoother as supersmoother
+            except ImportError:
+                raise ImportError("Could not import supersmoother")
+            win = window_length / (max(time_view) - min(time_view))
+            use = mask_view > 0  # fit on the unmasked points, predict everywhere
+            trend_segment = (
+                supersmoother(
+                    alpha=supersmoother_alpha,
+                    primary_spans=(
+                        constants.primary_span_lower * win,
+                        win,
+                        constants.primary_span_upper * win,
+                    ),
+                    middle_span=constants.middle_span * win,
+                    final_span=constants.upper_span * win,
+                )
+                .fit(
+                    time_view[use],
+                    flux_view[use],
+                )
+                .predict(time_view)
+            )
+        elif method == "cofiam":
+            trend_segment = detrend_cofiam(time_view, flux_view, window_length, mask_view)
+        elif method == "cosine":
+            trend_segment = detrend_cosine(
+                time_view, flux_view, window_length, robust, mask_view, verbose
+            )
+        elif method == "savgol":
+            if window_length % 2 == 0:
+                window_length += 1
+            trend_segment = savgol_filter(flux_view, window_length, polyorder=int(cval))
+        elif method == "medfilt":
+            trend_segment = medfilt(flux_view, window_length)
+        elif method == "gp":
+            trend_segment = make_gp(
+                time_view,
+                flux_view,
+                mask_view,
+                kernel,
+                kernel_size,
+                kernel_period,
+                robust,
+                verbose,
+            )
+        elif method == "rspline":
+            trend_segment = iter_spline(time_view, flux_view, mask_view, window_length)
+        elif method == "pspline":
+            if verbose:
+                print("Segment", i + 1, "of", len(gaps_indexes) - 1)
+            trend_segment, nsplines_segment = pspline(
+                time_view,
+                flux_view,
+                edge_cutoff,
+                max_splines,
+                stdev_cut,
+                return_nsplines,
+                verbose,
+                mask_view,
+            )
+            nsplines = append(nsplines, nsplines_segment)
+        elif method in "ridge lasso elasticnet":
+            trend_segment = regression(
+                time_view, flux_view, method, window_length, cval, mask_view
+            )
+
+        trend_parts.append(np.asarray(trend_segment, dtype=float64).ravel())
+
+    # Insert results of valid points into original data stream
+    if mask_nans.any():
+        trend_lc = full(len(time), nan)
+        trend_lc[~mask_nans] = np.concatenate(trend_parts)
+    else:  # all points valid: the joined segment trends are the trend
+        trend_lc = np.concatenate(trend_parts) if len(trend_parts) > 1 else trend_parts[0]
+    n_nonpositive = np.count_nonzero(trend_lc <= 0)
+    # invalid input points always have a NaN trend; count the others
+    n_no_trend = np.count_nonzero(isnan(trend_lc)) - np.count_nonzero(mask_nans)
+    if n_nonpositive > 0:
+        warnings.warn(
+            "The trend is zero or negative at %d points. flatten divides the flux by "
+            "the trend, so the flux must be positive and roughly normalised "
+            "(e.g. divided by its median); the flattened flux is not meaningful here."
+            % n_nonpositive,
+            UserWarning,
+        )
+        trend_lc[trend_lc == 0] = np.nan  # avoid division by zero
+    if n_no_trend > 0 and edge_cutoff == 0:
+        warnings.warn(
+            "%d points with valid flux received a NaN trend (their window contains "
+            "no other usable point, e.g. an isolated sample, a fully masked window, "
+            "or window_length too large for the method)." % n_no_trend,
+            UserWarning,
+        )
+    flatten_lc = flux / trend_lc
+
+    if order is not None:  # restore the order of the input
+        inverse = np.empty_like(order)
+        inverse[order] = np.arange(len(order))
+        flatten_lc, trend_lc = flatten_lc[inverse], trend_lc[inverse]
+
+    if return_trend and return_nsplines:
+        return flatten_lc, trend_lc, nsplines
+    if return_trend:
+        return flatten_lc, trend_lc
+    if return_nsplines:
+        return flatten_lc, nsplines
+    return flatten_lc
+
+
+===== FILE: llm/facts/ports/gaps.py (13 lines) =====
+from __future__ import print_function, division
+from numpy import array, float32, isnan, diff, where, add, concatenate, append
+
+
+def get_gaps_indexes(time, break_tolerance):
+    """Array indexes where ``time`` has gaps longer than ``break_tolerance``"""
+    gaps = diff(time)
+    gaps_indexes = where(gaps > break_tolerance)
+    gaps_indexes = add(gaps_indexes, 1) # Off by one :-)
+    gaps_indexes = concatenate(gaps_indexes).ravel()  # Flatten
+    gaps_indexes = append(array([0]), gaps_indexes)  # Start
+    gaps_indexes = append(gaps_indexes, array([len(time)+1]))  # End point
+    return gaps_indexes
+
+
+===== FILE: llm/facts/ports/constants.py (86 lines) =====
+from __future__ import print_function, division
+
+# All supported detrending methods.
+# If user requests other method, an error is raised.
+methods = [
+    "biweight",
+    "lowess",
+    "andrewsinewave",
+    "welsch",
+    "hodges",
+    "median",
+    "mean",
+    "trim_mean",
+    "hspline",
+    "pspline",
+    "cofiam",
+    "supersmoother",
+    "savgol",
+    "medfilt",
+    "gp",
+    "rspline",
+    "huber",
+    "winsorize",
+    "hampelfilt",
+    "huber_psi",
+    "hampel",
+    "tau",
+    "ramsay",
+    "cosine",
+    "ridge",
+    "lasso",
+    "elasticnet"
+]
+
+# astrophysical constants
+G = 6.67384e-11  # gravitational constant [m^3 / kg / s^2]
+R_sun = 695508000  # radius of the Sun [m]
+R_earth = 6371000  # radius of the Earth [m]
+R_jup = 69911000  # radius of Jupiter [m]
+M_sun = 1.989 * 10 ** 30  # mass of the Sun [kg]
+SECONDS_PER_DAY = 86400
+
+# Desired precision of the final location estimate of the `biweight`, `welsch`,
+# and `andrewsinewave`. The iterative
+# algorithm based on Newton-Raphson stops when the change in location becomes
+# smaller than ``FTOL``. Default: `1e-6`, or 1ppm. Higher precision comes at
+# greater computational expense.
+FTOL = 1e-6
+
+# Iterative Huber estimator sometimes fails to converge. Its default is 30 in:
+# https://www.statsmodels.org/dev/_modules/statsmodels/robust/scale.html#Huber
+# This is often not sufficient --> set MAXITER=1000 to avoid infinite loop
+MAXITER_HUBER = 1000
+
+# Fraction to cut off (or filled) of both tails of the distribution using methods
+# ``trim_mean`` (or ``winsorize``)
+PROPORTIONTOCUT = 0.1
+
+# Lomb-Scargle periodogram frequency search grid size
+LS_FREQS = 10000
+
+# SuperSmoother span constants
+# Similar to 
+# https://github.com/jakevdp/supersmoother/blob/master/supersmoother/supersmoother.py
+primary_span_lower = 1
+primary_span_upper = 3
+middle_span = 3
+upper_span = 2
+
+# Penalized splines
+PSPLINES_MAXITER = 10
+PSPLINES_MAX_SPLINES = 50
+
+# Outliers beyond these threshold are removed in each iteration
+# The threhold is calculated in standard deviations from the mean (after trend fitting)
+PSPLINES_STDEV_CUT = 2  
+
+# cosine and cofiam: least squares with columns scaled to unit norm, solved by SVD with
+# singular values below LSTSQ_RCOND * (the largest) cut off. The half-range sin/cos
+# basis is (numerically) rank deficient; the cut-off makes the solution well defined
+# and insensitive to round-off (without it, round-off changed trends by ~1e-4)
+LSTSQ_RCOND = 1e-10
+
+# cofiam: the Durbin-Watson statistic must increase by more than this to stop adding
+# harmonics (a tolerance, so that round-off cannot flip the choice of the model)
+COFIAM_DW_TOL = 1e-6
+
+
+===== FILE: llm/facts/ports/style_whiten.h (126 lines) =====
+/* whiten.h - C port of NASA Kepler TPS noise whitening and single-event statistics.
+ *
+ * Mirrors kepler-pipeline (commit f58b21d) for the DR25 TPS configuration:
+ *   noiseEstimationByQuarterEnabled = true, useOutlierFreeFlux = true,
+ *   waveletFamily = daub, waveletFilterLength = 12, varianceWindowLengthMultiplier = 7,
+ *   superResolutionFactor = 3, usePolyFitTransitModel = true.
+ *
+ * NASA sources, all under source-code/matlab:
+ *   common/mfiles/wavelet/@waveletClass/  set_filter_banks, set_outlier_vectors,
+ *       set_extended_flux, private/extend_flux, private/remove_outliers,
+ *       overcomplete_wavelet_transform, set_whitening_coefficients,
+ *       compute_statistics_time_series, apply_whitening_to_time_series,
+ *       reconstruct_time_series_from_wavelets, private/extract_flux
+ *   common/mfiles/stat_dsp/               moving_circular_mad, circfilt
+ *   tps/search/mex/median_filter.c        (window handling as compiled: see wh_set_median_odd_fix)
+ *   tps/search/mfiles/                    fill_missing_quarters_via_reflection, get_quarter_lengths,
+ *       load_master_pulse_polyfit, @superResolutionClass/set_trial_transit_pulse,
+ *       set_statistics_time_series_shift_length, set_hires_statistics_time_series,
+ *       @tpsClass/compute_cdpp_time_series (identify_positive_outliers)
+ *
+ * Arrays are column-major as in MATLAB: quarter q of an extended series starts at q*F, and band b
+ * of quarter q of a coefficient array starts at (q*nb + b)*F. Quarter and band numbers are 0-based
+ * here (NASA's iBand = b + 1). All functions return 0 on success and -1 on bad input.
+ */
+#ifndef KR_WHITEN_H
+#define KR_WHITEN_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WH_SUPERRES 3          /* superResolutionFactor */
+#define WH_FILTER_LEN 12       /* Daubechies-12 */
+#define WH_POLYFIT_LEN 103     /* load_master_pulse_polyfit */
+#define WH_MEDFILT_LIMIT 9000  /* MEDFILT1_BLKSZ_LIMIT in moving_circular_mad */
+
+extern const double wh_daub12[WH_FILTER_LEN];     /* daubcqf(12, 'min') as used by TPS */
+extern const double wh_master_pulse[WH_POLYFIT_LEN];
+
+/* Filter banks and FFT plans for one extended length F (a power of two >= the filter length).
+ * Shared and read-only once built; build contexts from one thread (FFTW's planner is not
+ * thread-safe), then use them from any number of threads. */
+typedef struct wh_ctx wh_ctx;
+wh_ctx *wh_ctx_new(int F, const double *h0, int filter_len);
+void    wh_ctx_free(wh_ctx *c);
+int     wh_ctx_nbands(const wh_ctx *c);
+
+/* Quarter layout from per-cadence quarter labels (get_intra_quarter_cadence_labels; -1 = none). */
+typedef struct {
+  int n_cad;   /* cadences */
+  int nq;      /* observed quarters (labels != -1), ascending label */
+  int F;       /* 2^nextpow2(longest quarter) */
+  int *label;  /* [nq] */
+  int *len;    /* [nq] cadences per quarter */
+  int *off;    /* [nq + 1] offsets into idx */
+  int *idx;    /* cadence indices of each quarter, ascending */
+} wh_layout;
+int  wh_layout_init(wh_layout *lay, const int *qlabel, int n_cad);
+void wh_layout_free(wh_layout *lay);
+
+/* One star after set_outlier_vectors + set_extended_flux, with both wavelet transforms
+ * (they do not depend on the trial pulse duration). */
+typedef struct {
+  const wh_ctx *ctx;
+  wh_layout lay;
+  int nb;
+  double *ext;          /* F*nq extended flux, outliers kept (correlation input) */
+  double *ext_clean;    /* F*nq outliers replaced by fill values (whitening input) */
+  double *xc;           /* F*nb*nq OWT of ext */
+  double *xw;           /* F*nb*nq OWT of ext_clean */
+  int *rank_abs;        /* F*nb*nq rank of |xw| within its (quarter, band) column */
+  double *sorted_abs;   /* F*nb*nq |xw| sorted ascending per column */
+  double *gmad_last;    /* [nq] median(|x - median(x)|) of the last band (whole column) */
+  unsigned char *outlier; /* n_cad outlier indicators after set_extended_flux */
+  double *fill;         /* n_cad: fill value at outlier cadences, 0 elsewhere */
+} wh_star;
+
+/* flux: n_cad samples; outlier: n_cad indicators; fill_values: one per outlier, in cadence
+ * order (n_fill must equal the number of outliers). */
+int  wh_star_init(wh_star *s, const wh_ctx *ctx, const double *flux, const int *qlabel, int n_cad,
+                  const unsigned char *outlier, const double *fill_values, int n_fill);
+void wh_star_free(wh_star *s);
+
+/* set_whitening_coefficients(varianceWindowCadences): w is F*nb*nq. */
+int wh_whitening_coefficients(const wh_star *s, int variance_window, double *w);
+
+/* set_trial_transit_pulse (polyfit model, factor 3): p holds 3 pulses of stride width + 1. */
+int wh_trial_pulses(int width, double *p, int *plen);
+
+/* compute_statistics_time_series for one pulse; corr and norm have n_cad entries. Returns 1 when an
+ * output is not finite (a normalization sum below zero: MATLAB's sqrt would turn it complex and
+ * compute_cdpp_time_series would mark the duration invalid), so callers should do the same. */
+int wh_statistics(const wh_star *s, const double *w, const double *pulse, int plen, int shift,
+                  double *corr, double *norm);
+
+/* set_hires_statistics_time_series for pulse width `width` (cadences): corr_hr and norm_hr have
+ * 3*n_cad entries, interleaved as NASA's (cadence-major). Returns 1 on non-finite output, as above. */
+int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, double *norm_hr);
+
+/* apply_whitening_to_time_series on the star's extended flux; out has n_cad entries. */
+int wh_whitened_flux(const wh_star *s, const double *w, double *out);
+
+/* identify_positive_outliers; idx_out (capacity n_cad) gets 0-based cadence indices, ascending.
+ * Returns the count (0 for empty input), or -1. */
+int wh_positive_outliers(const double *whitened, const double *flux, int n_cad, double threshold,
+                         int *idx_out);
+
+/* Pulse width and variance window of compute_cdpp_time_series for a trial duration in hours. */
+int wh_pulse_width(double cadences_per_hour, double duration_hours);
+int wh_variance_window(int pulse_width, double multiplier);
+
+/* Test hooks. moving_circular_mad(x, navg, 1, subtract, scale) on any vector (out has n entries);
+ * fill_missing_quarters_via_reflection of col[len..F-1] (overwritten) from col[0..len-1]. */
+int wh_moving_circular_mad(const double *x, int n, int navg, int subtract, int scale, double *out);
+int wh_owt(const wh_ctx *c, const double *x, double *out);   /* overcomplete_wavelet_transform, F*nb */
+int wh_reflect_fill(double *col, int len, int F);
+
+/* NASA's median_filter.c intends to make even windows odd (`windowSize = windowSize--;`), but that
+ * statement is undefined behaviour and gcc/clang leave the window unchanged. 0 (default) reproduces
+ * the compiled behaviour; 1 applies the intended fix (for measuring the bug's effect). */
+void wh_set_median_odd_fix(int on);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+
+===== FILE: llm/facts/ports/WOTAN_LICENSE (21 lines) =====
+MIT License
+
+Copyright (c) 2019 Michael Hippke
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
