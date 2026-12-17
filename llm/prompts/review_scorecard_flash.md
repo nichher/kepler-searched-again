@@ -1,0 +1,7 @@
+You are reviewing three Python files from an independent rerun of the NASA Kepler planet search.
+- vet_periodic.py: a vetter that decides whether a periodic transit signal is a real planet candidate on the target star. v2.4 adds a per-quarter sky-centroid test with a maximum-likelihood source-offset fit and Hessian covariance.
+- vet_scorecard.py: injects synthetic limb-darkened transits into quiet stars' SAP flux (scaled by CROWDSAP) and also runs inverted (flipped) light curves as false alarms, then runs the vetter on each to measure pass rates where the truth is known.
+- scorecard_summary.py: summarises the scorecard CSV with Wilson intervals, SNR bins, centroid-path counts.
+
+Find real bugs only. For each finding give: file, function, line or quoted code, what goes wrong with concrete inputs, and the fix. Rank by how much it would bias the scorecard's pass/fail rates or the vetter's verdicts. Pay special attention to: off-by-one or unit errors (days vs hours vs BKJD vs MJD), injection depth/duration/epoch mistakes, leakage of the injected truth into the vetter, masks or NaN handling that silently drop data, denominators that exclude failed or missing stars, sign errors in the centroid offset, and statistics (Wilson interval, chi-square) done wrong.
+Do not report style, naming, missing docstrings or speculative "could be clearer" items. If you are not sure something is a bug, say so and say what to check. Keep the answer under 1,500 words.
