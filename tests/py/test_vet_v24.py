@@ -98,7 +98,7 @@ def test_v24_real_wcs_offset_recovered_and_null_calibrated():
     assert o['cen_n_quarters'] == 4 and o['cen_indeterminate'] == 0, o
     assert o['cen_sig'] > 5, o
     for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
-        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], o
     null = [run(kepler_lc(s, depth=1500e-6))['cen_sig'] for s in range(30, 42)]
     # 2-D significance of pure noise: median sqrt(chi2_2 median) ~ 1.18; a diagonal covariance with rho = 0.7
     # noise would misplace it
@@ -110,7 +110,7 @@ def test_v24_quarter_dilution_does_not_bias_offset():
     o = run(kepler_lc(23, depth=2000e-6, offset_arcsec=true, dilution=(1.0, 0.5, 1.0, 0.5)))
     assert o['cen_sig'] > 5, o
     for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
-        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], o
 
 
 def test_v24_rotated_matrices_algebra():
@@ -121,7 +121,7 @@ def test_v24_rotated_matrices_algebra():
         cds.append(s * np.array([[c, -si], [si, c]]))
     true = (4.0, 0.0)
     o = run(kepler_lc(25, depth=1500e-6, offset_arcsec=true, cds=cds))
-    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 4.0) < 3 * o['cen_offset_err_arcsec'], o
 
 
 def test_v24_centroid_null_calibration():
@@ -134,8 +134,57 @@ def test_v24_centroid_null_calibration():
     assert float(np.median(raw)) > float(np.median(cal)), (raw, cal)
     assert 0.5 < float(np.median(cal)) < 2.2, (cal, raw, scale)
     o = run(kepler_lc(60, depth=3000e-6, offset_arcsec=(6.0, 0.0), cen_red=4e-3))   # a real offset survives it
-    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'] + 0.3, o
+    assert o['cen_sig'] > 5 and abs(o['cen_offset_ra_arcsec'] - 6.0) < 3 * o['cen_offset_err_arcsec'], o
     assert o['cen_null_n'] >= 3 and o['cen_sig'] <= o['cen_sig_raw'], o
+
+
+def test_v24_null_offsets_when_transits_miss_quarters():
+    # long periods: the real transits fall in a few quarters and a null epoch in others. The null offset fit must
+    # still run there (mission depth, this quarter's own error), not drop every quarter. The real epoch's quarterly
+    # depths are replaced by quarters that never occur, as for a null epoch in other quarters.
+    real = vp.centroid_on_sky
+    def disjoint(*a, **k):
+        if k.get('fix_dq') is not None:
+            k['fix_dq'] = {999: (1e-3, 1e-12)}
+        return real(*a, **k)
+    vp.centroid_on_sky = disjoint
+    try:
+        o = run(kepler_lc(52, depth=1500e-6, cen_red=4e-3))
+    finally:
+        vp.centroid_on_sky = real
+    assert o.get('cen_null_n_offset', 0) >= 3 and not o.get('cen_offset_uncalibrated'), o
+
+
+# real per-season aperture CD matrices (deg / pixel) from the CD survey of the main06-09 passes (2026-12-16)
+REAL_CD = {
+    '7619120': [[5.440843e-04, 9.496941e-04, -9.590008e-04, 5.490742e-04], [5.455649e-04, 9.486994e-04, -9.578114e-04, 5.505182e-04],
+                [5.451751e-04, 9.490262e-04, -9.584200e-04, 5.501254e-04], [5.456684e-04, 9.499594e-04, -9.581922e-04, 5.500727e-04]],
+    '7604328': [[-5.972369e-04, 9.208704e-04, 9.258159e-04, 6.006584e-04], [9.209089e-04, -5.973458e-04, 6.007471e-04, 9.260635e-04],
+                [-5.975325e-04, 9.207619e-04, 9.260302e-04, 6.008672e-04], [9.208038e-04, -5.975222e-04, 6.007526e-04, 9.259634e-04]],
+    '9463288': [[6.033913e-04, -9.412023e-04, -9.292176e-04, -5.952043e-04], [-9.408640e-04, 6.034366e-04, -5.948276e-04, -9.286075e-04],
+                [6.034319e-04, -9.411481e-04, -9.288528e-04, -5.948106e-04], [-9.416336e-04, 6.035183e-04, -5.947333e-04, -9.290336e-04]],
+}
+
+
+def test_v24_real_season_matrices_ordinary_and_module13():
+    # review of 9b012f1, finding 3: real four-season WCS. An ordinary star (one matrix in all seasons): the per-quarter
+    # detector-frame and sky-frame shift significances agree. The two module-13 stars swap their pixel axes in
+    # alternate seasons: a sky-fixed offset chosen to cancel in detector coordinates is still found on the sky.
+    for kic, cds in REAL_CD.items():
+        M = [np.array(c).reshape(2, 2) for c in cds]
+        if kic == '7619120':
+            off = (5.0, -3.0)
+        else:                                              # season-0 pixel shift (1, -1) -> season-1 shift (-1, 1)
+            v = M[0] @ np.array([1.0, -1.0]); off = tuple(v / np.hypot(*v) * 6.0)             # 6 arcsec on the sky
+        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=off, cds=M))
+        assert o['cen_shift_sig'] > 5 and o['cen_sig'] > 5, (kic, o)
+        for got, want in ((o['cen_offset_ra_arcsec'], off[0]), (o['cen_offset_dec_arcsec'], off[1])):
+            assert abs(got - want) < 3 * o['cen_offset_err_arcsec'], (kic, got, want, o)
+        r = o['cen_sig_det_coherent'] / o['cen_shift_sig_raw']
+        if kic == '7619120':
+            assert 0.8 < r < 1.25, (kic, r, o)            # same frame up to a fixed rotation
+        else:
+            assert r < 0.5, (kic, r, o)                    # mirrored seasons cancel in detector coordinates
 
 
 def test_v24_centroid_warnings():
@@ -144,14 +193,54 @@ def test_v24_centroid_warnings():
         assert 'centroid-check' in o['warn'] and o['pass'] == 1, o
     o = verdict(snr=20.0, snr_clip=20.0, cen_sig=4.9, cen_offset_pix=0.8); assert 'centroid-check' not in o['warn'], o
     # centroid-disagree compares two shift significances, and only on a determinate per-quarter result
-    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig=0.7, cen_sig_det=9.0, cen_indeterminate=0)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=0.7, cen_shift_sig_raw=0.7, cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' in o['warn'] and o['pass'] == 1, o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=3.5, cen_sig_det=9.0, cen_indeterminate=0)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig_raw=3.5, cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' not in o['warn'], o
+    # raw vs raw: a calibrated value below 3 with a raw value above 3 does not trigger it
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=1.0, cen_shift_sig_raw=4.0, cen_sig_det=9.0, cen_indeterminate=0)
+    assert 'centroid-disagree' not in o['warn'], o
+    # an indeterminate OFFSET (no quarter with an expected depth snr >= 2) also warns (review of 9b012f1, item 0.2)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_indeterminate=0, cen_offset_indeterminate=1)
+    assert 'centroid-indeterminate' in o['warn'] and o['pass'] == 1, o
     o = verdict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=1)
     assert 'centroid-disagree' not in o['warn'] and 'centroid-indeterminate' in o['warn'], o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_shift_sig_raw=float('nan'), cen_sig_det=9.0, cen_indeterminate=0)
     assert 'centroid-disagree' not in o['warn'], o
+
+
+def test_v24_pooled_centroid_fallback():
+    # where the per-quarter offset cannot decide, v2.3's pooled detector-frame rule does (centroid-offset-pooled)
+    base = dict(snr=20.0, snr_clip=20.0, cen_sig=float('nan'), cen_offset_pix=float('nan'))
+    for flag in (dict(cen_indeterminate=0, cen_offset_indeterminate=1), dict(cen_indeterminate=1),
+                 dict(cen_indeterminate=0, cen_offset_indeterminate=0, cen_offset_uncalibrated=1)):
+        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=4.0)
+        assert 'centroid-offset-pooled' in o['fails'] and o['pass'] == 0, (flag, o)
+        o = verdict(**base, **flag, cen_sig_det=6.0, cen_offset_pix_det=2.0)
+        assert o['pass'] == 1 and 'centroid-check' in o['warn'], (flag, o)
+        o = verdict(**base, **flag, cen_sig_det=2.0, cen_offset_pix_det=9.0)
+        assert o['pass'] == 1 and 'centroid-check' not in o['warn'], (flag, o)
+    # a determinate, calibrated offset is judged by the per-quarter rule, not the pooled one
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_sig=1.0,
+                cen_offset_pix=0.5, cen_sig_det=9.0, cen_offset_pix_det=5.0)
+    assert o['pass'] == 1 and 'centroid-offset-pooled' not in o['fails'], o
+
+
+def test_v24_unconverged_or_singular_offset_is_indeterminate():
+    # optimiser not converged -> indeterminate (review of 38eb7838, point 1); near-singular Hessian -> indeterminate
+    import scipy.optimize as so
+    real_min = so.minimize
+    def fake(f, x0, **k):
+        r = real_min(f, x0, **k); r.success = False; return r
+    so.minimize = fake
+    try:
+        o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    finally:
+        so.minimize = real_min
+    assert o.get('cen_offset_converged') == 0 and o['cen_offset_indeterminate'] == 1 and not np.isfinite(o['cen_sig']), o
+    assert 'centroid-indeterminate' in o['warn'], o
+    o = run(kepler_lc(70, depth=2000e-6, offset_arcsec=(5.0, -3.0)))
+    assert o.get('cen_offset_converged') == 1 and o['cen_offset_indeterminate'] == 0, o
 
 
 def test_v24_load_lc_reads_real_aperture_wcs():
@@ -188,42 +277,33 @@ def test_v24_load_lc_reads_real_aperture_wcs():
 
 
 def test_v24_windows_do_not_cross_gaps():
-    # a 50 mpix centroid step across each quarter's 2-day gap (25x the per-cadence noise). One window bridging the gap
-    # would add ~0.05^2 / n_windows to the window variance (~5x the noise level here); split runs add nothing
+    # every n-cadence window lies inside one contiguous run: no window spans a gap (review of 9b012f1, item 0.6)
     lc = kepler_lc(41, depth=1500e-6, rho=0.0)
     t, qt = lc['t'], lc['qt']
-    sel = qt == 0; t0 = t[sel][0] + 40
-    lc['cx'][sel & (t > t0)] += 0.05
-    nin = 6
-    C = vp.window_cov((lc['cx'] - np.where(t > t0, 0.05, 0.0), lc['cy']), sel, nin, t)     # no step at all
-    Cs = vp.window_cov((lc['cx'], lc['cy']), sel, nin, t)                                  # step across the gap
-    # the step changes the two runs' means, which np.cov over all windows does see (a between-run term), so compare
-    # with the variance after removing each run's own mean: it must equal the no-step value (no bridged window)
-    idx = np.flatnonzero(sel); br = np.flatnonzero(np.diff(t[idx]) > 1.5 * vp.CAD) + 1
-    assert len(br) >= 1
-    x = lc['cx'].copy()
-    for run_ in np.split(idx, br):
-        x[run_] -= x[run_].mean()
-    y = lc['cx'] - np.where(t > t0, 0.05, 0.0)
-    for run_ in np.split(idx, br):
-        y[run_] -= y[run_].mean()
-    Cr = vp.window_cov((x, lc['cy']), sel, nin, t); Cn = vp.window_cov((y, lc['cy']), sel, nin, t)
-    assert C is not None and Cs is not None and Cr is not None
-    assert abs(Cr[0, 0] / Cn[0, 0] - 1) < 1e-6, (Cr[0, 0], Cn[0, 0])     # identical windows: none crosses the gap
-    expect = (2e-3) ** 2 / nin
-    assert Cr[0, 0] < 2.0 * expect, (Cr[0, 0], expect)
+    sel = qt == 0
+    wins = vp.window_cov((lc['cx'], lc['cy']), sel, 6, t, return_windows=True)
+    assert len(wins) > 30
+    runs = set()
+    for r, w in wins:
+        assert np.all(np.diff(t[w]) < 1.5 * vp.CAD), (r, t[w])          # consecutive cadences only
+        runs.add(r)
+    assert len(runs) >= 2                                               # the 2-day gap splits the quarter
+    # a window that bridged the gap would hold cadences on both sides of it
+    tg = t[sel][0] + 40
+    assert not any((t[w] < tg).any() and (t[w] > tg + 2).any() for r, w in wins)
 
 
 def test_v24_offset_coverage_over_seeds():
     # ~95 % of 2-D 2-sigma regions (chi2_2 < 5.99) should contain the true offset; a mis-sized covariance fails this
-    true = np.array([4.0, -2.0]); hits = 0; n = 16
+    true = np.array([4.0, -2.0]); hits = 0; n = 60
     for sd in range(100, 100 + n):
         o = run(kepler_lc(sd, depth=1500e-6, offset_arcsec=tuple(true)))
         d = np.array([o['cen_offset_ra_arcsec'], o['cen_offset_dec_arcsec']]) - true
         sr, sd_, c = o['cen_offset_ra_err_arcsec'], o['cen_offset_dec_err_arcsec'], o['cen_offset_corr']
         C = np.array([[sr * sr, c * sr * sd_], [c * sr * sd_, sd_ * sd_]])
         hits += float(d @ np.linalg.solve(C, d)) < 5.99
-    assert hits >= 12, hits                               # >= 75 % of 16 (binomial slack around 95 %)
+    # nominal 95 %: P(hits < 52 | n = 60, p = 0.95) ~ 0.3 %, so >= 52 (87 %) is a meaningful lower bound
+    assert hits >= 52, hits
 
 
 if __name__ == '__main__':
