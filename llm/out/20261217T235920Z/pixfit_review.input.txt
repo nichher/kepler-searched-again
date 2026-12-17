@@ -1,0 +1,523 @@
+Review this Python tool for correctness bugs (not style). It does multi-source PRF photometry on Kepler/K2 target pixel
+files to decide which of two stars 0.3 Kepler pixels (1.2 arcsec) apart carries a periodic signal (ellipsoidal, P/2).
+Check specifically:
+1. PRF handling: Kepler PRF FITS (5 HDUs, CRVAL1P/CRVAL2P = column/row of each calibration PRF, CDELT1P/2P = 0.02 px
+   sub-pixel sampling, array axis 0 = row, axis 1 = column). Is the interpolation/normalisation/evaluation at pixel
+   centres right? Are rows/columns or x/y swapped anywhere (WCS all_world2pix returns x=column, y=row; TPF FLUX is
+   (time, row, column); 1CRV5P/2CRV5P are the CCD column/row of stamp pixel (0,0))?
+2. Gaia epoch propagation (BKJD -> decimal year, pmra already includes cos dec in Gaia).
+3. The two-pass jitter treatment: pass 1 fits fluxes + background + gradient regressors, pass 2 median-smooths the
+   gradient coefficients and refits. Could this bias the per-source P/2 amplitudes or leak signal between sources?
+4. Harmonic fit and amplitude errors; combining quarters by concatenating high-passed series (phase consistency).
+5. K2 transit mode (shift percadence): per-cadence shift fit with Gaia-fixed flux ratios; shifts inside transit
+   and injection windows predicted from POS_CORR1/2 regressed on nearby unmasked cadences; transit_depth() local
+   linear baselines. Any time-unit error (t0 is MJD, TPF TIME is BKJD = MJD - 54832.5)?
+6. Injection test: is the leakage matrix computed correctly (cosine component of the injected period)?
+List each real bug with line number and a concrete fix. Say "no bug" for items that are fine. Be brief.
+
+
+===== FILE: llm/facts/pixfit/two_source_prf.py (504 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Two-source (multi-source) PRF photometry of a Kepler or K2 target pixel file, to decide which of two close
+     3	stars carries a periodic signal.
+     4	
+     5	For each TPF (one Kepler quarter or K2 campaign):
+     6	  1. Build the Kepler PRF for the TPF's module/output (5 calibration PRFs from the MAST PRF files, interpolated
+     7	     to the star's CCD position by inverse distance).
+     8	  2. Place every Gaia DR3 source within --radius arcsec (G < --gmax) at its pixel position (WCS of the TPF
+     9	     aperture extension, Gaia positions propagated to the TPF mid-time with proper motion). Relative positions
+    10	     are fixed by Gaia; one common shift (dx, dy) is fitted to the median image.
+    11	  3. Per cadence, linear least squares: pixels = sum_k f_k(t) PRF_k + b(t) + c_x(t) dM/dx + c_y(t) dM/dy,
+    12	     where M is the median-image model (the gradient terms absorb pointing jitter). This gives a light curve
+    13	     f_k(t) for every source.
+    14	  4. Each source's light curve is high-passed (running median over --hp days) and a harmonic model at the
+    15	     signal period P (and P/2, P/3) is fitted; amplitudes are reported in e-/s (additive between sources) and
+    16	     as a fraction of each source's own flux.
+    17	  5. Injection test (--inject): a sinusoid at an unrelated period, with the amplitude of the measured signal,
+    18	     is added to the pixels as PRF_k x signal for each source k in turn; the same pipeline measures how much of
+    19	     it each source's light curve recovers (the leakage matrix at this separation).
+    20	
+    21	Output: JSON with per-TPF and combined (inverse-variance) amplitudes per source and the leakage matrix.
+    22	Usage: two_source_prf.py --target "KIC 6386677" --ra .. --dec .. --period 0.657233 --out out.json [--k2]
+    23	"""
+    24	import argparse, json, math, os, sys, warnings
+    25	import numpy as np
+    26	from astropy.io import fits
+    27	from astropy.wcs import WCS
+    28	from scipy import interpolate, optimize, ndimage
+    29	
+    30	warnings.filterwarnings('ignore')
+    31	PRF_BASE = 'https://archive.stsci.edu/missions/kepler/fpc/prf/'
+    32	PRF_NAMES = ['extracted/kplr{:02d}.{}_2011265_prf.fits', 'kplr{:02d}.{}_2011265_prf.fits',
+    33	             'extracted/kplr{:02d}.{}_2011265_prf.fits.gz']
+    34	GAIA_EPOCH = 2016.0
+    35	_prf_cache = {}
+    36	
+    37	
+    38	def load_prf(module, output, column, row, cachedir):
+    39	    """Kepler PRF at (column, row) on module/output: inverse-distance mix of the 5 calibration PRFs.
+    40	    Returns a RectBivariateSpline over (drow, dcol) in pixels, normalised to unit total flux."""
+    41	    key = (module, output)
+    42	    if key not in _prf_cache:
+    43	        fn = _prf_file(module, output, cachedir)
+    44	        with fits.open(fn) as h:
+    45	            _prf_cache[key] = [(h[i].data.astype(float), h[i].header) for i in range(1, 6)]
+    46	    prfs = _prf_cache[key]
+    47	    d = np.array([math.hypot(column - hd['CRVAL1P'], row - hd['CRVAL2P']) for _, hd in prfs])
+    48	    w = 1.0 / np.maximum(d, 1.0)
+    49	    w /= w.sum()
+    50	    prf = sum(wi * p for wi, (p, _) in zip(w, prfs))
+    51	    hd = prfs[0][1]
+    52	    cd1, cd2 = hd['CDELT1P'], hd['CDELT2P']
+    53	    ny, nx = prf.shape
+    54	    cols = (np.arange(nx) - (nx - 1) / 2.0) * cd1
+    55	    rows = (np.arange(ny) - (ny - 1) / 2.0) * cd2
+    56	    prf = prf / (prf.sum() * cd1 * cd2)
+    57	    return interpolate.RectBivariateSpline(rows, cols, prf, kx=3, ky=3)
+    58	
+    59	
+    60	def _prf_file(module, output, cachedir):
+    61	    """Find the Kepler PRF file for module/output: direct file names first, then any tarball in the MAST PRF
+    62	    folder (extracted into cachedir, outside the code tree; its contents are only read as FITS)."""
+    63	    import re, tarfile, urllib.request
+    64	    from astropy.utils.data import download_file
+    65	    for pat in PRF_NAMES:
+    66	        try:
+    67	            return download_file(PRF_BASE + pat.format(module, output), cache=True)
+    68	        except Exception:
+    69	            pass
+    70	    os.makedirs(cachedir, exist_ok=True)
+    71	    want = re.compile(r'kplr0?%d\.%d_\d+_prf\.fits(\.gz)?$' % (module, output))
+    72	    for root, _, files in os.walk(cachedir):
+    73	        for f in files:
+    74	            if want.search(f):
+    75	                return os.path.join(root, f)
+    76	    html = urllib.request.urlopen(PRF_BASE, timeout=60).read().decode('latin-1')
+    77	    tars = sorted(set(re.findall(r'href="([^"?/]+\.(?:tar|tgz|tar\.gz))"', html)))
+    78	    print('PRF folder tarballs:', tars, flush=True)
+    79	    for tb in tars:
+    80	        local = download_file(PRF_BASE + tb, cache=True)
+    81	        with tarfile.open(local) as tf:
+    82	            for m in tf.getmembers():
+    83	                if m.isfile() and want.search(os.path.basename(m.name)):
+    84	                    m.name = os.path.basename(m.name)
+    85	                    tf.extract(m, cachedir)
+    86	                    return os.path.join(cachedir, m.name)
+    87	    raise RuntimeError('no Kepler PRF file found for module %d output %d' % (module, output))
+    88	
+    89	
+    90	def prf_image(spline, ccd_cols, ccd_rows, col0, row0):
+    91	    """PRF sampled at the pixel centres (the PRF already includes the pixel response); unit total flux."""
+    92	    dr = ccd_rows - row0
+    93	    dc = ccd_cols - col0
+    94	    img = spline.ev(dr.ravel(), dc.ravel()).reshape(dr.shape)
+    95	    return np.clip(img, 0, None)
+    96	
+    97	
+    98	def _f(v):
+    99	    try:
+   100	        v = float(v)
+   101	        return v if np.isfinite(v) else 0.0
+   102	    except Exception:
+   103	        return 0.0
+   104	
+   105	
+   106	def gaia_sources(ra, dec, radius, gmax):
+   107	    from astroquery.gaia import Gaia
+   108	    Gaia.ROW_LIMIT = -1
+   109	    q = (f"SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag FROM gaiadr3.gaia_source WHERE "
+   110	         f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius / 3600.0})) = 1 "
+   111	         f"AND phot_g_mean_mag < {gmax}")
+   112	    t = Gaia.launch_job(q).get_results()
+   113	    out = []
+   114	    for r in t:
+   115	        g = {k.lower(): r[k] for k in t.colnames}
+   116	        out.append(dict(source_id=str(g['source_id']), ra=float(g['ra']), dec=float(g['dec']),
+   117	                        pmra=_f(g['pmra']), pmdec=_f(g['pmdec']), G=float(g['phot_g_mean_mag'])))
+   118	    return out
+   119	
+   120	
+   121	def harmonic_fit(t, y, P, nharm=3):
+   122	    """Least squares y = c + sum_h a_h cos(2 pi h t/P) + b_h sin(2 pi h t/P); returns amplitudes and errors
+   123	    per harmonic (errors from the residual scatter)."""
+   124	    cols = [np.ones_like(t)]
+   125	    for h in range(1, nharm + 1):
+   126	        ph = 2 * np.pi * h * t / P
+   127	        cols += [np.cos(ph), np.sin(ph)]
+   128	    A = np.vstack(cols).T
+   129	    coef, *_ = np.linalg.lstsq(A, y, rcond=None)
+   130	    res = y - A @ coef
+   131	    s2 = np.sum(res ** 2) / max(1, len(y) - A.shape[1])
+   132	    cov = s2 * np.linalg.inv(A.T @ A)
+   133	    out = []
+   134	    for h in range(1, nharm + 1):
+   135	        a, b = coef[2 * h - 1], coef[2 * h]
+   136	        amp = math.hypot(a, b)
+   137	        # error of the amplitude (radial) and the vector components
+   138	        ea, eb = math.sqrt(cov[2 * h - 1, 2 * h - 1]), math.sqrt(cov[2 * h, 2 * h])
+   139	        out.append(dict(h=h, a=a, b=b, amp=amp, err=math.sqrt((a * ea) ** 2 + (b * eb) ** 2) / amp if amp else ea))
+   140	    return out
+   141	
+   142	
+   143	def highpass(t, y, days):
+   144	    """Subtract a running median of width `days` (in cadences, from the median cadence)."""
+   145	    dt = np.median(np.diff(t))
+   146	    w = max(3, int(round(days / dt)) | 1)
+   147	    return y - ndimage.median_filter(y, size=w, mode='nearest')
+   148	
+   149	
+   150	def process_tpf(fn, sources, args, cachedir, inject=None):
+   151	    """Per-source light curves for one TPF. inject = (source index, signal(t) in e-/s) adds that signal to the
+   152	    pixels through the source's PRF. Pixels that are not finite in >10% of cadences are dropped (masked stamps).
+   153	    --shift gradient (Kepler): one common shift from the median image, plus pointing jitter as gradient
+   154	    regressors, smoothed over --hp days in a second pass. --shift percadence (K2): every cadence gets its own
+   155	    (dx, dy) from its flux-weighted centroid, and the PRFs are re-rendered at that shift."""
+   156	    with fits.open(fn) as h:
+   157	        d = h[1].data
+   158	        hd0, hd1, hd2 = h[0].header, h[1].header, h[2].header
+   159	        flux = np.array(d['FLUX'], float)
+   160	        t = np.array(d['TIME'], float)
+   161	        q = np.array(d['QUALITY'], int)
+   162	        pc = np.c_[[np.array(d[c], float) if c in d.names else np.full(len(t), np.nan) for c in ('POS_CORR1', 'POS_CORR2')]].T
+   163	        wcs = WCS(hd2)
+   164	        module, output = hd0.get('MODULE'), hd0.get('OUTPUT')
+   165	        col0, row0 = hd1['1CRV5P'], hd1['2CRV5P']
+   166	    n0, ny, nx = flux.shape
+   167	    fl2 = flux.reshape(n0, -1)
+   168	    pix_ok = np.isfinite(fl2).mean(0) > 0.9
+   169	    good = np.isfinite(t) & (q == 0) & np.all(np.isfinite(fl2[:, pix_ok]), axis=1)
+   170	    if args.k2:
+   171	        good &= t > np.nanmin(t) + 0.5   # first half day of a campaign settles thermally
+   172	    t, pix, pc = t[good], fl2[good][:, pix_ok], pc[good]
+   173	    jj, ii = np.mgrid[0:ny, 0:nx]
+   174	    ccd_cols, ccd_rows = (col0 + ii).ravel()[pix_ok], (row0 + jj).ravel()[pix_ok]
+   175	    tmid = 2010.0 + (np.nanmedian(t) + 2454833.0 - 2455197.5) / 365.25
+   176	    pos = []
+   177	    for s in sources:
+   178	        dt = tmid - GAIA_EPOCH
+   179	        ra = s['ra'] + s['pmra'] * dt / 3.6e6 / math.cos(math.radians(s['dec']))
+   180	        de = s['dec'] + s['pmdec'] * dt / 3.6e6
+   181	        x, y = wcs.all_world2pix([[ra, de]], 0)[0]
+   182	        pos.append((x, y))
+   183	    pos = np.array(pos)
+   184	    inside = (pos[:, 0] > -1.5) & (pos[:, 0] < nx + 0.5) & (pos[:, 1] > -1.5) & (pos[:, 1] < ny + 0.5)
+   185	    keep = [k for k in range(len(sources)) if inside[k]]
+   186	    spl = load_prf(module, output, col0 + nx / 2, row0 + ny / 2, cachedir)
+   187	    med = np.median(pix, axis=0)
+   188	    npx = pix.shape[1]
+   189	
+   190	    def model_imgs(dx, dy):
+   191	        return np.array([prf_image(spl, ccd_cols, ccd_rows, col0 + pos[k, 0] + dx, row0 + pos[k, 1] + dy)
+   192	                         for k in keep])
+   193	
+   194	    def resid(p):
+   195	        A = np.vstack(list(model_imgs(p[0], p[1])) + [np.ones(npx)]).T
+   196	        c, *_ = np.linalg.lstsq(A, med, rcond=None)
+   197	        return A @ c - med
+   198	
+   199	    best = None
+   200	    starts = (-1.5, -0.5, 0, 0.5, 1.5) if args.k2 else (-0.5, 0, 0.5)
+   201	    for dx0 in starts:
+   202	        for dy0 in starts:
+   203	            r = optimize.least_squares(resid, [dx0, dy0], bounds=([-3, -3], [3, 3]))
+   204	            if best is None or r.cost < best.cost:
+   205	                best = r
+   206	    dx, dy = best.x
+   207	    imgs = model_imgs(dx, dy)
+   208	    A0 = np.vstack(list(imgs) + [np.ones(npx)]).T
+   209	    c0, *_ = np.linalg.lstsq(A0, med, rcond=None)
+   210	    nk = len(keep)
+   211	    pix0 = pix
+   212	    if inject is not None and args.shift != 'percadence':
+   213	        kidx, sig = inject
+   214	        if kidx in keep:
+   215	            pix = pix + np.outer(sig(t), imgs[keep.index(kidx)])
+   216	    if args.shift == 'percadence':
+   217	        # Per-cadence pointing: fit the median-image model (fixed flux ratios) for scale, background and shift
+   218	        # (dx, dy) on every cadence. Cadences in windows where the signal itself could move the light
+   219	        # (args.shift_mask: transits, injections) get their shift interpolated from the cadences around them,
+   220	        # so the signal cannot be absorbed by the pointing. Then fluxes + background are fitted per cadence with
+   221	        # the PRFs rendered at that cadence's shift.
+   222	        cs = c0[:-1].copy()
+   223	
+   224	        def fit_shifts(cs):
+   225	            def mimg(sx, sy):
+   226	                return model_imgs(dx + sx, dy + sy).T @ cs
+   227	            sh = np.zeros((len(t), 2))
+   228	            prev = np.zeros(2)
+   229	            for i in range(len(t)):
+   230	                def r1(p, i=i):
+   231	                    A = np.c_[mimg(p[0], p[1]), np.ones(npx)]
+   232	                    c, *_ = np.linalg.lstsq(A, pix0[i], rcond=None)
+   233	                    return A @ c - pix0[i]
+   234	                rr = optimize.least_squares(r1, prev, bounds=([-3, -3], [3, 3]), x_scale=0.1, xtol=1e-6)
+   235	                sh[i] = prev = rr.x
+   236	            return sh
+   237	
+   238	        ckey = (fn, args.shift)
+   239	        cache = args.__dict__.setdefault('_shift_cache', {})
+   240	        if ckey in cache:       # injections only touch masked windows, so the shifts can be reused
+   241	            shifts, cs = cache[ckey]
+   242	        else:
+   243	            # Flux ratios from Gaia G (a pair a fraction of a pixel apart has ratios that the roll-smeared image
+   244	            # cannot pin down; G stands in for Kp, good to ~0.1-0.2 mag for ordinary colours); the total is
+   245	            # scaled to the median image.
+   246	            gG = np.array([sources[k]['G'] for k in keep])
+   247	            cs = 10 ** (-0.4 * (gG - gG.min()))
+   248	            cs *= c0[:-1].sum() / cs.sum()
+   249	            shifts = fit_shifts(cs)
+   250	            cache[ckey] = (shifts.copy(), cs.copy())
+   251	        msk = args.shift_mask(t) if getattr(args, 'shift_mask', None) else np.zeros(len(t), bool)
+   252	        if msk.any() and (~msk).sum() > 10:
+   253	            # masked cadences: predict the shift from the spacecraft pointing (POS_CORR1/2, which follows the
+   254	            # 6-h roll resets) fitted on the unmasked cadences within 1 day; plain interpolation if POS_CORR is
+   255	            # missing
+   256	            usepc = np.all(np.isfinite(pc))
+   257	            for i in np.nonzero(msk)[0]:
+   258	                near = (~msk) & (np.abs(t - t[i]) < 1.0)
+   259	                if usepc and near.sum() > 20:
+   260	                    X = np.c_[np.ones(near.sum()), pc[near]]
+   261	                    for j in (0, 1):
+   262	                        b, *_ = np.linalg.lstsq(X, shifts[near, j], rcond=None)
+   263	                        shifts[i, j] = np.r_[1.0, pc[i]] @ b
+   264	                else:
+   265	                    for j in (0, 1):
+   266	                        shifts[i, j] = np.interp(t[i], t[~msk], shifts[~msk, j])
+   267	        if inject is not None:
+   268	            kidx, sig = inject
+   269	            if kidx in keep:
+   270	                st = sig(t)
+   271	                pix = pix0.copy()
+   272	                j = keep.index(kidx)
+   273	                # inject at a position off by --inj-err px toward the nearest other stamp source, so the test
+   274	                # includes the model error (Gaia/WCS/PRF) rather than recovering its own PRF exactly
+   275	                oth = [kk for kk in keep if kk != kidx]
+   276	                if oth:
+   277	                    v = pos[min(oth, key=lambda kk: np.hypot(*(pos[kk] - pos[kidx])))] - pos[kidx]
+   278	                    v = v / max(np.hypot(*v), 1e-9) * args.inj_err
+   279	                else:
+   280	                    v = np.zeros(2)
+   281	                for i in np.nonzero(st)[0]:   # the injected star moves with the pointing
+   282	                    sh = (dx + shifts[i, 0] + v[0], dy + shifts[i, 1] + v[1])
+   283	                    pix[i] += st[i] * prf_image(spl, ccd_cols, ccd_rows, col0 + pos[kidx, 0] + sh[0],
+   284	                                                row0 + pos[kidx, 1] + sh[1])
+   285	        coef = np.zeros((nk + 1, len(t)))
+   286	        for i in range(len(t)):
+   287	            A = np.vstack(list(model_imgs(dx + shifts[i, 0], dy + shifts[i, 1])) + [np.ones(npx)]).T
+   288	            coef[:, i], *_ = np.linalg.lstsq(A, pix[i], rcond=None)
+   289	        shift_rms = [float(np.std(shifts[:, 0])), float(np.std(shifts[:, 1]))]
+   290	        c0 = np.r_[cs, c0[-1]]
+   291	    else:
+   292	        eps = 0.02
+   293	        Mx = (model_imgs(dx + eps, dy).T @ c0[:-1] - model_imgs(dx - eps, dy).T @ c0[:-1]) / (2 * eps)
+   294	        My = (model_imgs(dx, dy + eps).T @ c0[:-1] - model_imgs(dx, dy - eps).T @ c0[:-1]) / (2 * eps)
+   295	        A = np.vstack(list(imgs) + [np.ones(npx), Mx, My]).T
+   296	        # Pass 1: fluxes + background + jitter gradients per cadence. A flux transfer between two sources a
+   297	        # fraction of a pixel apart looks like a centroid shift, so per-cadence gradient terms are nearly
+   298	        # degenerate with it. Pass 2: smooth the jitter coefficients over --hp days (pointing drift is slow;
+   299	        # this removes any periodic part at the signal period) and refit fluxes + background with them fixed.
+   300	        coef, *_ = np.linalg.lstsq(A, pix.T, rcond=None)
+   301	        wj = max(3, int(round(args.hp / np.median(np.diff(t)))) | 1)
+   302	        cx = ndimage.median_filter(coef[nk + 1], size=wj, mode='nearest')
+   303	        cy = ndimage.median_filter(coef[nk + 2], size=wj, mode='nearest')
+   304	        coef, *_ = np.linalg.lstsq(A[:, :nk + 1], (pix - np.outer(cx, Mx) - np.outer(cy, My)).T, rcond=None)
+   305	        shift_rms = None
+   306	    lc = {sources[k]['source_id']: coef[j] for j, k in enumerate(keep)}
+   307	    info = dict(file=os.path.basename(fn), module=int(module), output=int(output), shift=[float(dx), float(dy)],
+   308	                shift_rms=shift_rms, n_pix=int(npx),
+   309	                rms_med_resid=float(np.std(resid([dx, dy])) / max(1e-9, np.median(med))),
+   310	                n_cad=int(len(t)), sources_in_stamp=[sources[k]['source_id'] for k in keep],
+   311	                med_flux={sources[k]['source_id']: float(c0[j]) for j, k in enumerate(keep)},
+   312	                sep_pix={sources[k]['source_id']: [float(pos[k, 0] - pos[keep[0], 0]), float(pos[k, 1] - pos[keep[0], 1])]
+   313	                         for k in keep})
+   314	    return t, lc, info
+   315	
+   316	
+   317	def transit_depth(t, f, P, t0, dur):
+   318	    """Per-source transit depth (e-/s): each event's in-transit mean (|dt| < 0.4 dur) against a straight line
+   319	    fitted to its local out-of-transit data (0.75 dur < |dt| < 2.5 dur); weighted mean over events.
+   320	    Error from the out-of-transit residual scatter."""
+   321	    ok = np.isfinite(f)
+   322	    t, f = t[ok], f[ok]
+   323	    dt = (t - t0 + 0.5 * P) % P - 0.5 * P
+   324	    ep = np.round((t - t0 - dt) / P).astype(int)
+   325	    ds, ws = [], []
+   326	    for e in np.unique(ep):
+   327	        m = ep == e
+   328	        a = np.abs(dt[m])
+   329	        i_in, i_out = a < 0.4 * dur, (a > 0.75 * dur) & (a < 2.5 * dur)
+   330	        if i_in.sum() < 2 or i_out.sum() < 6:
+   331	            continue
+   332	        cf = np.polyfit(dt[m][i_out], f[m][i_out], 1)
+   333	        r = f[m][i_out] - np.polyval(cf, dt[m][i_out])
+   334	        s = np.std(r) * math.sqrt(1.0 / i_in.sum() + 1.0 / i_out.sum())
+   335	        ds.append(np.polyval(cf, dt[m][i_in]).mean() - f[m][i_in].mean())
+   336	        ws.append(1 / max(s, 1e-9) ** 2)
+   337	    if not ds:
+   338	        return None
+   339	    ds, ws = np.array(ds), np.array(ws)
+   340	    d = float(np.sum(ds * ws) / ws.sum())
+   341	    err = float(1 / math.sqrt(ws.sum()))
+   342	    chi = float(np.sum((ds - d) ** 2 * ws) / max(1, len(ds) - 1))
+   343	    return dict(depth_e=d, err_e=err * max(1.0, math.sqrt(chi)), n_ev=int(len(ds)), med_flux=float(np.median(f)),
+   344	                depth_ppm=1e6 * d / float(np.median(f)))
+   345	
+   346	
+   347	def measure(t, f, P, hp):
+   348	    """Amplitudes (e-/s) of harmonics at P in one source's light curve."""
+   349	    ok = np.isfinite(f)
+   350	    t, f = t[ok], f[ok]
+   351	    if len(t) < 100:
+   352	        return None
+   353	    y = highpass(t, f, hp)
+   354	    clip = np.abs(y - np.median(y)) < 5 * 1.4826 * np.median(np.abs(y - np.median(y)))
+   355	    return harmonic_fit(t[clip], y[clip], P), float(np.median(f)), t[clip], y[clip]
+   356	
+   357	
+   358	def main():
+   359	    ap = argparse.ArgumentParser()
+   360	    ap.add_argument('--target', required=True, help='name for lightkurve, e.g. "KIC 6386677" or "EPIC 224999193"')
+   361	    ap.add_argument('--ra', type=float, help='default: RA_OBJ of the first TPF')
+   362	    ap.add_argument('--dec', type=float, help='default: DEC_OBJ of the first TPF')
+   363	    ap.add_argument('--period', type=float, required=True)
+   364	    ap.add_argument('--mode', choices=['harmonic', 'transit'], default='harmonic')
+   365	    ap.add_argument('--harm', type=int, default=2, help='harmonic mode: 1 = P, 2 = P/2 (ellipsoidal)')
+   366	    ap.add_argument('--t0-mjd', type=float, help='transit mode: mid-transit time, MJD')
+   367	    ap.add_argument('--dur-h', type=float, help='transit mode: duration, hours')
+   368	    ap.add_argument('--radius', type=float, default=30.0)
+   369	    ap.add_argument('--gmax', type=float, default=19.5)
+   370	    ap.add_argument('--include', nargs='*', default=[], help='Gaia source_ids always fitted (if in the stamp)')
+   371	    ap.add_argument('--hp', type=float, default=2.0, help='high-pass / jitter-smoothing window, days')
+   372	    ap.add_argument('--inject-period', type=float, default=0.0, help='harmonic mode: 0 = 1.2345 x period')
+   373	    ap.add_argument('--k2', action='store_true')
+   374	    ap.add_argument('--campaign', type=int)
+   375	    ap.add_argument('--shift', choices=['gradient', 'percadence'], help='default: percadence for K2, else gradient')
+   376	    ap.add_argument('--inj-err', type=float, default=0.1, help='K2 injections: position error, px')
+   377	    ap.add_argument('--tpfs', nargs='*', default=[])
+   378	    ap.add_argument('--out', required=True)
+   379	    a = ap.parse_args()
+   380	    a.shift = a.shift or ('percadence' if a.k2 else 'gradient')
+   381	    cachedir = os.path.expanduser('~/.prfcache')
+   382	    tpfs = a.tpfs
+   383	    if not tpfs:
+   384	        import lightkurve as lk
+   385	        kw = dict(author='K2', campaign=a.campaign) if a.k2 else dict(author='Kepler')
+   386	        sr = lk.search_targetpixelfile(a.target, cadence='long', **{k: v for k, v in kw.items() if v is not None})
+   387	        tpfs = [x.path for x in sr.download_all(download_dir='/tmp/tpf')]
+   388	    if a.ra is None or a.dec is None:
+   389	        h0 = fits.getheader(sorted(tpfs)[0], 0)
+   390	        a.ra, a.dec = float(h0['RA_OBJ']), float(h0['DEC_OBJ'])
+   391	    sources = gaia_sources(a.ra, a.dec, a.radius, max(a.gmax, 21.0))
+   392	    sources.sort(key=lambda s: math.hypot((s['ra'] - a.ra) * math.cos(math.radians(a.dec)), s['dec'] - a.dec))
+   393	    sources = [s for i, s in enumerate(sources) if i == 0 or s['G'] < a.gmax or s['source_id'] in a.include]
+   394	    ids_all = [s['source_id'] for s in sources]
+   395	    if a.mode == 'transit':
+   396	        t0 = a.t0_mjd - 54832.5          # MJD -> BKJD
+   397	        dur = a.dur_h / 24.0
+   398	        P = a.period
+   399	
+   400	        def _win(tt, tc):
+   401	            return np.abs((tt - tc + 0.5 * P) % P - 0.5 * P) < 0.75 * dur
+   402	        a.shift_mask = lambda tt: _win(tt, t0) | _win(tt, t0 + 0.37 * P)
+   403	
+   404	        def meas(t, f, shifted=False):
+   405	            return transit_depth(t, f, P, t0 + (0.37 * P if shifted else 0.0), dur)
+   406	    else:
+   407	        P = a.period
+   408	        Pi = a.inject_period or 1.2345 * P
+   409	
+   410	    per_q, series = [], {}
+   411	    for fn in sorted(tpfs):
+   412	        try:
+   413	            t, lc, info = process_tpf(fn, sources, a, cachedir)
+   414	        except Exception as e:
+   415	            per_q.append(dict(file=os.path.basename(fn), error=repr(e)[:300]))
+   416	            continue
+   417	        q = dict(info)
+   418	        q['meas'] = {}
+   419	        for sid, f in lc.items():
+   420	            if a.mode == 'transit':
+   421	                m = meas(t, f)
+   422	                if m:
+   423	                    q['meas'][sid] = m
+   424	            else:
+   425	                m = measure(t, f, P, a.hp)
+   426	                if m is None:
+   427	                    continue
+   428	                fit, mf, tt, yy = m
+   429	                hf = fit[a.harm - 1]
+   430	                q['meas'][sid] = dict(amp_e=hf['amp'], err_e=hf['err'], a=hf['a'], b=hf['b'],
+   431	                                      frac_ppm=1e6 * hf['amp'] / mf, med_flux=mf)
+   432	                series.setdefault(sid, []).append((tt, yy, mf))
+   433	        # injection into the target and each of the (up to) 3 next-nearest stamp sources, one at a time
+   434	        ids = info['sources_in_stamp'][:3] + [x for x in a.include if x in info['sources_in_stamp'][3:]]
+   435	        q['inject'] = {}
+   436	        if a.mode == 'transit':
+   437	            tot = sum(max(0.0, v['depth_e']) for v in q['meas'].values()) or 1.0
+   438	            amp = 3.0 * max(tot, 5 * max([v['err_e'] for v in q['meas'].values()] or [1.0]))
+   439	
+   440	            def sig(tt, amp=amp):
+   441	                dt = (tt - (t0 + 0.37 * P) + 0.5 * P) % P - 0.5 * P
+   442	                return np.where(np.abs(dt) < 0.5 * dur, -amp, 0.0)
+   443	        else:
+   444	            amp = 10.0 * max(1.0, q['meas'].get(ids[0], {}).get('amp_e', 0.0))
+   445	
+   446	            def sig(tt, amp=amp):
+   447	                return amp * np.cos(2 * np.pi * tt / Pi)
+   448	        for sid_inj in ids:
+   449	            try:
+   450	                ti, lci, _ = process_tpf(fn, sources, a, cachedir, inject=(ids_all.index(sid_inj), sig))
+   451	            except Exception as e:
+   452	                q['inject'][sid_inj] = dict(error=repr(e)[:200])
+   453	                continue
+   454	            rec = {}
+   455	            for sid in ids:
+   456	                if a.mode == 'transit':
+   457	                    m0, m1 = meas(ti, lc[sid], True), meas(ti, lci[sid], True)
+   458	                    if m0 and m1:
+   459	                        rec[sid] = dict(frac=(m1['depth_e'] - m0['depth_e']) / amp, err=m1['err_e'] / amp)
+   460	                else:
+   461	                    m = measure(ti, lci[sid], Pi, a.hp)
+   462	                    if m:
+   463	                        rec[sid] = dict(frac=m[0][0]['a'] / amp, err=m[0][0]['err'] / amp)  # in-phase cosine part
+   464	            q['inject'][sid_inj] = dict(injected_e=amp, recovered=rec)
+   465	        per_q.append(q)
+   466	        print(json.dumps({k: q[k] for k in ('file', 'shift', 'shift_rms', 'meas')}, default=float)[:1500], flush=True)
+   467	
+   468	    comb = {}
+   469	    if a.mode == 'transit':
+   470	        acc = {}
+   471	        for q in per_q:
+   472	            for sid, m in q.get('meas', {}).items():
+   473	                acc.setdefault(sid, []).append(m)
+   474	        for sid, lst in acc.items():
+   475	            w = np.array([1 / m['err_e'] ** 2 for m in lst])
+   476	            d = float(np.sum([m['depth_e'] for m in lst] * w) / w.sum())
+   477	            mf = float(np.median([m['med_flux'] for m in lst]))
+   478	            comb[sid] = dict(depth_e=d, err_e=float(1 / math.sqrt(w.sum())), snr=d * math.sqrt(w.sum()),
+   479	                             depth_ppm=1e6 * d / mf, med_flux=mf, n_tpf=len(lst))
+   480	    else:
+   481	        for sid, lst in series.items():
+   482	            tt = np.concatenate([x[0] for x in lst])
+   483	            yy = np.concatenate([x[1] for x in lst])
+   484	            hf = harmonic_fit(tt, yy, P)[a.harm - 1]
+   485	            mf = float(np.median([x[2] for x in lst]))
+   486	            comb[sid] = dict(amp_e=hf['amp'], err_e=hf['err'], snr=hf['amp'] / hf['err'] if hf['err'] else None,
+   487	                             frac_ppm=1e6 * hf['amp'] / mf, med_flux=mf, n_tpf=len(lst))
+   488	    leak = {}
+   489	    for q in per_q:
+   490	        for sid_inj, d in q.get('inject', {}).items():
+   491	            for sid, r in d.get('recovered', {}).items():
+   492	                leak.setdefault(sid_inj, {}).setdefault(sid, []).append(r['frac'])
+   493	    leak = {k: {s: dict(median=float(np.median(v)), n=len(v)) for s, v in d.items()} for k, d in leak.items()}
+   494	    srcs = [dict(s, sep_arcsec=3600 * math.hypot((s['ra'] - a.ra) * math.cos(math.radians(a.dec)), s['dec'] - a.dec))
+   495	            for s in sources[:10]]
+   496	    out = dict(target=a.target, mode=a.mode, period=P, sources=srcs, combined=comb, leakage=leak, per_tpf=per_q)
+   497	    json.dump(out, open(a.out, 'w'), indent=1, default=float)
+   498	    print('SOURCES', json.dumps([(s['source_id'], round(s['G'], 2), round(s['sep_arcsec'], 2)) for s in srcs]))
+   499	    print('COMBINED', json.dumps(comb, default=float))
+   500	    print('LEAKAGE', json.dumps(leak, default=float))
+   501	
+   502	
+   503	if __name__ == '__main__':
+   504	    main()
