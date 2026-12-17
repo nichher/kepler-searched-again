@@ -319,6 +319,7 @@ extern "C" int wt_flatten_batch_cuda(
     goto cleanup;
   }
 
+  { /* scope for the variables below, see the note before cleanup: */
   double half_win = window_length * 0.5;
   double ec = (edge_cutoff > half_win) ? half_win : edge_cutoff;
 
@@ -456,6 +457,7 @@ extern "C" int wt_flatten_batch_cuda(
   }
   rc = WT_OK;
 
+  } /* end of the block opened above: keeps goto cleanup from jumping over initialisations (C++ rule) */
 cleanup:
   if (d_scratch) cudaFree(d_scratch);
   if (d_out) cudaFree(d_out);

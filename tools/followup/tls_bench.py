@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
+    if not hasattr(np, "row_stack"):   # TLS 2.3.0 events-gpu calls numpy.row_stack, removed in recent numpy
+        np.row_stack = np.vstack
     import wotan, transitleastsquares as tls
     rng = np.random.default_rng(a.seed)
     rows = []
