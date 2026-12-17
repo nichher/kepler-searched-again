@@ -1,0 +1,122 @@
+name: microlensing pilot on GitHub-hosted runners (free)
+# Push a change to microlens.conf on branch claude/project-thread-172yoj. Jobs:
+#  ogle:     tools/analysis/ogle_pilot.py (known OGLE microlensing planets vs random OGLE events) + KMTNet probe
+#  controls: microlens_batch.py on known self-lensing binaries (their brief brightenings must be found)
+#  shard:    microlens_batch.py over lines START..START+COUNT-1 of LIST, split into JOBS parts (download, search, delete)
+#  collect:  microlens_summary.py, then commits results/microlens/$STAGE to this branch
+on:
+  push:
+    branches: [claude/project-thread-172yoj]
+    paths: [microlens.conf]
+permissions:
+  contents: write
+concurrency:
+  group: microlens-${{ github.sha }}
+jobs:
+  ogle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numpy, scipy
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy python3-scipy > /dev/null
+      - name: OGLE known-planet check
+        run: |
+          set +e; source microlens.conf
+          mkdir -p out/ogle
+          [ "$DO_OGLE" = 1 ] || { echo skipped > out/ogle/summary.txt; exit 0; }
+          python3 -I tools/analysis/ogle_pilot.py --out out/ogle > out/ogle/run.log 2>&1; echo "exit $?"
+          tail -60 out/ogle/run.log; true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: ml-ogle, path: out/, retention-days: 14}
+  controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numpy, scipy, astropy
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy python3-scipy python3-astropy > /dev/null
+      - name: Search the self-lensing binaries
+        run: |
+          set +e; source microlens.conf
+          OUT=out/controls; mkdir -p $OUT /tmp/mltmp
+          python3 -I tools/analysis/microlens_batch.py --kics "$CONTROL_KICS" --out $OUT --tmp /tmp/mltmp \
+            --workers "$(nproc)" --top 25 --inject 0 $SEARCH_ARGS > $OUT/batch.log 2>&1; echo "exit $?"
+          tail -20 $OUT/batch.log; true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: ml-controls, path: out/, retention-days: 14}
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install numpy, scipy, astropy
+        run: |
+          source microlens.conf
+          [ "${{ matrix.part }}" -lt "$JOBS" ] || exit 0
+          sudo apt-get -qq update && sudo apt-get -qq install -y python3-numpy python3-scipy python3-astropy > /dev/null
+      - name: Search this part
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set +e -uo pipefail
+          source microlens.conf
+          OUT=$PWD/out/kepler/p$PART; mkdir -p "$OUT" /tmp/mltmp
+          [ "$PART" -lt "$JOBS" ] || { echo "part not used"; exit 0; }
+          per=$(( (COUNT + JOBS - 1) / JOBS ))
+          start=$(( START + PART * per )); end=$(( START + COUNT ))
+          count=$(( end - start )); [ "$count" -gt "$per" ] && count=$per
+          [ "$count" -gt 0 ] || { echo "nothing to do"; exit 0; }
+          stop=$(( $(date +%s) + RUN_MIN * 60 ))
+          echo "lines $start + $count, $(nproc) CPUs"
+          python3 -I tools/analysis/microlens_batch.py --list "$LIST" --start "$start" --count "$count" \
+            --out "$OUT" --tmp /tmp/mltmp --workers "$(nproc)" --fetch-workers 8 --fetch-threads 4 \
+            --deadline "$stop" --inject "$INJECT" $SEARCH_ARGS > "$OUT/batch.log" 2>&1; echo "exit $?"
+          tail -20 "$OUT/batch.log"
+          gzip -f "$OUT/results.jsonl" 2>/dev/null; true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'ml-part-${{ matrix.part }}', path: out/, retention-days: 14, if-no-files-found: ignore}
+  collect:
+    needs: [ogle, controls, shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'ml-*', path: parts, merge-multiple: true}
+      - name: Summarise
+        run: |
+          set +e -uo pipefail
+          source microlens.conf
+          R=results/microlens/$STAGE; rm -rf "$R"; mkdir -p "$R"
+          cp microlens.conf "$R/"
+          cp -r parts/ogle "$R/ogle" 2>/dev/null
+          cp -r parts/controls "$R/controls" 2>/dev/null
+          cat parts/kepler/p*/status.txt > "$R/kepler_status.txt" 2>/dev/null
+          cat parts/kepler/p*/results.jsonl.gz > "$R/kepler_results.jsonl.gz" 2>/dev/null
+          for d in parts/kepler/p*/; do echo "== $d"; tail -3 "$d/batch.log"; done > "$R/kepler_batch_tails.log" 2>/dev/null
+          python3 -I tools/analysis/microlens_summary.py "$R/kepler_results.jsonl.gz" --out "$R/kepler_summary" > "$R/summary_run.log" 2>&1
+          cat "$R/kepler_summary/summary.md" "$R/ogle/summary.txt" 2>/dev/null
+          du -sh "$R"; find "$R" -size +40M -print -delete
+          true
+      - name: Commit results to this branch
+        run: |
+          source microlens.conf
+          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+          cp -r results /tmp/res
+          for i in 1 2 3 4 5; do
+            git fetch -q origin "$GITHUB_REF_NAME" && git checkout -q -f -B work "origin/$GITHUB_REF_NAME"
+            mkdir -p results && cp -r /tmp/res/. results/
+            git add -f "results/microlens/$STAGE"
+            git diff --cached --quiet && { echo nothing to commit; exit 0; }
+            git commit -qm "microlensing pilot results: $STAGE" && git push -q origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep $(( i * 15 ))
+          done
+          exit 1
