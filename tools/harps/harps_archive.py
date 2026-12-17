@@ -31,8 +31,14 @@ def get(url, timeout=120, data=None):
 
 
 def tap_csv(base, query, timeout=180, fmt='csv'):
-    url = base + '?' + urllib.parse.urlencode({'request': 'doQuery', 'lang': 'ADQL', 'format': fmt, 'query': query})
-    return get(url, timeout)
+    # synchronous TAP lives at BASE/sync; IA2 was called without it and answered with its HTML home page
+    if not base.rstrip('/').endswith('/sync'):
+        base = base.rstrip('/') + '/sync'
+    url = base + '?' + urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': fmt, 'QUERY': query})
+    try:
+        return get(url, timeout)
+    except urllib.error.HTTPError as e:  # keep the service's error text: ESO answered a bare 'HTTP Error 400'
+        raise RuntimeError(f'HTTP {e.code}: {e.read()[:300].decode("utf-8", "replace")}') from None
 
 
 def note(sid, source, found, detail=''):
@@ -195,8 +201,10 @@ for base in IA2:
     try:
         t = tap_csv(base, "select table_name from TAP_SCHEMA.tables", 120)
         save('ia2_tables.csv', t)
-        tabs = [l.strip().strip('"') for l in t.splitlines()[1:]]
-        cand = [x for x in tabs if 'tng' in x.lower()]
+        if t.lstrip().startswith('<'):
+            raise RuntimeError('TAP returned HTML, not a table list')
+        tabs = [l.split(',')[0].strip().strip('"') for l in t.splitlines()[1:]]
+        cand = [x for x in tabs if any(k in x.lower() for k in ('tng', 'harps'))]
         print('IA2 tng tables', cand)
         for x in cand:
             c = tap_csv(base, f"select column_name from TAP_SCHEMA.columns where table_name='{x}'", 120)
@@ -244,7 +252,9 @@ section('sophie')
 for sid, (ra, de) in coords.items():
     try:
         o = urllib.parse.quote(f'{ra:.5f} {de:+.5f}')
-        t = get(f'http://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 120)
+        # https, short timeout: the archive answers 403 to automated clients (Dec 2026) rather than timing out;
+        # SOPHIE RVs also come through DACE (section 3)
+        t = get(f'https://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 30)
         n = len([l for l in t.splitlines() if l.strip() and not l.startswith('#')])
         if n:
             save(f'sophie_{sid}.txt', t)

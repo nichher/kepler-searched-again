@@ -1,0 +1,62 @@
+name: archival RV/spectra + ASAS-SN fetch (free runners, no spend)
+# Push to branch arch-check touching tools/archive/** -> tools/archive/arch_fetch.py.
+# Spectroscopy (DACE public mode, IA2 TNG anonymous TAP, SOPHIE probe) is fetched field-wide, with no target
+# list. ASAS-SN runs only if tools/archive/coords.csv (row,ra,dec; not committed by default) is present. Outputs are encrypted to
+# tools/archive/arch_pub.pem and uploaded as a workflow artifact; nothing is committed, and logs carry
+# only counts and HTTP statuses.
+on:
+  push:
+    branches: [arch-check]
+    paths: [tools/archive/**, .github/workflows/arch-fetch.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: arch-fetch
+  cancel-in-progress: false
+jobs:
+  fetch:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [spectro, asassn]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: deps
+        run: |
+          python3 -m pip install --quiet numpy pandas astropy dace-query requests
+          if [ "${{ matrix.part }}" = asassn ]; then python3 -m pip install --quiet git+https://github.com/asas-sn/skypatrol.git || echo "pyasassn install failed"; fi
+      - name: fetch
+        run: |
+          mkdir -p /tmp/o
+          if [ "${{ matrix.part }}" = spectro ]; then
+            timeout 300m python3 tools/archive/arch_fetch.py /tmp/o/data sophie ia2 dace || echo "exit $?"
+          else
+            if [ -f tools/archive/coords.csv ]; then timeout 300m python3 tools/archive/arch_fetch.py /tmp/o/data asassn --coords tools/archive/coords.csv || echo "exit $?"; else echo "no coords.csv: asassn skipped"; fi
+          fi
+      - name: encrypt
+        if: always()
+        run: |
+          set -e
+          cd /tmp/o
+          tar czf data.tgz data 2>/dev/null || tar czf data.tgz --files-from /dev/null
+          openssl rand -out k.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.tgz.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/archive/arch_pub.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in k.bin -out k.bin.enc
+          rm -f k.bin data.tgz
+          D=data; rm -rf -- "/tmp/o/${D:?}"
+          ls -l /tmp/o
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arch-${{ matrix.part }}
+          path: |
+            /tmp/o/data.tgz.enc
+            /tmp/o/k.bin.enc
+          retention-days: 7
