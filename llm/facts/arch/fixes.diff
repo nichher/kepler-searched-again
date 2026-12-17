@@ -1,0 +1,109 @@
+diff --git a/tools/harps/harps_archive.py b/tools/harps/harps_archive.py
+index e913e864..38029d08 100644
+--- a/tools/harps/harps_archive.py
++++ b/tools/harps/harps_archive.py
+@@ -31,8 +31,14 @@ def get(url, timeout=120, data=None):
+ 
+ 
+ def tap_csv(base, query, timeout=180, fmt='csv'):
+-    url = base + '?' + urllib.parse.urlencode({'request': 'doQuery', 'lang': 'ADQL', 'format': fmt, 'query': query})
+-    return get(url, timeout)
++    # synchronous TAP lives at BASE/sync; IA2 was called without it and answered with its HTML home page
++    if not base.rstrip('/').endswith('/sync'):
++        base = base.rstrip('/') + '/sync'
++    url = base + '?' + urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': fmt, 'QUERY': query})
++    try:
++        return get(url, timeout)
++    except urllib.error.HTTPError as e:  # keep the service's error text: ESO answered a bare 'HTTP Error 400'
++        raise RuntimeError(f'HTTP {e.code}: {e.read()[:300].decode("utf-8", "replace")}') from None
+ 
+ 
+ def note(sid, source, found, detail=''):
+@@ -195,8 +201,10 @@ for base in IA2:
+     try:
+         t = tap_csv(base, "select table_name from TAP_SCHEMA.tables", 120)
+         save('ia2_tables.csv', t)
+-        tabs = [l.strip().strip('"') for l in t.splitlines()[1:]]
+-        cand = [x for x in tabs if 'tng' in x.lower()]
++        if t.lstrip().startswith('<'):
++            raise RuntimeError('TAP returned HTML, not a table list')
++        tabs = [l.split(',')[0].strip().strip('"') for l in t.splitlines()[1:]]
++        cand = [x for x in tabs if any(k in x.lower() for k in ('tng', 'harps'))]
+         print('IA2 tng tables', cand)
+         for x in cand:
+             c = tap_csv(base, f"select column_name from TAP_SCHEMA.columns where table_name='{x}'", 120)
+@@ -244,7 +252,9 @@ section('sophie')
+ for sid, (ra, de) in coords.items():
+     try:
+         o = urllib.parse.quote(f'{ra:.5f} {de:+.5f}')
+-        t = get(f'http://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 120)
++        # https, short timeout: the archive answers 403 to automated clients (Dec 2026) rather than timing out;
++        # SOPHIE RVs also come through DACE (section 3)
++        t = get(f'https://atlas.obs-hp.fr/sophie/sophie.cgi?n=sophiecc&c=o&o={o}&r=0.17&a=csv&ob=ra,seq', 30)
+         n = len([l for l in t.splitlines() if l.strip() and not l.startswith('#')])
+         if n:
+             save(f'sophie_{sid}.txt', t)
+diff --git a/tools/analysis/ground_check.py b/tools/analysis/ground_check.py
+index c983cdf5..549d68a0 100644
+--- a/tools/analysis/ground_check.py
++++ b/tools/analysis/ground_check.py
+@@ -68,9 +68,35 @@ def load_ztf(path, ra, dec, max_sep=1.5, min_n=20):
+     return pd.concat(out, ignore_index=True), notes
+ 
+ 
+-def load_asassn(path, min_n=20):
++def _asassn_pick(a, path, ra, dec):
++    """Choose one ASAS-SN source when the cone holds several: the one nearest (ra, dec) when positions are
++    known (from the light-curve columns or the <kic>_index.csv / <row>_cat.csv catalog file saved beside it),
++    else the one with the most points. The old rule (most points) picks a brighter neighbour, which has more
++    good-quality epochs, over a faint target."""
++    pos = None
++    if {'ra_deg', 'dec_deg'} <= set(a.columns):
++        pos = a.groupby('asas_sn_id')[['ra_deg', 'dec_deg']].first()
++    else:
++        for side in (path.replace('.csv.gz', '_cat.csv').replace('.csv', '_index.csv'),
++                     path.replace('.csv', '_cat.csv')):
++            if side != path and os.path.exists(side):
++                c = pd.read_csv(side)
++                if {'asas_sn_id', 'ra_deg', 'dec_deg'} <= set(c.columns):
++                    pos = c.drop_duplicates('asas_sn_id').set_index('asas_sn_id')[['ra_deg', 'dec_deg']]
++                    break
++    counts = a.asas_sn_id.value_counts()
++    if pos is not None and ra is not None and dec is not None:
++        pos = pos[pos.index.isin(counts.index)]
++        if len(pos):
++            d = np.hypot((pos.ra_deg - ra) * np.cos(np.radians(dec)), pos.dec_deg - dec) * 3600
++            best = d.idxmin()
++            return best, f'{len(counts)} sources in cone; kept nearest {best} ({d[best]:.1f} arcsec, {counts[best]} points)'
++    return counts.index[0], f'{len(counts)} sources in cone; kept {counts.index[0]} ({counts.iloc[0]} points; no positions, most points)'
++
++
++def load_asassn(path, min_n=20, ra=None, dec=None):
+     """ASAS-SN Sky Patrol v2: quality G, finite magnitude errors; one series per (source id, camera, filter).
+-    When the cone holds more than one source, only the source with the most points is kept."""
++    When the cone holds more than one source, the one nearest the target is kept (see _asassn_pick)."""
+     if not os.path.exists(path):
+         return None, ['no file']
+     a = pd.read_csv(path)
+@@ -78,9 +104,9 @@ def load_asassn(path, min_n=20):
+     if len(a) == 0:
+         return None, ['no points']
+     if 'asas_sn_id' in a.columns and a.asas_sn_id.nunique() > 1:
+-        counts = a.asas_sn_id.value_counts()
+-        notes.append(f'{len(counts)} sources in cone; kept {counts.index[0]} ({counts.iloc[0]} points)')
+-        a = a[a.asas_sn_id == counts.index[0]]
++        best, why = _asassn_pick(a, path, ra, dec)
++        notes.append(why)
++        a = a[a.asas_sn_id == best]
+     q = a['quality'].astype(str).str.upper() == 'G' if 'quality' in a.columns else np.ones(len(a), bool)
+     a = a[q & np.isfinite(a.mag_err) & (a.mag_err > 0) & (a.mag_err < 0.25) & (a.mag < 30)]
+     out = []
+@@ -312,7 +338,7 @@ def main():
+             continue
+         rep = {'role': r['role'], 'note': r['note']}
+         z, zn = load_ztf(f'{a.data}/ztf/{kic}.csv', ra, dec)
+-        s, sn = load_asassn(f'{a.data}/asassn/{kic}.csv')
++        s, sn = load_asassn(f'{a.data}/asassn/{kic}.csv', ra=ra, dec=dec)
+         rep['notes'] = {'ztf': zn[:6], 'asassn': sn[:6]}
+         frames = {}
+         for name, df in (('ztf', z), ('asassn', s)):
