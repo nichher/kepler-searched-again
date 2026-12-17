@@ -20,3 +20,13 @@ Limits: only each star's five strongest events are seen (weak shared events are 
 stratification (a single-module glitch needs more stars); eclipsing binaries raise the background slightly.
 The older tools/analysis/shared_glitches.py (run on the 8,803-star pilot: 88 intervals, 4.9%) works from search
 SES peaks instead; this mask covers the whole catalogue and needs no rerun of the search.
+
+## Reviewed epochs (2026-12-17): `reviewed_epochs.csv`
+
+The anomaly review called BKJD 996.3 and 1446.1 instrumental by eye and asked for them to be masked. They were
+checked: at >= 30 sigma each has 5 stars in a 0.25-0.3 d window against a local background of 2.3-2.7 (local
+Poisson p = 0.13 and 0.08), and the partner events are on-ephemeris eclipses or transits of known eclipsing
+binaries and KOIs (predicted times within 0.03 d), plus flares. They are chance coincidences, so they are NOT
+added to the mask: masking them would hide real eclipses and two real single-event stars. BKJD 1104.6 is already
+covered (1104.24-1105.19). Lesson for shared-event tests: leave out events that fall on a known ephemeris
+before counting coincidences.
