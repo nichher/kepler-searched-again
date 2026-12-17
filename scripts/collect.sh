@@ -36,7 +36,8 @@ while read -r id name cost status; do
   fi
   state=$(echo "$r" | jq -r .stdout | head -n 1)
   case " $STOP_STAGES " in *" $stage "*)
-    rp_ex "$id" 'pkill -f pilot_pod_run.sh; pkill -f xargs; pkill -f search_star.sh; pkill -f octave-cli; pkill -f kr_search; touch /root/done' > /dev/null
+    # bracketed patterns: the sh -c running this line must not match them and kill itself (DeepSeek audit 2026-12-17)
+    rp_ex "$id" 'pkill -f "[p]ilot_pod_run.sh"; pkill -f "[x]args"; pkill -f "[s]earch_star.sh"; pkill -f "[o]ctave-cli"; pkill -f "[k]r_search"; touch /root/done' > /dev/null
     state="done (stopped by STOP_STAGES)";;
   esac
   echo "state: $state"

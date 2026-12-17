@@ -482,6 +482,10 @@ static int lookup_count(const double *t, int n, double v) {
 
 void on_interp1_linear(const double *x, const double *y, int nx, const double *xi, int ni, double extrap,
                        double *yi) {
+  if (nx < 2) {   /* one point: no segment to interpolate on (x[-1] was read; DeepSeek audit 2026-12-17) */
+    for (int k = 0; k < ni; k++) yi[k] = (nx == 1 && xi[k] == x[0]) ? y[0] : (isnan(xi[k]) ? NAN : extrap);
+    return;
+  }
   double minx = x[0] < x[nx - 1] ? x[0] : x[nx - 1], maxx = x[0] < x[nx - 1] ? x[nx - 1] : x[0];
   for (int k = 0; k < ni; k++) {
     double v = xi[k];
@@ -502,7 +506,7 @@ void on_interp1_nearest_extrap(const double *x, const double *y, int nx, const d
   double *mid = malloc((size_t)(nx - 1) * sizeof(double));
   if (!mid) return;
   for (int i = 0; i < nx - 1; i++) mid[i] = 0.5 * (x[i] + x[i + 1]);
-  for (int k = 0; k < ni; k++) yi[k] = y[lookup_count(mid, nx - 1, xi[k])];
+  for (int k = 0; k < ni; k++) yi[k] = isnan(xi[k]) ? NAN : y[lookup_count(mid, nx - 1, xi[k])];   /* NaN query -> NaN, as Octave */
   free(mid);
 }
 
