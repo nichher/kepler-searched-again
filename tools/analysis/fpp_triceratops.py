@@ -38,6 +38,7 @@ def get_lc(kic, P, ep_bkjd, dur_h, kois, cache):
     sr = lk.search_lightcurve(f"KIC {kic}", mission="Kepler", author="Kepler", exptime=1800)
     lcs = sr.download_all(download_dir=cache, flux_column="pdcsap_flux")
     ts, fs = [], []
+    radec = (float(lcs[0].meta["RA_OBJ"]), float(lcs[0].meta["DEC_OBJ"]))   # KIC position, FITS header
     for lc in lcs:
         lc = lc.remove_nans().normalize()
         t = _plain(lc.time)
@@ -56,7 +57,7 @@ def get_lc(kic, P, ep_bkjd, dur_h, kois, cache):
     med = np.median(f); mad = 1.4826 * np.median(np.abs(f - med))
     intr = np.abs(((t - ep_bkjd + 0.5 * P) % P) - 0.5 * P) < 1.0 * dur_h / 24
     keep = (f < med + 5 * mad) & ((f > med - 5 * mad) | intr)
-    return t[keep], f[keep], len(lcs)
+    return t[keep], f[keep], len(lcs), radec
 
 
 def red_noise_beta(time_f, resid, dur_h, cad=0.0204):
@@ -104,8 +105,8 @@ def main():
 
     ep = a.epoch_mjd - BKJD_TO_MJD
     kois = [(18.3721835, 54981.9627 - BKJD_TO_MJD, 3.738)]   # K04815.01, data/known/dr25_koi_ephem.csv
-    t, f, nq = get_lc(a.kic, a.period, ep, a.dur_h, kois, cache)
-    print(f"light curve: {nq} quarters, {t.size} cadences")
+    t, f, nq, radec = get_lc(a.kic, a.period, ep, a.dur_h, kois, cache)
+    print(f"light curve: {nq} quarters, {t.size} cadences, RA/Dec {radec[0]:.6f} {radec[1]:.6f}")
     snr0 = refine_epoch(t, f, a.period, ep, a.dur_h)
     print(f"epoch scan: best offset {snr0[1] - ep:+.3f} d, box depth {snr0[2] * 1e6:.1f} ppm, snr {snr0[0]:.1f}")
     ep = snr0[1]
@@ -135,7 +136,8 @@ def main():
     np.savetxt(cc, np.array([[0.7, 0.0], [1.0, 1.5], [1.5, 3.0], [2.0, 4.0], [3.0, 5.0], [5.0, 6.0], [12.0, 6.0]]),
                fmt="%.2f")
     for v in a.variants.split(","):
-        target = tr.target(ID=a.kic, sectors=qs, mission="Kepler", search_radius=10, lightkurve_cache_dir=cache)
+        target = tr.target(ID=a.kic, sectors=qs, mission="Kepler", search_radius=10, lightkurve_cache_dir=cache,
+                           ra=radec[0], dec=radec[1])   # given, so triceratops skips its VizieR KIC lookup (404s)
         target.calc_depths(tdepth=depth)
         st = target.stars
         if v in "CD":                            # after calc_depths, as remove_nearby_stars() asks
