@@ -8,3 +8,14 @@ known_longperiod_kics.csv: KIC numbers found in the table sources (arXiv e-print
 - 1904.04980 Kawahara & Masuda 2019 (67 candidates, P >~ 2 yr; includes their stellar and flagged tables)
 Any 6-8 digit number in a table row within the KIC range is taken, so the list is conservative (a few
 non-target numbers may be in it). Used to label candidates as already published before any claim.
+
+## dr25_koi_ephem.csv
+
+All DR25 KOIs (any disposition) from the NASA Exoplanet Archive `q1_q17_dr25_koi` table:
+kic, period_d, epoch_mjd (koi_time0bk + 54832.5), duration_h, name. Used by
+`tools/analysis/vet_periodic.py --known` to cut other known transits (other planets, EBs) out of a
+star's light curve before a candidate is vetted.
+- all_known_signals.csv (fetched 2026-12-15 by scripts/analysis/known_signals_all.sh): cumulative KOI table
+  (9,564 KOIs, every delivery), Q1-Q16, DR24 and DR25 TCE tables, and the Kirk et al. 2016 Kepler EB
+  catalogue. Use it (tools/analysis/xmatch_known.py) before calling a detection new: dr25_koi_ephem.csv
+  lacks ~1,500 earlier KOIs.

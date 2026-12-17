@@ -90,6 +90,27 @@ double on_std(const double *x, int n) { return sqrt(on_var(x, n)); }
 
 double on_pow2(double x) { return pow(x, 2.0); }
 
+/* k-th smallest (0-based) of x[0..n-1] in place (Hoare partition; x reordered). No NaNs. Returns the value;
+ * afterwards x[0..k-1] <= x[k] <= x[k+1..n-1]. Used where only order statistics are needed: the value is the
+ * same number a full sort puts at position k (equal values are interchangeable bitwise, except +0/-0, which
+ * callers that care handle). */
+double on_select(double *x, int n, int k) {
+  int lo = 0, hi = n - 1;
+  while (lo < hi) {
+    double pv = x[lo + (hi - lo) / 2];
+    int i = lo, j = hi;
+    while (i <= j) {
+      while (x[i] < pv) i++;
+      while (x[j] > pv) j--;
+      if (i <= j) { double t = x[i]; x[i] = x[j]; x[j] = t; i++; j--; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+  }
+  return x[k];
+}
+
+static double min_of(const double *x, int n) { double m = x[0]; for (int i = 1; i < n; i++) if (x[i] < m) m = x[i]; return m; }
+
 double on_median(const double *x, int n) {
   if (n <= 0) return NAN;
   if (n == 1) return x[0];
@@ -99,10 +120,19 @@ double on_median(const double *x, int n) {
     if (isnan(x[i])) { free(s); return NAN; }
     s[i] = x[i];
   }
-  on_sort(s, n);
   int k = (n + 1) / 2;                  /* 1-based */
-  double m = s[k - 1];
-  if (n % 2 == 0) m += (s[k] - m) / 2;
+  /* speed: selection instead of a full sort gives the same order statistics; only a zero there could be
+     +0 or -0 depending on the stable sort's order of ties, so zeros take the original full-sort path */
+  double lo = on_select(s, n, k - 1), hi = 0;
+  int sortpath = lo == 0;
+  if (!sortpath && n % 2 == 0) { hi = min_of(s + k, n - k); sortpath = hi == 0; }
+  if (sortpath) {
+    for (int i = 0; i < n; i++) s[i] = x[i];
+    on_sort(s, n);
+    lo = s[k - 1]; hi = n % 2 == 0 ? s[k] : 0;
+  }
+  double m = lo;
+  if (n % 2 == 0) m += (hi - m) / 2;
   free(s);
   return m;
 }
@@ -695,8 +725,7 @@ int on_burg(const double *x, int n, int p, double *a, double *E, double *k) {
     k[m - 1] = km;
     for (int i = 0; i < L; i++) t1[i] = efp[i] + km * ebp[i];   /* ef = efp + k*ebp  */
     for (int i = 0; i < L; i++) t2[i] = ebp[i] + km * efp[i];   /* eb = ebp + k'*efp */
-    memcpy(ef, t1, (size_t)L * sizeof(double));
-    memcpy(eb, t2, (size_t)L * sizeof(double));
+    { double *u = ef; ef = t1; t1 = u; u = eb; eb = t2; t2 = u; }   /* speed: swap, not copy (same values) */
     len = L;
     memcpy(ao, a, (size_t)m * sizeof(double));           /* a = [a;0] + k*[0;flipud(a)] */
     a[0] = ao[0] + km * 0.0;

@@ -63,3 +63,7 @@ download() { # long-cadence light curves of $KIC into $W/fits; sets NFILES and D
   done
 }
 rss_mb() { [ -s "$1" ] && awk '/^rss_kb/ { printf "%.0f", $2 / 1024 }' "$1" || echo "?"; }
+# Other light-curve sources (opt-in): KR_DOWNLOAD_HOOK names a file that redefines download() with the same
+# contract (quarter files shaped like Kepler llc files in $W/fits; sets NFILES and DLSRC), e.g.
+# scripts/kbonus_download.sh for KBonus background sources. Unset: MAST Kepler light curves as above.
+if [ -n "${KR_DOWNLOAD_HOOK:-}" ]; then source "$KR_DOWNLOAD_HOOK" || fail download-hook; fi

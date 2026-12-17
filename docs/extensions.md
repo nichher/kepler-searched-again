@@ -9,12 +9,20 @@ half a duration).
 | run | grid | recovered | P 0.2–0.3 d | 0.3–0.4 | 0.4–0.5 | 0.5–0.7 | 0.7–1.0 |
 |---|---|---|---|---|---|---|---|
 | injA | DR25 (P >= 0.5 d, durations 1.5–15 h) | 222/300 (74%) | 52/85 | 37/62 | 27/33 | 52/59 | 54/61 |
-| injB | P >= 0.2 d, durations from 0.5 h | (pending) | | | | | |
-| injC | injB + single-cadence clipping | (pending) | | | | | |
+| injB | P >= 0.2 d, durations from 0.5 h | 254/300 (85%) | 67/85 | 49/62 | 30/33 | 54/59 | 54/61 |
+| injC | injB + single-cadence clipping | 253/299 (85%) | 66/85 | 48/61 | 30/33 | 54/59 | 55/61 |
 
 injA: every recovery below 0.5 d is at 2x or 3x the true period (86 at 2x, 30 at 3x). DR25's grid does
 see most ultra-short-period planets but reports a wrong period, i.e. a different planet. injB should
 report the true period.
+
+injB/injC result (runs 49502790246 / 49502703540, 2026-12-15, commit d3b748e, KR_PASSES=3): 253 of
+injB's 254 recoveries are at the true period (1 at 2x); below 0.5 d, 145 of 180 at the true period vs
+none for injA. Clipping changes nothing for this test: two stars flip, one each way, and one injC star
+timed out (10609565, exit 124), so 253/299. Decision: no clipping in the USP pass either. Cost: the
+injB grid (6.8M periods, 18 durations) takes about 5x the DR25 grid's search time per star (median
+242 s vs 46 s), so a USP pass needs the cheaper grid (KR_MAX_PERIOD=2, KR_DUTY_MAX=0.35, durations
+0.5–2 h, 2.9M periods) and a timing pilot first.
 
 ## Single-cadence outlier clipping (improvement over DR25 for single events)
 KR_CLIP_SINGLE=6 (export_tps.py) on 500 searched stars vs the same stars and code without it:

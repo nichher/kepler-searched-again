@@ -1,0 +1,69 @@
+name: TESS cross-check of candidates (free runners, no spend)
+# push to branch tess-check-run: reads tesscheck.conf (IN = candidates csv with kic, period_d, epoch_mjd,
+# duration_h, depth_ppm, n_tr; STAGE = folder name), labels each candidate with tools/analysis/tess_check.py
+# on SHARDS hosted runners (MAST and ExoFOP downloads only) and commits results/tess/<STAGE>/tess_labels.csv
+# to branch pilot-results.
+on:
+  push:
+    branches: [tess-check-run]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.c.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        run: |
+          source tesscheck.conf
+          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($SHARDS))))")" >> "$GITHUB_OUTPUT"
+  check:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python packages
+        run: python3 -m pip install --quiet "lightkurve>=2.4" astroquery scipy
+      - name: Label candidates
+        run: |
+          source tesscheck.conf
+          python3 tools/analysis/tess_check.py --in "$IN" --out tess_${{ matrix.shard }}.csv --shard ${{ matrix.shard }}/$SHARDS --cache /tmp/tess_cache
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tess-${{ matrix.shard }}
+          path: tess_${{ matrix.shard }}.csv
+  collect:
+    needs: check
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tess-*
+          merge-multiple: true
+          path: parts
+      - name: Commit labels to pilot-results
+        run: |
+          set -u; source tesscheck.conf; source scripts/res_git.sh; res_setup
+          d=res/results/tess/$STAGE; mkdir -p "$d"
+          python3 - "$d/tess_labels.csv" parts/*.csv <<'PY'
+          import csv, sys
+          rows, cols = [], None
+          for p in sys.argv[2:]:
+              r = csv.DictReader(open(p, newline='')); cols = cols or r.fieldnames; rows += list(r)
+          rows.sort(key=lambda r: (r['label'], r['kic']))
+          w = csv.DictWriter(open(sys.argv[1], 'w', newline=''), fieldnames=cols); w.writeheader(); w.writerows(rows)
+          from collections import Counter; print(Counter(r['label'] for r in rows))
+          PY
+          cp "$IN" "$d/input.csv"
+          res_push "tess check $STAGE $(date -u +%FT%TZ)"

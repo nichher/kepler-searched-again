@@ -1,4 +1,35 @@
-# Kepler TPS rewrite
+# Kepler, searched again
+
+**NASA's Kepler planet search (TPS, the code behind DR25), rebuilt for cheap rented GPUs, checked
+against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target stars to look for what the original
+search was not built to find.**
+
+[Results page](https://nichher.github.io/kepler-tps-rewrite/) ·
+[Videos](https://nichher.github.io/kepler-tps-rewrite/#videos) ·
+[Signals and evidence](candidates/README.md) ·
+[Rules fixed before results](FREEZE.md) ·
+[Reproduce the top signal](https://nichher.github.io/kepler-tps-rewrite/#reproduce)
+
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Project trailer" width="100%"></a>
+
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Top-signal trailer" width="100%"></a>
+
+![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
+
+> **Status (16 Dec 2026, 17:30 UTC):** the top signal of interest is a 24.25-day, about Earth-sized
+> signal beside NASA candidate K04815.01 on KIC 7287677, in no NASA list. A false-alarm test on 17,856
+> noise-only stars (flipped or season-scrambled light curves) passed no signal under 50 days, so this one
+> and three other short-period signals stay on the list. A single
+> 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
+> confirmed planet or a planet candidate yet.** The K2 search and a 1-minute-cadence search are still
+> running. Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
+
+| | |
+|---|---|
+| **~350x cheaper** | ~$170 for all of DR25 on rented GPUs, against ~$60,000 for NASA's code on rented CPUs (estimate below) |
+| **161 of 162** | confirmed planets recovered on the 8,803-star pilot, judged by rules written before any result |
+| **Bit-identical** | gap filling matches NASA's code bit for bit; noise whitening to 1 part in 10^12 |
+| **11 bugs** | found in NASA's released search code, each with a test (table below) |
 
 A validated rewrite of the transit search (TPS) from NASA's open-source
 [Kepler Science Data Processing Pipeline](https://github.com/nasa/kepler-pipeline),
@@ -33,7 +64,8 @@ About **2,000x faster** at the transit fold (the expensive step), 20-100x at the
 bit for bit (gap filling, including its random numbers) or to 1 part in 10^12 (noise whitening); on
 110 test stars the best detection of every star matches NASA's code exactly, and every known
 planet in them is found. The 10,000-star pilot (judged by rules fixed in advance, [FREEZE.md](FREEZE.md))
-is running now. Along the way, 11 bugs in NASA's code were found (table below).
+finished on 2026-12-14 and the main run has since searched almost all of the remaining stars (see
+"Current status" below). Along the way, 11 bugs in NASA's code were found (table below).
 
 How the numbers were measured: per-step times on Kepler-7 on one core (this README's results);
 NASA's full search from 10 stars run on a 96-core pod on 2026-12-13 (none finished in 6 hours;
@@ -54,6 +86,36 @@ whitening, pixel-dropout check, de-emphasis weights, and GPU fold, with fold inp
 matching NASA's on Kepler-7. Stage 2 recovered 15 of the 31 DR25 TCEs on its stars,
 including every known planet's primary. What the 10,000-star pilot runs, and how it will be judged,
 is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
+
+## Current status (2026-12-16)
+
+- **Pilot (finished 2026-12-14):** 8,803 of 10,000 stars searched; 161 of 162 confirmed planets on
+  them recovered, and 43% of all DR25 TCEs by the frozen rule (most misses are later TCEs of
+  multi-planet systems and signals NASA's own vetoes would reject; see [FREEZE.md](FREEZE.md)).
+- **Main run (main01–main09, ~170,000 stars):** done on rented RTX 3090/4090/A4000 machines on
+  RunPod and Vast.ai, saving results to GitHub as they go. For main06–09, all 69,938 stars are
+  saved (after reruns of machines that failed). Every result batch is vetted as it lands
+  (`vet-live` workflow) on free GitHub runners and the project's own machines.
+- **Signals of interest** (details, and what would confirm or rule out each one, in
+  [candidates/README.md](candidates/README.md) and [FREEZE.md](FREEZE.md)). **None is a planet candidate yet.**
+  - KIC 7287677, 24.25 days: the strongest. About 1.1 Earth radii if it is a planet, beside NASA's
+    candidate K04815.01 (18.37 days) on the same star. Passes every check so far.
+  - KIC 10284655: one 15-hour transit, on the target star by a pixel-level check; about 3.6 Earth radii if a planet.
+  - Kepler-512 (KIC 11259686), 18.52 days: may be an eclipsing binary on a faint star 1.7 arcsec away;
+    a telescope observation can decide.
+  - KIC 12166755, 22.91 days: weak; the period matches the star's rotation, so more likely the star itself.
+  - KIC 11822200, 41.05 days: kept by the false-alarm test.
+- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to see;
+  it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables, a
+  literature search, and the false-alarm test: the same search and vetter
+  on 17,856 stars whose light curves were flipped or season-scrambled. Under 50 days noise passed nothing
+  (at most 11.6 false passes expected in main06–09, against 27 new real ones); over 50 days about 20 are
+  expected, against 19 real ones, so long-period signals are not candidates on the search alone.
+- **Still running:** a search of K2 (Kepler's second mission), a search of the 1-minute-cadence light curves,
+  the glow rerun below, and a star-by-star look at the 28 new short-period signals.
+- **Other searches:** a phase-curve ("glow") search for reflected light and beaming, which NASA's
+  pipeline never ran, is being rerun on many-core rented CPU machines and free GitHub runners
+  (`tools/analysis/glow_search.py`); a self-lensing search on the pilot found no candidate.
 
 ## What's here
 
@@ -262,7 +324,7 @@ all-ones discontinuity vector is now applied also without discontinuities; react
 zero-crossing de-weighting (off in DR25) is refused rather than ignored; return codes of the
 dropout statistics are checked.
 
-Next: the 10,000-star pilot ([FREEZE.md](FREEZE.md)), then the full ~200,000-star run within a $200 budget.
+The pilot and the main run have since been done; see "Current status" above and [FREEZE.md](FREEZE.md).
 
 ## License
 
