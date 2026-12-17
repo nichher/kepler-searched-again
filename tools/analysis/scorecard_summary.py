@@ -76,8 +76,8 @@ if a.fa:
         m = list(csv.DictReader(open(f)))
         p = sum(r.get('pass') in ('1', 'True') for r in m)
         exp = a.fa_expected or len(m)
-        if not 0 <= p <= exp:
-            raise SystemExit(f'{f}: {p} passes but {exp} expected: --fa-expected is per file')
+        if not 0 <= p <= exp or len(m) > exp:
+            raise SystemExit(f'{f}: {len(m)} rows and {p} passes but {exp} expected: --fa-expected is per file')
         lo, hi = wilson(p, exp)
         print(f'inverted false-alarm sample {f}: {p} pass of {exp} expected ({len(m)} rows read, {exp - len(m)} missing) '
               f'= {p / exp:.4f} [{lo:.4f}, {hi:.4f}]')
