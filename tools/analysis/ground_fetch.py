@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""ZTF / ASAS-SN pilot: download ground-based light curves for a list of Kepler stars.
+
+Runs on a free GitHub runner (the cloud sessions cannot reach IRSA or ASAS-SN). For each row of
+--targets (columns kic, ra, dec) it saves
+  OUT/ztf/<kic>.csv     every ZTF PSF-photometry point within --radius arcsec (IRSA light-curve API,
+                        all public data releases, bands g, r, i; columns as IRSA returns them)
+  OUT/asassn/<kic>.csv  every ASAS-SN Sky Patrol v2 point within --radius arcsec (pyasassn client)
+and OUT/fetch_log.csv with one line per star and source (status, number of points, seconds).
+Nothing is filtered here; ground_check.py does the analysis.
+"""
+import argparse, csv, os, sys, time, traceback, urllib.parse, urllib.request
+
+IRSA = 'https://irsa.ipac.caltech.edu/cgi-bin/ZTF/nph_light_curves'
+
+
+def get(url, tries=5, timeout=180):
+    for i in range(tries):
+        try:
+            return urllib.request.urlopen(url, timeout=timeout).read()
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(5 * (i + 1))
+
+
+def ztf(ra, dec, radius_arcsec):
+    q = {'POS': f'CIRCLE {ra} {dec} {radius_arcsec / 3600.0:.6f}', 'BANDNAME': 'g,r,i', 'FORMAT': 'csv'}
+    return get(IRSA + '?' + urllib.parse.urlencode(q)).decode()
+
+
+def asassn_client():
+    from pyasassn.client import SkyPatrolClient
+    return SkyPatrolClient()
+
+
+def asassn(client, ra, dec, radius_arcsec):
+    lcs = client.cone_search(ra_deg=ra, dec_deg=dec, radius=radius_arcsec / 3600.0, units='deg',
+                             download=True, threads=1)
+    if lcs is None:
+        return None
+    return lcs.data
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--targets', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--radius', type=float, default=3.0)
+    ap.add_argument('--no-asassn', action='store_true')
+    a = ap.parse_args()
+    os.makedirs(f'{a.out}/ztf', exist_ok=True)
+    os.makedirs(f'{a.out}/asassn', exist_ok=True)
+    rows = list(csv.DictReader(open(a.targets)))
+    client, cerr = None, ''
+    if not a.no_asassn:
+        try:
+            client = asassn_client()
+        except Exception as e:
+            cerr = f'client: {type(e).__name__}: {e}'.replace(',', ';').replace('\n', ' ')[:300]
+            traceback.print_exc()
+    log = open(f'{a.out}/fetch_log.csv', 'w')
+    log.write('kic,source,status,n,seconds,detail\n')
+    for r in rows:
+        kic, ra, dec = int(r['kic']), float(r['ra']), float(r['dec'])
+        t0 = time.time()
+        try:
+            txt = ztf(ra, dec, a.radius)
+            open(f'{a.out}/ztf/{kic}.csv', 'w').write(txt)
+            n = max(0, txt.count('\n') - 1)
+            log.write(f'{kic},ztf,ok,{n},{time.time()-t0:.1f},\n')
+        except Exception as e:
+            log.write(f'{kic},ztf,error,0,{time.time()-t0:.1f},{type(e).__name__}: {str(e)[:200]}\n'.replace('\n', ' ').rstrip() + '\n')
+        log.flush()
+        if a.no_asassn:
+            continue
+        t0 = time.time()
+        if client is None:
+            log.write(f'{kic},asassn,error,0,0,{cerr}\n'); continue
+        try:
+            df = asassn(client, ra, dec, a.radius)
+            if df is None or len(df) == 0:
+                log.write(f'{kic},asassn,none,0,{time.time()-t0:.1f},\n')
+            else:
+                df.to_csv(f'{a.out}/asassn/{kic}.csv', index=False)
+                log.write(f'{kic},asassn,ok,{len(df)},{time.time()-t0:.1f},\n')
+        except Exception as e:
+            msg = f'{type(e).__name__}: {e}'.replace(',', ';').replace('\n', ' ')[:300]
+            log.write(f'{kic},asassn,error,0,{time.time()-t0:.1f},{msg}\n')
+            traceback.print_exc()
+        log.flush()
+    log.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

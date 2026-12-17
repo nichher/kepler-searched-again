@@ -1,0 +1,39 @@
+name: ZTF and ASAS-SN light curves (free GitHub runner)
+# Push to branch ground-run: downloads ZTF (IRSA) and ASAS-SN (Sky Patrol v2) light curves for the stars in
+# GROUND_TARGETS (ground.conf) with tools/analysis/ground_fetch.py, and commits them to branch ground-data under
+# ground/<UTC time>/. For the ZTF / ASAS-SN pilot (docs/ground_pilot.md). The cloud sessions cannot reach
+# IRSA or ASAS-SN themselves.
+on:
+  push:
+    branches: [ground-run]
+permissions:
+  contents: write
+concurrency:
+  group: ground-fetch
+  cancel-in-progress: false
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python deps
+        run: |
+          pip install --quiet numpy pandas pyarrow requests astropy
+          pip install --quiet git+https://github.com/asas-sn/skypatrol.git || echo "pyasassn install failed"
+      - name: Fetch
+        run: |
+          source ground.conf
+          mkdir -p /tmp/out
+          python3 tools/analysis/ground_fetch.py --targets "$GROUND_TARGETS" --out /tmp/out --radius "${GROUND_RADIUS:-3}" 2>&1 | tee /tmp/out/run.log
+          cat /tmp/out/fetch_log.csv
+      - name: Commit to branch ground-data
+        if: always()
+        run: |
+          git config user.name "kepler-rewrite bot"; git config user.email "actions@users.noreply.github.com"
+          D=ground/$(date -u +%Y%m%dT%H%M%SZ)
+          cp ground.conf /tmp/out/ 2>/dev/null || true
+          if git fetch -q origin ground-data; then git checkout -q -f -B ground-data origin/ground-data
+          else git checkout -q --orphan ground-data && git rm -rqf . >/dev/null; fi
+          mkdir -p "$D" && cp -r /tmp/out/. "$D/"
+          git add ground && git commit -qm "ground fetch $D" && git push -q origin HEAD:ground-data || echo "nothing new"
