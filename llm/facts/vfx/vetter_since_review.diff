@@ -1,0 +1,131 @@
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+index 81d4c4c7..4a93bf6b 100644
+--- a/.github/workflows/tests.yml
++++ b/.github/workflows/tests.yml
+@@ -39,8 +39,10 @@ jobs:
+       - name: Periodic vetting (synthetic light curves)
+         run: |
+           python3 -m pip install --quiet numpy scipy pandas astropy matplotlib
+-          python3 tests/py/test_vet_periodic.py
+-          python3 tests/py/test_vet_v24.py
++          # pytest collects every test_ function (the __main__ loops ran only some: test_vet_v24's ran test_v24*
++          # names defined above its guard, so later tests never ran in CI)
++          python3 -m pip install --quiet pytest
++          python3 -m pytest -q tests/py/test_vet_periodic.py tests/py/test_vet_v24.py
+           python3 tests/py/test_batch_candidates.py
+           bash -n scripts/vet_live.sh scripts/vet_live_env.sh
+           python3 tests/py/test_gp_depth.py
+diff --git a/tests/py/test_vet_v24.py b/tests/py/test_vet_v24.py
+index 996d069f..27b58f29 100644
+--- a/tests/py/test_vet_v24.py
++++ b/tests/py/test_vet_v24.py
+@@ -326,10 +326,6 @@ def test_v24_offset_coverage_over_seeds():
+     assert hits >= 52, hits
+ 
+ 
+-if __name__ == '__main__':
+-    for name, f in list(globals().items()):
+-        if name.startswith('test_v24'):
+-            f(); print('ok', name)
+ 
+ 
+ def test_sap_ratio_judged_against_crowdsap():
+@@ -345,3 +341,22 @@ def test_sap_ratio_judged_against_crowdsap():
+         o = dict(base, crowdsap=crowd, sap_ratio=ratio)
+         vp.verdict(o, 3)
+         assert ('sap-pdc' in str(o.get('fails', ''))) == bad, (crowd, ratio, o.get('fails'))
++
++
++def test_v24_crowded_offset_scaled_by_crowdsap():
++    """CROWDSAP 0.5: the aperture's fractional dip is half the PDC depth, so the photocentre moves by
++    0.5 x depth x offset; the fitted offset must still be the full offset (DeepSeek audit 2026-12-17)."""
++    true = (5.0, -3.0)
++    lc = kepler_lc(31, depth=2000e-6, offset_arcsec=(0.5 * true[0], 0.5 * true[1]))   # shift as for crowd 0.5
++    lc['crowd'] = np.full(lc['t'].size, 0.5)
++    o = run(lc)
++    assert o['cen_sig'] > 5, o
++    for got, want in ((o['cen_offset_ra_arcsec'], true[0]), (o['cen_offset_dec_arcsec'], true[1])):
++        assert abs(got - want) < 3 * o['cen_offset_err_arcsec'] + 0.5, (got, want, o)
++
++
++if __name__ == '__main__':
++    # every test_ function, defined above (CI runs pytest; this is for a direct run)
++    for name, f in list(globals().items()):
++        if name.startswith('test_') and callable(f):
++            f(); print('ok', name)
+diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+index 05e532b8..9b0275c1 100644
+--- a/tools/analysis/vet_periodic.py
++++ b/tools/analysis/vet_periodic.py
+@@ -270,6 +270,13 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+         sd = np.array([rx[it].mean(), ry[it].mean()]); dq = float(-res[it].mean())
+         Cs = C3[:2, :2] * nin / k; vd = float(C3[2, 2]) * nin / k
+         cds_pix = C3[:2, 2] * nin / k * -1.0     # Cov(s, d): d is minus the residual mean
++        # the flux-weighted centroid (MOM_CENTR, same aperture as SAP) moves by the fractional dip of the WHOLE aperture,
++        # which is CROWDSAP x the PDC depth: scale the PDC depth so the fitted offset is the source's, not CROWDSAP x it
++        # (DeepSeek audit 2026-12-17). Missing or non-positive CROWDSAP -> 1.
++        cq = lc['crowd'][sel] if 'crowd' in lc else np.array([np.nan])
++        cq = float(np.nanmedian(cq)) if np.isfinite(cq).any() else np.nan
++        cq = cq if np.isfinite(cq) and cq > 0 else 1.0
++        dq *= cq; vd *= cq * cq; cds_pix = cds_pix * cq
+         vd_sel = vd                              # the depth error used to choose quarters
+         if fix_dq is not None:
+             # null epochs (review of 36954605, point 2): the depth is FIXED at the real epoch's quarterly depth, so the
+@@ -284,7 +291,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+             if int(q) in fix_dq:
+                 dq, vd_sel = fix_dq[int(q)]
+             elif depth_ref is not None and np.isfinite(depth_ref):
+-                dq = float(depth_ref)
++                dq = float(depth_ref) * cq
+             else:
+                 continue
+             vd = 0.0; cds_pix = np.zeros(2)
+@@ -310,7 +317,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+     #   Var(s_q - d_q o) = C_q + o o^T var(d_q) - o Cov(d_q, s_q)^T - Cov(s_q, d_q) o^T
+     # (centroid-depth cross-covariance kept), over quarters chosen by EXPECTED depth snr (below); the covariance of o
+     # is twice the inverse Hessian of -2 ln L at the optimum (its o-dependence included). Review of cd6a7df.
+-    out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}
++    out['qdq'] = {x['q']: (x['dq'], x['vd_sel']) for x in quarters}   # already CROWDSAP-scaled: null fits reuse them as they are
+     # quarter selection on the EXPECTED depth snr (the mission depth over this quarter's depth error), not on the
+     # measured quarterly depth, which correlates with the shift through Cov(s, d) (review of 9b012f1, item 0.1).
+     # The mission-average depth is itself measured from this light curve: an accepted approximation (it averages all
+@@ -339,8 +346,9 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
+     o0 = np.linalg.solve(A0, b0)
+     from scipy.optimize import minimize
+     res_o = minimize(m2lnl, o0, method='Nelder-Mead', options=dict(xatol=1e-6, fatol=1e-8, maxiter=20000))
+-    # a finite optimum at the iteration limit is kept when the Hessian below is positive definite (a local minimum);
+-    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4)
++    # a non-finite result is indeterminate, with no fallback (reviews of 9b012f1, item 0.4, and of 36954605, point 4);
++    # an optimum that did not converge (res_o.success False) is reported but not trusted: vet() treats it as
++    # indeterminate (review of 38eb7838, point 1)
+     out['offset_converged'] = bool(res_o.success)
+     if not np.all(np.isfinite(res_o.x)) or not np.isfinite(res_o.fun) or res_o.fun >= 1e299:
+         out['offset_indeterminate'] = True
+@@ -598,6 +606,8 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+             if sky.get('offset_indeterminate') or 'offset' not in sky or not sky.get('offset_converged', True):
+                 out['cen_sig'] = np.nan; out['cen_offset_pix'] = np.nan; out['cen_offset_indeterminate'] = 1
+             else:
++                # offset = in-transit centroid shift per unit fractional depth, i.e. MINUS the direction of a
++                # contaminating source relative to the target (the photocentre moves away from a dimming source)
+                 off = sky['offset']; cov = sky['offset_cov'] * cen_scale ** 2      # arcsec, null-calibrated
+                 out['cen_offset_ra_arcsec'] = round(float(off[0]), 3); out['cen_offset_dec_arcsec'] = round(float(off[1]), 3)
+                 out['cen_offset_ra_err_arcsec'] = round(float(math.sqrt(cov[0, 0])), 3)
+@@ -641,13 +651,16 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+                 return np.nan, np.nan, np.nan
+             h = np.median(tc[sub]); d1, e1 = wm(sub & (tc < h)); d2, e2 = wm(sub & (tc >= h)); dall, _ = wm(sub)
+             hz = abs(d1 - d2) / math.hypot(e1, e2) if np.isfinite(d1 + d2) else np.nan
++            # season chi-square about the weighted mean of the transits the season groups use: transits spanning two
++            # quarters (q_ < 0) are in no season, so they stay out of the mean too (DeepSeek audit 2026-12-17)
++            dsea, _ = wm(sub & (q_ >= 0))
+             chi, k, sd = 0.0, 0, []
+             for sn in range(4):
+                 ds, es = wm(sub & (q_ >= 0) & (q_ % 4 == sn))
+                 if np.isfinite(ds):
+-                    chi += ((ds - dall) / es) ** 2; k += 1; sd.append(ds)
++                    chi += ((ds - dsea) / es) ** 2; k += 1; sd.append(ds)
+             sp = float(stats.chi2.sf(chi, k - 1)) if k >= 2 else np.nan
+-            smf = min(sd) / dall if k >= 2 and dall > 0 else np.nan
++            smf = min(sd) / dsea if k >= 2 and dsea > 0 else np.nan
+             return hz, sp, smf
+         hz, sp, smf = groups(keep.copy())
+         hza, spa, _ = groups(np.ones(len(d_), bool))

@@ -1,0 +1,192 @@
+diff --git a/tools/analysis/scorecard_summary.py b/tools/analysis/scorecard_summary.py
+index e63116e9..e0244604 100644
+--- a/tools/analysis/scorecard_summary.py
++++ b/tools/analysis/scorecard_summary.py
+@@ -5,7 +5,8 @@ Usage: scorecard_summary.py --inj 'out/inj*.csv' --stars data/lists/scorecard_qu
+                             [--fa 'out/fa_v*/metrics.csv' --fa-expected N]
+ Injections: every expected (star, injection, kind, version) is counted; rows that never arrived are 'missing'.
+ Outcomes are mutually exclusive: pass, pass-with-warning, fail, error, setup-error, missing. On-target rows are
+-binned by injected SNR, so completeness is read at a known detectability. The inverted set is an inverted
++binned by injected SNR and crowding; off-target rows report caught (fail), flagged (pass-with-warning) and missed
++(clean pass) separately, by source offset and SNR (Code Router review, B2). The inverted set is an inverted
+ false-alarm sample (a brightening turned into a dip can still be stellar), not a sterile null (point 8).
+ 95 % intervals are Wilson intervals; rows of one star are not independent, so they are optimistic."""
+ import argparse, csv, glob, math, collections
+@@ -50,25 +51,66 @@ seen = set(uniq)
+ OUT = ('pass', 'pass-with-warning', 'fail', 'error', 'setup-error', 'missing')
+ print(f'quiet stars expected {len(stars)}, injections per star {a.per_star}, rows used {len(rows)} '
+       f'({n_extra} rows outside the expected set or duplicated, ignored)')
++def frac(k, n):
++    lo, hi = wilson(k, n)
++    return f'{k}/{n} = {k / n:.3f} [{lo:.3f}, {hi:.3f}]' if n else f'{k}/0'
++
++
++def snr_bin(r):
++    x = r.get('injected_snr')
++    if x in ('', None):
++        return 'unknown'
++    x = float(x)
++    return '0-7' if x < 7 else '7-10' if x < 10 else '10-20' if x < 20 else '20+'
++
++
++def off_bin(r):
++    x = float(r.get('off_arcsec') or 0)
++    return '<8"' if x < 8 else '8-12"' if x < 12 else '>12"'      # the fail rule is at 3 px = 11.94"
++
++
++def crowd_bin(r):
++    x = r.get('crowd_med')
++    if x in ('', None):
++        return 'unknown'
++    x = float(x)
++    return '<0.8' if x < 0.8 else '0.8-0.95' if x < 0.95 else '>=0.95'
++
++
+ for v in versions:
++    exp = len(stars) * a.per_star
+     for kind in ('on', 'off'):
+         cnt = collections.Counter(r.get('outcome', 'fail') for r in rows if r['version'] == v and r['kind'] == kind)
+-        exp = len(stars) * a.per_star
+         cnt['missing'] = exp - sum(1 for k in stars for j in range(a.per_star) if (k, str(j), kind, v) in seen)
+-        good = cnt['pass'] + cnt['pass-with-warning']
+-        lo, hi = wilson(good, exp)
+-        what = 'completeness (passes / expected)' if kind == 'on' else 'blends passed (should be ~0)'
+-        print(f'{v} {kind:3s} {what}: {good}/{exp} = {good / exp:.3f} [{lo:.3f}, {hi:.3f}]  '
+-              + ' '.join(f'{o}={cnt[o]}' for o in OUT))
+-    bins = [(0, 7), (7, 10), (10, 20), (20, 1e9)]
+-    line = []
+-    for lo_, hi_ in bins:
+-        sel = [r for r in rows if r['version'] == v and r['kind'] == 'on' and r.get('injected_snr') not in ('', None)
+-               and lo_ <= float(r['injected_snr']) < hi_]
+-        k = sum(r.get('outcome') in ('pass', 'pass-with-warning') for r in sel)
+-        line.append(f'SNR {lo_:g}-{hi_ if hi_ < 1e9 else "inf"}: {k}/{len(sel)}')
+-    print(f'{v} on  completeness by injected SNR (rows with a known injected SNR only; setup errors and missing '
+-          f'rows have none and are in the totals above): ' + '; '.join(line))
++        if kind == 'on':
++            print(f'{v} on  completeness (pass + pass-with-warning / expected): '
++                  f'{frac(cnt["pass"] + cnt["pass-with-warning"], exp)}; clean pass {frac(cnt["pass"], exp)}  '
++                  + ' '.join(f'{o}={cnt[o]}' for o in OUT))
++        else:
++            # Code Router review B2: a warned blend is flagged for a difference image, not missed; report the three
++            # outcomes separately (fail = caught, pass-with-warning = flagged, pass = missed)
++            print(f'{v} off blends caught (fail): {frac(cnt["fail"], exp)}; flagged (pass-with-warning): '
++                  f'{frac(cnt["pass-with-warning"], exp)}; missed (clean pass): {frac(cnt["pass"], exp)}  '
++                  + ' '.join(f'{o}={cnt[o]}' for o in OUT))
++    # stratified tables (rows with the needed column only; setup errors and missing rows are in the totals above)
++    for kind, name, key, order in (('on', 'injected SNR', snr_bin, ('0-7', '7-10', '10-20', '20+')),
++                                   ('on', 'crowding', crowd_bin, ('<0.8', '0.8-0.95', '>=0.95')),
++                                   ('off', 'source offset', off_bin, ('<8"', '8-12"', '>12"')),
++                                   ('off', 'injected SNR', snr_bin, ('0-7', '7-10', '10-20', '20+'))):
++        sel = [r for r in rows if r['version'] == v and r['kind'] == kind and r.get('outcome') in ('pass', 'pass-with-warning', 'fail', 'error')]
++        parts = []
++        for b in order:
++            g = [r for r in sel if key(r) == b]
++            c = collections.Counter(r['outcome'] for r in g)
++            if kind == 'on':
++                parts.append(f'{b}: kept {c["pass"] + c["pass-with-warning"]}/{len(g)} (clean {c["pass"]})')
++            else:
++                parts.append(f'{b}: caught {c["fail"]}, flagged {c["pass-with-warning"]}, missed {c["pass"]} of {len(g)}')
++        print(f'{v} {kind:3s} by {name}: ' + '; '.join(parts))
++    for kind in ('on', 'off'):
++        w = collections.Counter(x for r in rows if r['version'] == v and r['kind'] == kind and r.get('outcome') == 'pass-with-warning'
++                                for x in str(r.get('vet_warn', '')).split())
++        print(f'{v} {kind:3s} warnings on pass-with-warning rows: ' + ', '.join(f'{k}={n}' for k, n in w.most_common(8)))
+     paths = collections.Counter((r['kind'], r.get('cen_path', '')) for r in rows if r['version'] == v)
+     print(f'{v} centroid decision path: ' + ', '.join(f'{k}/{p}={n}' for (k, p), n in sorted(paths.items())))
+ if a.fa:
+diff --git a/tools/analysis/vet_scorecard.py b/tools/analysis/vet_scorecard.py
+index 4778872e..4579f8af 100644
+--- a/tools/analysis/vet_scorecard.py
++++ b/tools/analysis/vet_scorecard.py
+@@ -14,6 +14,14 @@ parameter (was a box); SAP depth scaled by CROWDSAP (was identical to PDC); know
+ of quarters, outcome and centroid decision path recorded. Known limits, not fixed: the blend shift assumes the
+ baseline photocentre is at the target and does not check that the source falls inside each quarter's aperture
+ (review points 6 and 7), so off-target results measure the centroid test on idealised blends, not real ones.
++Code Router review of PR #13 (2026-12-17): draws are seeded per star (SeedSequence([seed, kic])), so shards no longer
++repeat the same parameter sequence (S2); --photocentre neighbour (default) puts the out-of-transit photocentre off the
++target where the star is crowded: the neighbours' light (1 - CROWDSAP of the aperture) is placed at a random 4-15
++arcsec, the photocentre sits at (1 - CROWDSAP) x that point, and every in-transit shift is measured from it: on-target
++transits move the photocentre by +aperture dip x photocentre (towards the target) and blends by -aperture dip x
++(source - photocentre). That is the crowded-star case the vetter meets in real data (S1); --photocentre target keeps
++the old idealised model. The neighbours' position is drawn, not read from Gaia, so this tests the vetter's response
++to crowding geometry, not any particular star.
+ Output: one row per (injection, version) with the injected parameters and the vetter's pass / fails / warn / cen_* columns."""
+ import argparse, csv, importlib.util, math, os, sys
+ import numpy as np
+@@ -23,6 +31,7 @@ ap.add_argument('stars'); ap.add_argument('out'); ap.add_argument('--versions',
+ ap.add_argument('--seed', type=int, default=20261216); ap.add_argument('--cache', default='lc_cache')
+ ap.add_argument('--per-star', type=int, default=1)
+ ap.add_argument('--known', default='data/known/all_known_signals.csv')
++ap.add_argument('--photocentre', choices=('neighbour', 'target'), default='neighbour')
+ a = ap.parse_args()
+ vers = []
+ for item in a.versions.split(','):
+@@ -31,7 +40,6 @@ for item in a.versions.split(','):
+     argv, sys.argv = sys.argv, ['x']; spec.loader.exec_module(m); sys.argv = argv
+     vers.append((name, m))
+ vp0 = vers[-1][1]
+-rng = np.random.default_rng(a.seed)
+ stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
+ # a quiet star has no known signal: drop any KIC in the known-signal catalogue, compared as integers (the catalogue
+ # zero-pads some IDs; review of the scorecard, point 4)
+@@ -113,6 +121,7 @@ for kic in stars:
+     t = base['t']
+     if not np.isfinite(t).any() or 'cd11' not in base:
+         setup_error(kic, 'no finite time or no aperture WCS'); continue
++    rng = np.random.default_rng(np.random.SeedSequence([a.seed, int(kic)]))   # per star: independent of sharding (S2)
+     for j in range(a.per_star):
+         P = float(math.exp(rng.uniform(math.log(1.0), math.log(40.0))))
+         ep = float(np.nanmin(t) + rng.uniform(0, P))
+@@ -120,6 +129,7 @@ for kic in stars:
+         depth = float(math.exp(rng.uniform(math.log(80e-6), math.log(3000e-6))))
+         off = float(rng.uniform(4.0, 15.0)); pa = float(rng.uniform(0, 2 * math.pi))
+         b = float(rng.uniform(0.0, 0.9))
++        nb_off = float(rng.uniform(4.0, 15.0)); nb_pa = float(rng.uniform(0, 2 * math.pi))       # neighbours' light centre
+         src = np.array([off * math.sin(pa), off * math.cos(pa)]) / 3600.0          # (dRA cos dec, dDec), deg
+         model = transit_model(t, P, ep, dur_h / 24, depth, b)
+         intr = model < 1 - 1e-9                                                     # cadences touched by the transit
+@@ -130,13 +140,17 @@ for kic in stars:
+         oot = np.isfinite(base['pdc']) & ~box(t, P, ep, 3 * dur_h / 24)
+         sig = 1.4826 * np.nanmedian(np.abs(base['pdc'][oot] - np.nanmedian(base['pdc'][oot]))) if oot.any() else np.nan
+         inj_snr = float(np.nansum(dip[np.isfinite(base['pdc'])] ** 2) ** 0.5 / sig) if sig and np.isfinite(sig) else np.nan
++        # out-of-transit photocentre relative to the target, sky deg, per cadence (crowding differs by quarter)
++        nb = np.array([nb_off * math.sin(nb_pa), nb_off * math.cos(nb_pa)]) / 3600.0
++        pc_frac = (1 - crowd) if a.photocentre == 'neighbour' else np.zeros_like(crowd)
+         cov = dict(crowd_med=round(float(np.nanmedian(crowd)), 4), n_quarters=int(len(np.unique(base['q'][np.isfinite(t)]))),
+-                   impact_b=round(b, 3), injected_snr=round(inj_snr, 2) if np.isfinite(inj_snr) else '')
++                   impact_b=round(b, 3), photocentre_arcsec=round(float(np.nanmedian(pc_frac)) * nb_off, 2),
++                   injected_snr=round(inj_snr, 2) if np.isfinite(inj_snr) else '')
+         for kind in ('on', 'off'):
+             lc = {k: v.copy() for k, v in base.items()}
+             lc['pdc'] = lc['pdc'] * (1 - dip)
+             lc['sap'] = lc['sap'] * (1 - dip * crowd)
+-            if kind == 'off':
++            if kind == 'off' or a.photocentre == 'neighbour':
+                 for q in np.unique(lc['qt']):
+                     sel = (lc['qt'] == q) & intr
+                     if not sel.any():
+@@ -147,15 +161,21 @@ for kic in stars:
+                         continue
+                     # photocentre moves away from the dimming source, in proportion to the dip at each cadence
+                     # (limb darkening, ingress/egress), not the central depth (DeepSeek review 2026-12-17)
+-                    upix = np.linalg.solve(cd, -src)
+                     # the flux-weighted centroid follows the WHOLE aperture's fractional dip, dip x CROWDSAP (the SAP
+-                    # dip above), not the PDC depth (DeepSeek check of the fix, 2026-12-17)
++                    # dip above), not the PDC depth (DeepSeek check of the fix, 2026-12-17); the shift points away
++                    # from the dimming source as seen from the photocentre: -(source - photocentre), with the target
++                    # at the origin for on-target transits (Code Router review, S1)
+                     ap_dip = dip[sel] * crowd[sel]
+-                    lc['cx'][sel] += ap_dip * upix[0]; lc['cy'][sel] += ap_dip * upix[1]
++                    pc = np.outer(pc_frac[sel], nb)                                   # photocentre per cadence, deg
++                    s_rel = (src if kind == 'off' else np.zeros(2))[None, :] - pc
++                    dpix = np.linalg.solve(cd, (-(ap_dip[:, None] * s_rel)).T)        # 2 x n pixels
++                    lc['cx'][sel] += dpix[0]; lc['cy'][sel] += dpix[1]
+             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
+             for name, m in vers:
+                 try:
+                     o, _ = m.vet(c, files, (), _lc={k: v.copy() for k, v in lc.items()}); m.verdict(o, 3)
++                    if hasattr(m, 'round_row'):
++                        m.round_row(o)          # rounded after the verdict, as vet_periodic writes it
+                 except Exception as ex:
+                     o = dict(fails=f'error: {str(ex)[:60]}', **{'pass': 0})
+                 r = dict(kic=kic, inj=j, kind=kind, version=name, period_d=round(P, 5), epoch_mjd=round(ep, 5),
