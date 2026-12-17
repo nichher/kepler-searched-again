@@ -36,14 +36,8 @@ transits; window max(1 d, 4 x duration)):
 v2.4: the secondary scan skips windows touching the primary; snr_clip >= min_snr in every mode; cen_sig and
 cen_offset_pix are combined on the sky per quarter (WCS of the aperture image), the detector-frame values kept as
 cen_sig_det / cen_offset_pix_det.
-v2.4 Code Router review (2026-12-17): sap_ratio is judged against crowd_intr, the mean CROWDSAP over the in-transit
-cadences (as the SAP depth is), falling back to the median crowdsap; CROWDSAP <= 0 makes the SAP test indeterminate
-(warn sap-pdc-indeterminate) and the quarter unusable for the centroid offset; a per-quarter offset fitted from one
-quarter only warns (centroid-one-quarter); no WCS in any quarter is named (no-wcs); the cen_sig >= 5 centroid-check
-warning applies in the pooled branch too; aperture WCS read from CDi_j or CDELT x PC; the verdict uses full-precision
-values and rows are rounded only when written (round_row).
 Verdict `pass` = snr >= 7, snr_clip >= 7 (v2.4), n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
->= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio / crowd_intr < 2, not (cen_sig >= 3
+>= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio < 2, not (cen_sig >= 3
 and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
 difference image); wide-dip when
@@ -99,10 +93,7 @@ def load_lc(files):
             cd = [np.nan] * 4
             try:
                 a = h[2].header
-                if all(k in a for k in ('CD1_1', 'CD1_2', 'CD2_1', 'CD2_2')):        # CDi_j form (Code Router review, S3)
-                    cd = [a['CD1_1'], a['CD1_2'], a['CD2_1'], a['CD2_2']]
-                else:
-                    cd = [a['CDELT1'] * a['PC1_1'], a['CDELT1'] * a['PC1_2'], a['CDELT2'] * a['PC2_1'], a['CDELT2'] * a['PC2_2']]
+                cd = [a['CDELT1'] * a['PC1_1'], a['CDELT1'] * a['PC1_2'], a['CDELT2'] * a['PC2_1'], a['CDELT2'] * a['PC2_2']]
             except (IndexError, KeyError, TypeError):
                 pass
             for k, v in zip(('cd11', 'cd12', 'cd21', 'cd22'), cd):
@@ -284,11 +275,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
         # (DeepSeek audit 2026-12-17). Missing or non-positive CROWDSAP -> 1.
         cq = lc['crowd'][sel] if 'crowd' in lc else np.array([np.nan])
         cq = float(np.nanmedian(cq)) if np.isfinite(cq).any() else np.nan
-        # missing CROWDSAP (NaN) -> 1 as before; CROWDSAP <= 0 (the target contributes nothing to the aperture) leaves
-        # no target dip to scale, so the quarter cannot give an offset (Code Router review, M1)
-        if np.isfinite(cq) and cq <= 0:
-            continue
-        cq = cq if np.isfinite(cq) else 1.0
+        cq = cq if np.isfinite(cq) and cq > 0 else 1.0
         dq *= cq; vd *= cq * cq; cds_pix = cds_pix * cq
         vd_sel = vd                              # the depth error used to choose quarters
         if fix_dq is not None:
@@ -438,7 +425,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         out.update(fails='no-data', **{'pass': 0}); return out, None
     e_raw = e
     depth = np.sum(w * d) / np.sum(w); derr = 1 / math.sqrt(np.sum(w))
-    out['depth_ppm'] = depth * 1e6; out['snr'] = depth / derr
+    out['depth_ppm'] = round(depth * 1e6, 1); out['snr'] = round(depth / derr, 2)
     # consistency tests use an error floor of 15 % of the depth per transit: at high SNR the
     # detrending and spot crossings, not photon noise, set the transit-to-transit scatter
     floor = 0.15 * abs(depth)
@@ -470,7 +457,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             c2, dk = chi2_wm(np.array([x[1] for x in trk]), 1 / ek ** 2)
             reds.append(c2 / dk)
     s2 = float(np.median(reds)) if reds else np.nan
-    out['null_chi2red'] = s2 if reds else np.nan
+    out['null_chi2red'] = round(s2, 3) if reds else np.nan
     scale = max(1.0, s2) if reds else 1.0
     out['chi2_p_cal'] = float(stats.chi2.sf(chi2 / scale, dof)) if dof > 0 else 1.0
     keep = np.ones(len(d), bool); nmax = max(1, int(math.ceil(0.02 * len(d))))
@@ -483,7 +470,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     out['n_clip'] = int((~keep).sum())
     c2, dk = chi2_wm(d[keep], w[keep])
     out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
-    s2 = (w * d * np.abs(d))[keep]; out['max_frac'] = float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0
+    s2 = (w * d * np.abs(d))[keep]; out['max_frac'] = round(float(np.max(s2) / np.sum(s2)) if np.sum(s2) > 0 else 1.0, 3)
     # snr on the same clipped events (unfloored errors, as 'snr'): 'snr' counts a clipped 17,000 ppm one-cadence
     # glitch, chi2_p_clip and max_frac do not, so a glitch could carry snr past the floor while the rest passed
     # (KBonus pilot: 900133920, 900119344). Used by --kbonus only, so main-run verdicts are unchanged.
@@ -504,7 +491,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         ww = w[sel]; return np.sum(ww * d[sel]) / np.sum(ww), 1 / math.sqrt(np.sum(ww))
     (do, eo), (de, ee) = wm(odd), wm(~odd)
     # errors scaled by the empty-phase calibration, like the depth-consistency test
-    out['odd_even_sig'] = abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale) if np.isfinite(do + de) else np.nan
+    out['odd_even_sig'] = round(abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale), 2) if np.isfinite(do + de) else np.nan
     # secondary eclipse: deepest box dip at phases 0.1-0.9
     phase = ((t - ep) / P) % 1.0
     best = (0.0, np.nan, np.nan)
@@ -518,17 +505,10 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             es = sig1 * math.sqrt(nin / k) if k else np.nan
             if np.isfinite(dd) and dd / es > best[0]:
                 best = (dd / es, dd, p0)
-    out['sec_sig'] = best[0]; out['sec_depth_ppm'] = best[1] * 1e6 if np.isfinite(best[1]) else np.nan
+    out['sec_sig'] = round(best[0], 2); out['sec_depth_ppm'] = round(best[1] * 1e6, 1) if np.isfinite(best[1]) else np.nan
     out['sec_phase'] = round(best[2], 3) if np.isfinite(best[2]) else np.nan
     # SAP / PDC
-    sd, _ = box(sres, intr); out['sap_ratio'] = sd / depth if depth > 0 else np.nan
-    # the SAP depth is the plain mean over the in-transit cadences of quarters whose crowding differs, so the ratio a
-    # transit on the target gives is the mean CROWDSAP over those same cadences, not the mission median (Code Router
-    # review of PR #13, B3): crowd_intr is what verdict() compares sap_ratio with
-    cr = lc.get('crowd')
-    if cr is not None:
-        ci = intr & np.isfinite(sres) & np.isfinite(cr)
-        out['crowd_intr'] = float(np.mean(cr[ci])) if ci.any() else np.nan
+    sd, _ = box(sres, intr); out['sap_ratio'] = round(sd / depth, 2) if depth > 0 else np.nan
     # wings: a transit returns to the baseline right after egress; starspot or ellipsoidal modulation
     # and wide eclipses leave the flux low over several durations. Detrend with +-3 durations masked
     # and compare the dip at 0.75-2.5 durations from the centre with the in-transit dip.
@@ -538,8 +518,8 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     wm3 = (np.abs(ph) >= 0.75 * dur) & (np.abs(ph) < 2.5 * dur)
     dw, kw = box(res3, wm3)
     ew = sig1 * math.sqrt(nin / max(kw, 1)) * math.sqrt(scale)
-    out['wing_frac'] = dw / din if din and np.isfinite(din) and din > 0 else np.nan
-    out['wing_sig'] = dw / ew if np.isfinite(dw) and ew > 0 else np.nan
+    out['wing_frac'] = round(dw / din, 3) if din and np.isfinite(din) and din > 0 else np.nan
+    out['wing_sig'] = round(dw / ew, 2) if np.isfinite(dw) and ew > 0 else np.nan
     # shape: outer half vs central half of the window
     dc, _ = box(res, np.abs(ph) < 0.25 * dur); do2, _ = box(res, intr & (np.abs(ph) >= 0.25 * dur))
     out['shape'] = round(do2 / dc, 2) if dc and np.isfinite(dc) and dc > 0 else np.nan
@@ -555,14 +535,14 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         # en is the error of one transit-length mean; k in-transit cadences over all transits make
         # k / nin such means. (Dividing again by sqrt(n_tr) counted the transits twice.)
         ecen = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
-        out[name] = dshift * 1e3
+        out[name] = round(dshift * 1e3, 3)
         if np.isfinite(ecen) and ecen > 0:
             sigs.append(dshift / ecen)
-    out['cen_sig'] = float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan)
+    out['cen_sig'] = round(float(math.hypot(*sigs)) if len(sigs) == 2 else (abs(sigs[0]) if sigs else np.nan), 2)
     # implied offset of the dimming source from the target, in pixels (shift / fractional depth);
     # 1 Kepler pixel = 3.98 arcsec. Only an offset that is both significant and large means another star.
     if depth > 0 and np.isfinite(out.get('cen_dx_mpix', np.nan)) and np.isfinite(out.get('cen_dy_mpix', np.nan)):
-        out['cen_offset_pix'] = math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth
+        out['cen_offset_pix'] = round(math.hypot(out['cen_dx_mpix'], out['cen_dy_mpix']) * 1e-3 / depth, 3)
     else:
         out['cen_offset_pix'] = np.nan
     # v2.4: the mission average above is in detector coordinates. Whether a star's pixel axes keep their sky
@@ -608,10 +588,6 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             # fewer than 3 usable offset nulls: the offset significance stays uncalibrated (scale 1), never borrowed
             # from the shift scale (review of 36954605, point 3); 'centroid-uncalibrated' is named in warn
             out['cen_offset_uncalibrated'] = 1
-    if sky is None:
-        # no quarter has the aperture WCS: the per-quarter sky test did not run and the detector-frame values decide
-        # (Code Router review, S3: named in warn as no-wcs rather than silent)
-        out['cen_no_wcs'] = 1
     if sky is not None:
         out['cen_n_quarters'] = sky['nq']
         if sky['indeterminate']:
@@ -620,8 +596,8 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             out['cen_indeterminate'] = 0
             out['cen_ra_mas'] = round(float(sky['sky_shift'][0]) * 3.6e6, 4)
             out['cen_dec_mas'] = round(float(sky['sky_shift'][1]) * 3.6e6, 4)
-            out['cen_shift_sig'] = sky['shift_sig'] / cen_scale_shift
-            out['cen_shift_sig_raw'] = sky['shift_sig']
+            out['cen_shift_sig'] = round(sky['shift_sig'] / cen_scale_shift, 2)
+            out['cen_shift_sig_raw'] = round(sky['shift_sig'], 2)
             out['cen_n_quarters_fit'] = sky.get('nq_fit', 0)
             if 'offset_converged' in sky:
                 out['cen_offset_converged'] = int(sky['offset_converged'])
@@ -640,8 +616,8 @@ def vet(c, files, others=(), _lc=None, _sub=False):
                 out['cen_offset_err_arcsec'] = round(float(math.sqrt(np.trace(cov))), 3)
                 # the implied source offset from the photocentre, fitted per quarter (review findings 1, 4)
                 out['cen_sig_raw'] = round(sky['offset_sig'], 2)          # before the null-epoch calibration
-                out['cen_sig'] = sky['offset_sig'] / cen_scale
-                out['cen_offset_pix'] = float(np.hypot(*off)) / 3.98
+                out['cen_sig'] = round(sky['offset_sig'] / cen_scale, 2)
+                out['cen_offset_pix'] = round(float(np.hypot(*off)) / 3.98, 3)
                 out['cen_offset_indeterminate'] = 0
             out['cen_sig_det_coherent'] = round(sky['det_sig'], 2)
             out['cen_quarters'] = sky['quarters']   # q:dx_mpix:dy_mpix:dra_mas:ddec_mas:depth_ppm per quarter
@@ -688,9 +664,9 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             return hz, sp, smf
         hz, sp, smf = groups(keep.copy())
         hza, spa, _ = groups(np.ones(len(d_), bool))
-        r = lambda x, n: float(x) if np.isfinite(x) else np.nan   # rounded when written
+        r = lambda x, n: round(x, n) if np.isfinite(x) else np.nan
         out['half_z'] = r(hz, 2); out['half_z_all'] = r(hza, 2)
-        out['season_p'] = float(sp) if np.isfinite(sp) else np.nan
+        out['season_p'] = float('%.3g' % sp) if np.isfinite(sp) else np.nan
         out['season_p_all'] = float('%.3g' % spa) if np.isfinite(spa) else np.nan
         out['season_minfrac'] = r(smf, 3)
         c2 = dict(c); c2['epoch_mjd'] = ep + P / 2
@@ -698,33 +674,14 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         # phase 0.5: the same transit selection and clip as the transit itself; ph05_n windows found there
         out['ph05_n'] = int(o2.get('n_tr', 0)); out['ph05_nclip'] = int(o2.get('n_clip', 0))
         if 'clip_snr' in o2 and depth > 0:
-            out['ph05_snr'] = o2['clip_snr']; out['ph05_frac'] = o2['clip_depth'] / depth
-            out['ph05_share'] = o2['clip_share']
+            out['ph05_snr'] = round(o2['clip_snr'], 2); out['ph05_frac'] = round(o2['clip_depth'] / depth, 3)
+            out['ph05_share'] = round(o2['clip_share'], 3)
         else:
             out['ph05_snr'] = out['ph05_frac'] = out['ph05_share'] = np.nan
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
 VERSION = '2.4'
-# vet() keeps full precision; values are rounded only when written (Code Router review, S4: thresholds on rounded
-# values moved boundary cases, e.g. cen_sig 2.996 -> 3.00)
-OUT_ROUND = dict(depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max_frac=3, odd_even_sig=2, sec_sig=2, sec_depth_ppm=1,
-                 sap_ratio=2, crowd_intr=3, wing_frac=3, wing_sig=2, cen_dx_mpix=3, cen_dy_mpix=3, cen_sig=2,
-                 cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
-                 half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3)
-
-
-def round_row(o):
-    """Round a vetted row for output, in place (after verdict())."""
-    for k, n in OUT_ROUND.items():
-        v = o.get(k)
-        if isinstance(v, (float, np.floating)) and np.isfinite(v):
-            o[k] = round(float(v), n)
-    for k in ('season_p', 'season_p_all'):
-        v = o.get(k)
-        if isinstance(v, (float, np.floating)) and np.isfinite(v):
-            o[k] = float('%.3g' % v)
-    return o
 # v2.2 consistency cutoffs (set on held-out main01+02, checked on s20k; see verdict); CLI options override
 V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
 
@@ -760,15 +717,8 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
         # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
         # CROWDSAP 0.4 gave sap_ratio ~0.4 and failed). Missing or non-positive CROWDSAP -> 1 as before.
-        # v2.4 review (B3): against the in-transit mean CROWDSAP (crowd_intr; the cadence median for rows without it).
-        # Missing -> 1 as before; CROWDSAP <= 0 leaves no expected SAP dip: the test cannot be made (M1)
-        cw = g('crowd_intr')
-        if not np.isfinite(cw):
-            cw = g('crowdsap')
-        if np.isfinite(cw) and cw <= 0:
-            warn.append('sap-pdc-indeterminate')
-        elif not 0.5 < g('sap_ratio') / (cw if np.isfinite(cw) else 1.0) < 2:
-            f.append('sap-pdc')
+        cw = g('crowdsap'); cw = cw if np.isfinite(cw) and cw > 0 else 1.0
+        if not 0.5 < g('sap_ratio') / cw < 2: f.append('sap-pdc')
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
@@ -782,21 +732,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if pooled:
         if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0: f.append('centroid-offset-pooled')
         elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
-    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0:
-        # a per-quarter offset fitted from ONE quarter is that quarter's shift over its depth: a quarter-local centroid
-        # systematic would fail the star, so it only warns (Code Router review, S3)
-        if o.get('cen_n_quarters_fit', 2) >= 2:
-            f.append('centroid-offset')
-        else:
-            warn.append('centroid-check'); warn.append('centroid-one-quarter')
+    elif g('cen_sig') >= 3 and g('cen_offset_pix') > 3.0: f.append('centroid-offset')
     elif g('cen_sig') >= 3 and g('cen_offset_pix') > 1.0: warn.append('centroid-check')
     # v2.4: a strong shift with a small implied offset still asks for a difference image (KIC 9412623 cen_sig 7.8 at
-    # 0.80 px, KIC 10121344 5.1 at 0.93 px in main06-09), in the pooled branch too (Code Router review, S5)
-    if ((g('cen_sig_det') if pooled else g('cen_sig')) >= 5 and 'centroid-check' not in warn
-            and not any(x.startswith('centroid-offset') for x in f)):
-        warn.append('centroid-check')
-    if o.get('cen_no_wcs') == 1:
-        warn.append('no-wcs')
+    # 0.80 px, KIC 10121344 5.1 at 0.93 px in main06-09)
+    elif g('cen_sig') >= 5: warn.append('centroid-check')
     # v2.4: the v2.3 pooled shift significance (cen_sig_det) is strong but the per-quarter combined shift significance
     # is not: an estimator disagreement (two shift significances, both raw; review of 9b012f1, item 0.3). Neither
     # result clears the star on its own. Pixel axes keep their sky orientation for most stars but are mirrored in
@@ -915,8 +855,8 @@ def main():
     for o in outs:
         keys += [k for k in o if k not in keys]
     with open(os.path.join(a.outdir, 'metrics.csv'), 'w', newline='') as f:
-        for o in outs:                     # rounded for output only (the verdict used the raw values)
-            round_row(o)
+        for o in outs:                     # rounded for output only (the verdict used the raw value)
+            if isinstance(o.get('snr_clip'), float) and np.isfinite(o['snr_clip']): o['snr_clip'] = round(o['snr_clip'], 2)
         w = csv.DictWriter(f, fieldnames=keys); w.writeheader(); w.writerows(outs)
     print(f"{sum(o.get('pass', 0) for o in outs)} of {len(outs)} pass", file=sys.stderr)
 
