@@ -389,12 +389,14 @@ def test_v24_crowdsap_zero_is_indeterminate():
 
 
 def test_v24_one_quarter_offset_only_warns():
-    """A per-quarter offset fitted from ONE quarter cannot fail the star (Code Router review, S3)."""
+    """A per-quarter offset fitted from ONE quarter never decides: the pooled rule does, and the case is named
+    (Code Router reviews, S3 and the rule review)."""
     kw = dict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_offset_indeterminate=0, cen_sig=8.0, cen_offset_pix=4.0,
               cen_mirrored=1)
     o = verdict(cen_n_quarters_fit=1, **kw)
-    assert 'centroid-offset' not in o['fails'], o
-    assert {'centroid-check', 'centroid-one-quarter'} <= set(o['warn'].split()), o
+    assert 'centroid-offset' not in o['fails'] and 'centroid-one-quarter' in o['warn'].split(), o
+    o = verdict(cen_n_quarters_fit=1, cen_sig_det=6.0, cen_offset_pix_det=4.0, **kw)
+    assert 'centroid-offset' in o['fails'].split(), o                                  # the pooled veto stands
     assert 'centroid-offset' in verdict(cen_n_quarters_fit=2, **kw)['fails'].split()
 
 
@@ -443,9 +445,9 @@ def test_v24_verdict_uses_raw_values():
 
 def test_v24_pooled_strong_shift_warns():
     """A strong pooled (detector-frame) shift with a small offset still asks for a difference image (S5)."""
-    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=1, cen_sig_det=6.0, cen_offset_pix_det=0.5)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=1, cen_sig_det=6.0, cen_offset_pix_det=0.7)
     assert 'centroid-check' in o['warn'].split() and 'centroid' not in o['fails'], o
-    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=1, cen_sig_det=4.0, cen_offset_pix_det=0.5)
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=1, cen_sig_det=4.0, cen_offset_pix_det=0.7)
     assert 'centroid-check' not in o['warn'].split(), o
 
 
@@ -464,6 +466,7 @@ def test_v24_pooled_rule_decides_unless_mirrored():
     assert 'centroid-offset' in o['fails'].split(), o                                                  # sky rule decides
     o = verdict(cen_sig=1.84, cen_offset_pix=24.1, cen_sig_det=45.1, cen_offset_pix_det=4.2, cen_mirrored=1, **base)
     assert 'centroid-offset' not in o['fails'], o
+    assert {'centroid-pooled-offset', 'centroid-check'} <= set(o['warn'].split()), o   # the v2.3 veto is not silently lost
 
 
 def test_v24_mirrored_flag_from_matrices():
@@ -482,9 +485,36 @@ def test_v24_pooled_offset_scaled_by_crowding():
     o = run(lc)
     assert abs(o['cen_offset_pix_det'] * 3.98 - 8.0) < 2.5, o
 
+
+def test_v24_orientation_rules():
+    """Orientation is judged on parity and rotation angle of the quarters holding transits; a quarter with transits
+    but no WCS makes it unknown (warned); a large CROWDSAP > 1 or <= 0 never shrinks the pooled offset."""
+    R = lambda deg: np.array([[math.cos(math.radians(deg)), -math.sin(math.radians(deg))],
+                              [math.sin(math.radians(deg)), math.cos(math.radians(deg))]])
+    assert vp._orientation([KEPLER_CD, KEPLER_CD @ R(4)]) == 0
+    assert vp._orientation([KEPLER_CD, KEPLER_CD @ R(-6), KEPLER_CD @ R(6)]) == 1          # 12 degree spread
+    assert vp._orientation([KEPLER_CD, 1.3 * KEPLER_CD]) == 0                              # scale is not orientation
+    assert vp._orientation([KEPLER_CD, KEPLER_CD @ np.diag([1.0, -1.0])]) == 1
+    lc = kepler_lc(54, depth=1500e-6)
+    lc['cd11'][lc['qt'] == 2] = np.nan
+    o = run(lc)
+    assert o.get('cen_orient_unknown') == 1 and 'centroid-orientation-unknown' in o['warn'].split(), o
+    lc = kepler_lc(55, depth=2000e-6, offset_arcsec=(14.0, 0.0)); lc['crowd'] = np.full(lc['t'].size, 1.2)
+    o = run(lc)
+    assert abs(o['cen_offset_pix_det'] - o['cen_offset_pix_raw']) < 1e-9, o
+
+
+def test_v24_strong_tiny_shift_floor():
+    """The cen_sig >= 5 warning needs more than 0.5 px: a high-SNR planet's tiny photocentre motion in a crowded
+    aperture is expected (1,611 on-target warnings in the scorecard without the floor)."""
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_sig_det=12.0, cen_offset_pix_det=0.1)
+    assert 'centroid-check' not in o['warn'].split(), o
+    o = verdict(snr=20.0, snr_clip=20.0, cen_indeterminate=0, cen_sig_det=7.84, cen_offset_pix_det=0.80)   # KIC 9412623
+    assert 'centroid-check' in o['warn'].split(), o
+
 if __name__ == '__main__':
     names = [n for n in list(globals()) if n.startswith('test_')]
     for name in names:
         globals()[name](); print('ok', name)
-    assert len(names) == 27 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
+    assert len(names) == 29 and all(n.startswith('test_v24') for n in names), names   # every test ran (Code Router review, B1)
     print(f'{len(names)} tests ok')
