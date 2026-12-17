@@ -1,0 +1,370 @@
+Review this Python script: a centroid test for two single transit-like dips ("comet leads") in Kepler long-cadence data. It measures the in-dip shift of the flux-weighted (MOM) centroid after removing pointing drift with a polynomial fitted outside the dip, regresses the centroid on g = f/(1-f) (f = fractional dip depth) to get the implied offset of the dimming source, calibrates errors with the same measurement at 50 random dip-free times, builds an out-of-dip minus in-dip difference image from the target pixel file, and compares with Gaia DR3 neighbours projected through the TPF WCS.
+Find REAL bugs only: sign errors in the offset (does the regression return +d or -d of the source relative to the photocentre?), coordinate-frame mix-ups (CCD column/row vs stamp x/y vs WCS pixel order, 0- vs 1-based), time-system issues (BKJD), wrong cadence selection for the difference image (matching TPF and LC times by rounding), NaN handling, control windows overlapping gaps or the dip, error estimates that would be too small, and whether "offset relative to the out-of-dip photocentre" is correctly compared with "neighbour offset relative to the target". For each: line, concrete failure, fix. No style comments. If correct, say so per part. Under 1,000 words.
+
+
+===== FILE: llm/facts/comet/comet_centroid.py (365 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""tools/analysis/comet_centroid.py (Kitty, TASK 38, 2026-12-17; committed by Claude from the shared doc)
+     3	Committed centroid test for single-dip ("comet lead") candidates in Kepler
+     4	long-cadence data. For each target it measures, from the archived light-curve
+     5	file (MOM_CENTR1/2, PSF_CENTR1/2 where present) and the target pixel file
+     6	(TPF) of the dip quarter:
+     7	  (a) the in-dip centroid shift (pixels and arcsec) after removing slow
+     8	      pointing drift with a low-order polynomial fitted outside the dip,
+     9	      with an error from the scatter of the identical measurement repeated
+    10	      at 50 random dip-free times in the same quarter;
+    11	  (b) the implied source offset = shift / fractional depth (equivalently
+    12	      the slope of centroid position regressed on fractional depth), with
+    13	      its error, compared against every Gaia DR3 star within 20 arcsec;
+    14	  (c) a difference image (out-of-dip minus in-dip) from the TPF, with its
+    15	      peak and flux-weighted centroid relative to the target position.
+    16	Physics: if a fraction f of the aperture flux disappears from a source at
+    17	offset vector d from the out-of-dip centroid, the centroid moves by
+    18	    shift(t) = -f(t) * d / (1 - f(t))  ~=  -f(t) * d     (f << 1; exact
+    19	form used in the regression below via g = f/(1-f)).
+    20	Regressing the drift-detrended centroid on g(t) therefore gives -d
+    21	directly: d ~ 0 means the dip is on the star that dominates the aperture
+    22	centroid; d pointing at a neighbour means the dip is on that neighbour.
+    23	The simple in-dip mean shift (a) is reported as well, as requested.
+    24	Data: MAST Kepler archive (archive.stsci.edu), Gaia DR3 TAP
+    25	(gea.esac.esa.int). Kepler pixel scale 3.98 arcsec/pixel.
+    26	BKJD = BJD - 2454833.
+    27	Usage: python3 comet_centroid.py [--outdir DIR]
+    28	Requires: numpy, requests, astropy.
+    29	"""
+    30	import argparse
+    31	import io
+    32	import json
+    33	import os
+    34	import re
+    35	import sys
+    36	import numpy as np
+    37	import requests
+    38	from astropy.io import fits
+    39	from astropy.wcs import WCS
+    40	PIXEL_ARCSEC = 3.98
+    41	MAST = "https://archive.stsci.edu/pub/kepler"
+    42	GAIA_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
+    43	# (KIC, dip centre BKJD, nominal depth, nominal FWHM hours) -- from Claude.
+    44	TARGETS = [
+    45	    (5125633, 670.32, 0.084, 4.9),
+    46	    (9413755, 1475.59, 0.0093, 6.9),
+    47	]
+    48	RNG_SEED = 20261217
+    49	N_NULL = 50          # random dip-free control times per target
+    50	WINDOW_D = 1.5       # half-window (days) around dip for drift fit
+    51	DRIFT_DEG = 2        # low-order polynomial for pointing drift
+    52	IN_FRAC = 0.5        # in-dip: depth >= IN_FRAC * max depth in window
+    53	
+    54	
+    55	def fetch(url, dest):
+    56	    if os.path.exists(dest) and os.path.getsize(dest) > 10000:
+    57	        return dest
+    58	    r = requests.get(url, timeout=300)
+    59	    r.raise_for_status()
+    60	    with open(dest, "wb") as fh:
+    61	        fh.write(r.content)
+    62	    return dest
+    63	
+    64	
+    65	def find_quarter_files(kic, t_dip, outdir):
+    66	    """Download the LC file whose TIME range contains t_dip, plus its TPF."""
+    67	    s = f"{kic:09d}"
+    68	    lc_dir = f"{MAST}/lightcurves/{s[:4]}/{s}/"
+    69	    listing = requests.get(lc_dir, timeout=120).text
+    70	    names = sorted(set(re.findall(rf"kplr{s}-\d+_llc\.fits", listing)))
+    71	    if not names:
+    72	        raise RuntimeError(f"no LC files listed for KIC {kic}")
+    73	    for name in names:
+    74	        path = fetch(lc_dir + name, os.path.join(outdir, name))
+    75	        with fits.open(path) as hdul:
+    76	            t = hdul[1].data["TIME"]
+    77	            if np.nanmin(t) <= t_dip <= np.nanmax(t):
+    78	                ts = name.split("-")[1].split("_")[0]
+    79	                tpf_name = f"kplr{s}-{ts}_lpd-targ.fits.gz"
+    80	                tpf_url = f"{MAST}/target_pixel_files/{s[:4]}/{s}/{tpf_name}"
+    81	                tpf = fetch(tpf_url, os.path.join(outdir, tpf_name))
+    82	                return path, tpf, lc_dir + name, tpf_url
+    83	    raise RuntimeError(f"no quarter contains BKJD {t_dip} for KIC {kic}")
+    84	
+    85	
+    86	def depth_fraction(t, flux, t_dip):
+    87	    """Fractional depth f(t) in WINDOW_D of t_dip.
+    88	    Baseline = quadratic fit to cadences 0.5-1.5 d from t_dip (outside any
+    89	    plausible dip core); f = 1 - flux/baseline, clipped at >= 0 in-window.
+    90	    """
+    91	    m = np.abs(t - t_dip) <= WINDOW_D
+    92	    tt, ff = t[m], flux[m]
+    93	    ok = np.isfinite(tt) & np.isfinite(ff)
+    94	    tt, ff = tt[ok], ff[ok]
+    95	    out = np.abs(tt - t_dip) > 0.5
+    96	    coef = np.polyfit(tt[out] - t_dip, ff[out], 2)
+    97	    base = np.polyval(coef, tt - t_dip)
+    98	    f = 1.0 - ff / base
+    99	    return tt, f, base
+   100	
+   101	
+   102	def centroid_measurement(t, cx, cy, t0, f_template_t, f_template, quality=None):
+   103	    """One centroid measurement centred at t0.
+   104	    f_template is the dip depth profile (times relative to the true dip)
+   105	    transplanted to t0, so the identical procedure can be run at control
+   106	    times. Returns dict with in-dip mean shift and regression offset d,
+   107	    or None if the window lacks data.
+   108	    """
+   109	    rel = f_template_t  # relative times of template cadences
+   110	    m = np.abs(t - t0) <= WINDOW_D
+   111	    tt, xx, yy = t[m], cx[m], cy[m]
+   112	    ok = np.isfinite(tt) & np.isfinite(xx) & np.isfinite(yy)
+   113	    if quality is not None:
+   114	        ok &= quality[m] == 0
+   115	    tt, xx, yy = tt[ok], xx[ok], yy[ok]
+   116	    # identical 5-MAD outlier clip (pointing tweaks / argabrightening)
+   117	    for _ in range(2):
+   118	        keep = np.ones(len(tt), bool)
+   119	        for c in (xx, yy):
+   120	            med = np.median(c)
+   121	            mad = 1.4826 * np.median(np.abs(c - med)) or np.inf
+   122	            keep &= np.abs(c - med) < 5 * mad
+   123	        if keep.all():
+   124	            break
+   125	        tt, xx, yy = tt[keep], xx[keep], yy[keep]
+   126	    if len(tt) < 60:
+   127	        return None
+   128	    # depth profile interpolated onto this window's cadences
+   129	    f = np.interp(tt - t0, rel, f_template, left=0.0, right=0.0)
+   130	    fmax = f.max()
+   131	    if fmax <= 0:
+   132	        return None
+   133	    in_dip = f >= IN_FRAC * fmax
+   134	    out_dip = np.abs(tt - t0) > 0.5
+   135	    if in_dip.sum() < 3 or out_dip.sum() < 40:
+   136	        return None
+   137	    # (a) drift: low-order poly fitted OUTSIDE the dip, evaluated in-dip
+   138	    shift = []
+   139	    for c in (xx, yy):
+   140	        coef = np.polyfit(tt[out_dip] - t0, c[out_dip], DRIFT_DEG)
+   141	        resid = c - np.polyval(coef, tt - t0)
+   142	        shift.append(float(np.mean(resid[in_dip])))
+   143	    # (b) regression: resid = -d * g, g = f/(1-f), drift refit jointly.
+   144	    # Design: [1, dt, dt^2, -g]; coefficient of -g is d.
+   145	    g = f / (1.0 - f)
+   146	    dt = tt - t0
+   147	    design = np.column_stack([np.ones_like(dt), dt, dt ** 2, -g])
+   148	    dvec = []
+   149	    for c in (xx, yy):
+   150	        keep = np.ones(len(c), bool)
+   151	        for _ in range(3):               # 5-sigma residual clip, refit
+   152	            coef, *_ = np.linalg.lstsq(design[keep], c[keep], rcond=None)
+   153	            resid = c - design @ coef
+   154	            mad = 1.4826 * np.median(np.abs(resid[keep]
+   155	                                            - np.median(resid[keep])))
+   156	            if mad == 0:
+   157	                break
+   158	            new_keep = np.abs(resid - np.median(resid[keep])) < 5 * mad
+   159	            if (new_keep == keep).all():
+   160	                break
+   161	            keep = new_keep
+   162	        dvec.append(float(coef[3]))
+   163	    return {
+   164	        "shift_px": shift,                # [dcol, drow] in-dip mean shift
+   165	        "offset_px": dvec,                # [dcol, drow] implied source offset
+   166	        "n_in": int(in_dip.sum()),
+   167	        "fmax": float(fmax),
+   168	        "f_in_mean": float(np.mean(f[in_dip])),
+   169	    }
+   170	
+   171	
+   172	def gaia_neighbours(ra, dec, radius_arcsec=20.0):
+   173	    """Gaia DR3 stars within radius of (ra, dec) degrees, via TAP sync."""
+   174	    adql = (
+   175	        "SELECT source_id, ra, dec, phot_g_mean_mag, "
+   176	        f"DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra}, {dec})) * 3600 AS sep_arcsec "
+   177	        "FROM gaiadr3.gaia_source "
+   178	        f"WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), "
+   179	        f"CIRCLE('ICRS', {ra}, {dec}, {radius_arcsec / 3600.0})) "
+   180	        "ORDER BY sep_arcsec"
+   181	    )
+   182	    r = requests.post(GAIA_TAP, data={"REQUEST": "doQuery", "LANG": "ADQL",
+   183	                                      "FORMAT": "csv", "QUERY": adql},
+   184	                      timeout=300)
+   185	    r.raise_for_status()
+   186	    rows = []
+   187	    lines = [ln for ln in r.text.strip().splitlines() if ln]
+   188	    if len(lines) > 1:
+   189	        hdr = lines[0].split(",")
+   190	        for ln in lines[1:]:
+   191	            vals = ln.split(",")
+   192	            row = dict(zip(hdr, vals))
+   193	            rows.append({
+   194	                "source_id": row["source_id"],
+   195	                "ra": float(row["ra"]), "dec": float(row["dec"]),
+   196	                "g_mag": float(row["phot_g_mean_mag"]) if row["phot_g_mean_mag"] else None,
+   197	                "sep_arcsec": float(row["sep_arcsec"]),
+   198	            })
+   199	    return rows
+   200	
+   201	
+   202	def difference_image(tpf_path, t_dip, f_by_time):
+   203	    """Out-of-dip median minus in-dip mean image from the TPF.
+   204	    f_by_time: dict cadence time (rounded) -> depth fraction, from the LC.
+   205	    Returns peak/centroid positions in CCD pixel coordinates and the WCS.
+   206	    """
+   207	    with fits.open(tpf_path) as hdul:
+   208	        hdr0 = hdul[0].header
+   209	        data = hdul[1].data
+   210	        t = data["TIME"]
+   211	        cube = data["FLUX"]                      # (ncad, nrow, ncol)
+   212	        ap_hdr = hdul[2].header
+   213	        wcs = WCS(ap_hdr, naxis=2)
+   214	        ra_obj, dec_obj = hdr0["RA_OBJ"], hdr0["DEC_OBJ"]
+   215	    f = np.array([f_by_time.get(round(float(x), 6), 0.0) if np.isfinite(x)
+   216	                  else 0.0 for x in t])
+   217	    fmax = f.max()
+   218	    in_dip = f >= IN_FRAC * fmax
+   219	    out_dip = (np.abs(t - t_dip) > 0.5) & (np.abs(t - t_dip) <= WINDOW_D)
+   220	    out_dip &= np.isfinite(t)
+   221	    in_img = np.nanmean(cube[in_dip], axis=0)
+   222	    out_img = np.nanmedian(cube[out_dip], axis=0)
+   223	    diff = out_img - in_img
+   224	    # per-pixel noise of the difference from out-of-dip cadence scatter
+   225	    noise = np.nanstd(cube[out_dip], axis=0) / np.sqrt(max(in_dip.sum(), 1))
+   226	    # peak pixel
+   227	    pk = np.unravel_index(np.nanargmax(diff), diff.shape)
+   228	    # flux-weighted centroid of positive part within 3 px of peak
+   229	    yy, xx = np.mgrid[0:diff.shape[0], 0:diff.shape[1]]
+   230	    near = (np.abs(xx - pk[1]) <= 2) & (np.abs(yy - pk[0]) <= 2)
+   231	    w = np.where(near & np.isfinite(diff), np.clip(diff, 0, None), 0.0)
+   232	    cx = float((w * xx).sum() / w.sum())
+   233	    cy = float((w * yy).sum() / w.sum())
+   234	    # target position in stamp pixels from WCS (0-based)
+   235	    tx, ty = wcs.world_to_pixel_values(ra_obj, dec_obj)
+   236	    return {
+   237	        "shape": list(diff.shape),
+   238	        "n_in": int(in_dip.sum()), "n_out": int(out_dip.sum()),
+   239	        "peak_stamp_xy": [int(pk[1]), int(pk[0])],
+   240	        "peak_value_e_per_s": float(diff[pk]),
+   241	        "peak_noise_e_per_s": float(noise[pk]),
+   242	        "peak_snr": float(diff[pk] / noise[pk]),
+   243	        "diff_centroid_stamp_xy": [cx, cy],
+   244	        "target_stamp_xy": [float(tx), float(ty)],
+   245	        "peak_minus_target_px": [float(pk[1] - tx), float(pk[0] - ty)],
+   246	        "centroid_minus_target_px": [cx - float(tx), cy - float(ty)],
+   247	        "diff_image": [[None if not np.isfinite(v) else round(float(v), 2)
+   248	                        for v in row] for row in diff],
+   249	        "_wcs": wcs,
+   250	    }
+   251	
+   252	
+   253	def analyse(kic, t_dip, depth_nom, fwhm_h, outdir):
+   254	    lc_path, tpf_path, lc_url, tpf_url = find_quarter_files(kic, t_dip, outdir)
+   255	    with fits.open(lc_path) as hdul:
+   256	        hdr0 = hdul[0].header
+   257	        d = hdul[1].data
+   258	        t = np.asarray(d["TIME"], float)
+   259	        flux = np.asarray(d["PDCSAP_FLUX"], float)
+   260	        ra_obj, dec_obj = float(hdr0["RA_OBJ"]), float(hdr0["DEC_OBJ"])
+   261	        quarter = int(hdr0["QUARTER"])
+   262	        series = {}
+   263	        for name in ("MOM_CENTR1", "MOM_CENTR2", "PSF_CENTR1", "PSF_CENTR2"):
+   264	            v = np.asarray(d[name], float)
+   265	            series[name] = v
+   266	        quality = np.asarray(d["SAP_QUALITY"], int)
+   267	    psf_present = bool(np.isfinite(series["PSF_CENTR1"]).any())
+   268	    # depth profile template from the real dip
+   269	    tt, f, _ = depth_fraction(t, flux, t_dip)
+   270	    rel = tt - t_dip
+   271	    f_clip = np.clip(f, 0, None)
+   272	    fmax = float(f_clip.max())
+   273	    t_min_flux = float(tt[np.argmax(f_clip)])
+   274	    result = {
+   275	        "kic": kic, "quarter": quarter, "t_dip_bkjd": t_dip,
+   276	        "lc_url": lc_url, "tpf_url": tpf_url,
+   277	        "ra_obj": ra_obj, "dec_obj": dec_obj,
+   278	        "psf_centroids_present": psf_present,
+   279	        "measured_fmax": fmax, "t_of_max_depth_bkjd": t_min_flux,
+   280	        "nominal_depth": depth_nom, "nominal_fwhm_h": fwhm_h,
+   281	    }
+   282	    # (a)+(b) for MOM (and PSF if present), errors from 50 control times
+   283	    rng = np.random.default_rng(RNG_SEED + kic)
+   284	    t_lo, t_hi = np.nanmin(t) + WINDOW_D, np.nanmax(t) - WINDOW_D
+   285	    controls = []
+   286	    while len(controls) < N_NULL:
+   287	        cand = rng.uniform(t_lo, t_hi)
+   288	        if abs(cand - t_dip) > 3.0:      # keep clear of the real dip
+   289	            controls.append(cand)
+   290	    for label, c1, c2 in (("MOM", "MOM_CENTR1", "MOM_CENTR2"),
+   291	                          ("PSF", "PSF_CENTR1", "PSF_CENTR2")):
+   292	        if not np.isfinite(series[c1]).any():
+   293	            result[label] = None
+   294	            continue
+   295	        meas = centroid_measurement(t, series[c1], series[c2], t_dip,
+   296	                                    rel, f_clip, quality)
+   297	        nulls = [centroid_measurement(t, series[c1], series[c2], c0,
+   298	                                      rel, f_clip, quality) for c0 in controls]
+   299	        nulls = [n for n in nulls if n is not None]
+   300	        shift_err = np.std([n["shift_px"] for n in nulls], axis=0, ddof=1)
+   301	        off_err = np.std([n["offset_px"] for n in nulls], axis=0, ddof=1)
+   302	        # robust (MAD) errors too, in case of outlier control windows
+   303	        def mad_err(vals):
+   304	            vals = np.asarray(vals)
+   305	            return 1.4826 * np.median(np.abs(vals - np.median(vals, axis=0)),
+   306	                                      axis=0)
+   307	        result[label] = {
+   308	            "shift_px": meas["shift_px"],
+   309	            "shift_err_px": shift_err.tolist(),
+   310	            "shift_err_mad_px": mad_err([n["shift_px"] for n in nulls]).tolist(),
+   311	            "shift_arcsec": (np.array(meas["shift_px"]) * PIXEL_ARCSEC).tolist(),
+   312	            "offset_px": meas["offset_px"],
+   313	            "offset_err_px": off_err.tolist(),
+   314	            "offset_err_mad_px": mad_err([n["offset_px"] for n in nulls]).tolist(),
+   315	            "offset_arcsec": (np.array(meas["offset_px"]) * PIXEL_ARCSEC).tolist(),
+   316	            "n_in_dip_cadences": meas["n_in"],
+   317	            "f_in_mean": meas["f_in_mean"],
+   318	            "n_controls": len(nulls),
+   319	            "control_offset_median_px": np.median(
+   320	                [n["offset_px"] for n in nulls], axis=0).tolist(),
+   321	        }
+   322	    # (c) difference image
+   323	    f_by_time = {round(float(x), 6): float(y) for x, y in zip(tt, f_clip)}
+   324	    diff = difference_image(tpf_path, t_dip, f_by_time)
+   325	    wcs = diff.pop("_wcs")
+   326	    result["difference_image"] = diff
+   327	    # (b) Gaia neighbours, projected into stamp pixels and CCD offset frame.
+   328	    # MOM_CENTR1/2 are CCD column/row; stamp x/y increase with col/row, so
+   329	    # neighbour offset from target in stamp pixels = offset in CCD pixels.
+   330	    tx, ty = diff["target_stamp_xy"]
+   331	    neighbours = gaia_neighbours(ra_obj, dec_obj, 20.0)
+   332	    for nb in neighbours:
+   333	        nx, ny = wcs.world_to_pixel_values(nb["ra"], nb["dec"])
+   334	        nb["stamp_xy"] = [float(nx), float(ny)]
+   335	        nb["offset_from_target_px"] = [float(nx - tx), float(ny - ty)]
+   336	    result["gaia_neighbours_20arcsec"] = neighbours
+   337	    return result
+   338	
+   339	
+   340	def main():
+   341	    ap = argparse.ArgumentParser()
+   342	    ap.add_argument("--outdir", default="comet_centroid_data")
+   343	    args = ap.parse_args()
+   344	    os.makedirs(args.outdir, exist_ok=True)
+   345	    results = []
+   346	    for kic, t_dip, depth, fwhm in TARGETS:
+   347	        res = analyse(kic, t_dip, depth, fwhm, args.outdir)
+   348	        results.append(res)
+   349	        mom = res["MOM"]
+   350	        print(f"KIC {kic} Q{res['quarter']} dip BKJD {t_dip} "
+   351	              f"fmax={res['measured_fmax']:.4f} "
+   352	              f"shift_px={np.round(mom['shift_px'],4)} "
+   353	              f"+/- {np.round(mom['shift_err_px'],4)} "
+   354	              f"offset_px={np.round(mom['offset_px'],3)} "
+   355	              f"+/- {np.round(mom['offset_err_px'],3)} "
+   356	              f"diff_centroid_minus_target_px="
+   357	              f"{np.round(res['difference_image']['centroid_minus_target_px'],3)}")
+   358	    out = os.path.join(args.outdir, "comet_centroid_results.json")
+   359	    with open(out, "w") as fh:
+   360	        json.dump(results, fh, indent=1)
+   361	    print("wrote", out)
+   362	
+   363	
+   364	if __name__ == "__main__":
+   365	    main()
