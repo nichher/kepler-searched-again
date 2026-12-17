@@ -37,12 +37,14 @@ def on_known(t, sigs):
     for src, lab, P, t0, d in sigs:
         if not P or P <= 0 or t0 is None:
             continue
+        # half the listed duration plus 0.1 d for ephemeris drift and the comet tail's offset
+        w = max(d / 2, 0.05) + 0.1
         ph = ((t - t0) / P + 0.5) % 1 - 0.5
-        if abs(ph * P) < max(d, 0.1) + 0.25:
+        if abs(ph * P) < w:
             return lab
-        if src != 'KOI':  # eclipsing binary: also the secondary eclipse near phase 0.5
+        if src.startswith('EB'):  # eclipsing binary: also the secondary eclipse near phase 0.5
             ph2 = ((t - t0) / P) % 1 - 0.5
-            if abs(ph2 * P) < max(d, 0.1) + 0.25:
+            if abs(ph2 * P) < w:
                 return lab + ' (2nd)'
     return ''
 
@@ -76,15 +78,17 @@ def main():
             allev.append((kic, flip, t, ses, asym, float(r['tau_d']), lop))
             if lop and ses > best.get((kic, flip), (0,))[0]:
                 best[(kic, flip)] = (ses, t, asym, float(r['tau_d']))
-    # Events that many stars share at the same time are spacecraft effects, not comets: count lopsided
-    # SES>=10 events (real and flipped pooled) per time bin and drop every event in bins far above the median.
-    lt = np.array([e[2] for e in allev if e[6] and e[3] >= 10])
-    lo, hi = np.floor(lt.min() / a.bin), np.floor(lt.max() / a.bin)
-    cnt = np.bincount((np.floor(lt / a.bin) - lo).astype(int), minlength=int(hi - lo) + 1)
+    # Events that many stars share at the same time are spacecraft effects, not comets: count the light
+    # curves (star and flip; real and flipped pooled) with a lopsided SES>=10 event in each time bin, each
+    # light curve once per bin, and drop every event in bins far above the median.
+    pairs = {(int(np.floor(e[2] / a.bin)), e[0], e[1]) for e in allev if e[6] and e[3] >= 10}
+    lb = np.array([b for b, _, _ in pairs])
+    lo, hi = lb.min(), lb.max()
+    cnt = np.bincount(lb - lo, minlength=int(hi - lo) + 1)
     limit = a.clust * np.median(cnt) + 3
     bad = {int(i + lo) for i in np.nonzero(cnt > limit)[0]}
     with open(os.path.join(a.out, 'bad_times.txt'), 'w') as f:
-        f.write(f'# {a.bin}-day bins with more than {limit:.1f} lopsided SES>=10 events (real+flipped); bin start in BKJD, count\n')
+        f.write(f'# {a.bin}-day bins with more than {limit:.1f} light curves (real+flipped) having a lopsided SES>=10 event; bin start in BKJD, count\n')
         for i in sorted(bad):
             f.write(f'{i * a.bin:.1f} {cnt[i - int(lo)]}\n')
     nall = len(allev)

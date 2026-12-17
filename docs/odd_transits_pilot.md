@@ -72,6 +72,33 @@ first version because of a bug the review found; once fixed, they picked up star
 stars gave a lopsided dip at SES ≥15), so they were left out. The known exocomet dips are all found with the
 short tails.
 
+## Wobble search: full-period false-alarm test (Dec 17)
+
+The planted test above set thresholds in a narrow window around each plant. This test ran both folds (plain and
+tolerant ±1 length) over every period from 1 to 300 days on the 340 quiet stars of the glow pilot, real and
+flipped, on free GitHub runners (`odd_fap.py`, `odd-fap.yml`; results and `table.txt` in `data/odd_full/fap02/`).
+28 of the 340 have a known transit, TCE or eclipsing binary and were dropped, leaving 624 blank runs. The z score
+is the same statistic the planted test used, so the new thresholds apply to it directly.
+
+Over all periods the blanks reach much higher z than in the narrow window, mostly from starspot and pulsation
+periods near 1–3 days that both folds pick up. Setting each method's threshold so 1 % of blank runs cross it,
+and (since a transit only dims) not counting a blank peak that the same star's flipped curve also shows:
+
+| Found at MES 14–20 (1 % false alarms) | no wobble | 1 length | 2 lengths | 4 lengths |
+|---|---|---|---|---|
+| Plain fold (z ≥ 13.8) | 24/28 | 15/31 | 6/29 | 6/31 |
+| Tolerant fold (z ≥ 9.3) | 12/28 | 16/31 | 8/29 | 7/31 |
+
+At MES 8–10 the plain fold finds 9 of 33 non-wobbling plants and the tolerant fold none. Without the flip veto
+the thresholds are higher still (plain 31.7, tolerant 11.4) and both lose most plants. At 5 % false alarms the plain
+fold is ahead or level on wobbling plants too (plain 21/10/7, tolerant 17/10/7 at 1/2/4 lengths). The flip veto
+was applied to the blanks only; the plants' flipped curves carry no planted signal, so it would rarely touch them.
+
+So once both folds face the same all-period test, **the tolerant fold no longer beats the plain fold**: it gains
+one or two wobbling plants and loses half the steady ones. The edge in the planted test came from its narrow
+window. A GPU version of the tolerant fold is not worth building. QATS still pays off on strong known wobblers
+(KOI-142), but only where single transits are already visible, which the main search finds anyway.
+
 ## Full comet run (Dec 17)
 
 The lopsided-dip search ran over the whole Kepler star list (199,995 of 200,038 stars; 39 had no files, 4
@@ -79,8 +106,8 @@ failed) on free GitHub runners, real and flipped light curves alike (`odd-hosted
 `data/odd_full/comet01/`).
 
 **Spacecraft effects first.** A dip seen by many stars at the same time is the spacecraft, not a comet. Times
-where far more stars than usual (more than 3 × median + 3, in half-day bins, real and flipped pooled) have a
-lopsided dip of SES ≥ 10 were cut: 180 bins, about 6% of the mission. This also cuts one of the six known
+where far more light curves than usual (more than 3 × median + 3, in half-day bins, real and flipped pooled, each
+light curve counted once per bin) have a lopsided dip of SES ≥ 10 were cut: 180 bins, about 6% of the mission. This also cuts one of the six known
 KIC 3542116 comet dips (day 1175.6), so a few real dips are lost this way.
 
 **Faint dips are noise.** Stars with no known transit or eclipse that have a lopsided dip, real vs flipped:
@@ -91,11 +118,12 @@ KIC 3542116 comet dips (day 1175.6), so a few real dips are lost this way.
 | Flipped | 7,863 | 2,337 | 972 | 289 | 98 |
 
 Below SES ~40 the flipped curves give as many lopsided dips as the real ones (flipped flares and starspots), so
-a faint lopsided dip on its own means nothing. Using the same cuts on both (no known signal, at most 3 such dips
-per star, nothing comparable in the other flip), the real curves have more only at the top: SES 50–100, 48 stars
-vs 25; SES 100–300, 25 vs 2 (`shortlist_ses20.csv`).
+a faint lopsided dip on its own means nothing. (Counts are among the 5 strongest dips kept per light curve; a
+lopsided dip weaker than a star's 5 strongest dips of any shape was not kept.) Using the same cuts on both (no known signal, at most 3 such dips
+per star, nothing comparable in the other flip), the real curves have more only at the top: SES 50 and up, 69 stars vs 27;
+SES 100 and up, 25 vs 2 (`shortlist_ses20.csv`).
 
-**What the strongest dips are.** The 90 dips with SES ≥ 50 on those 73 stars were drawn and sorted by eye
+**What the strongest dips are.** The 90 dips with SES ≥ 50 on those 69 stars were drawn and sorted by eye
 (`vet50/`, `tools/analysis/odd_comet_vet.py`):
 
 - 41 are in the first weeks of the mission (days 120–155), when the camera was still settling.
@@ -108,8 +136,9 @@ vs 25; SES 100–300, 25 vs 2 (`shortlist_ses20.csv`).
   published long-period single-transit lists (Herman et al. 2019, Kawahara & Masuda 2019,
   Foreman-Mackey et al. 2016; `data/known/known_longperiod_kics.csv`). Two are not in those lists:
   KIC 5125633 (8.4% deep, ~5 h, day 670.3) and KIC 9413755 (0.93% deep, ~12 h, day 1475.6). From the catalogue
-  star sizes both objects come out bigger than Jupiter (about 1.9 and 1.7 Jupiter radii, from the deepest point),
-  so they are most likely single eclipses by small stars, or a brown dwarf or giant planet. The star's light
+  star sizes, if each dip is the object crossing that star, the object is about 1.9 and 1.7 Jupiter radii (from
+  the deepest point): a small star or an inflated giant planet. A single dip cannot rule out a grazing eclipse
+  or a glitch. The star's light
   centre does not move during either dip once the slow pointing drift is removed (shift under 0.03 pixel per unit
   depth), so both dips are on the target star. One dip each; nothing more can be said from Kepler alone.
 
@@ -118,9 +147,9 @@ best-known odd dip in Kepler and five published single transits, and the false-a
 
 ## What a full run would need
 
-1. A full-period blank test for the wobble-tolerant fold, to set its real threshold.
-2. A GPU version (the tolerant fold is a max filter in front of the existing fold), with a cost test on a few
-   thousand stars before any spend.
+1. ~~A full-period blank test for the wobble-tolerant fold~~: done Dec 17 (above); the tolerant fold does not
+   beat the plain fold, so:
+2. ~~A GPU version of the tolerant fold~~: not worth building.
 3. For two-star planets, an orbit-consistency check on the single-dip lists.
 4. ~~The lopsided-dip search over all stars~~: done Dec 17 (above).
 

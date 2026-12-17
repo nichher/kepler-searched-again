@@ -18,7 +18,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dir', required=True); ap.add_argument('--known', required=True)
     ap.add_argument('--smin', type=float, default=20); ap.add_argument('--smax', type=float, default=300)
-    ap.add_argument('--fmax', type=float, default=8); ap.add_argument('--nmax', type=int, default=3)
+    ap.add_argument('--fmax', type=float, default=10, help='events file holds SES>=10 only, so lower values cut nothing extra'); ap.add_argument('--nmax', type=int, default=3)
     ap.add_argument('--bin', type=float, default=0.5)
     a = ap.parse_args()
     known = set()
@@ -52,9 +52,13 @@ def main():
     nr, nf = len(set(e[0] for e in out[0])), len(set(e[0] for e in out[1]))
     print(f'cuts: SES {a.smin}-{a.smax}, other flip < {a.fmax}, <= {a.nmax} dips per star')
     print(f'stars: real {nr}, flipped {nf}  (dips: real {len(out[0])}, flipped {len(out[1])})')
+    print('  (stars per SES band below can appear in two bands; totals above are unique stars)')
     for lo, hi in ((20, 30), (30, 50), (50, 100), (100, 300)):
         r = len({e[0] for e in out[0] if lo <= e[3] < hi}); fl = len({e[0] for e in out[1] if lo <= e[3] < hi})
         print(f'   SES {lo}-{hi}: real {r} stars, flipped {fl}')
+    for lo in (50, 100):
+        r = len({e[0] for e in out[0] if e[3] >= lo}); fl = len({e[0] for e in out[1] if e[3] >= lo})
+        print(f'   SES >= {lo} (unique stars): real {r}, flipped {fl}')
     path = os.path.join(a.dir, f'shortlist_ses{a.smin:g}.csv')
     with open(path, 'w') as f:
         w = csv.writer(f); w.writerow(['kic', 't_bkjd', 'ses', 'asym', 'tau_d', 'flipped_best_ses'])

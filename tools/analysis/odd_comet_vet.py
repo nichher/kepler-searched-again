@@ -18,7 +18,7 @@ import odd_batch as ob  # noqa: E402
 
 
 def measure(tg, r, t0):
-    """Depth (ppm, 3-cadence median at the bottom), points below half depth before/after the bottom,
+    """Depth (ppm, 3-cadence mean at the bottom; snr_point = that depth over the single-point scatter), points below half depth before/after the bottom,
     and post-dip deficit over the next 1 day relative to the scatter."""
     w = (tg > t0 - 0.75) & (tg < t0 + 1.5)
     x, y = tg[w], r[w]
