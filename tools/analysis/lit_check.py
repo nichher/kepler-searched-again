@@ -97,6 +97,12 @@ def period_in_text(P, text):
         return False
     for s in {f'{P:.2f}', f'{int(P * 100) / 100:.2f}'}:
         for m in re.finditer(r'(?<![\d.])' + re.escape(s) + r'\d*', text):
+            # the number as written must be our period rounded or truncated to ITS precision: '24.2479' and '24.25'
+            # match 24.2479, '24.255' does not (DeepSeek audit 2026-12-17)
+            tok = m.group(0); nd = len(tok.split('.')[1]) if '.' in tok else 0
+            x = float(tok)
+            if not (abs(round(P, nd) - x) < 1e-9 or abs(math.floor(P * 10 ** nd) / 10 ** nd - x) < 1e-9):
+                continue
             after = text[m.end():m.end() + 8]
             before = text[max(0, m.start() - 25):m.start()]
             if re.match(r'\s*(?:\\,|~)?\s*(?:d\b|days?\b)', after) or \

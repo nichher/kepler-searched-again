@@ -256,9 +256,19 @@ def check(c, tois, cache):
         tc = t0 + round(n_cyc) * P
         snr, _ = expected_snr(t, f, P, dur_d, depth)
         d, e, n, ntr = box_depth(t, f, P, tc, dur_d)
-        # transits covered at any phase: distinct cycles with data, scaled by duty cycle of the window
-        cyc = np.unique(np.floor((t - t.min()) / P))
-        res['ntr_cov'] = int(ntr) if res['phase_known'] else int(len(cyc))
+        # transits covered when the phase is unknown: the FEWEST transits with in-transit data over the phases scanned
+        # (distinct cycles spanned ignored sector and orbit gaps, so a long-period signal whose transits fell in gaps
+        # could be called TESS-contradicts; DeepSeek audit 2026-12-17)
+        if res['phase_known']:
+            res['ntr_cov'] = int(ntr)
+        else:
+            dt_cov = min(max(3 * drift, dur_d), P / 2)
+            cov = []
+            for tt in np.linspace(tc - dt_cov, tc + dt_cov, 41):
+                ph_ = ((t - tt) / P + 0.5) % 1.0 - 0.5
+                inn_ = np.abs(ph_ * P) < dur_d / 2
+                cov.append(len(np.unique(np.round((t[inn_] - tt) / P))))
+            res['ntr_cov'] = int(min(cov)) if cov else 0
         res['snr_exp'] = round(float(snr), 2)
         if np.isfinite(d) and e > 0:
             res['sig_pred'], res['depth_pred'] = round(d / e, 2), d
