@@ -35,7 +35,20 @@ KB_UNSAFE = ['sap_ratio', 'crowd_intr', 'crowdsap']
 
 
 def key(df):
-    return df['kic'].astype(int).astype(str) + '_' + df['period_d'].astype(float).round(4).astype(str)
+    return df['kic'].astype(int).astype(str) + '_' + df['period_d'].astype(float).round(5).astype(str)
+
+
+def unique_by_key(df, what):
+    """rows keyed by key(); keys that collide (two signals on one star within 1e-5 d) are dropped, not guessed"""
+    df = df.copy(); df['_k'] = key(df)
+    dup = df['_k'].duplicated(keep=False)
+    if dup.any():
+        print(f'{what}: {dup.sum()} rows with colliding kic+period keys dropped', file=sys.stderr)
+    return df[~dup]
+
+
+def passed(m):
+    return pd.to_numeric(m['pass'], errors='coerce').eq(1).to_numpy()
 
 
 def features(m, v, kb_safe=False):
@@ -52,10 +65,10 @@ def features(m, v, kb_safe=False):
     if not kb_safe:
         X['sap_over_crowd'] = X['sap_ratio'] / X['crowd_intr'].fillna(X['crowdsap'])
     if v is not None:
-        v = v.copy(); v['_k'] = key(v); v = v.drop_duplicates('_k').set_index('_k')
+        v = unique_by_key(v, 'views').set_index('_k')
         vv = v.reindex(m['_k'])
         d = pd.to_numeric(vv['depth_local'], errors='coerce').to_numpy()
-        d = np.where(np.abs(d) > 0, d, np.nan)
+        d = np.abs(np.where(np.abs(d) > 0, d, np.nan))   # a negative 'depth' (no dip) must not flip the views
         def block(prefix):
             cols = [c for c in v.columns if c.startswith(prefix)]
             return vv[cols].apply(pd.to_numeric, errors='coerce').to_numpy() / d[:, None]
@@ -82,10 +95,10 @@ def train(a):
     from sklearn.model_selection import GroupKFold, GroupShuffleSplit
     m, v = load(a.metrics, a.views)
     if a.labels:                     # vet_periodic's metrics do not carry the input's extra columns: join them back
-        lab = pd.read_csv(a.labels); lab['_k'] = key(lab)
-        m['_k'] = key(m)
+        lab = unique_by_key(pd.read_csv(a.labels), 'labels')
+        m = unique_by_key(m, 'metrics')
         m = m.drop(columns=[c for c in ('koi', 'disposition') if c in m]).merge(
-            lab[['_k', 'koi', 'disposition']].drop_duplicates('_k'), on='_k', how='inner').drop(columns='_k')
+            lab[['_k', 'koi', 'disposition']], on='_k', how='inner').drop(columns='_k')
     m = m[m['disposition'].isin(['CONFIRMED', 'FALSE POSITIVE'])].copy()
     if a.exclude_koi:
         m = m[~m['koi'].isin(a.exclude_koi)]
@@ -106,7 +119,7 @@ def train(a):
     clf = mk().fit(X.iloc[tr], y[tr])
     p = iso.predict(clf.predict_proba(X.iloc[te])[:, 1])
     snr = pd.to_numeric(m['snr'], errors='coerce').to_numpy()[te]
-    v24 = (m['pass'].astype(str) == '1').to_numpy()[te]
+    v24 = passed(m)[te]
     def rep(tag, s):
         if s.sum() < 10 or len(np.unique(y[te][s])) < 2:
             print(f'{tag}: too few rows ({s.sum()})'); return
@@ -144,7 +157,7 @@ def score(a):
     p = b['iso'].predict(raw)
     out = pd.DataFrame({'kic': m['kic'], 'period_d': m['period_d'], 'p_planet': np.round(p, 3)})
     if 'pass' in m:
-        out['v24_pass'] = (m['pass'].astype(str) == '1').astype(int)
+        out['v24_pass'] = passed(m).astype(int)
         out['disagree'] = np.where((out.v24_pass == 1) & (p < 0.5), 'v24-pass-model-fp',
                                    np.where((out.v24_pass == 0) & (p >= 0.5), 'v24-fail-model-planet', ''))
     for c in ('koi', 'disposition', 'fails', 'warn', 'snr', 'depth_ppm'):
