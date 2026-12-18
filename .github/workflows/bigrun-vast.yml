@@ -16,6 +16,11 @@ concurrency:                 # runs may overlap: each run labels its machines kr
 jobs:
   vast:
     runs-on: ubuntu-24.04
+    # TIME BUDGET (review 2026-12-18): everything is anchored at JOB_T0 (job start), never at a step's own start.
+    #   HARD_BY    = JOB_T0 + JOB_TIMEOUT_MIN - 60 min : machines must be finished (spend gate; scripts/kbonus_vast_machine.sh)
+    #   BENCH_STOP = HARD_BY + 10 min                  : every machine process gets TERM (its trap destroys), KILL 5 min later
+    #   then: retry list <= 5 min, destroy requests <= 8, interim artifact upload <= 10, confirm destroy <= 8, final upload <= 4
+    #   => the last step ends ~30 min before the job timeout. Every vastai / ssh / scp call has its own timeout.
     # Results live only on this runner until the artifact step (rented machines never see a token, and this workflow
     # has no write token), so the job must never reach its timeout: the spend gate derives a deadline (HARD_BY) from
     # JOB_TIMEOUT_MIN, machines are not started if their run cannot end by then and stop waiting with time left to copy
@@ -33,47 +38,54 @@ jobs:
           persist-credentials: false
       - name: Vast CLI and SSH key
         id: cli
+        timeout-minutes: 10
         run: |
           pip install -q vastai==1.14.0
-          vastai set api-key "$VAST_API_KEY" > /dev/null
-          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          timeout 60 vastai set api-key "$VAST_API_KEY" > /dev/null
+          echo "credit: $(timeout 90 vastai show user --raw | jq -r '.credit // .balance // "?"')"
           mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-$GITHUB_RUN_ID"
       - name: Offers
+        timeout-minutes: 15
         run: |
           source bigrun-vast.conf
           for g in $GPUS RTX_A4000 RTX_A5000 RTX_5090 L4 RTX_4070_Ti; do
             echo "== $g"
-            vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 verified=true rentable=true" -o 'dph_total' --raw \
+            timeout 90 vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 verified=true rentable=true" -o 'dph_total' --raw \
               | jq -r '.[0:4][] | "  $\(.dph_total * 1000 | round / 1000)/h  \(.cpu_cores_effective | floor) CPUs \(.cpu_name)  \(.cpu_ram / 1024 | floor) GB  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
           done
           echo "== interruptible (bid) offers, cheapest by min_bid + storage + download at KB_GB_PER_H=${KB_GB_PER_H:-0} GB/h"
           for g in $GPUS; do echo $g; done | sort -u | while read -r g; do
             echo "== $g (interruptible)"
-            vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=40 verified=true rentable=true ${EXTRA_Q:-}" --type=bid --storage 40 -o 'min_bid' --raw \
+            timeout 90 vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=40 verified=true rentable=true ${EXTRA_Q:-}" --type=bid --storage 40 -o 'min_bid' --raw \
               | jq -r --argjson gbh "${KB_GB_PER_H:-0}" '[.[] | select((.geolocation // "") | test("China|Hong Kong") | not)] | sort_by((.min_bid // 9) + (.storage_cost // 0) * 40 / 730 + (.inet_down_cost // 0) * $gbh) | .[0:6][]
                 | "  min_bid $\(.min_bid * 1000 | round / 1000)/h  on-demand $\(.dph_total * 1000 | round / 1000)/h  dl $\(.inet_down_cost // 0)/GB  \(.cpu_cores_effective | floor) CPUs  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
           done
       - name: Spend gate (before ANY paid step; scripts/bigrun_gate.sh)
         id: gate
         if: always() && steps.cli.outcome == 'success'
+        timeout-minutes: 10
         run: |
           set -u; set -a; source bigrun-vast.conf; set +a
           bash scripts/bigrun_gate.sh
       - name: GPU test (ACTION=gputest)
         if: always() && steps.gate.outcome == 'success'
-        timeout-minutes: 280
+        timeout-minutes: 317   # backstop only: the real stop is BENCH_STOP (job-start based), see the header
         run: |
           set -u; source bigrun-vast.conf
           [ "$ACTION" = gputest ] || { echo "ACTION=$ACTION"; exit 0; }
           [ "${GATE_PAID:-0}" = 1 ] || { echo "::error::spend gate did not price this run: nothing rented"; exit 1; }
-          r=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true); echo "ssh key: ${kid:-not parsed: $(echo "$r" | head -c 200)}"; echo "$kid" > /tmp/ssh_key_id
-          export TEST_SCRIPT MAX_RATE MIN_CPU
+          r=$(timeout 90 vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true); echo "ssh key: ${kid:-not parsed: $(echo "$r" | head -c 200)}"; echo "$kid" > /tmp/ssh_key_id
+          # ONE variable for gate and test: the gate priced GT_HOURS (= the machines' self-destroy), the test script reads the same
+          GT_HOURS=$GATE_GT_HOURS; export TEST_SCRIPT MAX_RATE MIN_CPU GT_HOURS STAGE
           declare -A rank; i=0
-          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/gt_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
+          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1))
+            lim=$(( BENCH_STOP - $(date +%s) )); [ "$lim" -gt 60 ] || { echo "no job time left for machine $i" > /tmp/gt_$i.log; i=$((i + 1)); continue; }
+            timeout -k 300 "$lim" bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/gt_$i.log 2>&1 &   # absolute (job-start based) stop
+            i=$((i + 1)); sleep 15; done; wait
           for j in $(seq 0 $((i - 1))); do cat /tmp/gt_$j.log; done
       - name: Bench
         if: always() && steps.gate.outcome == 'success'
-        timeout-minutes: 330   # backstop: machines end by HARD_BY (job start + 310 min); cleanup + artifact need the rest
+        timeout-minutes: 317   # backstop only: the real stop is BENCH_STOP = job start + 310 min (every machine process is wrapped in it)
         run: |
           set -u; source bigrun-vast.conf
           [ "$ACTION" = bench ] || { echo "ACTION=$ACTION: nothing rented"; exit 0; }
@@ -81,19 +93,20 @@ jobs:
           [ "${GATE_PAID:-0}" = 1 ] || { echo "::error::spend gate did not price this run: nothing rented"; exit 1; }
           HOURS=$GATE_HOURS; HOURLY_MAX=$GATE_HOURLY_MAX; DL_PRICE_MAX=$GATE_DL_PRICE_MAX
           n=$(echo $GPUS | wc -w)
-          kid=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
+          kid=$(timeout 90 vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
           echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
           # results stay on this runner (res/) and go to this run's artifact; nothing is pushed (permissions: contents: read)
           mkdir -p res/results/$STAGE; [ -f res/ledger.csv ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > res/ledger.csv
           export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG PULL_MIN NUM_GPUS EXTRA_Q SKIP_GEO KB_GB_PER_H INTERRUPTIBLE BID_MAX BID_MULT
           export HOURLY_MAX DL_PRICE_MAX BR_GATED HARD_BY FINAL_MIN
+          export DL_SHARE_USD=$GATE_DL_SHARE   # per-machine share of the download ceiling: the runtime download guard
           export MIN_INET="${MIN_INET:-200}" MIN_DISK="${MIN_DISK:-40}"
           . scripts/bigrun_lib.sh
           # sources with a complete result anywhere in this stage: live pulls, or verified batches (listed in batches.txt
           # with a matching sha256) whose listing succeeds -- a corrupt or truncated archive counts for nothing
           have() { { find res/results/$STAGE -path '*/live/stars/*.txt' 2>/dev/null
                      for m in res/results/$STAGE/*/; do br_verified_batches "${m%/}"; done \
-                       | while read -r t; do l=$(tar tzf "$t" 2>/dev/null) && printf '%s\n' "$l"; done; } \
+                       | while read -r t; do l=$(timeout 120 tar tzf "$t" 2>/dev/null) && printf '%s\n' "$l"; done; } \
                      | sed -n 's,.*stars/\([0-9]*\)\.txt$,\1,p' | sort -u; }
           # stage metadata BEFORE anything is rented: list, commit, run, shard layout (stage_missing.sh reads LIST from shards.conf)
           D=res/results/$STAGE; mkdir -p "$D"
@@ -122,7 +135,10 @@ jobs:
                 [ -s /tmp/todo_${i}_$t.txt ] || { echo "[shard $i] nothing left" >> /tmp/bench_$i.log; break; }
                 echo "[shard $i] attempt $t: $(wc -l < /tmp/todo_${i}_$t.txt) of $(wc -l < /tmp/shard_$i.txt) sources" >> /tmp/bench_$i.log
                 pt=""; [ "$i" = 0 ] && [ "$t" = 1 ] && pt="${PREEMPT_TEST_MIN:-}"
-                rc=0; PREEMPT_TEST_MIN="$pt" SKIP_IPS="$skip" SKIP_OFFERS="$skipo" bash scripts/kbonus_vast_machine.sh "$g" /tmp/todo_${i}_$t.txt "$r" >> /tmp/bench_$i.log 2>&1 || rc=$?
+                lim=$(( BENCH_STOP - $(date +%s) )); [ "$lim" -gt 120 ] || { echo "[shard $i] no job time left for attempt $t" >> /tmp/bench_$i.log; break; }
+                # absolute stop (job-start based): TERM at BENCH_STOP (the script's trap destroys the machine), KILL 5 min later
+                rc=0; PREEMPT_TEST_MIN="$pt" SKIP_IPS="$skip" SKIP_OFFERS="$skipo" timeout -k 300 "$lim" bash scripts/kbonus_vast_machine.sh "$g" /tmp/todo_${i}_$t.txt "$r" >> /tmp/bench_$i.log 2>&1 || rc=$?
+                [ $rc = 124 ] || [ $rc = 137 ] && echo "[shard $i] stopped at the job deadline (exit $rc)" >> /tmp/bench_$i.log
                 [ $rc = 2 ] || [ $rc = 3 ] || [ $rc = 6 ] || break
                 ip=$(grep -oE 'ssh://root@[0-9.]+' /tmp/bench_$i.log | tail -1 | cut -d@ -f2); skip="$skip $ip"; o=$(grep -oE 'offer [0-9]+:' /tmp/bench_$i.log | tail -1 | tr -dc 0-9); skipo="$skipo $o"
                 echo "[shard $i] attempt $t ended with exit $rc; replacing (skip $ip)" >> /tmp/bench_$i.log; sleep 15
@@ -133,42 +149,38 @@ jobs:
           for j in $(seq 0 $((n - 1))); do echo "################ machine $j"; cat /tmp/bench_$j.log; done
           # the retry list must exist: a failed generation fails this step (cleanup and the artifact still run: if: always())
           ok=1
-          LIST="$LIST" bash scripts/stage_missing.sh "$STAGE" || { echo "::error::stage_missing.sh failed: no retry list"; ok=0; }
+          LIST="$LIST" timeout 240 bash scripts/stage_missing.sh "$STAGE" || { echo "::error::stage_missing.sh failed: no retry list"; ok=0; }
           if [ "$ok" = 1 ]; then cp "$D/missing_all.txt" "$D/retry.txt" || { echo "::error::could not write $D/retry.txt"; ok=0; }; fi
-          echo "preempted machines: $(ls $D/*/PREEMPTED 2>/dev/null | wc -l); machines: $(ls -d $D/*-*/ 2>/dev/null | wc -l); quarantined batches: $(ls $D/*/quarantine/*.tgz 2>/dev/null | wc -l); unconfirmed destroys: $(ls $D/*/DESTROY_UNCONFIRMED 2>/dev/null | wc -l)"
+          echo "preempted machines: $(ls $D/*/PREEMPTED 2>/dev/null | wc -l); machines: $(ls -d $D/*-*/ 2>/dev/null | wc -l); quarantined batches: $(ls $D/*/quarantine/*.tgz 2>/dev/null | wc -l); unconfirmed destroys: $(ls $D/DESTROY_UNCONFIRMED.* 2>/dev/null | wc -l); download-guard stops: $(ls $D/*/DL_GUARD 2>/dev/null | wc -l)"
+          for f in $D/DESTROY_UNCONFIRMED.*; do [ -e "$f" ] && echo "::error::UNCONFIRMED DESTROY: $(basename "$f"): $(cat "$f")"; done
+          true
           # cost from the instances' own records (rate x uptime + billed download)
-          python3 tools/bigrun/stage_cost.py $D || true
+          timeout 60 python3 tools/bigrun/stage_cost.py $D || true
           [ "$ok" = 1 ]
-      - name: Clean up (every rented machine destroyed and confirmed, SSH key removed)
+      # Order (review 2026-12-18): destroy REQUESTS first (bounded, does not wait), then the artifact upload (results saved
+      # even if the provider hangs), then the blocking CONFIRMATION, then a small final upload with the cleanup record.
+      - name: Clean up 1/2 - destroy requests for every machine of this run (no waiting for confirmation)
         if: always()
-        timeout-minutes: 12
+        timeout-minutes: 8
         run: |
-          # "none left" only from a successful read of the instance list (review 2026-12-18: a failed read -- network or
-          # API error, non-JSON output -- used to give an empty list, i.e. "nothing left")
-          ours() {   # prints this run's instance ids; non-zero if the list could not be read (3 tries)
-            local js t
-            for t in 1 2 3; do
-              if js=$(timeout 90 vastai show instances --raw 2>/dev/null) && echo "$js" | jq -e 'type == "array"' >/dev/null 2>&1; then
-                echo "$js" | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'; return 0; fi
-              echo "could not read the instance list (try $t)" >&2; sleep 15
-            done
-            return 1
-          }
-          for t in 1 2 3; do
-            left=$(ours) || { left="?"; continue; }
-            [ -z "$left" ] && break
-            for id in $left; do echo "destroying leftover $id"; timeout 90 vastai destroy instance "$id" -y || timeout 90 vastai destroy instance "$id"; done
-            sleep 20
+          set -u
+          source bigrun-vast.conf 2>/dev/null || true
+          D=res/results/${STAGE:-unknown}; mkdir -p "$D"
+          # ids: this run's labelled instances (list read, 2 tries) + every id named by a DESTROY_UNCONFIRMED marker
+          ids=""
+          for t in 1 2; do
+            if js=$(timeout 60 vastai show instances --raw 2>/dev/null) && echo "$js" | jq -e 'type == "array"' >/dev/null 2>&1; then
+              ids=$(echo "$js" | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'); break; fi
+            echo "could not read the instance list (try $t)"; sleep 5
           done
-          read_ok=1; left=$(ours) || read_ok=0
-          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then timeout 90 vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi
-          echo "credit: $(timeout 90 vastai show user --raw | jq -r '.credit // .balance // "?"')"
-          [ "$read_ok" = 1 ] || { echo "::error::could not read the Vast instance list: this run's machines are NOT confirmed destroyed (check the console; labels start with $KLAB-)"; exit 1; }
-          echo "this run's instances still listed: ${left:-none}"
-          [ -z "$left" ] || { echo "::error::instances still listed: $left"; exit 1; }
-      - name: Keep results as an artifact (the only copy off the runner)
+          for f in "$D"/DESTROY_UNCONFIRMED.*; do [ -e "$f" ] && ids="$ids ${f##*.}"; done
+          ids=$(echo $ids | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u)
+          echo "destroy requests for: ${ids:-none listed}" | tee "$D/cleanup1.txt"
+          for id in $ids; do ( timeout 60 vastai destroy instance "$id" -y >/dev/null 2>&1 || timeout 60 vastai destroy instance "$id" >/dev/null 2>&1 ) & done
+          wait
+      - name: Keep results as an artifact (the only copy off the runner; before the blocking confirmation)
         if: always()
-        timeout-minutes: 12
+        timeout-minutes: 10
         uses: actions/upload-artifact@v4
         with:
           name: bigrun-vast-${{ github.run_id }}
@@ -178,3 +190,46 @@ jobs:
             /tmp/bench_*.log
           retention-days: 90
           if-no-files-found: warn
+      - name: Clean up 2/2 - confirm every rented machine is gone (loud), remove the SSH key
+        if: always()
+        timeout-minutes: 8
+        run: |
+          set -u
+          source bigrun-vast.conf 2>/dev/null || true
+          D=res/results/${STAGE:-unknown}; mkdir -p "$D"
+          # "none left" only from a successful read of the instance list (a failed read used to give an empty list)
+          ours() {   # prints this run's instance ids and marker ids still listed; non-zero if the list could not be read (3 tries)
+            local js t
+            for t in 1 2 3; do
+              if js=$(timeout 60 vastai show instances --raw 2>/dev/null) && echo "$js" | jq -e 'type == "array"' >/dev/null 2>&1; then
+                local m=""; for f in "$D"/DESTROY_UNCONFIRMED.*; do [ -e "$f" ] && m="$m ${f##*.}"; done
+                echo "$js" | jq -r --arg m "$m" '($m | split(" ") | map(select(. != "") | tonumber)) as $mk | .[] | select(((.label // "") | startswith(env.KLAB + "-")) or (.id as $i | $mk | index($i) != null)) | .id'; return 0; fi
+              echo "could not read the instance list (try $t)" >&2; sleep 10
+            done
+            return 1
+          }
+          for t in 1 2 3; do
+            left=$(ours) || { left="?"; continue; }
+            [ -z "$left" ] && break
+            for id in $left; do echo "destroying leftover $id"; timeout 45 vastai destroy instance "$id" -y || timeout 45 vastai destroy instance "$id"; done
+            sleep 15
+          done
+          read_ok=1; left=$(ours) || read_ok=0
+          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then timeout 60 vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi
+          echo "credit: $(timeout 60 vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          { echo "read_ok=$read_ok still_listed=${left:-none}"; } > "$D/cleanup2.txt"
+          [ "$read_ok" = 1 ] || { echo "::error::could not read the Vast instance list: this run's machines are NOT confirmed destroyed (check the console; labels start with $KLAB-)"; exit 1; }
+          echo "this run's instances still listed: ${left:-none}"
+          [ -z "$left" ] || { echo "::error::instances still listed: $left"; exit 1; }
+      - name: Keep the cleanup record (small final upload)
+        if: always()
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: bigrun-vast-${{ github.run_id }}-cleanup
+          path: |
+            res/results/*/DESTROY_UNCONFIRMED.*
+            res/results/*/cleanup*.txt
+          retention-days: 90
+          if-no-files-found: ignore

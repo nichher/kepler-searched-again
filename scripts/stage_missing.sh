@@ -44,3 +44,6 @@ comm -23 /tmp/sm_partial.txt /tmp/sm_complete.txt > /tmp/sm_partial_only.txt
 { comm -23 /tmp/sm_list.txt /tmp/sm_have.txt; comm -12 /tmp/sm_list.txt /tmp/sm_partial_only.txt; } | sort -u > "$D/missing_all.txt.tmp" \
   && mv -f "$D/missing_all.txt.tmp" "$D/missing_all.txt" || { echo "could not write $D/missing_all.txt"; exit 1; }
 echo "listed $(wc -l < /tmp/sm_list.txt), have $(comm -12 /tmp/sm_list.txt /tmp/sm_have.txt | wc -l), partial $(comm -12 /tmp/sm_list.txt /tmp/sm_partial_only.txt | wc -l), missing_all $(wc -l < "$D/missing_all.txt") -> $D/missing_all.txt"
+# destroys that could not be confirmed (markers are files directly under the stage dir, written even before a machine dir exists)
+nu=$(ls "$D"/DESTROY_UNCONFIRMED.* 2>/dev/null | wc -l)
+[ "$nu" = 0 ] || { echo "::error::$nu UNCONFIRMED DESTROY marker(s) in $D: $(ls "$D"/DESTROY_UNCONFIRMED.* | sed 's,.*/,,' | tr '\n' ' ')"; }
