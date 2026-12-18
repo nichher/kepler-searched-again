@@ -209,7 +209,7 @@ Stages (projection before each from the previous stage's actual $/1,000; stop if
 
 | Stage | Sources | Machines | Projection | Actual |
 |---|---:|---:|---:|---|
-| s1 (with preemption test) | 2,000 | 3 | ~$0.5-1 (worst case gate $5) | pending |
+| s1 (with preemption test) | 2,000 | 3 | ~$0.5-1 (worst case gate $5) | not launched: the push of ACTION=bench to bigrun-launch was blocked by the auto-mode permission check (2026-12-18); needs Nick's explicit OK in the session |
 | s2 | 20,000 | ~10-15 | from s1 | — |
 | s3 | 55,987 | ~20 | from s1+s2 | — |
 
