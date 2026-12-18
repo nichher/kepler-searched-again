@@ -12,5 +12,9 @@ Check specifically:
 5. K2 transit mode (shift percadence): per-cadence shift fit with Gaia-fixed flux ratios; shifts inside transit
    and injection windows predicted from POS_CORR1/2 regressed on nearby unmasked cadences; transit_depth() local
    linear baselines. Any time-unit error (t0 is MJD, TPF TIME is BKJD = MJD - 54832.5)?
-6. Injection test: is the leakage matrix computed correctly (cosine component of the injected period)?
+6. decorrelate(): K2 per-source quadratic regression on pointing shift + slow trend, fitted outside signal
+   windows; composite faint-source column. Could either remove or create a transit-depth signal?
+7. Injection test: is the leakage matrix computed correctly (cosine component of the injected period)?
 List each real bug with line number and a concrete fix. Say "no bug" for items that are fine. Be brief.
+
+Keep your reasoning short and put the findings in the answer.
