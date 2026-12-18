@@ -81,6 +81,9 @@ raw (the v2.5 rule) and the row warns 'secondary-unconfirmable'; the global SEC_
 missing odd_even_p_emp is recomputed from odd_even_sig_emp and odd_even_dof_emp (v2.5 rows without dof: |t| >= 3); a parity
 class with < 2 events warns 'odd-even-untested'; welch_dof / two_sided_p return NaN for NaN, zero or infinite inputs; round_row
 keeps every verdict-relevant value on its side of its threshold.
+v2.6.2 (autovet loop, patches #4 and #15; verdict-only, no new metric columns): a secondary with sec_sig >= 10 fails from 1 % of the
+transit depth (was 3 %; the occultation exemption still applies); wing_frac > 0.4 and wing_sig > 10 fails 'wide-dip-strong' (the
+looser wide-dip stays a warning). Held-out main01+02: 0 of 207 confirmed planets change verdict.
 Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
 difference image); wide-dip when
@@ -993,7 +996,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-VERSION = '2.6.1'
+VERSION = '2.6.2'
 
 
 def welch_dof(e1, n1, e2, n2):
@@ -1156,7 +1159,8 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
             ss = g('sec_sig') if sec_conf else ss_scaled
     else:
         ss = ss_scaled
-    sec_hit = ss >= 5 and g('sec_depth_ppm') > cu.get('sec_frac', 0.03) * g('depth_ppm')
+    sfrac = cu.get('sec_frac', 0.03) if ss < 10 else 0.01      # v2.6.2: a >= 10 sigma secondary fails from 1 % of the depth
+    sec_hit = ss >= 5 and g('sec_depth_ppm') > sfrac * g('depth_ppm')
     if mode == 'tier' and not sec_hit:
         sec_hit = g('sec_sig') >= 3 and g('sec_depth_ppm') >= 0.10 * g('depth_ppm')
     if sec_hit:
@@ -1296,7 +1300,10 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if not 0 < g('depth_ppm') < 50000: f.append('depth')
     # dip not confined to the transit window (modulation, wide eclipse): see wing_frac in vet()
     # warning only: as a failure it cost 4 of 207 held-out confirmed planets (main01+02) for 1 false positive
-    if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3: warn.append('wide-dip')
+    if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3:
+        warn.append('wide-dip')
+        # v2.6.2: a very strong positive wing excess is not a confined transit (inverted/variable light curves)
+        if g('wing_frac') > 0.4 and g('wing_sig') > 10: f.append('wide-dip-strong')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
     if g('shape') < 0.3: warn.append('v-shape')     # v2.5 (MAI-2): computed but unused before; a warning only
