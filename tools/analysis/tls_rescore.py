@@ -127,7 +127,7 @@ def match(r, P, ep, dur_d):
     return int(pm and k == 1), int(pm and k == 1 and em)
 
 
-MIN_KEPT = 30000        # cadences left after masking (a full 4-year long-cadence light curve has ~65,000)
+MIN_KEPT = 8000          # cadences left after masking (~170 d; a full 4-year long-cadence light curve has ~65,000)
 MIN_KEPT_FRAC = 0.7     # ... and at least this fraction of the star's valid cadences
 
 
