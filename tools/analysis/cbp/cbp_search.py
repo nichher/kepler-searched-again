@@ -27,8 +27,11 @@ WIDTHS = [4, 6, 8, 12, 16, 24, 36]   # cadences: 2 h .. 18 h
 SNR_MIN = 5.0
 ETV_PAD_H = 3.0
 ECL_CORE_PAD_H = 0.5
-DETREND_WINS = (1.0, 1.5, 2.5)   # v2: an event must survive several detrendings
-DETREND_WIN = 1.5
+DETREND_WINS = (1.0, 1.5, 2.5, 3.0)   # v2: an event must survive several detrendings
+DETREND_WIN = 1.5                # main detrending for boxes < LONG_W cadences
+DETREND_WIN_LONG = 2.5           # main detrending for boxes >= LONG_W cadences (a 1.5-d window eats 12-18 h dips)
+LONG_W = 24                      # 12 h
+FLARE_SIG = 3.0
 
 
 def load_mask(path):
@@ -119,9 +122,14 @@ def etv_divide(t, f, P, t0, wins, tm):
             tt, ff = t[i:j], f[i:j]
             ds = np.arange(-S, S + 1e-9, 2.0 / 1440)
             chi = ((ff[None, :] - tm((tt[None, :] - ds[:, None] - t0) / P)) ** 2).sum(1)
-            bd = float(ds[int(np.argmin(chi))])
+            kb = int(np.argmin(chi))
+            bd = float(ds[kb])
             r[i:j] = ff / tm((tt - bd - t0) / P)
-            pp = ECL_CORE_PAD_H / 24.0 / P
+            if kb == 0 or kb == ds.size - 1:
+                m[i:j] = True          # best shift sits on the search boundary: the alignment is not trusted
+                shifts.append(round(float(bd), 5))
+                continue
+            pp = max(ECL_CORE_PAD_H / 24.0 / P, 0.25 * (b - a))
             core = np.mod((tt - bd - t0) / P - (a - pp), 1.0) <= (b - a) + 2 * pp
             m[i:j] |= core
             shifts.append(round(float(bd), 5))
@@ -136,7 +144,7 @@ def in_windows(ph, wins):
     return m
 
 
-def box_events(t, f, gaps_t, sign):
+def box_events(t, f, gaps_t, sign, widths=None):
     """f detrended (1 = baseline). sign=+1 searches dips, -1 searches the flipped curve."""
     x = (1.0 - f) * sign                       # positive = dip in the searched sense
     i = np.round((t - t[0]) / CAD).astype(int)
@@ -146,7 +154,7 @@ def box_events(t, f, gaps_t, sign):
     cg = np.concatenate([[0], np.cumsum(g)]); cv = np.concatenate([[0], np.cumsum(v)])
     tgrid = t[0] + np.arange(n) * CAD
     found = []
-    for w in WIDTHS:
+    for w in (widths or WIDTHS):
         if n <= w:
             continue
         s = cg[w:] - cg[:-w]; c = cv[w:] - cv[:-w]
@@ -191,6 +199,41 @@ def box_events(t, f, gaps_t, sign):
         out.append(dict(t=round(tc, 4), dur_h=round(dur_h, 2), depth_ppm=round(depth * 1e6, 1),
                         snr=round(float(snr), 2), cover=round(float(frac), 2), gap_dist_d=round(float(edge), 2)))
     return out
+
+
+def clip_flares(fl):
+    """Flares (positive, fast rise, slow decay) are astrophysical and one-sided, so they must not set the
+    false-alarm scale of the flipped control. A flare here is a run of >= 2 consecutive cadences above
+    FLARE_SIG x robust sigma that is either >= 3 cadences long with its peak (> 4.5 sigma) in the first third,
+    or <= 3 cadences long peaking above 6 sigma; the run plus 1 cadence before and 4 after is set to the
+    baseline. Symmetric bumps are left alone, so the control keeps the red noise that also produces false
+    dips; the status line reports the count of the same pattern on the mirrored (dip) side as a bias check."""
+    out = fl.copy()
+    sg = 1.4826 * np.median(np.abs(fl - np.median(fl)))
+    if not sg > 0:
+        return out, 0
+    hi = (fl - 1.0) > FLARE_SIG * sg
+    d = np.diff(np.concatenate([[0], hi.astype(int), [0]]))
+    n = 0
+    for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0]):
+        L = b - a
+        if L < 2:
+            continue
+        pk = int(np.argmax(fl[a:b]))
+        amp = fl[a + pk] - 1.0
+        if L >= 4 and pk <= 0.25 * (L - 1) and amp > 5 * sg and fl[b - 1] - 1.0 < 0.5 * amp:
+            out[max(0, a - 1):min(fl.size, b + 4)] = 1.0
+            n += 1
+    return out, n
+
+
+def merge_events(found):
+    found = sorted(found, key=lambda e: -e['snr'])
+    keep = []
+    for e in found:
+        if all(abs(e['t'] - q['t']) > 0.5 for q in keep):
+            keep.append(e)
+    return keep
 
 
 def run_star(args):
@@ -266,15 +309,36 @@ def run_star(args):
     fl = fls[DETREND_WIN]
     dt = np.diff(t1)
     gaps_t = np.concatenate([t1[:-1][dt > 0.5], t1[1:][dt > 0.5]])
+    padw = pad_windows(wins, P)
+    SHORT = [w for w in WIDTHS if w < LONG_W]; LONG = [w for w in WIDTHS if w >= LONG_W]
     ev = []
+    nflare = nmirror = 0
     for sign, lab in ((1, 'dip'), (-1, 'flip')):
-        others = [box_events(t1, fls[wl], gaps_t, sign) for wl in DETREND_WINS if wl != DETREND_WIN]
-        for e in box_events(t1, fl, gaps_t, sign):
-            # n_detrend: how many detrendings (of len(DETREND_WINS)) find the event within 0.3 d with
-            # at least half the SNR (the main 1.5-d one always counts)
-            nd = 1 + sum(1 for L in others if any(abs(o['t'] - e['t']) <= 0.3 and o['snr'] >= 0.5 * e['snr']
-                                                  for o in L))
-            e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4), n_detrend=nd)
+        if sign < 0:      # flipped control: flares clipped first (same cadences in every detrending)
+            cl, nflare = clip_flares(fls[DETREND_WIN])
+            nmirror = clip_flares(2.0 - fls[DETREND_WIN])[1]
+            fmask = cl != fls[DETREND_WIN]
+            use = {k: np.where(fmask, 1.0, v) for k, v in fls.items()}
+        else:
+            use = fls
+        allw = {wl: box_events(t1, use[wl], gaps_t, sign) for wl in DETREND_WINS}
+        main = merge_events(box_events(t1, use[DETREND_WIN], gaps_t, sign, SHORT)
+                            + box_events(t1, use[DETREND_WIN_LONG], gaps_t, sign, LONG))
+        for e in main:
+            # n_detrend: how many detrendings find the event within 0.3 d with at least half the SNR.
+            # Boxes >= 12 h: main 2.5 d, compared with 1.5 and 3.0 d; shorter: main 1.5 d, compared with
+            # 1.0 and 2.5 d (the main one always counts).
+            oth = (1.5, 3.0) if e['dur_h'] >= LONG_W * CAD * 24 - 0.01 else (1.0, 2.5)
+            nd = 1 + sum(1 for wl in oth if any(abs(o['t'] - e['t']) <= 0.3 and o['snr'] >= 0.5 * e['snr']
+                                                for o in allw[wl]))
+            # in_pad: the box overlaps a padded eclipse window (unshifted phase; the pad covers the ETV
+            # search range), where template-division residuals (ETV, apsidal motion, depth changes) can
+            # leave one-sided dips; cbp_group drops these
+            hw = e['dur_h'] / 48.0
+            tt3 = np.array([e['t'] - hw, e['t'], e['t'] + hw])
+            ip = int(in_windows(np.mod((tt3 - t0) / P, 1.0), padw).any())
+            e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4), n_detrend=nd,
+                     in_pad=ip)
             ev.append(e)
     for e in inj:
         e['masked'] = int(np.min(np.abs(t1 - e['t'])) > 0.1)   # injected into masked or absent data
@@ -282,7 +346,7 @@ def run_star(args):
     ev += inj
     noise = 1.4826 * np.median(np.abs(fl - np.median(fl)))
     etv = float(np.std(shifts) * 1440) if len(shifts) > 3 else 0.0
-    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f} etv_rms_min={etv:.1f}', ev
+    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f} etv_rms_min={etv:.1f} flares={nflare} mirror={nmirror}', ev
 
 
 def main():
@@ -290,7 +354,7 @@ def main():
     nproc = int(sys.argv[5]) if len(sys.argv) > 5 else 2
     mask = load_mask(maskf)
     rows = list(csv.DictReader(open(sample)))
-    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'note']
+    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'in_pad', 'note']
     stat = open(outf.replace('.csv', '_status.txt'), 'w')
     with open(outf, 'w', newline='') as fo, ProcessPoolExecutor(nproc) as ex:
         w = csv.DictWriter(fo, fieldnames=fields)

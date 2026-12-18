@@ -8,7 +8,7 @@
    not known here, so only phase 0 +- 0.03 is flagged) and dips within 0.25 d of another star's dip
    (shared systematics).
 Usage: cbp_group.py EVENTS.csv KNOWN.txt OUT_PREFIX [FA_RATE] [all_known_signals.csv]
-Writes OUT_PREFIX_thresholds.txt and OUT_PREFIX_stars.csv; prints a summary."""
+Writes OUT_PREFIX_thresholds.txt, OUT_PREFIX_thr.json (duration-binned thresholds) and OUT_PREFIX_stars.csv; prints a summary."""
 import csv, sys, collections, numpy as np
 
 ev_f, known_f, outp = sys.argv[1:4]
@@ -17,7 +17,10 @@ known = {l.split()[0]: l.split()[1] for l in open(known_f) if l.strip() and not 
 ev = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip')]
 nstar = len({e['kic'] for e in ev}) or 1
 def clean(e):
-    return float(e['gap_dist_d']) >= 0.3 and abs(float(e['depth_ppm'])) <= 5e4 and float(e['cover']) >= 0.75
+    # n_detrend >= 2: the event must survive at least two detrendings; in_pad: boxes overlapping a padded
+    # eclipse window are dropped (eclipse-removal residuals). Old event files without these columns pass.
+    return (float(e['gap_dist_d']) >= 0.3 and abs(float(e['depth_ppm'])) <= 5e4 and float(e['cover']) >= 0.75
+            and int(float(e.get('n_detrend') or 2)) >= 2 and not int(float(e.get('in_pad') or 0)))
 ev = [e for e in ev if clean(e)]
 # known ephemerides (KOIs, TCEs, Kirk 2016 EBs): a dip within max(duration, 0.3 d) of a predicted
 # transit of any known signal on the same star is labelled 'known' and kept out of the candidate list
@@ -54,11 +57,22 @@ with open(f'{outp}_thresholds.txt', 'w') as fo:
         print(line); fo.write(line + '\n')
     fo.write(f'threshold (flipped rate {FA}/star): {thr:.2f}\n')
 print(f'threshold at flipped rate {FA}/star: SNR {thr:.2f}')
-# flares contaminate the flipped control at 2 h; for boxes >= 3 h a separate, lower threshold
-fl3 = np.sort([float(e['snr']) for e in ev if e['kind'] == 'flip' and e['kic'] not in known
-               and float(e['dur_h']) >= 2.5])[::-1]
-THR3 = max(float(fl3[k - 1]) if fl3.size >= k else 7.0, 7.0)
-print(f'threshold for boxes >= 3 h at flipped rate {FA}/star: SNR {THR3:.2f}')
+# duration-aware thresholds: flipped events (flares already clipped in cbp_search) split by box duration;
+# each bin's threshold is the flipped SNR at FA / NBIN per star, never below 7
+BINS = [(0, 2.5), (2.5, 5), (5, 10), (10, 99)]
+def dbin(d):
+    return next(i for i, (lo, hi) in enumerate(BINS) if lo <= d < hi)
+kb = max(1, int(round(FA * nctl / len(BINS))))
+THRB = []
+for lo, hi in BINS:
+    x = np.sort([float(e['snr']) for e in ev if e['kind'] == 'flip' and e['kic'] not in known
+                 and lo <= float(e['dur_h']) < hi])[::-1]
+    THRB.append(max(float(x[kb - 1]) if x.size >= kb else 7.0, 7.0))
+import json
+json.dump(dict(bins=BINS, thr=THRB, fa=FA, nctl=nctl, k_per_bin=kb), open(f'{outp}_thr.json', 'w'))
+print('thresholds by box duration (h):', ', '.join(f'{lo}-{hi}: {t:.2f}' for (lo, hi), t in zip(BINS, THRB)))
+def above(e):
+    return float(e['snr']) >= THRB[dbin(float(e['dur_h']))]
 # shared-time flag across stars
 alld = np.sort([float(e['t']) for e in ev if e['kind'] == 'dip'])
 def shared(t):
@@ -66,7 +80,7 @@ def shared(t):
 by = collections.defaultdict(list)
 nknown = 0
 for e in ev:
-    if e['kind'] == 'dip' and (float(e['snr']) >= thr or (float(e['dur_h']) >= 2.5 and float(e['snr']) >= THR3)):
+    if e['kind'] == 'dip' and above(e):
         if known_match(e['kic'], float(e['t'])):
             nknown += 1
             continue
