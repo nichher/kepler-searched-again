@@ -10,7 +10,8 @@ global). The model is scikit-learn's HistGradientBoostingClassifier (no external
   train   python3 second_vetter.py train --metrics M.csv --views V.csv --labels L.csv --model model.pkl
           [--exclude-koi K04024.01] [--kb-safe]
           Stars are split 80/20 by KIC (no star in both sets). Isotonic calibration is fitted on out-of-fold
-          predictions of the training stars (5 group folds). Prints AUC, accuracy at 0.5, Brier score, the same
+          predictions of the training stars (5 group folds) for the test report. The saved scoring model is 5
+          group-fold models on all labelled rows, calibrated on their out-of-fold predictions. Prints AUC, accuracy at 0.5, Brier score, the same
           for SNR < 20 rows, and the v2.4 pass/fail accuracy on the same test rows.
   score   python3 second_vetter.py score --metrics M.csv --views V.csv --model model.pkl --out scores.csv
           Writes kic, period_d, p_planet (calibrated), v24_pass, and a 'disagree' column
@@ -123,9 +124,15 @@ def train(a):
         s = bins == b
         if s.any():
             print(f'  calib p in [{b/5:.1f},{(b+1)/5:.1f}): n={s.sum()} mean p={p[s].mean():.2f} planet frac={y[te][s].mean():.2f}')
-    # final model on all rows for scoring (calibration map from the training-set out-of-fold fit)
-    full = mk().fit(X, y)
-    pickle.dump(dict(model=full, iso=iso, cols=list(X.columns), kb_safe=a.kb_safe), open(a.model, 'wb'))
+    # scoring model: 5 group-fold models on all labelled rows; their out-of-fold predictions calibrate the mean
+    # of the 5 (each model only scores stars it did not see during the out-of-fold fit)
+    models, oof_all = [], np.full(len(y), np.nan)
+    for f_tr, f_va in GroupKFold(5).split(X, y, groups):
+        clf = mk().fit(X.iloc[f_tr], y[f_tr]); models.append(clf)
+        oof_all[f_va] = clf.predict_proba(X.iloc[f_va])[:, 1]
+    iso_all = IsotonicRegression(out_of_bounds='clip', y_min=0, y_max=1).fit(oof_all, y)
+    print(f'all-rows out-of-fold AUC={roc_auc_score(y, oof_all):.3f} (calibration for scoring)')
+    pickle.dump(dict(models=models, iso=iso_all, cols=list(X.columns), kb_safe=a.kb_safe), open(a.model, 'wb'))
     print('saved', a.model)
 
 
@@ -133,7 +140,8 @@ def score(a):
     m, v = load(a.metrics, a.views)
     b = pickle.load(open(a.model, 'rb'))
     X = features(m, v, b['kb_safe']).reindex(columns=b['cols'])
-    p = b['iso'].predict(b['model'].predict_proba(X)[:, 1])
+    raw = np.mean([mdl.predict_proba(X)[:, 1] for mdl in b['models']], axis=0)
+    p = b['iso'].predict(raw)
     out = pd.DataFrame({'kic': m['kic'], 'period_d': m['period_d'], 'p_planet': np.round(p, 3)})
     if 'pass' in m:
         out['v24_pass'] = (m['pass'].astype(str) == '1').astype(int)
