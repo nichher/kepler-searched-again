@@ -230,6 +230,17 @@ def test_verdict_requires_95_percent_dominance():
     assert ts.verdict_from_draws(weak, ['t', 'n'], 't', zmin=50.0)['verdict'] == 'INCONCLUSIVE'
 
 
+def test_verdict_nan_draw_dropped_for_every_source():
+    rng = np.random.default_rng(2)
+    D = 100
+    t = 5 + rng.normal(0, 0.3, D)
+    n = rng.normal(0, 0.3, D)
+    n[3] = np.nan                      # one failed draw must not hand the win to the other source or vanish a source
+    v = ts.verdict_from_draws({'t': t, 'n': n}, ['t', 'n'], 't')
+    assert set(v['frac_win']) == {'t', 'n'} and v['n_draws'] == D - 1 and v['verdict'] == 'ON TARGET'
+    assert ts.verdict_from_draws({'t': np.full(5, np.nan), 'n': np.zeros(5)}, ['t', 'n'], 't')['verdict'] == 'INCONCLUSIVE'
+
+
 # ---------------------------------------------------------------- 2. errors
 def test_block_bootstrap_error_exceeds_iid_for_red_noise():
     rng = np.random.default_rng(4)

@@ -613,8 +613,14 @@ def verdict_from_draws(S, ids, target_id, cl=0.95, zmin=3.0, z_floor_err=None, s
     """S: dict sid -> array (D,) of signed signal in each draw (position/PRF/noise ensemble).
     Winner of a draw = source with the largest signal. A host is called only if it wins >= cl of the draws AND
     its mean signal is >= zmin x max(ensemble sigma, z_floor_err[sid]). Returns a dict."""
-    ids = [s for s in ids if s in S and np.all(np.isfinite(S[s]))]
+    ids = [s for s in ids if s in S]
+    fin = np.all([np.isfinite(S[s]) for s in ids], axis=0)           # one common mask: a NaN draw is dropped for everyone
+    if small is not None:
+        small = np.asarray(small)[fin] if len(small) == len(fin) else small
+    S = {s: np.asarray(S[s])[fin] for s in ids}
     M = np.array([S[s] for s in ids])
+    if M.ndim < 2 or M.shape[1] == 0:
+        return dict(frac_win={}, n_draws=0, verdict='INCONCLUSIVE', best=None, best_frac=0.0, z=0.0, cl=cl, zmin=zmin)
     win = np.argmax(M, axis=0)
     frac = {s: float(np.mean(win == j)) for j, s in enumerate(ids)}
     res = dict(frac_win=frac, n_draws=int(M.shape[1]))
@@ -759,6 +765,10 @@ def combine_harmonic(a, recs, draws, ids_all, cands, ctx):
     SA = sum(comb[c]['a_e'] for c in cs)
     SB = sum(comb[c]['b_e'] for c in cs)
     phi = math.atan2(SB, SA)
+    if math.hypot(SA, SB) < 0.3 * sum(math.hypot(comb[c]['a_e'], comb[c]['b_e']) for c in cs):
+        # cancelling / anti-phase candidates: the summed phase is ill-defined, use the strongest source's phase
+        cb = max(cs, key=lambda c: math.hypot(comb[c]['a_e'], comb[c]['b_e']))
+        phi = math.atan2(comb[cb]['b_e'], comb[cb]['a_e'])
     sgn = lambda A, B: A * math.cos(phi) + B * math.sin(phi)
     S_noise = {c: np.array([sgn(x, y) for x, y in comb[c]['noise_boots']]) for c in cs}
     S_ens = {}
@@ -766,6 +776,9 @@ def combine_harmonic(a, recs, draws, ids_all, cands, ctx):
         vals = []
         for d in range(len(draws)):
             abq = {r['qi']: r['draws'][d][c] for r in recs if r['draws'][d] is not None and c in r['draws'][d]}
+            if set(abq) != set(Wd[c]):         # a TPF failed for this draw: the draw is not comparable, drop it
+                vals.append(np.nan)
+                continue
             res = _avg_ab(abq, Wd[c], kap)
             vals.append(sgn(*res[0]) if res else np.nan)
         S_ens[c] = np.array(vals)
@@ -777,6 +790,8 @@ def combine_transit(a, recs, draws, ids_all, cands, ctx):
     sids = sorted({s for r in recs for s in r['nom']})
     ne = [len(r['plan']) for r in recs]
     NE = sum(ne)
+    if NE == 0:
+        raise RuntimeError('no transit events with enough in/out-of-transit cadences')
     off = np.cumsum([0] + ne)
 
     def pool(getter):
