@@ -534,18 +534,27 @@ def event_plan(t, P, t0, dur):
 
 def event_depths(plan, f):
     """Per-event depth (in-transit mean against a straight line fitted to the event's local out-of-transit
-    data) and its weight, for one source. Returns arrays (ds, ws), or None."""
-    ds, ws = [], []
+    data) and its weight, for one source. Weights use ONE noise level per light curve (median over events of the
+    out-of-transit residual variance, dof-corrected) times the event's own 1/n_in + 1/n_out: a per-event variance
+    from ~10 cadences is so noisy that one event can carry >70 % of the weight (seen on EPIC 249716110), and
+    the weighted mean then has a variance far above its quoted iid error. Returns arrays (ds, ws)."""
+    ds, ws, var, nn = [], [], [], []
     for i_in, i_out, dt in plan:
         if not (np.all(np.isfinite(f[i_in])) and np.all(np.isfinite(f[i_out]))):
-            ds.append(np.nan); ws.append(0.0)
+            ds.append(np.nan); var.append(np.nan); nn.append(1.0)
             continue
         cf = np.polyfit(dt[i_out], f[i_out], 1)
         r = f[i_out] - np.polyval(cf, dt[i_out])
-        s = np.std(r) * math.sqrt(1.0 / len(i_in) + 1.0 / len(i_out))
+        var.append(float(np.sum(r ** 2) / max(1, len(i_out) - 2)))
+        nn.append(1.0 / len(i_in) + 1.0 / len(i_out))
         ds.append(np.polyval(cf, dt[i_in]).mean() - f[i_in].mean())
-        ws.append(1 / max(s, 1e-9) ** 2)
-    return np.array(ds), np.array(ws)
+    ds, var, nn = np.array(ds), np.array(var), np.array(nn)
+    g = np.isfinite(ds) & np.isfinite(var)
+    if not g.any():
+        return ds, np.zeros(len(ds))
+    s2 = max(float(np.median(var[g])), 1e-18)
+    ws = np.where(g, 1.0 / (s2 * nn), 0.0)
+    return ds, ws
 
 
 def transit_depth(t, f, P, t0, dur):

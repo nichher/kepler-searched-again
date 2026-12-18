@@ -277,6 +277,7 @@ def test_whole_event_bootstrap_resamples_events():
     ds, ws = ts.event_depths(plan, f)
     assert len(ds) >= 15
     assert abs(np.mean(ds) - 5.0) < 1.0 and np.ptp(ds) > 5.0
+    assert ws.max() / ws.sum() < 0.25                   # no single event dominates the weighted mean
     b = [ts.wmean(ds, ws, rng.integers(0, len(ds), len(ds))) for _ in range(500)]
     # event-to-event scatter (not the per-event white noise) sets the error
     assert np.std(b) == pytest.approx(np.std(ds) / math.sqrt(len(ds)), rel=0.35)
@@ -349,3 +350,18 @@ def test_k2_transit_path_whole_event_bootstrap_and_gate(tmp_path, synprf):
     assert c[tid]['n_events'] >= 6 and c[tid]['err_e'] > 0
     assert out['ensemble']['verdict'] == 'ON TARGET', out['ensemble']
     assert out['leakage'][tid][nid]['all']['abs_p95'] < 0.3
+
+
+def test_event_weights_not_dominated_by_one_noisy_variance_estimate():
+    """With ~10 out-of-transit cadences per event, per-event variances scatter by factors of 10 and the old per-event
+    weights gave one event >70 % of the weight on white noise. The pooled-noise weights must not."""
+    rng = np.random.default_rng(8)
+    t = np.arange(0, 80, 0.0204)
+    P, t0, dur = 2.3, 1.0, 0.0625
+    shares = []
+    for trial in range(10):
+        f = 1000 + rng.normal(0, 20, len(t))
+        plan = ts.event_plan(t, P, t0, dur)
+        ds, ws = ts.event_depths(plan, f)
+        shares.append(ws.max() / ws.sum())
+    assert max(shares) < 0.2
