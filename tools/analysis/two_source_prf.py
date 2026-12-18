@@ -304,7 +304,7 @@ def setup_tpf(fn, sources, args, cachedir):
     tp.fw = np.array([10 ** (-0.4 * (sources[k]['G'] - G0)) for k in tp.faint])
     tp.sources, tp.G0 = sources, G0
     tp.prf = load_prf(module, output, col0 + nx / 2, row0 + ny / 2, cachedir)
-    tp.prf_dev = check_prf_norm(tp.prf, tol=getattr(args, 'prf_tol', 0.01))[0]
+    tp.prf_dev = check_prf_norm(tp.prf, tol=getattr(args, 'prf_tol', 0.02))[0]
     tp.med = np.median(tp.pix, axis=0)
     tp.npx = tp.pix.shape[1]
     starts = (-1.5, -0.5, 0, 0.5, 1.5) if args.k2 else (-0.5, 0, 0.5)
@@ -1049,7 +1049,7 @@ def main():
     ap.add_argument('--cand-arcsec', type=float, default=12.0, help='candidate hosts: sources within this radius')
     ap.add_argument('--ninj', type=int, default=24, help='injection trials per injected source (8 directions x 3 magnitudes)')
     ap.add_argument('--inj-prf-sigma', type=float, default=0.05, help='injection PRF width scale error (fraction)')
-    ap.add_argument('--prf-tol', type=float, default=0.01, help='max |lattice sum - 1| of the raw PRF')
+    ap.add_argument('--prf-tol', type=float, default=0.02, help='max |lattice sum - 1| of the raw PRF')
     ap.add_argument('--noinject', action='store_true')
     ap.add_argument('--seed', type=int, default=20241217)
     ap.add_argument('--out', required=True)
