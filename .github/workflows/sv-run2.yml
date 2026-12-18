@@ -1,0 +1,46 @@
+name: second-vetter inputs v2, no DR25 catalogue masking (hosted runners)
+# push to branch sv-run: vet_periodic.py v2.4 (main-run mode) on the labelled DR25 KOIs and fold_views.py on them and on
+# the main06-09 passes, split into SHARDS hosted jobs. Light curves come from the public Kepler S3 bucket. Artifacts carry
+# only CSVs (metrics, views); the vetter's plots are deleted.
+on:
+  push:
+    branches: [sv-run2]
+permissions:
+  contents: read
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        i: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps
+        run: python3 -m pip install --quiet numpy scipy pandas astropy matplotlib
+      - name: Vet + fold this shard
+        run: |
+          set -o pipefail
+          n=10; i=${{ matrix.i }}; P=4
+          mkdir -p out cache
+          for L in data/lists/dr25_labeled_tces.csv data/lists/sv_main_passes.csv; do
+            b=$(basename $L .csv)
+            head -1 $L > /tmp/$b.csv; tail -n +2 $L | awk -v n=$n -v i=$i '(NR - 1) % n == i' >> /tmp/$b.csv
+            for j in $(seq 0 $((P - 1))); do
+              head -1 /tmp/$b.csv > /tmp/${b}_$j.csv; tail -n +2 /tmp/$b.csv | awk -v n=$P -v j=$j '(NR - 1) % n == j' >> /tmp/${b}_$j.csv
+            done
+            seq 0 $((P - 1)) | xargs -P $P -I{} bash -c "python3 tools/analysis/vet_periodic.py /tmp/${b}_{}.csv --outdir /tmp/vet_${b}_{} --cache cache --min-events 3 > /tmp/vlog_${b}_{}.txt 2>&1; tail -1 /tmp/vlog_${b}_{}.txt"
+            seq 0 $((P - 1)) | xargs -P $P -I{} bash -c "python3 tools/analysis/fold_views.py /tmp/${b}_{}.csv --out out/views_${b}_{}.csv --cache cache > /tmp/flog_${b}_{}.txt 2>&1; tail -1 /tmp/flog_${b}_{}.txt"
+            for j in $(seq 0 $((P - 1))); do cp /tmp/vet_${b}_$j/metrics.csv out/metrics_${b}_$j.csv 2>/dev/null || echo "no metrics for $b $j"; done
+          done
+          ls -la out; du -sh cache
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sv-${{ matrix.i }}
+          path: out
+          retention-days: 14
