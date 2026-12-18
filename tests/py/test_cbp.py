@@ -24,7 +24,7 @@ def load(name):
 
 SEARCH = load('cbp_search')
 SEL = load('cbp_select')
-FIELDS = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'in_pad', 'note']
+FIELDS = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'in_pad', 'in_glitch', 'note']
 
 
 def ev(kic, kind, t, snr, depth=2000.0, dur=6.0, phase=None, in_pad=0, n_detrend=3, gap=5.0, cover=1.0, note=''):
@@ -206,6 +206,87 @@ def test_known_check_fails_when_system_not_searched():
         write_events(d / 'ev.csv', [ev(11, 'dip', 100.0, 30), ev(11, 'dip', 200.5, 30)])   # Sys-C missing
         r = run('cbp_known_check.py', d / 'ev.csv', known, thr, tr, exp)
         assert r.returncode == 1 and 'NOT SEARCHED' in r.stdout and 'Sys-C' in r.stdout, r.stdout
+
+
+# ---------------------------------------------------------------- v3: gap cut, active glitch cadences, physics trains
+def test_gap_cut_is_025():
+    good = ev(1, 'dip', 100.0, 20)
+    assert SEL.clean_event({**good, 'gap_dist_d': '0.25'}) and SEL.clean_event({**good, 'gap_dist_d': '0.3'})
+    assert not SEL.clean_event({**good, 'gap_dist_d': '0.24'})
+
+
+def test_active_glitch_cadences():
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / 'prof.csv'
+        t = 200 + np.arange(50) * SEARCH.CAD
+        lo = np.full(50, 0.015); hi = np.full(50, 0.015)
+        lo[20:23] = 0.08                  # many stars dip together: active
+        lo[40] = 0.06; hi[40] = 0.06      # noisy both ways: not active
+        p.write_text('t_bkjd,median_sigma,n_stars,frac_lo,frac_hi\n' +
+                     ''.join(f'{a:.5f},0,300,{b},{c}\n' for a, b, c in zip(t, lo, hi)))
+        st, en = SEARCH.load_active(str(p))
+        assert st.size == 1 and st[0] < t[20] and en[0] > t[22]
+        assert not SEARCH.in_intervals(np.array([t[40], t[10]]), st, en).any()
+
+
+def _phys():
+    return load('cbp_phys')
+
+
+def test_phys_predict_crosses_moving_stars():
+    PH = _phys()
+    a1, R1, a2, R2, J = PH.star_params(0.08, 0.3, 0.5)
+    Pb, Pp = 10.0, 600.0                  # slow planet: the primary can be crossed more than once per conjunction
+    vp = 2 * np.pi * (Pp / Pb) ** (2 / 3) / Pp
+    tr = PH.predict(100.0, Pp, vp, a1, R1, a2, R2, J, Pb, 0.0, 1500.0)
+    assert tr and all(abs(c - (100.0 + Pp * round((c - 100.0) / Pp))) < (a2 + R2) / vp + 0.1 for c, L, st in tr)
+    assert {st for c, L, st in tr} == {1, 2}
+    assert max(sum(1 for c, L, st in tr if st == 1 and abs(c - k) < 20) for k in (100.0, 700.0, 1300.0)) >= 1
+
+
+def test_phys_search_finds_planted_train():
+    PH = _phys()
+    rng = np.random.default_rng(3)
+    cad = SEARCH.CAD
+    n = int(1400 / cad)
+    widths = np.array([4., 6., 8., 12., 16., 24., 36.])
+    Z = rng.normal(0, 1, (widths.size, n))
+    a1, R1, a2, R2, J = PH.star_params(0.1, 0.2, 0.6)
+    Pb, Pp, Tp, tg0 = 9.0, 61.0, 140.0, 120.0
+    vp = 2 * np.pi * (Pp / Pb) ** (2 / 3) / Pp
+    lmap = np.array([int(np.argmin(np.abs(widths - max(PH.CHORD * L, widths[0])))) for L in range(PH.LMAX)])
+    for c, L, st in PH.predict(Tp, Pp, vp, a1, R1, a2, R2, J, Pb, 0.0, tg0 + n * cad):
+        if st == 1:
+            g = int(round((c - tg0) / cad)); wi = lmap[min(int(round(L / cad)), PH.LMAX - 1)]
+            if 0 <= g < n:
+                Z[wi, max(0, g - 1):g + 2] += 4.0
+    tc = np.arange(tg0 - 30, tg0 + n * cad + 0.5, PH.DT)
+    s, w, nt = PH.conj_scores(tc, vp, a1, R1, a2, R2, J, Pb, 0.0, tg0, cad, Z, widths, lmap)
+    periods = Pp * (1 + np.arange(-20, 21) * PH.DT / 1400)
+    S, P, T, seg = PH.fold_best(s, w, nt, float(tc[0]), PH.DT, periods, tc.size // 2)
+    assert S > 8 and abs(P - Pp) < 0.1 and abs(((T - Tp) + Pp / 2) % Pp - Pp / 2) < 0.3, (S, P, T)
+    sn, wn, ntn = PH.conj_scores(tc, vp, a1, R1, a2, R2, J, Pb, 0.0, tg0, cad, rng.normal(0, 1, Z.shape), widths, lmap)
+    assert PH.fold_best(sn, wn, ntn, float(tc[0]), PH.DT, periods, tc.size // 2)[0] < S / 2
+
+
+def test_known_check_phys_gate():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        ok = [ev(22, 'dip', 300.1, 25), ev(22, 'dip', 500.0, 22)]
+        known, tr, exp, thr = _known_setup(d, ok)
+        exp.write_text('kic,name,min_hit,min_any,min_phys\n11,Sys-A,2,2,0\n22,Sys-B,2,2,1\n33,Sys-C,0,0,0\n')
+        thr.write_text('{"bins": [[0, 2.5], [2.5, 5], [5, 10], [10, 99]], "thr": [26, 21, 20, 17], '
+                       '"phys_thr": [9, 9, 9, 9]}')
+        rows = list(csv.DictReader(open(d / 'ev.csv')))
+        good = ev(22, 'pdip', 290.0, 12.0, note='Pp=200.0;seg=0;q=0.5;tr=300.05:6:1:5.0|500.2:6:1:4.0|700.4:6:1:3.0')
+        good['dur_h'] = '1'
+        write_events(d / 'ev.csv', rows + [good])
+        r = run('cbp_known_check.py', d / 'ev.csv', known, thr, tr, exp)
+        assert r.returncode == 0, r.stdout + r.stderr
+        weak = {**good, 'snr': '8.0'}           # below the bin threshold -> the expected train is lost
+        write_events(d / 'ev.csv', rows + [weak])
+        r = run('cbp_known_check.py', d / 'ev.csv', known, thr, tr, exp)
+        assert r.returncode == 1 and 'physics train' in r.stdout, r.stdout
 
 
 if __name__ == '__main__':

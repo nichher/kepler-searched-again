@@ -2,7 +2,7 @@
 cbp_known_check), so candidates, injection recovery and the known-planet check count the same events.
 
 A clean event:
-  * is >= MIN_GAP_D from a data gap,
+  * is >= MIN_GAP_D (0.25 d) from a data gap,
   * has |depth| <= MAX_DEPTH (deeper dips are eclipses, not planets),
   * has >= MIN_COVER of its box covered by data,
   * was found by >= MIN_NDETREND of the detrendings (n_detrend),
@@ -15,7 +15,9 @@ this file by path:
     _sp = importlib.util.spec_from_file_location('cbp_select', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cbp_select.py'))
     SEL = importlib.util.module_from_spec(_sp); _sp.loader.exec_module(SEL)"""
 
-MIN_GAP_D = 0.3
+MIN_GAP_D = 0.25        # v3 (was 0.3): the flipped-control event density per 0.1 d of gap distance is elevated (2-4x)
+                        # below 0.25 d and flat from 0.25 d out (full4: SNR>=7 flips 234/94/63/43 per 0.1 d at 0.2-0.25/
+                        # 0.25-0.3/0.3-0.4/0.4-0.5 d); Kepler-1647 B2 sits at 0.30 d
 MAX_DEPTH = 5e4          # ppm
 MIN_COVER = 0.75
 MIN_NDETREND = 2

@@ -9,7 +9,10 @@ For every system in KNOWN.txt (kic name planet_period_d):
   * Kepler-16, -34 and -35 have no open per-transit table: there a dip counts as 'hit' when it is above the
     threshold and pairs with another such dip at a spacing within 12 % x sqrt(n) of n x the published planet
     period (ref = 'period' in the output; weaker than a time match);
-  * EXPECT.csv (kic,name,min_hit,min_any) holds per system the minimum 'hit' and the minimum 'hit + sub'
+  * physics transit trains (cbp_phys.py rows kind pdip; v3): when THR.json holds 'phys_thr' (per planet-period
+    bin, cbp_physgroup.py), 'phys' = 1 when a dip train above its bin's threshold matches >= 2 published transits
+    (cbp_physgroup.recovered); EXPECT's optional min_phys column (0/1) is then gated too;
+  * EXPECT.csv (kic,name,min_hit,min_any[,min_phys]) holds per system the minimum 'hit' and the minimum 'hit + sub'
     (matched at SNR >= 7, the sub-threshold recoveries that QATS grouping builds on); any system below either,
     or any system in EXPECT missing from the events (not searched), is a FAILURE and the exit status is 1.
     A system expected at 0/0 (too shallow for single events) cannot fail, and the output says so.
@@ -19,6 +22,8 @@ import csv, sys, collections, math
 import importlib.util as _ilu, os as _os
 _sp = _ilu.spec_from_file_location('cbp_select', _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cbp_select.py'))
 SEL = _ilu.module_from_spec(_sp); _sp.loader.exec_module(SEL)   # shared event selector (python -I: no sys.path entry)
+_sp2 = _ilu.spec_from_file_location('cbp_physgroup', _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cbp_physgroup.py'))
+PG = _ilu.module_from_spec(_sp2); _sp2.loader.exec_module(PG)  # physics transit-train matching
 
 SUB_SNR = 7.0
 
@@ -27,7 +32,7 @@ def read_csv(path):
     return list(csv.DictReader(l for l in open(path) if not l.startswith('#')))
 
 
-def check(events, known, thr_of, transits, expect):
+def check(events, known, thr_of, transits, expect, phys_thr=None, expect_phys=None):
     """events: list of event dicts; known: {kic: (name, Pp)}; transits: {kic: [(t_bkjd, dur_h, planet)]};
     expect: {kic: (min_hit, min_any)}. Returns (rows, failures)."""
     by = collections.defaultdict(list)
@@ -77,7 +82,16 @@ def check(events, known, thr_of, transits, expect):
             status = 'ok (nothing expected: too shallow for single events)'
         if need is not None and status.startswith(('LOST', 'NOT')):
             fails.append(name)
-        rows.append(dict(name=name, kic=kic, ref=ref, published=npub, hit=hit, sub=sub,
+        phys = None
+        if phys_thr is not None and T:
+            tr = [PG.parse(e) for e in events if e['kic'] == kic and e['kind'] == 'pdip']
+            key = PG.recovered(tr, phys_thr, [(t, dh) for t, dh, _ in T])[2]
+            phys = int(bool(key and key[0]))
+            np_ = (expect_phys or {}).get(kic, 0)
+            if np_ and phys < np_ and not status.startswith(('LOST', 'NOT')):
+                status = 'LOST (physics train expected)'
+                fails.append(name)
+        rows.append(dict(name=name, kic=kic, ref=ref, published=npub, hit=hit, sub=sub, phys=phys,
                          expect=None if need is None else f'{need}/{need_any}',
                          best_snr=max((float(d['snr']) for d in dips), default=0.0), status=status))
     return rows, fails
@@ -95,12 +109,17 @@ def main(argv):
     for r in read_csv(tr_f):
         transits[r['kic']].append((float(r['t_bkjd']), float(r['dur_h']), r['planet']))
     expect = {r['kic']: (int(r['min_hit']), int(r.get('min_any') or 0)) for r in read_csv(exp_f)}
-    rows, fails = check(list(csv.DictReader(open(ev_f))), known, SEL.thresholds(thr_f), transits, expect)
+    expect_phys = {r['kic']: int(r.get('min_phys') or 0) for r in read_csv(exp_f)}
+    import json
+    tj = json.load(open(thr_f)) if thr_f.endswith('.json') else {}
+    phys_thr = tj.get('phys_thr')
+    rows, fails = check(list(csv.DictReader(open(ev_f))), known, SEL.thresholds(thr_f), transits, expect,
+                        phys_thr, expect_phys)
     lines = [f'known CBP check: thresholds {thr_f}; hit = matched above threshold, sub = matched at SNR >= {SUB_SNR:g} only']
-    lines.append(f"{'system':12s} {'ref':6s} {'pub':>4s} {'hit':>4s} {'sub':>4s} {'expect':>7s} {'best_snr':>8s}  status")
+    lines.append(f"{'system':12s} {'ref':6s} {'pub':>4s} {'hit':>4s} {'sub':>4s} {'phys':>4s} {'expect':>7s} {'best_snr':>8s}  status")
     for r in rows:
         lines.append(f"{r['name']:12s} {r['ref']:6s} {str(r['published'] if r['published'] is not None else '-'):>4s} "
-                     f"{r['hit']:4d} {r['sub']:4d} {str(r['expect'] if r['expect'] is not None else '-'):>7s} "
+                     f"{r['hit']:4d} {r['sub']:4d} {'-' if r['phys'] is None else r['phys']:>4} {str(r['expect'] if r['expect'] is not None else '-'):>7s} "
                      f"{r['best_snr']:8.1f}  {r['status']}")
     lines.append('RESULT: ' + ('FAIL: ' + ', '.join(fails) if fails else 'PASS'))
     print('\n'.join(lines))

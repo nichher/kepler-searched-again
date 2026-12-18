@@ -9,7 +9,10 @@ Per star:
      flux is divided by it (removes ellipsoidal/reflection/eclipse shape).
   3. Eclipse windows: bins where the folded model sits significantly below 1; each window is widened by
      max(0.5 x its width, ETV_PAD_H hours) on both sides to absorb eclipse timing variations and masked.
-  4. Shared-glitch mask (data/glitch_mask) intervals removed.
+  4. Shared glitches: v2 removed every shared-glitch interval (data/cbp/glitch_intervals.csv, 15 % of the time,
+     13 of the 45 published transits of Kepler-47/-413/-1647). v3 removes only the 'active' cadences inside them,
+     where many stars dip together (data/cbp/glitch_profile.csv from cbp_glitch_profile.py; ~9 d in all); events
+     overlapping an interval are flagged in_glitch. SAP_QUALITY 16 (reaction-wheel zero crossing) is kept.
   5. Biweight detrend (wotan, 1.5 d window) of what is left.
   6. Box filter on the regular long-cadence grid for several durations; each width's significance is
      depth / (1.4826 x MAD of all box depths at that width), so red noise sets its own scale.
@@ -24,7 +27,12 @@ from concurrent.futures import ProcessPoolExecutor
 
 CAD = 0.0204336            # Kepler long cadence, days
 WIDTHS = [4, 6, 8, 12, 16, 24, 36]   # cadences: 2 h .. 18 h
-SNR_MIN = 5.0
+SNR_MIN = 3.5               # event floor (v3: was 5.0); single-event thresholds (thr.json) are far above it, but the
+                            # string/timing searches stack weak events, so they need the 3.5-5 ones
+QUAL_OK = (0, 16)          # SAP_QUALITY values kept: 0, and 16 alone (reaction-wheel zero crossing; flux unaffected)
+GLITCH_MODE = os.environ.get('CBP_GLITCH', 'active')   # 'active' (v3), 'mask' (v2: drop every glitch interval), 'none'
+ACT_LO = 0.03              # 'active': >= 3 % of stars below -2.5 sigma at that cadence (median over cadences 1.9 %)
+ACT_PAD = 2                # cadences
 ETV_PAD_H = 3.0
 ECL_CORE_PAD_H = 0.5
 DETREND_WINS = (1.0, 1.5, 2.5, 3.0)   # v2: an event must survive several detrendings
@@ -32,11 +40,45 @@ DETREND_WIN = 1.5                # main detrending for boxes < LONG_W cadences
 DETREND_WIN_LONG = 2.5           # main detrending for boxes >= LONG_W cadences (a 1.5-d window eats 12-18 h dips)
 LONG_W = 24                      # 12 h
 FLARE_SIG = 3.0
+PHYS = bool(os.environ.get('CBP_PHYS'))
+
+
+_PHM = []
+
+
+def _phys():
+    if _PHM:
+        return _PHM[0]
+    import importlib.util as _u
+    sp = _u.spec_from_file_location('cbp_phys', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cbp_phys.py'))
+    m = _u.module_from_spec(sp); sp.loader.exec_module(m)
+    _PHM.append(m)
+    return m
 
 
 def load_mask(path):
     iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(path)))
     return np.array([a for a, b in iv]), np.array([b for a, b in iv])
+
+
+def load_active(path):
+    """Active shared-glitch cadences (v3): from cbp_glitch_profile.py's per-cadence fractions of stars more than
+    2.5 sigma below / above their detrended baseline, a cadence is active when frac_lo >= ACT_LO and
+    frac_lo >= 2 x frac_hi + 0.005 (many stars dip together, and not just a noisy cadence). Returns intervals
+    (start, end) of active cadences padded by ACT_PAD cadences, as load_mask."""
+    if not path or not os.path.exists(path):
+        return np.zeros(0), np.zeros(0)
+    a = np.loadtxt(path, delimiter=',', skiprows=1)
+    t, lo, hi = a[:, 0], a[:, 3], a[:, 4]
+    act = (lo >= ACT_LO) & (lo >= 2 * hi + 0.005)
+    iv = []
+    for x in t[act]:
+        s0, e0 = x - (ACT_PAD + 0.5) * CAD, x + (ACT_PAD + 0.5) * CAD
+        if iv and s0 <= iv[-1][1]:
+            iv[-1][1] = e0
+        else:
+            iv.append([s0, e0])
+    return np.array([u for u, v in iv]), np.array([v for u, v in iv])
 
 
 def in_intervals(t, st, en):
@@ -161,8 +203,11 @@ def box_overlaps_windows(tc, hw, t0, P, wins):
     return False
 
 
-def box_events(t, f, gaps_t, sign, widths=None):
-    """f detrended (1 = baseline). sign=+1 searches dips, -1 searches the flipped curve."""
+def snr_grid(t, f, sign, widths=None):
+    """Box filter on the regular long-cadence grid. Returns (tgrid, {w: (snr, depth, cover)}) with arrays indexed by
+    the box START cadence (box centre = tgrid[k] + (w - 1) x CAD / 2). Each width's significance is
+    (depth - local median) / (1.4826 x local MAD of box depths), computed in ~30 d chunks; -inf where the box is
+    under-covered or the chunk has too few boxes."""
     x = (1.0 - f) * sign                       # positive = dip in the searched sense
     i = np.round((t - t[0]) / CAD).astype(int)
     n = i[-1] + 1
@@ -170,7 +215,7 @@ def box_events(t, f, gaps_t, sign, widths=None):
     g[i] = x; v[i] = 1.0
     cg = np.concatenate([[0], np.cumsum(g)]); cv = np.concatenate([[0], np.cumsum(v)])
     tgrid = t[0] + np.arange(n) * CAD
-    found = []
+    out = {}
     for w in (widths or WIDTHS):
         if n <= w:
             continue
@@ -196,6 +241,19 @@ def box_events(t, f, gaps_t, sign, widths=None):
             tmp = np.full(oo.size, -np.inf)
             tmp[oo] = (d[seg][oo] - m0) / sc
             snr[seg] = tmp
+        out[w] = (snr, d, c / w)
+    return tgrid, out
+
+
+def box_events(t, f, gaps_t, sign, widths=None, grid=None):
+    """f detrended (1 = baseline). sign=+1 searches dips, -1 searches the flipped curve. grid: a precomputed
+    snr_grid(t, f, sign, widths) result."""
+    tgrid, G = grid if grid is not None else snr_grid(t, f, sign, widths)
+    found = []
+    for w in (widths or WIDTHS):
+        if w not in G:
+            continue
+        snr, d, cw = G[w]
         # local maxima above threshold, separated by >= w
         cand = np.where(snr >= SNR_MIN)[0]
         for k in cand:
@@ -203,7 +261,7 @@ def box_events(t, f, gaps_t, sign, widths=None):
             if snr[k] < np.max(snr[lo:hi]):
                 continue
             tc = tgrid[k] + (w - 1) * CAD / 2
-            found.append((tc, w * CAD * 24, d[k], snr[k], c[k] / w))
+            found.append((tc, w * CAD * 24, d[k], snr[k], cw[k]))
     # merge across widths: keep highest SNR within +-0.5 d
     found.sort(key=lambda r: -r[3])
     keep = []
@@ -256,6 +314,54 @@ def clip_flares(fl):
     return out, n
 
 
+def inject_phys(t, f, P, t0, kic, rng):
+    """Injection with physical circumbinary timing (v3): a coplanar planet's transits across both stars from
+    cbp_phys.predict, with the star's own geometry estimate perturbed (q x U(0.6, 1.6) log, R1 + R2 x U(0.8, 1.25)),
+    impact parameter U(0, 0.8) (shorter chords), planet period P_b x U(4.5, 12) (log, >= 10 d), each transit
+    shifted by N(0, 0.05 d) (eccentricity, mutual inclination), primary depth log-uniform 300-3000 ppm (secondary
+    x J, each x U(0.9, 1.1)); with probability 0.3 the planet transits in one half of the mission only (a
+    precessing, misaligned orbit, like Kepler-413). Box-shaped transits. Modifies f in place; returns truth rows."""
+    PH = _phys()
+    bm = binary_model(t, f, P, t0)
+    if bm is None:
+        return []
+    med, nb, cnt, ph, b = bm
+    r = f / med[b]
+    sig = 1.4826 * np.median(np.abs(r - np.median(r)))
+    for k_sig in (0.5, 1.0, 2.0, 4.0):
+        wins = eclipse_windows(med, nb, cnt, sig, P, k_sig)
+        if in_windows(ph, pad_windows(wins, P)).mean() <= 0.25 and len(wins) <= 4:
+            break
+    geo = PH.geometry(med, nb, wins)
+    if geo is None:
+        return []
+    rsum, J, q0 = geo
+    q = float(min(max(q0 * np.exp(rng.uniform(np.log(0.6), np.log(1.6))), 0.05), 1.0))
+    rs = rsum * float(rng.uniform(0.8, 1.25))
+    a1, R1, a2, R2, Jx = PH.star_params(rs, J, q)
+    chord = float(np.sqrt(1 - rng.uniform(0, 0.8) ** 2))
+    Pp = max(10.0, P * float(np.exp(rng.uniform(np.log(4.5), np.log(12.0)))))
+    Tp = t[0] + float(rng.uniform(0, Pp))
+    vp = 2 * np.pi * (Pp / P) ** (2 / 3) / Pp
+    tr = PH.predict(Tp, Pp, vp, a1, R1 * chord, a2, R2 * chord, Jx, P, t0, t[-1])
+    half = int(rng.integers(1, 3)) if rng.uniform() < 0.3 else 0
+    mid = 0.5 * (t[0] + t[-1])
+    dep0 = float(np.exp(rng.uniform(np.log(300e-6), np.log(3000e-6))))
+    out = []
+    for c, L, st in tr:
+        c += float(rng.normal(0, 0.05))
+        if c < t[0] - 1 or c > t[-1] + 1 or (half == 1 and c >= mid) or (half == 2 and c < mid):
+            continue
+        dep = dep0 * (1.0 if st == 1 else Jx) * float(rng.uniform(0.9, 1.1))
+        if dep < 30e-6:
+            continue
+        f[np.abs(t - c) < L / 2] *= (1 - dep)
+        out.append(dict(t=round(c, 4), dur_h=round(L * 24, 2), depth_ppm=round(dep * 1e6, 1), snr=0, cover=0,
+                        gap_dist_d=0, kind='inj', phase=round(float(np.mod((c - t0) / P, 1.0)), 4), kic=kic,
+                        note=f'Pp={Pp:.2f};q={q:.3f};star={st};half={half};dep0={dep0 * 1e6:.0f}'))
+    return out
+
+
 def merge_events(found):
     found = sorted(found, key=lambda e: -e['snr'])
     keep = []
@@ -266,7 +372,7 @@ def merge_events(found):
 
 
 def run_star(args):
-    row, lcdir, mask = args
+    row, lcdir, mask, prof = args
     from wotan import flatten
     kic = int(row['kic']); P = float(row['period']); t0 = float(row['bjd0']) - 54833.0
     p = os.path.join(lcdir, f'{kic}.npz')
@@ -274,7 +380,7 @@ def run_star(args):
         return kic, 'no-lc', []
     z = np.load(p)
     t, f, q, qu = z['time'], z['pdc'], z['qual'], z['quarter']
-    ok = np.isfinite(t) & np.isfinite(f) & (q == 0) & (qu > 0)      # Q0 (10 d commissioning) dropped
+    ok = np.isfinite(t) & np.isfinite(f) & np.isin(q, QUAL_OK) & (qu > 0)      # Q0 (10 d commissioning) dropped
     t, f, qu = t[ok], f[ok], qu[ok]
     if t.size < 2000:
         return kic, 'short', []
@@ -283,7 +389,9 @@ def run_star(args):
         f[m] = f[m] / np.median(f[m])
     o = np.argsort(t); t, f, qu = t[o], f[o], qu[o]
     inj = []
-    if os.environ.get('CBP_INJ'):
+    if os.environ.get('CBP_INJ') and os.environ.get('CBP_INJ_KIND') == 'phys':
+        inj = inject_phys(t, f, P, t0, kic, np.random.default_rng(kic + 1000 * int(os.environ['CBP_INJ'])))
+    elif os.environ.get('CBP_INJ'):
         # injection test, CBP-like: one string of transits per star with planet period
         # Pp = max(40 d, U(3, 10) x P_bin), each transit shifted by U(-0.2, 0.2) x P_bin (capped at 2 d),
         # string depth log-uniform 300-3000 ppm (each transit x U(0.8, 1.2)), duration U(4, 12) h
@@ -314,7 +422,8 @@ def run_star(args):
         wins = eclipse_windows(med, nb, cnt, sig, P, k_sig)
         if in_windows(ph, pad_windows(wins, P)).mean() <= 0.25 and len(wins) <= 4:
             break
-    gl = in_intervals(t, *mask)
+    gl = in_intervals(t, *mask) if GLITCH_MODE == 'mask' else in_intervals(t, *prof) if GLITCH_MODE == 'active' \
+        else np.zeros(t.size, bool)
     if os.environ.get('CBP_V1'):
         ecl = in_windows(ph, pad_windows(wins, P)); shifts = []
     else:
@@ -335,6 +444,7 @@ def run_star(args):
         good &= np.isfinite(fl)
     t1 = t1[good]
     fls = {k: median_filter(v[good], size=3, mode='nearest') for k, v in fls.items()}
+    nglc = int(gl.sum())
     fl = fls[DETREND_WIN]
     dt = np.diff(t1)
     gaps_t = np.concatenate([t1[:-1][dt > 0.5], t1[1:][dt > 0.5]])
@@ -351,8 +461,20 @@ def run_star(args):
         else:
             use = fls
         allw = {wl: box_events(t1, use[wl], gaps_t, sign) for wl in DETREND_WINS}
-        main = merge_events(box_events(t1, use[DETREND_WIN], gaps_t, sign, SHORT)
-                            + box_events(t1, use[DETREND_WIN_LONG], gaps_t, sign, LONG))
+        gs = snr_grid(t1, use[DETREND_WIN], sign, SHORT)
+        gl_ = snr_grid(t1, use[DETREND_WIN_LONG], sign, LONG)
+        main = merge_events(box_events(t1, use[DETREND_WIN], gaps_t, sign, SHORT, grid=gs)
+                            + box_events(t1, use[DETREND_WIN_LONG], gaps_t, sign, LONG, grid=gl_))
+        if PHYS and not (os.environ.get('CBP_INJ') and sign < 0):     # injection passes: dips only
+            # v3 physics-based transit-train search (cbp_phys.py) on the same box SNRs; one row per sign
+            # and planet-period bin (kind pdip / pflip): t = first conjunction, snr = train S, dur_h = period-bin
+            # index (cbp_phys.PBINS), note = Pp, q and the predicted transits (time:duration h:star:z)
+            for ph_ in (_phys().search(gs[0], gs[1], gl_[1], SHORT, LONG, P, t0, med, nb, wins, padw,
+                                               tag=f'{kic}_{lab}') or []):
+                trs = '|'.join(f"{a}:{b}:{c}:{'' if d is None else d}" for a, b, c, d in ph_['transits'])
+                ev.append(dict(t=ph_['Tp'], dur_h=ph_['pbin'], depth_ppm=0, snr=ph_['S'], cover=1, gap_dist_d=99, kic=kic,
+                               kind='p' + lab, phase=0, n_detrend=0, in_pad=0, in_glitch=0,
+                               note=f"Pp={ph_['Pp']};seg={ph_['seg']};q={ph_['q']};rsum={ph_['rsum']};J={ph_['J']};tr={trs}"))
         for e in main:
             # n_detrend: how many detrendings find the event within 0.3 d with at least half the SNR.
             # Boxes >= 12 h: main 2.5 d, compared with 1.5 and 3.0 d; shorter: main 1.5 d, compared with
@@ -365,8 +487,10 @@ def run_star(args):
             # search range), where template-division residuals (ETV, apsidal motion, depth changes) can
             # leave one-sided dips; cbp_group drops these
             ip = int(box_overlaps_windows(e['t'], e['dur_h'] / 48.0, t0, P, padw))
+            hw = e['dur_h'] / 48.0
+            ig = int(bool(np.any((mask[0] < e['t'] + hw) & (mask[1] > e['t'] - hw))))
             e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4), n_detrend=nd,
-                     in_pad=ip)
+                     in_pad=ip, in_glitch=ig)
             ev.append(e)
     for e in inj:
         e['masked'] = int(np.min(np.abs(t1 - e['t'])) > 0.1)   # injected into masked or absent data
@@ -374,20 +498,21 @@ def run_star(args):
     ev += inj
     noise = 1.4826 * np.median(np.abs(fl - np.median(fl)))
     etv = float(np.std(shifts) * 1440) if len(shifts) > 3 else 0.0
-    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f} etv_rms_min={etv:.1f} flares={nflare} mirror={nmirror}', ev
+    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f} etv_rms_min={etv:.1f} flares={nflare} mirror={nmirror} glitch_masked={nglc}', ev
 
 
 def main():
     sample, lcdir, maskf, outf = sys.argv[1:5]
     nproc = int(sys.argv[5]) if len(sys.argv) > 5 else 2
     mask = load_mask(maskf)
+    prof = load_active(os.path.join(os.path.dirname(maskf), 'glitch_profile.csv'))
     rows = list(csv.DictReader(open(sample)))
-    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'in_pad', 'note']
+    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'in_pad', 'in_glitch', 'note']
     stat = open(outf.replace('.csv', '_status.txt'), 'w')
     with open(outf, 'w', newline='') as fo, ProcessPoolExecutor(nproc) as ex:
         w = csv.DictWriter(fo, fieldnames=fields)
         w.writeheader()
-        for kic, st, ev in ex.map(run_star, [(r, lcdir, mask) for r in rows]):
+        for kic, st, ev in ex.map(run_star, [(r, lcdir, mask, prof) for r in rows]):
             print(kic, st, len(ev), file=stat, flush=True)
             for e in ev:
                 w.writerow({k: e.get(k, '') for k in fields})
