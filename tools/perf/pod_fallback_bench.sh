@@ -48,15 +48,15 @@ fold_set() {   # fold_set NAME BINARY [K=V ...]: every dump, one at a time, GPU 
     for d in ${DUMPS:-/root/dumps/*}; do timeout 600 $bin $d > $EQ/E/$name/stars/$(basename $d).txt 2> $EQ/E/$name/err/$(basename $d).txt; done
     echo "$name: $(echo "$(date +%s.%N) - $t" | bc) s wall; float32 fallbacks (stderr lines): $(cat $EQ/E/$name/err/*.txt | grep -c 'unsupported by the screen')" )
 }
-fold_set base_lowp10 $OLD/build/kr_search KR_MIN_PERIOD=0.10 KR_MAX_PERIOD=0.4
-fold_set new_lowp10 $NEW/build/kr_search KR_MIN_PERIOD=0.10 KR_MAX_PERIOD=0.4
-fold_set base_lowp06 $OLD/build/kr_search KR_MIN_PERIOD=0.06 KR_MAX_PERIOD=0.2
-fold_set new_lowp06 $NEW/build/kr_search KR_MIN_PERIOD=0.06 KR_MAX_PERIOD=0.2
+fold_set base_lowp10 $OLD/build/kr_search KR_MIN_PERIOD=0.10 KR_MAX_PERIOD=0.4 KR_DUTY_MAX=0.5 KR_DURATIONS=0.5,0.75,1.0
+fold_set new_lowp10 $NEW/build/kr_search KR_MIN_PERIOD=0.10 KR_MAX_PERIOD=0.4 KR_DUTY_MAX=0.5 KR_DURATIONS=0.5,0.75,1.0
+fold_set base_lowp06 $OLD/build/kr_search KR_MIN_PERIOD=0.06 KR_MAX_PERIOD=0.2 KR_DUTY_MAX=0.5 KR_DURATIONS=0.5,0.75,1.0
+fold_set new_lowp06 $NEW/build/kr_search KR_MIN_PERIOD=0.06 KR_MAX_PERIOD=0.2 KR_DUTY_MAX=0.5 KR_DURATIONS=0.5,0.75,1.0
 for s in lowp10 lowp06; do
   nfb=$(cat $EQ/E/new_$s/err/*.txt | grep -c 'unsupported by the screen'); echo "fallback calls taken in new_$s: $nfb (base_$s: $(cat $EQ/E/base_$s/err/*.txt | grep -c 'unsupported by the screen'))"
   [ "$nfb" -gt 0 ] || echo "FALLBACK NOT EXERCISED in $s"
   python3 tools/perf/compare_results.py $EQ/E/base_$s/stars $EQ/E/new_$s/stars "fold only, $s (float32 GPU fallback)" --dump $EQ/E/base_$s/dump $EQ/E/new_$s/dump
 done
-head -c 600 $EQ/E/new_lowp06/err/$(ls $EQ/E/new_lowp06/err | head -1)
+for s in lowp10 lowp06; do head -c 400 $EQ/E/new_$s/err/$(ls $EQ/E/new_$s/err | head -1); head -3 $EQ/E/new_$s/stars/$(ls $EQ/E/new_$s/stars | head -1); done
 tar czf /root/eq_results.tgz -C /root eq/E runD.log 2>/dev/null; ls -la /root/eq_results.tgz
 echo "== bench done $(date -u +%T)"
