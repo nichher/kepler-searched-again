@@ -154,8 +154,13 @@ perf-opt (Fable, in progress) independently added a per-machine download share (
 (`KB_VARIANTS_FILE`) with the same effect as `bigrun_star.sh`'s one-download design, plus gap skipping in the screen
 kernel and download-fee-aware offer ranking (`KB_GB_PER_H`). A trial merge conflicts only in
 `scripts/kbonus_vast_machine.sh` (offer query and the pull line: keep both). When perf-opt reports equivalence:
-merge it into bigrun, keep `bigrun_star.sh` (it adds the add-ons, summary and cache-for-vetting that the variants
-runner lacks), and set `KB_GB_PER_H` in `bigrun-vast.conf`.
+merge it into bigrun and set `KB_GB_PER_H` in `bigrun-vast.conf`. The passes are ready in perf-opt's format:
+`data/bigrun_variants.txt` (main / flip / scramble / inject with the long-duration grid; injections on
+`data/lists/bigrun_inject25.txt`, the same cksum rule, 33,103 of the 131,784 list). Two ways to run, same searches:
+(a) `PIPELINE=bigrun`: `bigrun_star.sh` also does the anomaly add-on and the summary lines, and keeps the cache for
+on-machine vetting; (b) `PIPELINE=kbonus KB_VARIANTS_FILE=data/bigrun_variants.txt`: perf-opt's runner, with the
+add-ons and vetting done afterwards by `tools/bigrun/postprocess.sh`, which refetches as needed. Prefer (a) for
+B02a; use (b) if perf-opt's runner is the one its equivalence test covered.
 
 ## What Nick needs to approve
 
