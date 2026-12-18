@@ -88,7 +88,7 @@ N = 11
 COL0 = ROW0 = 300
 
 
-def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233, harm=2, amp_n=0.0, fluxes=(6000., 2600.), noise=1.0, transit=None, jitter=0.0, nan_cad=0.0):
+def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233, harm=2, amp_n=0.0, fluxes=(6000., 2600.), noise=1.0, transit=None, jitter=0.0, nan_cad=0.0, f3=150.0, star_off=None):
     """11x11 stamp with a target at its centre and a neighbour `sep` px away, plus one faint star. The median image
     of an 'ellipsoidal' signal amp_t (e-/s, P/harm cosine) is on the target and amp_n on the neighbour.
     Returns (tpf path, sources)."""
@@ -106,8 +106,9 @@ def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233
                for i in range(3)]
     jj, ii = np.mgrid[0:N, 0:N]
     cols, rows = (COL0 + ii).ravel().astype(float), (ROW0 + jj).ravel().astype(float)
-    img = [ts.prf_image(prf, cols, rows, COL0 + xy[k, 0] + 0.03, ROW0 + xy[k, 1] - 0.02) for k in range(3)]
-    fl = [fluxes[0], fluxes[1], 150.0]
+    so = star_off or [(0.0, 0.0)] * 3          # per-star true offsets from the catalogue position (WCS / PRF errors)
+    img = [ts.prf_image(prf, cols, rows, COL0 + xy[k, 0] + 0.03 + so[k][0], ROW0 + xy[k, 1] - 0.02 + so[k][1]) for k in range(3)]
+    fl = [fluxes[0], fluxes[1], f3]
     t = 100.0 + np.arange(ncad) * 0.0204
     sig_t = amp_t * np.cos(2 * np.pi * harm * t / P)
     sig_n = amp_n * np.cos(2 * np.pi * harm * t / P)
@@ -158,7 +159,8 @@ PIX = ts.PIX_ARCSEC
 def args(**kw):
     a = argparse.Namespace(target='syn', mode='harmonic', harm=2, period=0.657233, k2=False, shift='gradient',
                            include=[], dgfree=4.0, hp=2.0, inject_period=0.0, ens=12, pos_radius=0.2,
-                           tpf_pos_radius=0.05, prf_sigma=0.03, boot=60, block_days=3.0, cl=0.95, zmin=3.0,
+                           tpf_pos_radius=0.05, prf_sigma=0.03, nsig=2.5, wcs_corr=0.5, pm_prior_mas=10.0, min_events=4,
+                           leak_flip_max=0.05, leak_median_max=0.25, fixed_radii=False, boot=60, block_days=3.0, cl=0.95, zmin=3.0,
                            cand_arcsec=12.0, ninj=8, inj_prf_sigma=0.05, prf_tol=0.01, noinject=False, seed=7,
                            t0_mjd=None, dur_h=None, radius=30.0, gmax=19.5, campaign=None, tpfs=[], out='x')
     a.__dict__.update(kw)
@@ -392,3 +394,145 @@ def test_fully_nan_cadences_do_not_drop_every_pixel(tmp_path, synprf):
     assert tp.npx == N * N and 0.7 * 600 < len(tp.t) < 0.9 * 600
     t, lc, info = ts.extract(tp, a)
     assert np.all(np.isfinite(lc[src[0]['source_id']]))
+
+
+# ---------------------------------------------------------------- v3 (MAI-2 round 2): derived radii, veto, event guard
+def _leak(flip, med, nv=20, nt=24):
+    return {'h': {'n': dict(n_trials=nt, n_valid=nv, flip_frac=flip, median_norm=med)}}
+
+
+def test_leakage_veto_thresholds():
+    assert ts.leakage_veto(_leak(0.0, 0.02), 'h', {'h', 'n'}) == (False, [])
+    v, why = ts.leakage_veto(_leak(0.10, 0.02), 'h', {'h', 'n'})                  # 10 % of injections go to the neighbour
+    assert v and 'attributed' in why[0]
+    v, why = ts.leakage_veto(_leak(0.0, 0.40), 'h', {'h', 'n'})                   # median leakage 40 %
+    assert v and 'median leakage' in why[0]
+    assert ts.leakage_veto(_leak(0.05, 0.25), 'h', {'h', 'n'})[0] is False        # exactly at the thresholds passes
+    v, why = ts.leakage_veto(_leak(0.0, 0.0, nv=3), 'h', {'h', 'n'})              # injection not recovered: cannot vouch
+    assert v and 'recovered in only' in why[0]
+    assert ts.leakage_veto({}, 'h', {'h', 'n'})[0] is True
+
+
+def _ens(v='ON TARGET', best='h'):
+    return dict(verdict=v, best=best)
+
+
+def test_apply_vetoes_downgrades_on_leakage_events_and_noinject():
+    a = args()
+    comb = {'h': dict(n_events=10, err_offphase=1.0), 'n': dict(n_events=10, err_offphase=1.0)}
+    e = ts.apply_vetoes(_ens(), comb, _leak(0.0, 0.02), 'transit', a, True)
+    assert e['verdict'] == 'ON TARGET' and e['vetoes'] == [] and e['injection_vetted'] is True
+    e = ts.apply_vetoes(_ens(), comb, _leak(0.2, 0.02), 'transit', a, True)       # leakage veto
+    assert e['verdict'] == 'INCONCLUSIVE' and e['verdict_ensemble'] == 'ON TARGET' and e['vetoes']
+    few = {'h': dict(n_events=3, err_offphase=None), 'n': dict(n_events=3, err_offphase=None)}
+    e = ts.apply_vetoes(_ens(), few, _leak(0.0, 0.0), 'transit', a, True)         # < 4 events
+    assert e['verdict'] == 'INCONCLUSIVE' and 'few events' in e['vetoes'][0]
+    e = ts.apply_vetoes(_ens(), few, _leak(0.0, 0.0), 'harmonic', a, True)        # harmonic mode has no event guard
+    assert e['verdict'] == 'ON TARGET' and e['vetoes'] == []
+    e = ts.apply_vetoes(_ens(), comb, {}, 'transit', a, False)                    # not injected: flagged, not vetoed
+    assert e['verdict'] == 'ON TARGET' and e['injection_vetted'] is False and any('NOT injection' in c for c in e['caveats'])
+    e = ts.apply_vetoes(_ens('INCONCLUSIVE'), comb, {}, 'transit', a, True)
+    assert e['verdict'] == 'INCONCLUSIVE' and e['vetoes'] == []
+
+
+def test_gaia_sigma_px_propagates_proper_motion_and_prior():
+    s = dict(ra_err=0.1, dec_err=0.1, pmra_err=0.1, pmdec_err=0.1, pm_known=True)
+    at_epoch = ts.gaia_sigma_px(s, 0.0)
+    assert at_epoch == pytest.approx(0.1 / 1000 / PIX, rel=1e-9)
+    assert ts.gaia_sigma_px(s, 7.0) == pytest.approx(math.sqrt(0.1 ** 2 + 0.7 ** 2) / 1000 / PIX, rel=1e-9)
+    noprior = dict(ra_err=0.5, dec_err=0.5, pm_known=False)                      # 2-parameter solution
+    assert ts.gaia_sigma_px(noprior, 7.0, pm_prior_mas=10.0) == pytest.approx(math.sqrt(0.25 + 70.0 ** 2) / 1000 / PIX, rel=1e-6)
+    assert ts.gaia_sigma_px(dict(), 7.0) == 0.0                                  # no error columns -> floors apply
+
+
+def test_make_draws_accepts_per_source_radii():
+    d = ts.make_draws(64, ['t', 'n1', 'n2'], 't', {'t': 0.0, 'n1': 0.2, 'n2': 0.5}, 0.03, 1)
+    m1 = np.hypot(*np.array([x['sky']['n1'] for x in d]).T)
+    m2 = np.hypot(*np.array([x['sky']['n2'] for x in d]).T)
+    assert m1.max() <= 0.2 + 1e-12 and 0.3 < m2.max() <= 0.5 + 1e-12
+
+
+def test_derive_radii_floor_and_gaia_and_wcs(tmp_path, synprf, monkeypatch):
+    fn, src = make_world(tmp_path, 61, sep=(1.0, 0.0), ncad=200)
+    a = args()
+    tp = ts.setup_tpf(fn, src, a, str(tmp_path))
+    ids = [s['source_id'] for s in src]
+    monkeypatch.setattr(ts, 'measure_wcs_resid', lambda tp: None)
+    r = ts.derive_radii(a, src, ids, ids[0], [(0, tp)])                           # no Gaia errors, no WCS measurement
+    assert r['sky'][ids[0]] == 0.0 and r['sky'][ids[1]] == 0.2 and r['tpf'][0] == 0.05          # the floors
+    big = [dict(s) for s in src]
+    big[1].update(ra_err=40.0, dec_err=40.0, pmra_err=0.0, pmdec_err=0.0, pm_known=True)         # 40 mas = 0.01 px
+    big[0].update(ra_err=0.0, dec_err=0.0, pm_known=True)
+    big[1].update(ra_err=4000.0, dec_err=4000.0)                                                 # 1 px (bad solution)
+    r = ts.derive_radii(a, big, ids, ids[0], [(0, tp)])
+    assert r['sky'][ids[1]] == pytest.approx(2.5 * 4.0 / PIX, rel=1e-6) and r['sky'][ids[1]] > 0.2
+    monkeypatch.setattr(ts, 'measure_wcs_resid', lambda tp: dict(sigma_px=0.12, n=5, offsets=[]))
+    r = ts.derive_radii(a, src, ids, ids[0], [(0, tp)])
+    assert r['tpf'][0] == pytest.approx(0.30) and r['info']['wcs_resid_px_median'] == 0.12
+    r = ts.derive_radii(args(fixed_radii=True), src, ids, ids[0], [(0, tp)])
+    assert r['tpf'][0] == 0.05 and r['sky'][ids[1]] == 0.2
+
+
+def test_measure_wcs_resid_recovers_star_position_scatter(tmp_path, synprf):
+    """Three isolated bright stars whose true positions are off their catalogue positions by (0.12, 0), (-0.06, 0.05)
+    and (0, -0.09) px: the measured residual is their scatter about the mean (~0.1 px); with only two isolated bright
+    stars it declines to give a number."""
+    off = [(0.12, 0.0), (-0.06, 0.05), (0.0, -0.09)]
+    fn, src = make_world(tmp_path, 62, sep=(4.0, 0.0), ncad=400, fluxes=(6000., 5000.), f3=5000.0, star_off=off, noise=0.3)
+    a = args()
+    tp = ts.setup_tpf(fn, src, a, str(tmp_path))
+    w = ts.measure_wcs_resid(tp)
+    assert w is not None and w['n'] == 3
+    o = np.array(off)
+    expect = math.sqrt(0.5 * np.sum(np.var(o, axis=0, ddof=1)))
+    assert w['sigma_px'] == pytest.approx(expect, abs=0.04)
+    fn2, src2 = make_world(tmp_path, 63, sep=(4.0, 0.0), ncad=400)             # third star faint: only 2 stars
+    tp2 = ts.setup_tpf(fn2, src2, a, str(tmp_path))
+    assert ts.measure_wcs_resid(tp2) is None
+
+
+def test_correlated_tpf_offsets(tmp_path, synprf):
+    fn, src = make_world(tmp_path, 64, sep=(1.0, 0.0), ncad=200)
+    a = args()
+    tp = ts.setup_tpf(fn, src, a, str(tmp_path))
+    ids = [s['source_id'] for s in src]
+    draw = ts.make_draws(1, ids, ids[0], {i: 0.0 for i in ids}, 0.0, 3)[0]      # no sky offsets: only the detector part
+    rel = lambda pos: pos[1] - pos[0]
+    nominal = rel(tp.positions())
+    full = ts.draw_positions(tp, draw, ids, 0.2, 0, rho=1.0)
+    assert np.allclose(rel(full), nominal)                                     # common error: relative geometry unchanged
+    assert np.hypot(*(full[0] - tp.positions()[0])) > 0                        # ... but the TARGET moved too
+    indep = ts.draw_positions(tp, draw, ids, 0.2, 0, rho=0.0)
+    assert np.hypot(*(rel(indep) - nominal)) > 1e-3
+    half = ts.draw_positions(tp, draw, ids, 0.2, 0, rho=0.5)
+    assert np.hypot(*(rel(half) - nominal)) < np.hypot(*(rel(indep) - nominal)) * 1.5 + 1e-9
+
+
+def test_end_to_end_injections_run_before_verdict_and_can_veto(tmp_path, synprf):
+    fns, src = [], None
+    for s in (11, 12):
+        fn, src = make_world(tmp_path, s, sep=(1.0, 0.0), amp_t=16.0)
+        fns.append(fn)
+    out = ts.analyze(args(), src, fns, str(tmp_path))
+    e = out['ensemble']
+    assert e['verdict_ensemble'] == 'ON TARGET' and e['verdict'] == 'ON TARGET' and e['injection_vetted'] and e['vetoes'] == []
+    lk = out['leakage'][src[0]['source_id']][src[1]['source_id']]
+    assert lk['n_valid'] >= 6 and lk['flip_frac'] == 0.0 and lk['median_norm'] < 0.25
+    assert out['ensemble']['radii']['sky_radius_px'][src[1]['source_id']] >= 0.2
+    # an (absurdly) strict leakage limit turns the same data INCONCLUSIVE: the veto is wired into the verdict
+    out2 = ts.analyze(args(leak_median_max=-1.0), src, fns, str(tmp_path))
+    e2 = out2['ensemble']
+    assert e2['verdict_ensemble'] == 'ON TARGET' and e2['verdict'] == 'INCONCLUSIVE' and 'median leakage' in e2['vetoes'][0]
+
+
+def test_few_events_downgrade_to_inconclusive(tmp_path, synprf):
+    P, t0, dur = 5.0, 101.2, 0.12            # 14 d of data: 3 events
+    tr = dict(P=P, t0=t0, dur=dur, depth_t=400.0)
+    fn, src = make_world(tmp_path, 81, sep=(2.0, 0.0), ncad=700, transit=tr, jitter=0.05, fluxes=(6000., 3000.))
+    a = args(mode='transit', k2=True, shift='percadence', period=P, t0_mjd=t0 + 54832.5, dur_h=dur * 24, ens=8, boot=100, ninj=8)
+    out = ts.analyze(a, src, [fn], str(tmp_path))
+    e = out['ensemble']
+    assert out['combined'][src[0]['source_id']]['n_events'] < 4
+    assert e['verdict'] == 'INCONCLUSIVE'
+    if e['verdict_ensemble'] != 'INCONCLUSIVE':
+        assert 'few events' in e['vetoes'][0]

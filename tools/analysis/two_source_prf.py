@@ -14,15 +14,23 @@ For each TPF (one Kepler quarter or K2 campaign):
   4. NOMINAL result: harmonic amplitudes at P (Kepler) or per-event transit depths (K2), with errors from a
      moving-block residual bootstrap (harmonics) or a whole-event bootstrap (transits) plus an off-phase empirical
      error (transits); the old iid errors are kept for comparison only.
-  5. ENSEMBLE (the verdict): --ens draws, each with (a) relative source positions perturbed by up to --pos-radius
-     px (a common sky-frame offset for all TPFs plus an independent --tpf-pos-radius px per TPF; stratified
-     directions and magnitudes), (b) a perturbed PRF width/ellipticity (--prf-sigma), (c) one bootstrap noise
-     realisation. In each draw the source with the largest signed signal wins. A host is called only if it wins
-     in >= --cl of the draws AND its signal is >= --zmin sigma (ensemble scatter, or off-phase error if larger).
-  6. INJECTIONS: a signal of 1-2 x the measured amplitude is injected with an independently perturbed PRF
-     (position offset in 8 directions x 3 magnitudes, shape scale error) and recovered with the nominal PRF; the
-     recovery is baseline-subtracted (same measurement on the un-injected light curves). Leakage percentiles are
-     reported.
+  5. ENSEMBLE: --ens draws, each with (a) relative source positions perturbed (sky-frame offset of each neighbour,
+     uniform disc, stratified directions and magnitudes, radius = max(--pos-radius, nsig x Gaia DR3 position error
+     propagated to the TPF epochs incl. proper-motion error); plus a detector-frame offset per TPF for EVERY source
+     (target too) with radius = max(--tpf-pos-radius, nsig x the WCS/PRF-centroid residual measured from the
+     isolated field stars of that TPF), correlated between sources with --wcs-corr), (b) a perturbed PRF
+     width/ellipticity (--prf-sigma), (c) one bootstrap noise realisation. In each draw the source with the
+     largest signed signal wins. A host is called only if it wins in >= --cl of the draws AND its signal is
+     >= --zmin sigma (ensemble scatter, or off-phase error if larger).
+  6. INJECTIONS (run BEFORE the verdict is final): a signal of 1-2 x the measured amplitude is injected into the
+     called host (and the target / nearest neighbours) with an independently perturbed PRF (position offset in 8
+     directions x 3 magnitudes, shape scale error) and recovered with the nominal PRF; the recovery is
+     baseline-subtracted. Leakage percentiles are reported.
+  7. VETOES: the ensemble verdict is downgraded to INCONCLUSIVE if (a) the injected host signal is attributed to
+     another candidate (it recovers >= the host itself) in > --leak-flip-max (5 %) of the injections, or the median
+     leakage into another candidate exceeds --leak-median-max (25 %) of the host recovery, or the injection into
+     the host is not recovered in enough trials; (b) transit mode with fewer than --min-events (4) usable events
+     (the whole-event bootstrap is unstable). 'verdict_ensemble' keeps the pre-veto verdict; 'vetoes' lists reasons.
 Usage: two_source_prf.py --target "KIC 6386677" --ra .. --dec .. --period 0.657233 --out out.json [--k2 ...]
 """
 import argparse, json, math, os, sys, warnings
@@ -189,16 +197,32 @@ def _f(v):
 def gaia_sources(ra, dec, radius, gmax):
     from astroquery.gaia import Gaia
     Gaia.ROW_LIMIT = -1
-    q = (f"SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag FROM gaiadr3.gaia_source WHERE "
+    q = (f"SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag, ra_error, dec_error, pmra_error, pmdec_error, "
+         f"astrometric_params_solved FROM gaiadr3.gaia_source WHERE "
          f"CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius / 3600.0})) = 1 "
          f"AND phot_g_mean_mag < {gmax}")
     t = Gaia.launch_job(q).get_results()
     out = []
     for r in t:
         g = {k.lower(): r[k] for k in t.colnames}
+        pmerr = _f(g.get('pmra_error'))
         out.append(dict(source_id=str(g['source_id']), ra=float(g['ra']), dec=float(g['dec']),
-                        pmra=_f(g['pmra']), pmdec=_f(g['pmdec']), G=float(g['phot_g_mean_mag'])))
+                        pmra=_f(g['pmra']), pmdec=_f(g['pmdec']), G=float(g['phot_g_mean_mag']),
+                        ra_err=_f(g.get('ra_error')), dec_err=_f(g.get('dec_error')),
+                        pmra_err=pmerr, pmdec_err=_f(g.get('pmdec_error')),
+                        pm_known=bool(pmerr > 0)))      # 2-parameter solutions have no proper motion
     return out
+
+
+def gaia_sigma_px(s, dt_years, pm_prior_mas=10.0):
+    """1-sigma position uncertainty (pixels, rms of the two axes) of a Gaia DR3 source propagated dt_years from the
+    Gaia epoch: sqrt(pos_err^2 + (dt * pm_err)^2). A source without a measured proper motion (2-parameter solution:
+    the code then places it at its Gaia position) gets an assumed pm_prior_mas mas/yr per axis instead. Sources
+    without the error columns (tests, hand-made lists) contribute 0 (the floors in --pos-radius then apply)."""
+    pm_known = s.get('pm_known', True)
+    pe_ra, pe_de = (s.get('pmra_err', 0.0), s.get('pmdec_err', 0.0)) if pm_known else (pm_prior_mas, pm_prior_mas)
+    v = 0.5 * ((s.get('ra_err', 0.0) ** 2 + (dt_years * pe_ra) ** 2) + (s.get('dec_err', 0.0) ** 2 + (dt_years * pe_de) ** 2))
+    return float(math.sqrt(v) / 1000.0 / PIX_ARCSEC)
 
 
 def harmonic_fit(t, y, P, nharm=3):
@@ -359,6 +383,42 @@ def fit_global(tp, pos, scale, starts):
     c0 = _wls(A, tp.med, w)
     rms = float(np.std((A @ c0 - tp.med)) / max(1e-9, np.median(tp.med)))
     return float(dx), float(dy), c0, rms
+
+
+def measure_wcs_resid(tp, min_stars=3, iso_px=2.0, min_share=0.03, max_off=0.7):
+    """Measured WCS + PRF-centroid residual of this TPF (pixels, rms per axis): each bright, isolated field star
+    (own flux share >= min_share, no other fitted source within iso_px) gets a free position offset in the fit of
+    the median image with all other sources held at their nominal positions; the scatter of those offsets about
+    their mean (the mean is the common shift already fitted) is the residual. It includes the centroid noise, so it
+    is an upper bound for a star of that brightness. Returns dict(sigma_px, n, offsets) or None if fewer than
+    min_stars stars qualify (then only the floor applies)."""
+    nk = len(tp.keep)
+    share = tp.c0[:nk] / max(float(np.sum(tp.c0[:nk])), 1e-30)
+    pos = tp.pos
+    offs = []
+    for j, k in enumerate(tp.keep):
+        if share[j] < min_share:
+            continue
+        d = [math.hypot(*(pos[k] - pos[m])) for m in tp.keep if m != k]
+        if d and min(d) < iso_px:
+            continue
+
+        def resid(o, k=k):
+            p2 = pos.copy()
+            p2[k] = p2[k] + o
+            A = tp.design(tp.dx, tp.dy, p2)
+            c = _wls(A, tp.med, tp.w)
+            return (A @ c - tp.med) * tp.w
+        try:
+            r = optimize.least_squares(resid, [0.0, 0.0], bounds=([-max_off] * 2, [max_off] * 2), x_scale=0.1)
+            offs.append(r.x)
+        except Exception:
+            continue
+    if len(offs) < min_stars:
+        return None
+    o = np.array(offs)
+    sd = np.sqrt(0.5 * np.sum(np.var(o, axis=0, ddof=1)))
+    return dict(sigma_px=float(sd), n=int(len(o)), offsets=o.round(4).tolist())
 
 
 def nominal_shifts(tp, args):
@@ -620,12 +680,13 @@ def make_draws(n, ids, target_id, radius, prf_sigma, seed):
     rng = np.random.default_rng(seed)
     draws = [dict(sky={}, scale=None, seed=int(rng.integers(2 ** 31 - 1))) for _ in range(n)]
     for sid in ids:
+        R = radius.get(sid, 0.0) if isinstance(radius, dict) else radius
         if sid == target_id:
             for d in draws:
                 d['sky'][sid] = (0.0, 0.0)
             continue
         ang = (rng.permutation(n) + rng.random(n)) / n * 2 * np.pi
-        rad = radius * np.sqrt((rng.permutation(n) + rng.random(n)) / n)
+        rad = R * np.sqrt((rng.permutation(n) + rng.random(n)) / n)
         for j, d in enumerate(draws):
             d['sky'][sid] = (float(rad[j] * np.cos(ang[j])), float(rad[j] * np.sin(ang[j])))
     for d in draws:
@@ -633,16 +694,60 @@ def make_draws(n, ids, target_id, radius, prf_sigma, seed):
     return draws
 
 
-def draw_positions(tp, draw, ids_all, tpf_radius, qi):
-    """Source pixel positions for one ensemble draw in one TPF: common sky offset + independent detector-frame
-    offset (uniform over a disc of tpf_radius px) per TPF."""
+def draw_positions(tp, draw, ids_all, tpf_radius, qi, rho=0.0):
+    """Source pixel positions for one ensemble draw in one TPF: the draw's sky-frame offset (neighbours; the target
+    defines the sky frame) + a detector-frame offset per TPF (uniform disc of tpf_radius px) for EVERY source,
+    target included, with correlation rho between sources: offset_k = sqrt(rho) c + sqrt(1-rho) e_k, c shared by
+    all sources of the TPF (a common WCS error: absorbed by the refitted common shift, which is why the target is
+    moved too instead of being held fixed), e_k independent. rho=0 reproduces fully independent errors."""
     sky = np.array([draw['sky'][sid] for sid in ids_all])
     rng = np.random.default_rng([draw['seed'], qi])
-    r = tpf_radius * np.sqrt(rng.random(len(ids_all)))
-    th = 2 * np.pi * rng.random(len(ids_all))
-    pixoff = np.c_[r * np.cos(th), r * np.sin(th)]
-    pixoff[0] = 0.0                        # the target (sources[0]) defines the frame
+    n = len(ids_all)
+    r = tpf_radius * np.sqrt(rng.random(n + 1))
+    th = 2 * np.pi * rng.random(n + 1)
+    e = np.c_[r * np.cos(th), r * np.sin(th)]
+    rho = float(np.clip(rho, 0.0, 1.0))
+    pixoff = math.sqrt(rho) * e[n][None, :] + math.sqrt(1 - rho) * e[:n]
     return tp.positions(sky, pixoff)
+
+
+def derive_radii(a, sources, ids_all, tid, tps):
+    """Per-star position-error radii for the ensemble (uniform discs, so a radius is ~ nsig x the 1-sigma error).
+      sky radius of neighbour k = max(--pos-radius, nsig * sqrt(g_k^2 + g_T^2)), g = Gaia DR3 position error
+      propagated from the Gaia epoch (2016.0) to the farthest TPF epoch (pos error + dt * pm error; assumed pm
+      prior when no pm was fitted);
+      detector-frame radius per TPF = max(--tpf-pos-radius, nsig * w_q), w_q = WCS/PRF-centroid residual measured
+      from the isolated field stars of that TPF (measure_wcs_resid); the current fixed values are the floors.
+    tps = list of (qi, tp). Returns dict(sky, tpf, info)."""
+    nsig = getattr(a, 'nsig', 2.5)
+    pm_prior = getattr(a, 'pm_prior_mas', 10.0)
+    dt = max([abs(2010.0 + (np.nanmedian(tp.t) + 2454833.0 - 2455197.5) / 365.25 - GAIA_EPOCH) for _, tp in tps] or [0.0])
+    g = {s['source_id']: gaia_sigma_px(s, dt, pm_prior) for s in sources}
+    sky = {}
+    for sid in ids_all:
+        sky[sid] = 0.0 if sid == tid else max(a.pos_radius, nsig * math.hypot(g[sid], g[tid]))
+    tpf, wq = {}, {}
+    for qi, tp in tps:
+        w = None
+        if not getattr(a, 'fixed_radii', False):
+            try:
+                w = measure_wcs_resid(tp)
+            except Exception as e:
+                print('WCS residual failed for TPF %d: %r' % (qi, e), flush=True)
+        wq[qi] = w
+        tpf[qi] = max(a.tpf_pos_radius, nsig * w['sigma_px']) if w else a.tpf_pos_radius
+    if getattr(a, 'fixed_radii', False):
+        sky = {sid: (0.0 if sid == tid else a.pos_radius) for sid in ids_all}
+    wvals = [w['sigma_px'] for w in wq.values() if w]
+    info = dict(nsig=nsig, dt_years_max=float(dt), gaia_sigma_px={k: float(v) for k, v in g.items() if k in sky},
+                sky_radius_px={k: float(v) for k, v in sky.items()}, floor_sky_px=a.pos_radius,
+                floor_tpf_px=a.tpf_pos_radius, wcs_resid_px_per_tpf={str(q): (w['sigma_px'] if w else None) for q, w in wq.items()},
+                wcs_resid_px_median=float(np.median(wvals)) if wvals else None,
+                wcs_stars_per_tpf={str(q): (w['n'] if w else 0) for q, w in wq.items()},
+                tpf_radius_px={str(q): float(v) for q, v in tpf.items()},
+                tpf_radius_px_median=float(np.median(list(tpf.values()))) if tpf else None,
+                wcs_corr=getattr(a, 'wcs_corr', 0.5), fixed_radii=bool(getattr(a, 'fixed_radii', False)))
+    return dict(sky=sky, tpf=tpf, info=info)
 
 
 def verdict_from_draws(S, ids, target_id, cl=0.95, zmin=3.0, z_floor_err=None, small=None, cap=None):
@@ -705,10 +810,10 @@ def _post(tp, a, t, lc):
     return lc
 
 
-def pass1(a, sources, fn, qi, ids_all, draws, cachedir, ctx):
+def pass1(a, sources, fn, qi, ids_all, draws, cachedir, ctx, tp=None):
     """Nominal fit + bootstrap + ensemble draws for one TPF."""
     tid = ids_all[0]
-    tp = setup_tpf(fn, sources, a, cachedir)
+    tp = tp or setup_tpf(fn, sources, a, cachedir)
     t, lc, info = extract(tp, a)
     lc = _post(tp, a, t, lc)
     n = len(t)
@@ -728,7 +833,8 @@ def pass1(a, sources, fn, qi, ids_all, draws, cachedir, ctx):
             rec['off'].append((pl, {sid: event_depths(pl, f) for sid, f in lc.items()}))
     for d, draw in enumerate(draws):
         try:
-            pos = draw_positions(tp, draw, ids_all, a.tpf_pos_radius, qi)
+            pos = draw_positions(tp, draw, ids_all, ctx.get('tpf_r', {}).get(qi, a.tpf_pos_radius), qi,
+                                 getattr(a, 'wcs_corr', 0.5))
             td, lcd, infod = extract(tp, a, pos, draw['scale'])
             lcd = _post(tp, a, td, lcd)
             rec['conds'].append(infod['cond'])
@@ -905,7 +1011,7 @@ def combine_transit(a, recs, draws, ids_all, cands, ctx):
     return comb, None, None, None, S_noise, S_ens, float(sum(max(comb[c]['depth_e'], 0.0) for c in cs))
 
 
-def run_injections(a, recs, ids_all, cands, comb, kap, Wd, tot, ctx):
+def run_injections(a, recs, ids_all, cands, comb, kap, Wd, tot, ctx, host=None):
     """Independent-PRF injections: positions off by m in 8 sky directions (m = 0.05, 0.1, 0.2 px), PRF width
     scale errors, amplitude 1-2 x max(measured, 3 sigma), recovered with the nominal model and baseline-subtracted
     (the same measurement on the un-injected light curves)."""
@@ -913,7 +1019,8 @@ def run_injections(a, recs, ids_all, cands, comb, kap, Wd, tot, ctx):
     rng = np.random.default_rng([a.seed, 5])
     first = recs[0]['info']['sources_in_stamp']
     others = [s for s in cands if s != tid and s in first][:2] + [s for s in a.include if s in first and s not in cands]
-    inj_ids = [tid] + [s for s in others if s != tid]
+    inj_ids = [tid] + [s for s in ([host] if host and host in first else []) + others if s != tid]
+    inj_ids = list(dict.fromkeys(inj_ids))
     mags = [0.05, 0.10, 0.20]
     trials = []
     for sid in inj_ids:
@@ -987,16 +1094,76 @@ def run_injections(a, recs, ids_all, cands, comb, kap, Wd, tot, ctx):
         for s in cands + [x for x in a.include if x not in cands]:
             frac = recovered(tr, rs, s)
             norm = frac / selfrec if (np.isfinite(selfrec) and selfrec > 0.3) else np.nan
-            leak.setdefault(tr['sid'], {}).setdefault(s, []).append((frac, tr['m'], norm))
+            leak.setdefault(tr['sid'], {}).setdefault(s, []).append((frac, tr['m'], norm, selfrec))
     out = {}
     for si, d in leak.items():
         out[si] = {}
         for s, lst in d.items():
             fr = [x[0] for x in lst]
+            valid = [x for x in lst if np.isfinite(x[3]) and x[3] > 0.3 and np.isfinite(x[2])]
             out[si][s] = dict(all=_pct(fr), m_le_0p1=_pct([x[0] for x in lst if x[1] <= 0.1]),
                               m_0p2=_pct([x[0] for x in lst if x[1] > 0.1]),
-                              per_unit_recovered=_pct([x[2] for x in lst]))
+                              per_unit_recovered=_pct([x[2] for x in lst]),
+                              n_trials=len(lst), n_valid=len(valid),
+                              # a trial is 'misattributed' when the other source recovers at least as much of the
+                              # injected signal as the injected source itself (it would win the host call)
+                              flip_frac=(float(np.mean([x[2] >= 1.0 for x in valid])) if valid else None),
+                              median_norm=(float(np.median([x[2] for x in valid])) if valid else None))
     return out, dict(base_amp=base_amp, n_trials=len(trials), ids=inj_ids)
+
+
+def leakage_veto(leak, host, cands, flip_max=0.05, med_max=0.25, min_valid=8, min_valid_frac=0.5):
+    """Injection-leakage veto on a host call. Uses the injections INTO the called host: for every other candidate s,
+      * flip_frac  = fraction of (recovered) injections in which s recovers >= as much signal as the host itself
+                     (the injected signal would have been attributed to s) must be <= flip_max (default 5 %);
+      * median_norm = median recovered fraction at s, relative to the host's own recovery, must be <= med_max (25 %).
+    Also vetoes if the injected signal is recovered at the host in too few trials (< min_valid trials, or <
+    min_valid_frac of those run): the injections then say nothing about leakage. Returns (veto, [reasons])."""
+    reasons = []
+    d = (leak or {}).get(host)
+    if not d:
+        return True, ['no injections into the host were recovered (cannot vet leakage)']
+    for s, v in d.items():
+        if s == host or s not in cands:
+            continue
+        nv, nt = v.get('n_valid', 0), max(1, v.get('n_trials', 0))
+        if nv < min_valid or nv / nt < min_valid_frac:
+            reasons.append('injection into host recovered in only %d of %d trials (%s)' % (nv, nt, s))
+            continue
+        if v['flip_frac'] is not None and v['flip_frac'] > flip_max:
+            reasons.append('injected host signal attributed to %s in %.0f%% of injections (> %.0f%%)' % (
+                s, 100 * v['flip_frac'], 100 * flip_max))
+        if v['median_norm'] is not None and v['median_norm'] > med_max:
+            reasons.append('median leakage into %s is %.0f%% of the host recovery (> %.0f%%)' % (
+                s, 100 * v['median_norm'], 100 * med_max))
+    return bool(reasons), reasons
+
+
+def apply_vetoes(ens, comb, leak, mode, a, injected):
+    """Final verdict = ensemble verdict, downgraded to INCONCLUSIVE by (a) too few independent transit events for
+    the whole-event bootstrap, (b) injection leakage (leakage_veto). Only a called host can be vetoed."""
+    ens['verdict_ensemble'] = ens['verdict']
+    ens['vetoes'], ens['caveats'] = [], []
+    if ens['verdict'] == 'INCONCLUSIVE':
+        ens['injection_vetted'] = bool(injected)
+        return ens
+    host = ens['best']
+    if mode == 'transit':
+        ne = comb.get(host, {}).get('n_events', 0)
+        ens['n_events_host'] = ne
+        if ne < getattr(a, 'min_events', 4):
+            ens['vetoes'].append('few events (%d < %d): whole-event bootstrap unstable' % (ne, getattr(a, 'min_events', 4)))
+        if comb.get(host, {}).get('err_offphase') is None:
+            ens['caveats'].append('off-phase error unavailable (fewer than 4 usable off-phase ephemerides)')
+    if injected:
+        veto, why = leakage_veto(leak, host, set(comb), getattr(a, 'leak_flip_max', 0.05), getattr(a, 'leak_median_max', 0.25))
+        ens['vetoes'] += why
+    else:
+        ens['caveats'].append('NOT injection-vetted (--noinject)')
+    ens['injection_vetted'] = bool(injected)
+    if ens['vetoes']:
+        ens['verdict'] = 'INCONCLUSIVE'
+    return ens
 
 
 def analyze(a, sources, tpfs, cachedir):
@@ -1019,11 +1186,22 @@ def analyze(a, sources, tpfs, cachedir):
             fr = (np.arange(n_off) + 0.5) / n_off
             fr = [f for f in fr if min(abs(f), abs(1 - f)) > 2.0 * dur / P and abs(f - 0.37) > 2.0 * dur / P]
             ctx.update(n_off=len(fr), off_frac=fr)
-    draws = make_draws(a.ens, ids_all, tid, a.pos_radius, a.prf_sigma, a.seed)
-    recs, errs = [], []
+    tps, errs = [], []
     for qi, fn in enumerate(sorted(tpfs)):
         try:
-            recs.append(pass1(a, sources, fn, qi, ids_all, draws, cachedir, ctx))
+            tps.append((qi, fn, setup_tpf(fn, sources, a, cachedir)))
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            errs.append(dict(file=os.path.basename(fn), error=repr(e)[:300]))
+    radii = derive_radii(a, sources, ids_all, tid, [(qi, tp) for qi, _, tp in tps])
+    ctx['tpf_r'] = radii['tpf']
+    print('RADII', json.dumps(radii['info'], default=float), flush=True)
+    draws = make_draws(a.ens, ids_all, tid, radii['sky'], a.prf_sigma, a.seed)
+    recs = []
+    for qi, fn, tp in tps:
+        try:
+            recs.append(pass1(a, sources, fn, qi, ids_all, draws, cachedir, ctx, tp=tp))
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -1056,14 +1234,18 @@ def analyze(a, sources, tpfs, cachedir):
     ens['target_label_id'] = label_id
     ens['pos_radius_px'] = a.pos_radius
     ens['tpf_pos_radius_px'] = a.tpf_pos_radius
+    ens['radii'] = radii['info']
     ens['prf_sigma'] = a.prf_sigma
     ens['ref_phase_rad'] = phi
     conds = [c for r in recs for c in r['conds'][1:]]
     cond = dict(nominal_per_tpf=[float(r['conds'][0]) for r in recs],
                 ens_median=float(np.median(conds)) if conds else None, ens_max=float(np.max(conds)) if conds else None)
     leak, linfo = ({}, {})
-    if not a.noinject and a.ninj > 0:
-        leak, linfo = run_injections(a, recs, ids_all, cands, comb, kap, Wd, tot, ctx)
+    injected = not a.noinject and a.ninj > 0
+    if injected:        # injections run BEFORE the verdict is final: leakage can veto a host call
+        leak, linfo = run_injections(a, recs, ids_all, cands, comb, kap, Wd, tot, ctx,
+                                     host=ens['best'] if ens['verdict'] != 'INCONCLUSIVE' else None)
+    apply_vetoes(ens, comb, leak, a.mode, a, injected)
     prf_dev = float(max(r['tp'].prf_dev for r in recs))
     per_q = []
     for r in recs:
@@ -1074,7 +1256,7 @@ def analyze(a, sources, tpfs, cachedir):
     per_q += errs
     comb_out = {k: {kk: vv for kk, vv in v.items() if kk != 'noise_boots'} for k, v in comb.items()}
     srcs = [dict(s, sep_arcsec=sep(s)) for s in sources[:10]]
-    return dict(target=a.target, mode=a.mode, period=P, version='v2-mai2', sources=srcs, candidates=cs,
+    return dict(target=a.target, mode=a.mode, period=P, version='v3-mai2b', sources=srcs, candidates=cs,
                 combined=comb_out, ensemble=ens, condition_number=cond, prf_lattice_max_dev=prf_dev,
                 leakage=leak, injection_info=linfo, per_tpf=per_q,
                 args={k: v for k, v in vars(a).items() if isinstance(v, (int, float, str, bool, list)) or v is None})
@@ -1103,8 +1285,8 @@ def main():
     ap.add_argument('--tpfs', nargs='*', default=[])
     # v2 (MAI-2 gate)
     ap.add_argument('--ens', type=int, default=100, help='ensemble draws (position + PRF + noise)')
-    ap.add_argument('--pos-radius', type=float, default=0.2, help='max common sky-frame offset of each non-target source, px')
-    ap.add_argument('--tpf-pos-radius', type=float, default=0.05, help='independent detector-frame offset per TPF, px')
+    ap.add_argument('--pos-radius', type=float, default=0.2, help='FLOOR of the sky-frame offset radius of each non-target source, px (raised per star from Gaia errors)')
+    ap.add_argument('--tpf-pos-radius', type=float, default=0.05, help='FLOOR of the detector-frame offset radius per TPF, px (raised from the measured WCS/PRF residual)')
     ap.add_argument('--prf-sigma', type=float, default=0.03, help='ensemble PRF width scale error (fraction)')
     ap.add_argument('--boot', type=int, default=300, help='bootstrap resamples for the nominal errors')
     ap.add_argument('--block-days', type=float, default=3.0, help='moving-block bootstrap block length, days')
@@ -1116,6 +1298,13 @@ def main():
     ap.add_argument('--prf-tol', type=float, default=0.02, help='max |lattice sum - 1| of the raw PRF')
     ap.add_argument('--target-gaia', default=None, help='Gaia source_id of the catalogue target whose "ON TARGET" label '
                     'is wanted (default: the Gaia source nearest --ra/--dec, which anchors the frame)')
+    ap.add_argument('--nsig', type=float, default=2.5, help='derived radii = nsig x 1-sigma position error (uniform disc)')
+    ap.add_argument('--fixed-radii', action='store_true', help='use --pos-radius / --tpf-pos-radius as fixed values (v2 behaviour)')
+    ap.add_argument('--wcs-corr', type=float, default=0.5, help='correlation of the per-TPF detector-frame position errors between sources (0 = independent)')
+    ap.add_argument('--pm-prior-mas', type=float, default=10.0, help='assumed pm error (mas/yr) of Gaia sources without a proper motion')
+    ap.add_argument('--min-events', type=int, default=4, help='transit mode: fewer usable events than this -> INCONCLUSIVE (bootstrap unstable)')
+    ap.add_argument('--leak-flip-max', type=float, default=0.05, help='veto if the injected host signal is attributed to another source in more than this fraction of injections')
+    ap.add_argument('--leak-median-max', type=float, default=0.25, help='veto if the median leakage into another source exceeds this fraction of the host recovery')
     ap.add_argument('--noinject', action='store_true')
     ap.add_argument('--seed', type=int, default=20241217)
     ap.add_argument('--out', required=True)
