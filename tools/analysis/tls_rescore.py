@@ -33,6 +33,7 @@ sys.path.insert(0, HERE)
 
 
 WINDOW_CLASSES = (0.75, 1.0, 1.5, 1.875)   # biweight windows (d): candidates snap to the nearest, controls run at each
+TLS_MIN_PERIOD = 0.6                        # TLS 2.3.0's period grid is empty below ~0.58 d (R_star = M_star = 1)
 EB_DEFAULT_DUR_H = 6.0                      # eclipse width assumed for catalogued EBs that list no duration
 BKJD_TO_MJD = 54832.5
 
@@ -126,6 +127,34 @@ def match(r, P, ep, dur_d):
     return int(pm and k == 1), int(pm and k == 1 and em)
 
 
+MIN_KEPT = 30000        # cadences left after masking (a full 4-year long-cadence light curve has ~65,000)
+MIN_KEPT_FRAC = 0.7     # ... and at least this fraction of the star's valid cadences
+
+
+def check_only(a, known):
+    """usability of each input star as a control: its light curve loads, masking known signals leaves enough data,
+    and the detrend works"""
+    with open(a.out, 'w', newline='') as fh:
+        w = csv.writer(fh); w.writerow(['kic', 'n_total', 'n_kept', 'usable', 'reason'])
+        for row in csv.DictReader(open(a.inp)):
+            kic, n0, n1, why = row['kic'], 0, 0, ''
+            try:
+                t, f = load(kic, a.cache); n0 = len(t)
+                for oth in filter(None, (known_others(kic, known) if known is not None else row.get('others') or '').split('|')):
+                    op, oe, od = (float(x) for x in oth.split('/'))
+                    keep = np.abs((((t - oe) / op + 0.5) % 1 - 0.5) * op) > od / 24
+                    t, f = t[keep], f[keep]
+                n1 = len(t)
+                if n1 < MIN_KEPT or n1 < MIN_KEPT_FRAC * n0:
+                    why = f'masking leaves {n1} of {n0} cadences'
+                else:
+                    detrend(t, 2.0 - f, 0.1, a.detrend_window if a.detrend_window > 0 else 0.75)
+            except Exception as e:
+                why = repr(e)[:150]
+            w.writerow([kic, n0, n1, int(not why), why]); fh.flush()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('inp'); ap.add_argument('out'); ap.add_argument('--cache', default='lc_cache')
@@ -137,18 +166,23 @@ def main():
                          '0: the row\'s class from its duration')
     ap.add_argument('--known', default='', help='all_known_signals.csv: mask every catalogued signal (rows with none: skip)')
     ap.add_argument('--window-periods', default='')
+    ap.add_argument('--check-only', action='store_true',
+                    help='no TLS: write kic, n_total, n_kept (after masking), usable (0/1), reason for every row; exit 0')
     ap.add_argument('--seed', type=int, default=1); ap.add_argument('--threads', type=int, default=os.cpu_count())
     a = ap.parse_args()
     if not hasattr(np, 'row_stack'):
         np.row_stack = np.vstack
     rng = np.random.default_rng(a.seed)
-    wper = [float(x) for x in a.window_periods.split(',') if x.strip()]
+    # control window periods must be searchable by TLS (a window below TLS_MIN_PERIOD has no period grid)
+    wper = [float(x) for x in a.window_periods.split(',') if x.strip() and float(x) * (1 - a.win) >= TLS_MIN_PERIOD]
     known = load_known(a.known) if a.known else None
     nerr = 0
     keys = ['kic', 'label', 'variant', 'search', 'period_d', 'epoch_mjd', 'duration_h', 'win_period', 'tls_period',
             'tls_t0', 'tls_duration_h', 'sde', 'snr', 'depth_ppm', 'odd_even_sigma', 'transit_count',
-            'distinct_transit_count', 'period_match', 'epoch_match', 'detrend_window_d', 'n_masked', 'seconds', 'error']
+            'distinct_transit_count', 'period_match', 'epoch_match', 'detrend_window_d', 'n_masked', 'seconds', 'note', 'error']
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    if a.check_only:
+        return check_only(a, known)
     with open(a.out, 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=keys); w.writeheader()
         for row in csv.DictReader(open(a.inp)):
@@ -184,6 +218,11 @@ def main():
                         continue
                     lo, hi = (wp * (1 - a.win), wp * (1 + a.win)) if s == 'window' else (a.pmin, a.pmax)
                     t0 = time.perf_counter()
+                    if lo < TLS_MIN_PERIOD:   # not an error: TLS cannot search here; the star's row says so
+                        w.writerow(dict(kic=kic, label=label, variant=var, search=s, period_d=row.get('period_d', ''),
+                                        epoch_mjd=row.get('epoch_mjd', ''), duration_h=dur_h, detrend_window_d=win,
+                                        n_masked=nmask, note=f'untestable: search range starts below {TLS_MIN_PERIOD} d'))
+                        fh.flush(); continue
                     try:
                         r = run_tls(tt, ff, lo, hi, a.threads)
                         pm, em = match(r, P, ep, dur_h / 24)
@@ -197,6 +236,13 @@ def main():
                                         transit_count=int(r.transit_count),
                                         distinct_transit_count=int(r.distinct_transit_count),
                                         period_match=pm, epoch_match=em, detrend_window_d=win, n_masked=nmask, seconds=round(time.perf_counter() - t0, 1)))
+                    except ValueError as e:
+                        if 'zero-size array' in str(e) or 'Empty period grid' in str(e):   # nothing left to search after masking
+                            w.writerow(dict(kic=kic, label=label, variant=var, search=s, period_d=row.get('period_d', ''),
+                                            epoch_mjd=row.get('epoch_mjd', ''), duration_h=dur_h, detrend_window_d=win,
+                                            n_masked=nmask, note=('untestable: ' + str(e))[:120]))
+                        else:
+                            w.writerow(dict(kic=kic, label=label, variant=var, search=s, error=('tls: ' + repr(e))[:200])); nerr += 1
                     except Exception as e:
                         w.writerow(dict(kic=kic, label=label, variant=var, search=s, error=('tls: ' + repr(e))[:200])); nerr += 1
                     fh.flush()
@@ -207,4 +253,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main() or 0)

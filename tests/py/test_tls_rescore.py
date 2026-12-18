@@ -127,6 +127,19 @@ def test_candidates_dedupe_to_stars_and_use_own_class_threshold():
     assert v['7']['best_row'] == '41.0:blind'
 
 
+def test_untestable_candidate_rows_do_not_clear_and_untestable_controls_are_refused():
+    r = _row(5, 0.75, 'window', '', 'real', '0.567', '', '')
+    r['note'] = 'untestable: window below'
+    rows = [r, _row(6, 0.75, 'blind', 50, 'real', '5.0', '1', '1')]
+    v = tt.candidate_verdicts(rows, {0.75: 15.0})
+    assert not v['5']['clears'] and v['5']['untestable'] == 1 and v['6']['clears']
+    c = _controls(10, 0.75, np.random.default_rng(2)); c[0]['sde'] = ''
+    try:
+        tt.control_stats(c, list(range(1, 11)), 10, (0.75,)); assert False
+    except tt.Incomplete:
+        pass
+
+
 def test_cli_end_to_end_and_refusal():
     rng = np.random.default_rng(3)
     with tempfile.TemporaryDirectory() as d:

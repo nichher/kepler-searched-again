@@ -119,7 +119,7 @@ def candidate_verdicts(rows, thr, pmin=1.0, pmax=100.0):
         raise Incomplete(f'{sum(1 for r in rows if r.get("error"))} candidate row(s) with an error')
     inv = {}
     for r in rows:
-        if r['variant'] == 'inv':
+        if r['variant'] == 'inv' and r.get('sde'):
             inv[(r['kic'], r['period_d'], r['search'])] = float(r['sde'])
     per = {}
     for r in rows:
@@ -130,10 +130,16 @@ def candidate_verdicts(rows, thr, pmin=1.0, pmax=100.0):
         if r['search'] not in counted_searches(P, pmin, pmax):
             continue
         t = thr[w]
+        if not r.get('sde'):      # untestable row (note says why): cannot clear
+            per.setdefault(r['kic'], dict(kic=r['kic'], rows=set(), clears=False, best_margin=-1e9, best_sde='',
+                                          best_row='', window_class=w, matched_any=False, inv_exceeds=False,
+                                          untestable=0))['untestable'] = 1
+            continue
         sde = float(r['sde'])
         matched = r['period_match'] == '1' and r['epoch_match'] == '1'
         d = per.setdefault(r['kic'], dict(kic=r['kic'], rows=set(), clears=False, best_margin=-1e9, best_sde='',
-                                           best_row='', window_class=w, matched_any=False, inv_exceeds=False))
+                                           best_row='', window_class=w, matched_any=False, inv_exceeds=False,
+                                           untestable=0))
         d['rows'].add(r['period_d'])
         if not matched:
             continue
@@ -183,6 +189,7 @@ def main():
             print('INCOMPLETE candidates:', e, file=sys.stderr)
             return 1
         summ['candidate_stars'] = len(v)
+        summ['candidate_stars_with_untestable_search'] = sum(1 for d in v.values() if d['untestable'])
         summ['candidate_stars_clearing'] = sum(1 for d in v.values() if d['clears'])
         summ['by_class'] = {f'{w:g}': dict(stars=sum(1 for d in v.values() if d['window_class'] == w),
                                            clearing=sum(1 for d in v.values() if d['window_class'] == w and d['clears']))
