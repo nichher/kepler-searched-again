@@ -1,0 +1,577 @@
+diff --git a/tests/py/test_weird_score_v2.py b/tests/py/test_weird_score_v2.py
+new file mode 100644
+index 00000000..52eaeabb
+--- /dev/null
++++ b/tests/py/test_weird_score_v2.py
+@@ -0,0 +1,46 @@
++"""weird_score v2: glitch-mask removal, data-quantity correction, no saturated ties (synthetic sample)."""
++import csv, os, subprocess, sys, tempfile, random
++HERE = os.path.dirname(os.path.abspath(__file__))
++SCORE = os.path.join(HERE, '..', '..', 'tools', 'analysis', 'weird_score.py')
++COLS = ('kic,n_good,noise_ppm,amp,amp_snr,skew,tail,vn,per_frac,per_p,fold_skew,res_amp,res_skew,n_dip,dip_max,dip_dur,dip_cv,'
++        'dip_aper,dip_top,dip_rb,dip_edge,dip_sap,n_brt,brt_max,brt_dur,brt_cv,brt_aper,brt_top,brt_rb,brt_edge,brt_sap,slow_brt,'
++        'slow_dip,slow_sap,q_ramp,q_ramp_snr,nonstat,season,status').split(',')
++
++def make(d, n=4000):
++    rng = random.Random(1)
++    rows = []
++    for i in range(n):
++        short = i % 8 == 0
++        ng = rng.randint(3000, 15000) if short else rng.randint(55000, 62000)
++        sc = 2.0 if short else 1.0          # short data sets: heavier tails, as in the real run
++        r = {c: f'{abs(rng.gauss(0, sc)):.4f}' for c in COLS}
++        r.update(kic=str(1000000 + i), n_good=str(ng), noise_ppm='100', per_frac=f'{abs(rng.gauss(0, .1)):.3f}', per_p='0.5',
++                 n_dip='0', dip_top='', n_brt='0', brt_top='', dip_aper='0', brt_aper='0', dip_max='0', brt_max='0', dip_dur='0', brt_dur='0', dip_cv='0', brt_cv='0',
++                 dip_rb='0', brt_rb='0', dip_edge='0', brt_edge='0', dip_sap='1', brt_sap='1', status='ok', season='1', q_ramp='1')
++        rows.append(r)
++    # star 0: one huge brightening inside a masked interval only -> its brt_max must fall back
++    rows[1].update(n_brt='1', brt_max='3.0', brt_dur='0.2', brt_top='500.10:1000.0:0.20:0.00', n_good='60000')
++    with open(os.path.join(d, 'f.csv'), 'w', newline='') as fo:
++        w = csv.DictWriter(fo, fieldnames=COLS); w.writeheader(); w.writerows(rows)
++    open(os.path.join(d, 'mask.csv'), 'w').write('start_bkjd,end_bkjd,n_stars\n500.0,500.5,40\n')
++    open(os.path.join(d, 'koi.csv'), 'w').write('kepid,koi_disposition\n')
++    open(os.path.join(d, 'tce.csv'), 'w').write('kepid\n')
++    open(os.path.join(d, 'known.csv'), 'w').write('kic,class,name,note\n')
++
++def test_v2():
++    d = tempfile.mkdtemp()
++    make(d)
++    out = os.path.join(d, 'r.csv')
++    subprocess.run([sys.executable, SCORE, os.path.join(d, 'f.csv'), '--koi', os.path.join(d, 'koi.csv'), '--tce', os.path.join(d, 'tce.csv'),
++                    '--known', os.path.join(d, 'known.csv'), '--mask', os.path.join(d, 'mask.csv'), '--minbin', '300', '--out', out],
++                   check=True, capture_output=True)
++    r = list(csv.DictReader(open(out)))
++    rank = {x['kic']: int(x['rank']) for x in r}
++    m = [x for x in r if x['kic'] == '1000001'][0]
++    assert float(m['masked_frac']) == 1.0 and m['category'].startswith('glitch?_masked'), m
++    assert rank['1000001'] > 400, rank['1000001']            # masked event no longer makes it weird
++    top = r[:200]
++    short = sum(int(x['n_good']) < 20000 for x in top) / len(top)
++    assert short < 0.25, short                                # 12.5% of the sample is short; old scoring put most at the top
++    w = [x['weirdness'] for x in r[:50]]
++    assert len(set(w)) > 40                                   # no saturated block of ties at the top
+diff --git a/tools/analysis/single_event/inject.py b/tools/analysis/single_event/inject.py
+new file mode 100644
+index 00000000..bfcf6fd1
+--- /dev/null
++++ b/tools/analysis/single_event/inject.py
+@@ -0,0 +1,63 @@
++"""Injection-recovery for the single-event search. For each light curve in LCDIR (one quarter, random stars),
++injects NINJ Paczynski events (multiplying PDC and SAP), runs weird_features.features(), applies the stage-1
++cuts to that star (mask, >=8 sigma, >=0.1 d, single, rollband, per_frac), the stage-2 shape test and the
++stage-3 contrast and rise-time cuts, and
++records whether the event was recovered within 0.3 d. Usage: inject.py LCDIR MASK.csv NINJ SEED OUT.csv"""
++import csv, os, sys, glob, math, tempfile, numpy as np
++sys.path.insert(0, os.environ.get('WEIRD_CODE', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from weird_features import features
++from stage2 import test, credible
++from stage3 import rise_time, qrange
++lcdir, maskf, ninj, seed, outf = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
++iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(maskf)))
++st = np.array([a for a, b in iv]); en = np.array([b for a, b in iv])
++def masked(t):
++    k = np.searchsorted(st, t, side='right') - 1
++    return k >= 0 and t <= en[k]
++rng = np.random.default_rng(seed); out = []
++tmp = tempfile.mkdtemp()
++for p in sorted(glob.glob(os.path.join(lcdir, '*.npz'))):
++    z = np.load(p); t = z['time']; ok = np.isfinite(t) & np.isfinite(z['pdc'])
++    if ok.sum() < 2500: continue
++    kic = os.path.basename(p)[:-4]
++    base = features(p)
++    if base.get('status') != 'ok': continue
++    s = base['noise_ppm'] * 1e-6
++    for i in range(ninj):
++        t0 = rng.uniform(t[ok].min() + 2, t[ok].max() - 2)
++        tE = 10 ** rng.uniform(math.log10(0.05), math.log10(3)); u0 = rng.uniform(0.05, 1.0)
++        snr = 10 ** rng.uniform(math.log10(5), math.log10(300))
++        u = np.sqrt(u0 ** 2 + ((t - t0) / tE) ** 2); A = (u ** 2 + 2) / (u * np.sqrt(u ** 2 + 4))
++        Amax = (u0 ** 2 + 2) / (u0 * np.sqrt(u0 ** 2 + 4)); fs = snr * s / (Amax - 1)
++        mag = 1 + fs * (A - 1)
++        q = os.path.join(tmp, f'{kic}.npz')
++        np.savez(q, time=t, pdc=z['pdc'] * mag, sap=z['sap'] * mag, qual=z['qual'], quarter=z['quarter'])
++        r = features(q)
++        rec1 = rec2 = False; why = ''
++        if r.get('status') != 'ok': why = 'short'
++        else:
++            ev = []
++            for x in (r['brt_top'] or '').split(';'):
++                if x:
++                    a = list(map(float, x.split(':'))); ev.append(a)
++            evu = sorted([e for e in ev if not masked(e[0])], key=lambda e: -e[1])
++            if masked(t0): why = 'in-mask'
++            elif not evu or abs(evu[0][0] - t0) > 0.3: why = 'not-strongest' if any(abs(e[0] - t0) < 0.3 for e in ev) else 'not-detected'
++            else:
++                e1 = evu[0]; d2 = evu[1][1] if len(evu) > 1 else 0
++                if e1[1] < 8 or e1[2] < 0.1: why = 'weak/short'
++                elif d2 > 0.4 * e1[1] or int(r['n_brt']) - (len(ev) - len(evu)) > 4: why = 'not-single'
++                elif e1[3] > 0.2: why = 'rollband'
++                elif r['per_frac'] >= 0.8: why = 'periodic'
++                else:
++                    rec1 = True
++                    o = test(np.load(q), e1[0], 1)
++                    rec2 = bool(o and 'dchi_det' in o and credible(o)); why = 'ok' if rec2 else 'shape'
++                    if rec2:   # stage 3: contrast with the star's own variability, and not flare-like
++                        zq = np.load(q); rg = qrange(zq, o['t0'])
++                        if not (np.isfinite(rg) and o['amp_sig'] * o['noise'] > 2 * rg): rec2 = False; why = 'contrast'
++                        elif not rise_time(zq, o['t0']) >= 0.1: rec2 = False; why = 'fast-rise'
++        out.append(dict(kic=kic, t0=round(t0, 3), tE=round(tE, 4), u0=round(u0, 3), snr=round(snr, 1), rec_stage1=rec1, rec=rec2, why=why))
++    print(kic, flush=True)
++with open(outf, 'w', newline='') as fo:
++    w = csv.DictWriter(fo, fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+diff --git a/tools/analysis/single_event/injsum.py b/tools/analysis/single_event/injsum.py
+new file mode 100644
+index 00000000..f3833faf
+--- /dev/null
++++ b/tools/analysis/single_event/injsum.py
+@@ -0,0 +1,14 @@
++"""Usage: injsum.py INJ.csv [INJ2.csv ...]: recovery table by tE and peak S/N."""
++import sys
++import csv,collections,numpy as np
++r=[x for f in sys.argv[1:] for x in csv.DictReader(open(f))]
++print(len(r),'injections on',len({x['kic'] for x in r}),'stars', dict(collections.Counter(x['why'] for x in r)))
++r=[x for x in r if x['why']!='in-mask']
++tE=np.array([float(x['tE']) for x in r]); snr=np.array([float(x['snr']) for x in r]); rec=np.array([x['rec']=='True' for x in r]); r1=np.array([x['rec_stage1']=='True' for x in r])
++print('rows: tE bins; cols: peak S/N 5-20, 20-60, 60-300; final/stage1 recovery')
++for lo,hi in [(0.05,0.15),(0.15,0.5),(0.5,1.5),(1.5,3)]:
++    row=[]
++    for slo,shi in [(5,20),(20,60),(60,300)]:
++        m=(tE>=lo)&(tE<hi)&(snr>=slo)&(snr<shi); row.append(f'{rec[m].mean():.2f}/{r1[m].mean():.2f} (n={m.sum()})')
++    print(f'tE {lo}-{hi} d:',' | '.join(row))
++print('overall outside mask: final',round(rec.mean(),3),'stage1',round(r1.mean(),3))
+diff --git a/tools/analysis/single_event/qfetch.py b/tools/analysis/single_event/qfetch.py
+new file mode 100644
+index 00000000..2b764999
+--- /dev/null
++++ b/tools/analysis/single_event/qfetch.py
+@@ -0,0 +1,48 @@
++"""Download only the Kepler long-cadence quarter file(s) covering given times. Usage: qfetch.py LIST.csv OUTDIR
++LIST.csv has columns kic,t. Writes OUTDIR/<kic>.npz in the weird_fetch format (time,pdc,sap,qual,quarter)."""
++import csv, os, re, sys, tempfile, shutil, urllib.request, numpy as np
++from concurrent.futures import ThreadPoolExecutor
++S3 = 'https://stpubdata.s3.amazonaws.com'
++QR = {0:(120.5,130.3),1:(131.5,165.0),2:(169.5,258.5),3:(260.2,349.5),4:(352.4,442.2),5:(443.5,538.2),6:(539.4,629.3),
++      7:(630.2,719.6),8:(735.4,802.3),9:(808.5,905.9),10:(906.8,1000.3),11:(1001.2,1098.3),12:(1099.4,1182.0),
++      13:(1182.7,1273.1),14:(1274.1,1371.3),15:(1373.0,1471.1),16:(1472.1,1558.0),17:(1559.2,1591.0)}
++TS = {}   # file timestamp -> quarter, learned as files are read
++def get(u, tries=5):
++    for i in range(tries):
++        try: return urllib.request.urlopen(u, timeout=60).read()
++        except Exception:
++            if i == tries - 1: raise
++def one(kic, t, outdir):
++    from astropy.io import fits
++    out = os.path.join(outdir, f'{kic}.npz')
++    if os.path.exists(out): return kic, 'cached'
++    kp = f'{kic:09d}'; pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
++    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-(\d+)_llc\.fits)</Key>', get(f'{S3}/?list-type=2&prefix={pre}').decode())))
++    want = [q for q, (a, b) in QR.items() if a - 0.5 <= t <= b + 0.5]
++    d = tempfile.mkdtemp(); parts = []
++    try:
++        cand = [k for k, ts in keys if TS.get(ts) in want] or [k for k, ts in keys if ts not in TS]
++        for k in cand:
++            p = os.path.join(d, 'f.fits'); open(p, 'wb').write(get(f'{S3}/{k}'))
++            with fits.open(p, memmap=False) as h:
++                if int(h[0].header.get('KEPLERID', -1)) != kic: raise IOError('KEPLERID mismatch')
++                q = int(h[0].header['QUARTER']); TS[re.search(r'-(\d+)_llc', k).group(1)] = q
++                if q in want:
++                    x = h[1].data
++                    parts.append((np.asarray(x['TIME'], float), np.asarray(x['PDCSAP_FLUX'], float), np.asarray(x['SAP_FLUX'], float),
++                                  np.asarray(x['SAP_QUALITY'], np.int64), np.full(len(x), q, np.int32)))
++                    if len(parts) == len(want): break
++        if not parts: return kic, 'no-quarter'
++        c = [np.concatenate(v) for v in zip(*parts)]
++        np.savez(out, time=c[0], pdc=c[1], sap=c[2], qual=c[3], quarter=c[4]); return kic, 'ok'
++    finally:
++        shutil.rmtree(d, ignore_errors=True)
++if __name__ == '__main__':
++    lst = [(int(r['kic']), float(r['t'])) for r in csv.DictReader(open(sys.argv[1]))]
++    os.makedirs(sys.argv[2], exist_ok=True)
++    def f(x):
++        try: return one(x[0], x[1], sys.argv[2])
++        except Exception as e: return x[0], 'ERR ' + repr(e)[:80]
++    one(*lst[0], sys.argv[2]) if lst else None   # warm the timestamp table serially
++    with ThreadPoolExecutor(6) as ex:
++        for r in ex.map(f, lst[1:]): print(*r, flush=True)
+diff --git a/tools/analysis/single_event/stage1.py b/tools/analysis/single_event/stage1.py
+new file mode 100644
+index 00000000..1c1972b8
+--- /dev/null
++++ b/tools/analysis/single_event/stage1.py
+@@ -0,0 +1,69 @@
++"""Microlensing / single-event stage 1 on the weird full-run features (no light curves needed).
++Selects stars whose strongest brightening (or, for the flipped control, dip) is single, outside the
++shared-glitch mask, not rollband, not on many other stars at the same time, and much stronger than the
++star's other events of the same sign. Usage: stage1.py FEATURES.csv MASK.csv OUT_PREFIX"""
++import csv, sys, numpy as np
++csv.field_size_limit(10**8)
++feat, maskf, outp = sys.argv[1:4]
++iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(maskf)))
++st = np.array([a for a, b in iv]); en = np.array([b for a, b in iv])
++def masked(t):
++    k = np.searchsorted(st, t, side='right') - 1
++    return k >= 0 and t <= en[k]
++def toks(s):
++    out = []
++    for x in (s or '').split(';'):
++        if x:
++            t, d, du, rb = map(float, x.split(':'))
++            out.append((t, d, du, rb))
++    return out
++rows = [r for r in csv.DictReader(open(feat)) if r.get('status') == 'ok']
++# all event times (both signs, all stars) for the same-time check
++allt = np.sort(np.array([e[0] for r in rows for nm in ('dip', 'brt') for e in toks(r[f'{nm}_top'])]))
++def nshared(t, w=0.25):
++    return int(np.searchsorted(allt, t + w) - np.searchsorted(allt, t - w)) - 1
++# local background: events per 0.5 d in +-15 d
++def bkg(t):
++    return (np.searchsorted(allt, t + 15) - np.searchsorted(allt, t - 15)) / 60.0
++from scipy.stats import poisson
++res = {}
++for nm in ('brt', 'dip'):
++    sel = []
++    cnt = dict(total=0, has=0, unmasked=0, depth=0, single=0, notrb=0, notshared=0, notperiodic=0)
++    for r in rows:
++        cnt['total'] += 1
++        ev = toks(r[f'{nm}_top'])
++        if not ev:
++            continue
++        cnt['has'] += 1
++        ev = [e for e in ev if not masked(e[0])]
++        if not ev:
++            continue
++        cnt['unmasked'] += 1
++        ev.sort(key=lambda e: -e[1])
++        e1 = ev[0]
++        if e1[1] < 8 or e1[2] < 0.1:          # >= 8 sigma, >= 0.1 d (5 long cadences)
++            continue
++        cnt['depth'] += 1
++        d2 = ev[1][1] if len(ev) > 1 else 0.0
++        # single: the next event of the same sign is < 40% as strong, and the star has few events of that sign
++        nmask = len(toks(r[f'{nm}_top'])) - len(ev)
++        if d2 > 0.4 * e1[1] or int(r[f'n_{nm}']) - nmask > 4:
++            continue
++        cnt['single'] += 1
++        if e1[3] > 0.2:
++            continue
++        cnt['notrb'] += 1
++        k = nshared(e1[0]); lam = max(bkg(e1[0]), 0.5)
++        if poisson.sf(k - 1, lam) < 1e-3:
++            continue
++        cnt['notshared'] += 1
++        if float(r['per_frac']) >= 0.8:
++            continue
++        cnt['notperiodic'] += 1
++        sel.append(dict(kic=r['kic'], t=e1[0], sig=e1[1], dur=e1[2], d2=d2, n=r[f'n_{nm}'], sap=r[f'{nm}_sap'],
++                        edge=r[f'{nm}_edge'], noise_ppm=r['noise_ppm'], n_good=r['n_good'], nshared=k))
++    res[nm] = sel
++    print(nm, cnt, file=sys.stderr)
++    with open(f'{outp}_{nm}.csv', 'w', newline='') as fo:
++        w = csv.DictWriter(fo, fieldnames=list(sel[0].keys())); w.writeheader(); w.writerows(sel)
+diff --git a/tools/analysis/single_event/stage2.py b/tools/analysis/single_event/stage2.py
+new file mode 100644
+index 00000000..87c13e9e
+--- /dev/null
++++ b/tools/analysis/single_event/stage2.py
+@@ -0,0 +1,84 @@
++"""Stage 2: shape test of single events on light curves. For each (kic, t) fits, within +-3 d of t, a line, a
++Paczynski microlensing curve on a line, and a fast-rise exponential-decay (flare-like) curve on a line, plus an
++asymmetric Gaussian for the rise/decay ratio. sign=-1 runs the flipped-curve control (the light curve is
++negated, so dips are tested as if they were brightenings). Usage: stage2.py LIST.csv LCDIR SIGN OUT.csv"""
++import csv, sys, os, math, numpy as np, warnings
++from scipy.optimize import curve_fit
++sys.path.insert(0, os.environ.get('WEIRD_CODE', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')))
++from weird_features import clean, sap_ratio, near_gap, noise
++warnings.filterwarnings('ignore')
++def pac(t, b0, b1, fs, t0, tE, u0):
++    u = np.sqrt(u0 ** 2 + ((t - t0) / tE) ** 2)
++    return b0 + b1 * (t - t0) + fs * ((u ** 2 + 2) / (u * np.sqrt(u ** 2 + 4)) - 1)
++def fred(t, b0, b1, a, t0, tr, td):
++    x = t - t0
++    return b0 + b1 * x + a * np.where(x < 0, np.exp(-0.5 * (x / tr) ** 2), np.exp(-x / td))
++def agau(t, b0, b1, a, t0, sl, sr):
++    x = t - t0
++    return b0 + b1 * x + a * np.exp(-0.5 * (x / np.where(x < 0, sl, sr)) ** 2)
++def test(z, tt, sign):
++    t, f, q, qu = clean(z)
++    f = sign * f
++    m = np.abs(t - tt) < 3.0
++    if m.sum() < 100: return None
++    x, y = t[m], f[m]
++    s = noise(f[np.abs(t - tt) < 15]) or noise(y)
++    side = np.abs(x - tt) > 1.0
++    lin = np.polyfit(x[side] - tt, y[side], 1) if side.sum() > 20 else np.polyfit(x - tt, y, 1)
++    r0 = y - np.polyval(lin, x - tt)
++    pk = x[np.argmax(np.convolve(r0, np.ones(3) / 3, 'same'))]; amp = max(r0.max(), 3 * s)
++    chi_lin = np.sum(r0 ** 2) / s ** 2
++    out = dict(n=int(m.sum()), noise=s, amp_sig=amp / s, chi_lin=chi_lin)
++    fits = {}
++    for nm, fn, p0, lo, hi in (
++        ('pac', pac, [lin[1], lin[0], amp / 2, pk, 0.2, 0.5], [-1, -1, 0, pk - 0.5, 0.01, 1e-3], [1, 1, 10, pk + 0.5, 5, 3]),
++        ('fred', fred, [lin[1], lin[0], amp, pk, 0.02, 0.1], [-1, -1, 0, pk - 0.5, 0.003, 0.005], [1, 1, 10, pk + 0.5, 3, 5]),
++        ('agau', agau, [lin[1], lin[0], amp, pk, 0.1, 0.1], [-1, -1, 0, pk - 0.5, 0.005, 0.005], [1, 1, 10, pk + 0.5, 3, 3])):
++        best = None
++        starts = ([(te, u) for te in (0.05, 0.2, 0.8) for u in (0.1, 0.4, 1.0)] if nm == 'pac'
++                  else [(p0[4] * sc, p0[5] * sc) for sc in (1.0, 0.3, 3.0)])
++        for a4, a5 in starts:
++            p = list(p0); p[4], p[5] = a4, a5
++            if nm == 'pac':   # start the blend flux so the start's peak matches the observed peak
++                Am = (a5 ** 2 + 2) / (a5 * np.sqrt(a5 ** 2 + 4)); p[2] = min(amp / (Am - 1), 9.0)
++            p = [min(max(v, l + 1e-9), h - 1e-9) for v, l, h in zip(p, lo, hi)]
++            try:
++                po, _ = curve_fit(fn, x, y, p0=p, bounds=(lo, hi), maxfev=4000)
++                c = np.sum((y - fn(x, *po)) ** 2) / s ** 2
++                if best is None or c < best[1]: best = (po, c)
++            except Exception:
++                pass
++        fits[nm] = best
++    if fits['pac'] is None or fits['fred'] is None or fits['agau'] is None: return out
++    out.update(chi_pac=fits['pac'][1], chi_fred=fits['fred'][1], chi_agau=fits['agau'][1],
++               t0=fits['pac'][0][3], tE=fits['pac'][0][4], u0=fits['pac'][0][5], fs=fits['pac'][0][2],
++               rise_decay=fits['agau'][0][4] / fits['agau'][0][5], dof=int(m.sum()) - 6)
++    out['dchi_det'] = chi_lin - out['chi_pac']
++    out['dchi_pf'] = out['chi_fred'] - out['chi_pac']           # > 0: Paczynski fits better than a flare
++    out['rchi_pac'] = out['chi_pac'] / out['dof']
++    zz = dict(z); 
++    if sign < 0:
++        zz = {k: z[k] for k in z.files}; zz['pdc'] = 2 * np.nanmedian(z['pdc']) - z['pdc']; zz['sap'] = 2 * np.nanmedian(z['sap']) - z['sap']
++    out['sap'] = sap_ratio(zz, out['t0'], +1)
++    out['gap'] = near_gap(t, (out['t0'],))
++    return out
++def credible(o):
++    # good fit: reduced chi2 < 3, or (high SNR) the Paczynski model leaves < 3% of the event's chi2 unexplained
++    return (o.get('dchi_det', 0) > 100 and o['dchi_pf'] > 0 and 0.5 <= o['rise_decay'] <= 2.0
++            and (o['rchi_pac'] < 3.0 or o['chi_pac'] - o['dof'] < 0.03 * o['dchi_det']) and np.isfinite(o['sap']) and 0.5 <= o['sap'] <= 2.0 and not o['gap'])
++if __name__ == '__main__':
++    lst, lcdir, sign, outf = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
++    rows = []
++    for r in csv.DictReader(open(lst)):
++        p = os.path.join(lcdir, f"{r['kic']}.npz")
++        if not os.path.exists(p): continue
++        z = np.load(p)
++        o = test(z, float(r['t']), sign)
++        if o is None: continue
++        o = {k: (round(float(v), 4) if isinstance(v, (float, np.floating)) else v) for k, v in o.items()}
++        o['kic'] = r['kic']; o['t_in'] = r['t']; o['credible'] = bool('dchi_det' in o and credible(o))
++        rows.append(o)
++    keys = sorted({k for o in rows for k in o})
++    with open(outf, 'w', newline='') as fo:
++        w = csv.DictWriter(fo, fieldnames=keys); w.writeheader(); w.writerows(rows)
++    print(len(rows), 'tested', sum(o['credible'] for o in rows), 'credible', file=sys.stderr)
+diff --git a/tools/analysis/single_event/stage3.py b/tools/analysis/single_event/stage3.py
+new file mode 100644
+index 00000000..4e1f2dc9
+--- /dev/null
++++ b/tools/analysis/single_event/stage3.py
+@@ -0,0 +1,36 @@
++"""Usage: stage3.py S2_BRT.csv LCDIR_BRT S2_DIP.csv LCDIR_DIP
++Stage 3: the event must stand out from the star's own variability: peak amplitude (stage-2 amp_sig x noise)
++> 2 x the 5-95% range of the rest of the quarter (cleaned PDC, excluding +-2 d around the event)."""
++import csv, sys, numpy as np
++import os
++sys.path.insert(0, os.environ.get('WEIRD_CODE', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))); from weird_features import clean
++def rise_time(z, t0, sign=1):
++    """Days from the first cadence above half the peak (on the rising side) to the peak, within +-1 d.
++    Flares at 30-min cadence rise in 1-2 cadences; a microlensing or self-lensing event rises symmetrically."""
++    t, f, q, qu = clean(z); f = sign * f
++    m = np.abs(t - t0) < 1.0
++    if m.sum() < 20: return np.nan
++    x, y = t[m], f[m]; side = np.abs(x - t0) > 0.6
++    y = y - (np.median(y[side]) if side.sum() > 5 else np.median(y))
++    ys = np.convolve(y, np.ones(3) / 3, 'same'); ip = int(np.argmax(ys)); half = ys[ip] / 2
++    j = ip
++    while j > 0 and ys[j - 1] > half: j -= 1
++    return float(x[ip] - x[j])
++
++def qrange(z, t0, sign=1):
++    t, f, q, qu = clean(z); f = sign * f
++    m = np.abs(t - t0) > 2
++    if m.sum() < 200: return np.nan
++    p5, p95 = np.percentile(f[m], [5, 95]); return p95 - p5
++if __name__ == '__main__':
++    for nm, f2, d, sign in (('brt', sys.argv[1], sys.argv[2], 1), ('dip', sys.argv[3], sys.argv[4], -1)):
++        r = [x for x in csv.DictReader(open(f2)) if x['credible'] == 'True']
++        keep = []
++        for x in r:
++            z = np.load(f"{d}/{x['kic']}.npz"); rg = qrange(z, float(x['t0']), sign)
++            amp = float(x['amp_sig']) * float(x['noise'])
++            if np.isfinite(rg) and amp > 2 * rg:
++                rt = rise_time(z, float(x['t0']), sign)
++                keep.append((x['kic'], x['t0'], round(amp / rg, 2), x['amp_sig'], x['tE'], x['u0'], x['dchi_pf'], round(rt, 3), 'PASS' if rt >= 0.1 else 'flare-like'))
++        print(nm, len(r), '-> contrast', len(keep), '-> rise >= 0.1 d', sum(k[-1] == 'PASS' for k in keep))
++        for k in keep: print('  ', *k)
+diff --git a/tools/analysis/weird_score.py b/tools/analysis/weird_score.py
+index 2f096efa..ae435da9 100644
+--- a/tools/analysis/weird_score.py
++++ b/tools/analysis/weird_score.py
+@@ -20,7 +20,7 @@ NASA pipeline already found), and the answer-key class (known.csv).
+ 
+ Usage: weird_score.py FEATURES.csv --koi dr25_koi.csv --tce dr25_tce.csv --known known.csv --out ranked.csv
+ """
+-import argparse, csv, math, sys
++import argparse, csv, math, os, sys
+ from collections import defaultdict
+ 
+ import numpy as np
+@@ -45,9 +45,56 @@ def main():
+     ap.add_argument('features'); ap.add_argument('--koi'); ap.add_argument('--tce'); ap.add_argument('--known')
+     ap.add_argument('--shared-min', type=int, default=0, help='0: chosen from the sample size')
+     ap.add_argument('--seed', type=int, default=20261216)
++    ap.add_argument('--mask', help='shared-glitch intervals CSV (start_bkjd,end_bkjd,...): events inside are removed before scoring')
++    ap.add_argument('--nbins', type=int, default=60, help='data-quantity bins (n_good quantiles) for the feature correction')
++    ap.add_argument('--minbin', type=int, default=1500, help='minimum reference stars per data-quantity bin')
+     ap.add_argument('--out', required=True)
++    ap.add_argument('--clean-ref', help='ranked CSV from an earlier pass: its glitch?-labelled stars leave the reference sample')
++    ap.add_argument('--two-pass', action='store_true', help='run a first pass, then score against the glitch-free reference')
+     a = ap.parse_args()
++    if a.two_pass and not a.clean_ref:
++        import subprocess, tempfile
++        p1 = os.path.join(tempfile.mkdtemp(), 'pass1.csv')
++        argv = [x for x in sys.argv[1:] if x != '--two-pass']
++        oi = argv.index('--out'); argv[oi + 1] = p1
++        subprocess.run([sys.executable, os.path.abspath(__file__)] + argv, check=True)
++        a.clean_ref = p1
+     rows = [r for r in csv.DictReader(open(a.features)) if r.get('status') == 'ok']
++    # v2 (2026-12-17 review fixes): (1) shared-glitch mask: events inside masked intervals are dropped from each
++    # star's top-event lists, the strongest-event feature (dip_max / brt_max) is recomputed from the remaining
++    # top events and the event count is lowered by the number masked; the masked share of the strongest events is
++    # kept for labelling. Only each star's five strongest events per kind are stored, so this is exact for the
++    # *_max features and a lower bound for the counts; tail/amp-type features cannot be corrected without a rerun.
++    ivals = []
++    if a.mask:
++        for m in csv.DictReader(open(a.mask)):
++            ivals.append((float(m['start_bkjd']), float(m['end_bkjd'])))
++        ivals.sort()
++    starts = np.array([v[0] for v in ivals]); ends = np.array([v[1] for v in ivals])
++
++    def in_mask(t):
++        if not ivals:
++            return False
++        k = np.searchsorted(starts, t, side='right') - 1
++        return k >= 0 and t <= ends[k]
++    for r in rows:
++        wsum = wm = 0.0
++        for nm in ('dip', 'brt'):
++            toks = [x for x in (r.get(f'{nm}_top') or '').split(';') if x]
++            keep, nmask = [], 0
++            for k, tok in enumerate(toks):
++                t, dsig = float(tok.split(':')[0]), float(tok.split(':')[1])
++                w = dsig   # v2.1: weight by event strength (was 1/(rank+1): a 24-sigma gap-edge event outweighed a 1700-sigma real one)
++                wsum += w
++                if in_mask(t):
++                    nmask += 1; wm += w
++                else:
++                    keep.append(tok)
++            if nmask:
++                r[f'{nm}_top'] = ';'.join(keep)
++                r[f'{nm}_max'] = str(math.log10(max([float(x.split(':')[1]) for x in keep], default=1.0)))
++                r[f'n_{nm}'] = str(max(0, int(float(r[f'n_{nm}'])) - nmask))
++        r['masked_frac'] = wm / wsum if wsum else 0.0
+     known = {}
+     if a.known:
+         for r in csv.DictReader(open(a.known)):
+@@ -59,15 +106,53 @@ def main():
+         rows = [r for r, b in zip(rows, bad) if not b]
+         X = X[~bad]
+     n = len(rows)
++    # v2: data-quantity correction. Short data sets ranked high (45% of the old top-300 unexplained had < ~6
++    # quarters vs 12% overall), and a mean/MAD re-centring is not enough: short-data stars have heavier tails
++    # (slow_brt p99 1.64 at n_good 14-15.5k vs 1.38 at full length). So each feature is rank-normalized against
++    # the reference stars holding a similar amount of data (n_good quantile bins, --nbins, each >= --minbin
++    # reference stars). The clip scales with each bin's size (0.5/(N+1); was a fixed 1e-4, which tied ~20 stars
++    # per feature at 197k), so the top star of every bin is distinct, and less data means a smaller maximum score.
+     from scipy.stats import norm, rankdata
+-    isref = np.array([int(r['kic']) not in known for r in rows])
++    # v2.1: the reference ("normal") sample can leave out the stars an earlier pass labelled glitch?. The glitch labels
++    # do not depend on the score, but they fire far more on full-length stars (67% vs 43% of the top 3000: the
++    # strongest events in 17 quarters are mostly instrumental), so ranking against a reference that still holds them
++    # made the clean full-length stars look tame and filled the unexplained list with short data sets.
++    glitchy = set()
++    if a.clean_ref:
++        glitchy = {int(r['kic']) for r in csv.DictReader(open(a.clean_ref)) if r['category'].startswith('glitch')}
++        print(f'reference sample excludes {len(glitchy)} glitch-labelled stars from {a.clean_ref}', file=sys.stderr)
++    isref = np.array([int(r['kic']) not in known and int(r['kic']) not in glitchy for r in rows])
++    ng = np.array([float(r['n_good']) for r in rows])
++    edges = np.unique(np.quantile(ng[isref], np.linspace(0, 1, a.nbins + 1)))
++    b = np.clip(np.searchsorted(edges, ng, side='right') - 1, 0, len(edges) - 2)
++    for k in range(len(edges) - 2, 0, -1):        # merge bins with too few reference stars into the bin below
++        if np.sum((b == k) & isref) < a.minbin:
++            b[b == k] = k - 1
++    for k in range(len(edges) - 1):               # a too-small lowest bin merges upward
++        if 0 < np.sum((b == k) & isref) < a.minbin:
++            up = b[b > k]
++            if len(up): b[b == k] = up.min()
++        break
+     Z = np.empty_like(X)
+-    for j in range(X.shape[1]):
+-        rv = np.sort(X[isref, j])
+-        lo = np.searchsorted(rv, X[:, j], side='left'); hi = np.searchsorted(rv, X[:, j], side='right')
+-        Z[:, j] = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), 1e-4, 1 - 1e-4))
++    for k in np.unique(b):
++        m = b == k; mr = m & isref
++        eps = 0.5 / (int(mr.sum()) + 1)
++        for j in range(X.shape[1]):
++            rv = np.sort(X[mr, j])
++            lo = np.searchsorted(rv, X[m, j], side='left'); hi = np.searchsorted(rv, X[m, j], side='right')
++            zz = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), eps, 1 - eps))
++            # stars beyond every reference star (possible with --clean-ref) keep their order instead of tying at the clip
++            xv = X[m, j]
++            for side, sel in ((1, xv > rv[-1]), (-1, xv < rv[0])):
++                if sel.sum():
++                    zz[sel] += side * 0.5 * rankdata(side * xv[sel]) / (sel.sum() + 1)
++            Z[m, j] = zz
++    print(f'{len(np.unique(b))} data-quantity bins, smallest {min(int(np.sum((b == k) & isref)) for k in np.unique(b))} reference stars', file=sys.stderr)
++    # v2: per_frac is one-sided: a low periodic fraction is not weird (3.7k stars have per_frac < 0 from noise in
++    # the variance subtraction, and drove 'per_frac -6' at the top of the unexplained list)
++    jp = FEATS.index('per_frac'); Z[:, jp] = np.maximum(Z[:, jp], 0.0)
+     from sklearn.ensemble import IsolationForest
+-    ref = np.array([int(r['kic']) not in known for r in rows])   # the random sample defines "normal"
++    ref = isref   # the random sample (less any glitch-labelled stars, with --clean-ref) defines "normal"
+     iso = IsolationForest(n_estimators=1000, random_state=a.seed, n_jobs=-1).fit(Z[ref])
+     s_if = -iso.score_samples(Z)
+     top3 = np.sort(np.abs(Z), axis=1)[:, -3:]
+@@ -130,11 +215,16 @@ def main():
+             tce.add(int(r['kepid']))
+ 
+     p_if, p_ex = pr(s_if), pr(s_ex)
+-    order = np.argsort(-weird)
++    # v2: the percentiles saturate for stars beyond every reference star; break those ties with the raw scores
++    tb = (rankdata(s_if) + rankdata(s_ex)) / (2.0 * n)
++    order = np.lexsort((-tb, -np.round(weird, 6)))
++    zt = [int(np.sum(Z[:, j] >= Z[:, j].max() - 1e-9)) for j in range(Z.shape[1])]   # ties at the high (weird) end
++    print('top-Z ties: ' + ' '.join(f'{FEATS[j]}={zt[j]}' for j in range(len(zt)) if zt[j] > 1), file=sys.stderr)
++    print(f'top-|Z| ties per feature: max {max(zt)}, median {int(np.median(zt))}', file=sys.stderr)
+     with open(a.out, 'w', newline='') as fh:
+         w = csv.writer(fh)
+         w.writerow(['rank', 'kic', 'category', 'weirdness', 'iforest_pct', 'extreme_pct', 'drivers', 'shared', 'rb', 'season',
+-                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm', 'dip_sap', 'brt_sap', 'q_ramp', 'edge', 'slow_sap'])
++                     'koi', 'has_tce', 'answer_key', 'dip_top', 'brt_top', 'per_p_d', 'per_frac', 'noise_ppm', 'dip_sap', 'brt_sap', 'q_ramp', 'edge', 'slow_sap', 'n_good', 'masked_frac'])
+         for rk, i in enumerate(order, 1):
+             r = rows[i]
+             k = int(r['kic'])
+@@ -153,8 +243,8 @@ def main():
+             # gap-edge share is reported but not used to label: in testing it also fired on a real heartbeat star
+             if k in known:
+                 cat = 'answer_key'
+-            elif shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only or early:
+-                cat = 'glitch?' + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
++            elif r['masked_frac'] >= 0.5 or shared[i] >= 0.5 or ramp or rb > 0.5 or pdc_only or early:
++                cat = 'glitch?' + ('_masked' if r['masked_frac'] >= 0.5 else '') + ('_shared' if shared[i] >= 0.5 else '') + ('_ramp' if ramp else '') + \
+                     ('_rollband' if rb > 0.5 else '') + ('_pdconly' if pdc_only else '') + ('_q01' if early else '')
+             elif koi.get(k) or k in tce:
+                 cat = 'known_signal'
+@@ -162,12 +252,12 @@ def main():
+                 cat = 'periodic_variable'
+             else:
+                 cat = 'unexplained'
+-            w.writerow([rk, k, cat, f'{weird[i]:.2f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
++            w.writerow([rk, k, cat, f'{weird[i]:.4f}', f'{p_if[i]:.1f}', f'{p_ex[i]:.1f}', drv, f'{shared[i]:.2f}',
+                         f'{rb:.2f}', f'{float(r["season"]):.2f}', '|'.join(sorted(set(koi.get(k, [])))),
+                         int(k in tce), ':'.join(known[k]) if k in known else '', r['dip_top'], r['brt_top'],
+                         (f'{10 ** float(r["per_p"]):.3f}' if float(r['per_frac']) > 0 else ''), f'{float(r["per_frac"]):.3f}', f'{float(r["noise_ppm"]):.0f}',
+                         r.get('dip_sap', ''), r.get('brt_sap', ''), r.get('q_ramp', ''),
+-                        r.get(f'{strongest}_edge', ''), r.get('slow_sap', '')])
++                        r.get(f'{strongest}_edge', ''), r.get('slow_sap', ''), r['n_good'], f"{r['masked_frac']:.2f}"])
+     print(f'{n} stars ranked ({int(ref.sum())} in the reference sample)', file=sys.stderr)
+ 
+ 
