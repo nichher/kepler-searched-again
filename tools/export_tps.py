@@ -98,7 +98,7 @@ if _os.environ.get('KR_INVERT') == '1' and (_specs or _os.environ.get('KR_INJECT
 # KR_INJECT_RANDOM=1: one random signal per star, seeded by the KIC (reproducible): period log-uniform in
 # [KR_INJ_PMIN, KR_INJ_PMAX] days (default 0.2-1.0), depth log-uniform 100-3000 ppm, duration = a
 # circular-orbit Sun-like duration (13 h x (P/365 d)^(1/3)) times U(0.3, 1) (random impact parameter),
-# epoch uniform in one period from the start.
+# epoch uniform in one period from the start. KR_INJ_DUR="lo,hi" (hours) overrides the duration: uniform in [lo, hi].
 if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
     _r = np.random.default_rng(kic)
     _pmin = float(_os.environ.get('KR_INJ_PMIN', '0.2')); _pmax = float(_os.environ.get('KR_INJ_PMAX', '1.0'))
@@ -109,7 +109,15 @@ if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
     except ValueError as e:
         sys.exit(f'export_tps.py: {e}')
     _P = float(np.exp(_r.uniform(np.log(_pmin), np.log(_pmax))))
-    _dh = float(13.0 * (_P / 365.25) ** (1 / 3) * _r.uniform(0.3, 1.0))
+    _u = float(_r.uniform(0.3, 1.0))
+    _dh = float(13.0 * (_P / 365.25) ** (1 / 3) * _u)
+    _dr = _os.environ.get('KR_INJ_DUR')   # "lo,hi" hours: duration uniform in [lo, hi] instead (long-duration tests), from
+    if _dr:                               # the same draw, so period, depth and epoch are unchanged
+        try:
+            _dlo, _dhi = parse_range(_dr, 'KR_INJ_DUR')
+        except ValueError as e:
+            sys.exit(f'export_tps.py: {e}')
+        _dh = float(_dlo + (_dhi - _dlo) * (_u - 0.3) / 0.7)
     _dep = float(np.exp(_r.uniform(np.log(100), np.log(3000))))
     _t0 = float(np.nanmin(mid) + bkjd2mjd + _r.uniform(0, _P))
     if _mesrange:   # KR_INJ_MES="lo,hi": depth set for a target MES drawn uniform in [lo, hi] (host-stage tests)
@@ -159,6 +167,22 @@ if _K > 0:
     flux[_bad] = np.nan
     print(f'clipped {int(_bad.sum())} single-cadence outliers (> {_K:g} sigma)')
 tgtgap = ~np.isfinite(flux) | cadgap | ~(np.isfinite(sig) & (sig >= 0))
+# KR_GLITCH_MASK=CSV: shared-glitch time mask (data/glitch_mask/weird_full_intervals.csv, start_bkjd/end_bkjd columns):
+# cadences inside an interval become target gaps (zero weight; an injected signal there is lost too, as for a real
+# transit). KR_GLITCH_MID_ONLY=1 keeps only intervals with near_gap == 0 (mid-data glitches; the others sit at data-gap
+# edges the search already treats as edges); KR_GLITCH_MIN_STARS=N keeps only intervals with n_stars >= N.
+_gm = _os.environ.get('KR_GLITCH_MASK')
+if _gm:
+    import csv as _csv
+    _minst = int(_os.environ.get('KR_GLITCH_MIN_STARS', '0') or 0)
+    _mid = _os.environ.get('KR_GLITCH_MID_ONLY') == '1'
+    _gmask = np.zeros(n, bool)
+    for _r in _csv.DictReader(open(_gm)):
+        if int(_r['n_stars']) < _minst or (_mid and _r['near_gap'] != '0'):
+            continue
+        _gmask |= (mid >= float(_r['start_bkjd'])) & (mid <= float(_r['end_bkjd']))
+    print(f'glitch mask: {int((_gmask & ~tgtgap).sum())} more cadences gapped ({int(_gmask.sum())} in intervals)')
+    tgtgap = tgtgap | _gmask
 # Injection runs: each injected signal as a fraction of the flux (what quarter stitching's flux / median - 1
 # carries), 0 on the cadences the search does not see as data, one float64 file per inj line:
 # OUT.inject.sig<j>.f64. kr_search (KR_INJ_FILE=OUT.inject) whitens it with the star's own noise.
