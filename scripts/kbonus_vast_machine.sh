@@ -21,13 +21,20 @@ log() { echo "[$LABEL] $*"; }
 q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+# KB_GB_PER_H (default 0 = rank by the hourly rate alone, as before): expected download volume of this machine in
+# GB per hour. Offers are then ranked by what the machine really costs per hour, rate + GB/h x the host's price
+# per downloaded GB (inet_down_cost): on the normal pass the hosts' download fees were half the bill (Part B:
+# GPU $9.70, downloads $10.04), because the cheapest hourly rates often came with $0.01-0.03 per GB.
+# A KBonus run downloads ~6-8 MB per listed source: ~2,500 listed sources/h on one RTX 3090 is ~18 GB/h.
+offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --argjson gbh "${KB_GB_PER_H:-0}" \
+  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)]
+   | (if $gbh > 0 then sort_by(.dph_total + ((.inet_down_cost // 0) * $gbh)) else . end) | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
 # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
 # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+log "download price \$$(echo "$offer" | jq -r '.inet_down_cost // "?"')/GB (ranking volume ${KB_GB_PER_H:-0} GB/h)"
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
 # The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
 # or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
@@ -86,9 +93,9 @@ t0=$(date +%s)
 d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
 lastpull=0; fails=0
 pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
-  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) $(ls -d variants/*/stars 2>/dev/null) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
-    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
+    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(for v in "$d"/live/variants/*/stars; do [ -d "$v" ] && printf ' + %s %s' "$(basename "$(dirname "$v")")" "$(ls "$v" | wc -l)"; done)$(test -d "$d/live/vetres" && echo ' + vetting')"
   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
 }
 while ! SSHT 60 'test -f /root/done' 2>/dev/null; do
