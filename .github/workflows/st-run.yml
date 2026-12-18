@@ -1,0 +1,107 @@
+name: single-transit detector run (free runners; outputs encrypted)
+# Push to branch single-transit changing tools/analysis/single_transit/run.conf. Each shard fetches public
+# Kepler light curves from the STScI S3 bucket, runs st_train.py (MODE=train) or st_scan.py (MODE=scan), and
+# uploads its output encrypted to tools/analysis/single_transit/st_pub.pem. Logs carry only counts.
+on:
+  push:
+    branches: [single-transit]
+    paths: [tools/analysis/single_transit/run.conf]
+permissions:
+  contents: read
+concurrency:
+  group: st-run
+  cancel-in-progress: false
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.c.outputs.shards }}
+      mode: ${{ steps.c.outputs.mode }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: c
+        run: |
+          set -eu
+          source tools/analysis/single_transit/run.conf
+          case "$MODE" in train|scan) ;; *) echo "bad MODE"; exit 1;; esac
+          [[ "$NSHARDS" =~ ^[0-9]+$ ]] && [ "$NSHARDS" -ge 1 ] && [ "$NSHARDS" -le 256 ]
+          [[ "$RUN_TAG" =~ ^[A-Za-z0-9_-]+$ ]]
+          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($NSHARDS))))")" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "tag=$RUN_TAG" >> "$GITHUB_OUTPUT"
+  run:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.setup.outputs.shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      MODE: ${{ needs.setup.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: deps
+        run: python3 -m pip install --quiet numpy scipy astropy
+      - name: inputs
+        run: |
+          set -eu
+          D=tools/analysis/single_transit
+          mkdir -p /tmp/w /tmp/o
+          zcat $D/data/known.csv.gz > /tmp/w/known.csv
+          curl -fsSL --retry 5 https://archive.stsci.edu/missions/kepler/catalogs/kepler_stellar_17.csv.gz -o /tmp/w/s17.csv.gz
+          python3 -I - <<'PY'
+          import csv, gzip
+          rows = list(csv.DictReader(gzip.open('/tmp/w/s17.csv.gz', 'rt')))
+          with open('/tmp/w/stars.csv', 'w') as f:
+              w = csv.writer(f); w.writerow(['kic', 'rad', 'mass', 'dens', 'kepmag'])
+              for r in rows:
+                  w.writerow([r['kepid'], r['st_radius'], r['mass'], r['dens'], r['kepmag']])
+          open('/tmp/w/all_kic.txt', 'w').write('\n'.join(r['kepid'] for r in rows) + '\n')
+          print('stars', len(rows))
+          PY
+      - name: run
+        run: |
+          set -u
+          source tools/analysis/single_transit/run.conf
+          D=$GITHUB_WORKSPACE/tools/analysis/single_transit
+          cd /tmp
+          if [ "$MODE" = train ]; then
+            awk -v s=$SHARD -v n=$NSHARDS '(NR-1)%n==s' $D/data/train_kics.txt > /tmp/w/kics.txt
+            echo "stars in shard: $(wc -l < /tmp/w/kics.txt)"
+            timeout 320m python3 -I $D/fetch2.py /tmp/w/kics.txt /tmp/w/lc 8 | awk '{print $3}' | sort | uniq -c
+            timeout 300m python3 -I $D/st_train.py events /tmp/w/lc /tmp/w/known.csv $D/data/glitch.csv /tmp/w/stars.csv \
+              /tmp/w/kics.txt /tmp/o/events.jsonl "$NINJ" 4 2>/tmp/o/err.log | tail -2 || echo "exit $?"
+          else
+            timeout 330m python3 -I $D/st_scan.py /tmp/w/all_kic.txt "$SHARD" "$NSHARDS" /tmp/w/known.csv \
+              $D/data/glitch.csv /tmp/w/stars.csv /tmp/o/events.jsonl 6 2>/tmp/o/err.log | tail -3 || echo "exit $?"
+          fi
+          echo "rows: $(wc -l < /tmp/o/events.jsonl 2>/dev/null || echo 0), stderr lines: $(wc -l < /tmp/o/err.log)"
+      - name: encrypt
+        if: always()
+        run: |
+          set -e
+          cd /tmp/o
+          touch events.jsonl err.log
+          tar czf data.tgz events.jsonl events.jsonl.done err.log 2>/dev/null || tar czf data.tgz events.jsonl err.log
+          openssl rand -hex 32 > k.bin
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.tgz.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/analysis/single_transit/st_pub.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in k.bin -out k.bin.enc
+          rm -f k.bin data.tgz events.jsonl events.jsonl.done err.log
+          ls -l
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: st-${{ needs.setup.outputs.tag }}-${{ matrix.shard }}
+          path: |
+            /tmp/o/data.tgz.enc
+            /tmp/o/k.bin.enc
+          retention-days: 7
