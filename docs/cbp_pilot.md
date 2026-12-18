@@ -105,3 +105,50 @@ Aggregate results (`data/cbp/full4/`, thresholds in `data/cbp/thr.json`):
   - Not seen: Kepler-47 (0 of 34), Kepler-413 (0 of 8).
   - QATS strings above S: Kepler-16, 34, 35, 38 (3 published transits in the string), 64 (4), 453 (2), 1661
     (2; new: it was at S 15.9 < 16.3 before). Not: Kepler-47, 413, 1647.
+
+## v3: fewer missed planets (full6, 2026-12-18)
+Code: cbp-pilot effe77a1 (hosted run 50354527416, 20 parts, every star of every part has a status line in the
+real and both injected passes). Aggregates in `data/cbp/full6/`, thresholds in `data/cbp/thr.json`.
+
+Phase 1, cheap fixes (why Kepler-47, -413 and -1647 were missed: the shared-glitch mask hid 13 of their 45
+published transits, Kepler-1647's first transit is in SAP_QUALITY 16 data, its second sat exactly at the 0.30 d
+gap cut, and the string search ignored events below SNR 5):
+- SAP_QUALITY 16 (reaction-wheel zero crossing) is kept.
+- Shared glitches: the per-cadence fraction of ~480 EBs dipping below -2.5 sigma
+  (`cbp_glitch_profile.py` -> `data/cbp/glitch_profile.csv`) is at its usual 1-2 % at every published transit that
+  the old mask hid. First try (full5, 50328710648): mask only the 'active' cadences (>= 3 % of stars dipping): the
+  flipped false-alarm rate per day inside the glitch intervals was then 5x the rest (SNR >= 10) and the thresholds
+  rose. Kept: mask the strong intervals (n_stars / background >= 3, 185 d; in the search and in `cbp_select`),
+  keep the weak ones (22 d) with their active cadences masked. This recovers Kepler-413's transit at BKJD 1386.57.
+- Gap cut 0.30 -> 0.25 d: the flipped-event density per 0.1 d of gap distance (full4) is 2-4x higher below
+  0.25 d and flat from 0.25 d out.
+- Event floor 3.5 in the search; QATS strings use events >= 4 (at 3.5 the flipped string threshold rose and the
+  Kepler-38 and -1661 strings fell below it; 4 keeps every system).
+- Thresholds (0.02 false alarms per star): singles 33.0 / 21.5 / 19.4 / 19.5 for 0-2.5 / 2.5-5 / 5-10 / >= 10 h
+  boxes (full4 26.1 / 21.3 / 20.7 / 16.5); QATS S 14.9 (14.7). Dip vs flipped strings 309 vs 370 at S >= 10,
+  40 vs 42 at S >= 15, 9 vs 10 at S >= 20. Injection recovery (full4-style strings): singles 0.00 / 0.03 / 0.08 /
+  0.16, strings 0.09 / 0.19 / 0.33 / 0.44 (full4 0.00 / 0.03 / 0.08 / 0.15 and 0.09 / 0.19 / 0.34 / 0.44).
+- Published systems by QATS string with >= 2 published transits in the string: Kepler-16, 34, 35, 38, 64, 453,
+  1661 (all kept) and now Kepler-413 (S 15.3: its transits at BKJD 1130.15, 1193.15, 1259.40, 1386.57 plus one
+  extra event). Single events: Kepler-453 3 of 3 above threshold (was 2).
+
+Phase 2, physics-based transit trains (`cbp_phys.py`, `cbp_physgroup.py`): coplanar, circular, edge-on
+circumbinary geometry in units of the binary separation (masses cancel); R1 + R2 from the primary-eclipse width,
+surface-brightness ratio J from the eclipse depths, q = J^(1/2.4) searched x 0.6 / 1 / 1.6; the planet's crossings of
+both moving stars predicted for every planet period from max(4 P_bin, 10 d) to the data span and every conjunction
+phase (0.12 d), and the box SNRs stacked as a matched filter, over the whole mission and over each half
+(precessing orbits). Thresholds from the flipped trains per planet-period bin (0.02 per star): 13.3 / 13.9 / 13.4 /
+12.4 for 0-100 / 100-300 / 300-700 / >= 700 d. With the published parameters the model reproduces the published
+transit times to ~0.1-0.4 d (Kepler-47, -413, -38, -64, -453, -1661), but not Kepler-1647 (eccentric binary,
+4 d off for one transit).
+- Published systems: Kepler-38 (6 of 6 published transits in the train) and Kepler-64 (8 of 9) recovered;
+  Kepler-453 (S 13.8 vs 13.9) and Kepler-1661 (11.4) just below; Kepler-47, -413, -1647 not.
+- Injections with physical timing (both stars, perturbed geometry, impact parameter, 0.05 d jitter, 30 % in one
+  half only): trains 0.07 / 0.15 / 0.31 / 0.40 for primary depths < 0.5 / 0.5-1 / 1-2 / >= 2 ppt; QATS strings on
+  the same injections 0.05 / 0.12 / 0.26 / 0.34.
+- Dip trains above threshold 97 (46 stars) vs flipped 44 (26 stars); 37 of the 46 stars' trains sit on known
+  KOI / TCE / EB ephemerides; the rest (21 trains on <= 15 stars) do not exceed the flipped count.
+- The published-planet gate (`cbp-known.yml`) now also checks the physics trains (min_phys) and the QATS strings
+  (min_str) in `data/cbp/known_cbp_expect.csv`.
+Still missed: Kepler-47 (transits 0.6-1.5 ppt on a Kp 15.2 star; stacked SNR ~7 even with perfect timing) and
+Kepler-1647 (one usable transit per conjunction, one inside a primary eclipse, eccentric binary).

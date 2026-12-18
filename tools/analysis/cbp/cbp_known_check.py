@@ -12,11 +12,14 @@ For every system in KNOWN.txt (kic name planet_period_d):
   * physics transit trains (cbp_phys.py rows kind pdip; v3): when THR.json holds 'phys_thr' (per planet-period
     bin, cbp_physgroup.py), 'phys' = 1 when a dip train above its bin's threshold matches >= 2 published transits
     (cbp_physgroup.recovered); EXPECT's optional min_phys column (0/1) is then gated too;
-  * EXPECT.csv (kic,name,min_hit,min_any[,min_phys]) holds per system the minimum 'hit' and the minimum 'hit + sub'
+  * QATS strings (v3): with STRINGS.csv (cbp_qats.py OUT_strings.csv) and 'string_S' in THR.json, 'str' = 1 when
+    the system's dip string has S >= string_S and (systems with published times) contains >= 2 published transits
+    (within 0.5 d); EXPECT's optional min_str column (0/1) is gated too;
+  * EXPECT.csv (kic,name,min_hit,min_any[,min_phys][,min_str]) holds per system the minimum 'hit' and the minimum 'hit + sub'
     (matched at SNR >= 7, the sub-threshold recoveries that QATS grouping builds on); any system below either,
     or any system in EXPECT missing from the events (not searched), is a FAILURE and the exit status is 1.
     A system expected at 0/0 (too shallow for single events) cannot fail, and the output says so.
-Usage: cbp_known_check.py EVENTS.csv KNOWN.txt THR.json TRANSITS.csv EXPECT.csv [OUT.txt]
+Usage: cbp_known_check.py EVENTS.csv KNOWN.txt THR.json TRANSITS.csv EXPECT.csv [OUT.txt [STRINGS.csv]]
 OUT.txt gets the same table (system-level only: published systems, no candidate stars)."""
 import csv, sys, collections, math
 import importlib.util as _ilu, os as _os
@@ -32,7 +35,8 @@ def read_csv(path):
     return list(csv.DictReader(l for l in open(path) if not l.startswith('#')))
 
 
-def check(events, known, thr_of, transits, expect, phys_thr=None, expect_phys=None):
+def check(events, known, thr_of, transits, expect, phys_thr=None, expect_phys=None, strings=None, string_S=None,
+          expect_str=None):
     """events: list of event dicts; known: {kic: (name, Pp)}; transits: {kic: [(t_bkjd, dur_h, planet)]};
     expect: {kic: (min_hit, min_any)}. Returns (rows, failures)."""
     by = collections.defaultdict(list)
@@ -91,7 +95,18 @@ def check(events, known, thr_of, transits, expect, phys_thr=None, expect_phys=No
             if np_ and phys < np_ and not status.startswith(('LOST', 'NOT')):
                 status = 'LOST (physics train expected)'
                 fails.append(name)
-        rows.append(dict(name=name, kic=kic, ref=ref, published=npub, hit=hit, sub=sub, phys=phys,
+        stri = None
+        if strings is not None and string_S is not None:
+            r = strings.get(kic)
+            stri = 0
+            if r and r['S'] and float(r['S']) >= string_S:
+                ts = [float(v) for v in r['times'].split(';') if v]
+                stri = int(not T or sum(1 for t, _, _ in T if any(abs(t - u) <= 0.5 for u in ts)) >= 2)
+            ns = (expect_str or {}).get(kic, 0)
+            if ns and stri < ns and not status.startswith(('LOST', 'NOT')):
+                status = 'LOST (QATS string expected)'
+                fails.append(name)
+        rows.append(dict(name=name, kic=kic, ref=ref, published=npub, hit=hit, sub=sub, phys=phys, stri=stri,
                          expect=None if need is None else f'{need}/{need_any}',
                          best_snr=max((float(d['snr']) for d in dips), default=0.0), status=status))
     return rows, fails
@@ -110,16 +125,19 @@ def main(argv):
         transits[r['kic']].append((float(r['t_bkjd']), float(r['dur_h']), r['planet']))
     expect = {r['kic']: (int(r['min_hit']), int(r.get('min_any') or 0)) for r in read_csv(exp_f)}
     expect_phys = {r['kic']: int(r.get('min_phys') or 0) for r in read_csv(exp_f)}
+    expect_str = {r['kic']: int(r.get('min_str') or 0) for r in read_csv(exp_f)}
+    st_f = argv[7] if len(argv) > 7 else None
+    strings = {r['kic']: r for r in csv.DictReader(open(st_f)) if r['kind'] == 'dip'} if st_f else None
     import json
     tj = json.load(open(thr_f)) if thr_f.endswith('.json') else {}
     phys_thr = tj.get('phys_thr')
     rows, fails = check(list(csv.DictReader(open(ev_f))), known, SEL.thresholds(thr_f), transits, expect,
-                        phys_thr, expect_phys)
+                        phys_thr, expect_phys, strings, tj.get('string_S'), expect_str)
     lines = [f'known CBP check: thresholds {thr_f}; hit = matched above threshold, sub = matched at SNR >= {SUB_SNR:g} only']
-    lines.append(f"{'system':12s} {'ref':6s} {'pub':>4s} {'hit':>4s} {'sub':>4s} {'phys':>4s} {'expect':>7s} {'best_snr':>8s}  status")
+    lines.append(f"{'system':12s} {'ref':6s} {'pub':>4s} {'hit':>4s} {'sub':>4s} {'phys':>4s} {'str':>4s} {'expect':>7s} {'best_snr':>8s}  status")
     for r in rows:
         lines.append(f"{r['name']:12s} {r['ref']:6s} {str(r['published'] if r['published'] is not None else '-'):>4s} "
-                     f"{r['hit']:4d} {r['sub']:4d} {'-' if r['phys'] is None else r['phys']:>4} {str(r['expect'] if r['expect'] is not None else '-'):>7s} "
+                     f"{r['hit']:4d} {r['sub']:4d} {'-' if r['phys'] is None else r['phys']:>4} {'-' if r['stri'] is None else r['stri']:>4} {str(r['expect'] if r['expect'] is not None else '-'):>7s} "
                      f"{r['best_snr']:8.1f}  {r['status']}")
     lines.append('RESULT: ' + ('FAIL: ' + ', '.join(fails) if fails else 'PASS'))
     print('\n'.join(lines))

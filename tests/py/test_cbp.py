@@ -289,6 +289,23 @@ def test_known_check_phys_gate():
         assert r.returncode == 1 and 'physics train' in r.stdout, r.stdout
 
 
+
+def test_known_check_string_gate():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        known, tr, exp, thr = _known_setup(d, [ev(22, 'dip', 300.1, 25), ev(22, 'dip', 500.0, 22)])
+        exp.write_text('kic,name,min_hit,min_any,min_str\n11,Sys-A,2,2,0\n22,Sys-B,2,2,1\n33,Sys-C,0,0,0\n')
+        thr.write_text('{"bins": [[0, 2.5], [2.5, 5], [5, 10], [10, 99]], "thr": [26, 21, 20, 17], "string_S": 15}')
+        st = d / 'q_strings.csv'
+        hdr = 'kic,kind,known,n_events,max_single,S,Pp,n_used,times,snrs,depths\n'
+        st.write_text(hdr + '22,dip,Sys-B,3,25,33.0,200,2,300.1;500.0,25;22,2000;2000\n')
+        r = run('cbp_known_check.py', d / 'ev.csv', known, thr, tr, exp, d / 'o.txt', st)
+        assert r.returncode == 0, r.stdout + r.stderr
+        st.write_text(hdr + '22,dip,Sys-B,3,25,33.0,200,2,300.1;650.0,25;22,2000;2000\n')   # 1 published only
+        r = run('cbp_known_check.py', d / 'ev.csv', known, thr, tr, exp, d / 'o.txt', st)
+        assert r.returncode == 1 and 'QATS string' in r.stdout, r.stdout
+
+
 if __name__ == '__main__':
     n = 0
     for name, fn in list(globals().items()):
