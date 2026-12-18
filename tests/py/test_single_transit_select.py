@@ -225,23 +225,66 @@ def test_pool_kind_requires_every_injection():
     assert T.completeness(rows, [0.9], part='approximate')[0.9]['all'] == [0.0, 1]
 
 
-def test_spsd_veto_inputs():
-    import st_vet as V
+def _sps_lc(flag_bit, flag_at):
     cad = S.CAD
     t = 100.0 + np.arange(int(20 / cad)) * cad
-    q = np.zeros(t.size, int); quarter = np.ones(t.size, int)
+    q = np.zeros(t.size, int)
+    if flag_at is not None:
+        q[np.argmin(np.abs(t - flag_at))] = flag_bit
+    return t, q, np.ones(t.size, int)
+
+
+def test_spsd_veto_inputs():
+    import st_vet as V
     t0, dur = 110.0, 6.0
-    ing = t0 - dur / 48
-    # transit: box dip that recovers
+    ing, egr = t0 - dur / 48, t0 + dur / 48
+    t, q, quarter = _sps_lc(0, None)
     f = np.ones(t.size); f[np.abs(t - t0) <= dur / 48] -= 1e-3
-    z = dict(time=t, qual=q, quarter=quarter, pdc=f)
-    o = V.spsd_checks(z, t0, dur)
-    assert not o['cr_at_ingress'] and abs(o['noegress_frac']) < 0.1
-    # SPSD: cosmic-ray flag at ingress, step down that does not recover within 3 d
+    o = V.spsd_checks(dict(time=t, qual=q, quarter=quarter, pdc=f), t0, dur)
+    assert not o['spsd_edge'] and o['cr128_edge'] == 0 and abs(o['noegress_frac']) < 0.1
+    # SPSD: bit 1024 at the cadence just before the ingress, step that does not recover within 3 d
     f2 = np.where(t >= ing, 1 - 1e-3 * np.exp(-(t - ing) / 10.0), 1.0)
-    q2 = q.copy(); q2[np.argmin(np.abs(t - ing))] = 128
+    t, q2, quarter = _sps_lc(1024, ing - S.CAD)
     o2 = V.spsd_checks(dict(time=t, qual=q2, quarter=quarter, pdc=f2), t0, dur)
-    assert o2['cr_at_ingress'] and o2['noegress_frac'] > 0.5
+    assert o2['spsd_edge'] and o2['noegress_frac'] > 0.5
+
+
+def test_spsd_bit1024_edge_windows_and_other_bits():
+    import st_vet as V
+    t0, dur = 110.0, 6.0
+    ing, egr = t0 - dur / 48, t0 + dur / 48
+    for at, expect in ((ing - S.CAD, True), (ing, True), (egr + S.CAD, True), (t0, False), (ing - 3.0, False)):
+        t, q, quarter = _sps_lc(1024, at)
+        o = V.spsd_checks(dict(time=t, qual=q, quarter=quarter, pdc=np.ones(t.size)), t0, dur)
+        assert o['spsd_edge'] is expect, at
+    # the mid-event flag is inside the event but not at an edge
+    t, q, quarter = _sps_lc(1024, t0)
+    o = V.spsd_checks(dict(time=t, qual=q, quarter=quarter, pdc=np.ones(t.size)), t0, dur)
+    assert o['spsd_in_event'] and not o['spsd_edge']
+    # 128 (cosmic ray) and 2048 (impulsive outlier) are not SPSD: no hard-veto input, 128 is counted for the down-weight
+    for bit in (128, 2048):
+        t, q, quarter = _sps_lc(bit, ing)
+        o = V.spsd_checks(dict(time=t, qual=q, quarter=quarter, pdc=np.ones(t.size)), t0, dur)
+        assert not o['spsd_edge']
+        assert o['cr128_edge'] == (1 if bit == 128 else 0) and o['imp2048_edge'] == (1 if bit == 2048 else 0)
+
+
+def test_verdict_hard_veto_1024_downweight_128(tmp_path):
+    import json, subprocess
+    base = dict(t=1.0, score=0.99, depth_ppm=500.0, dur_h=6.0, shape=dict(snr=9.0, tau_frac=0.1), p_min_d=100.0,
+                sap_depth_ppm=500.0, n_scored_events_same_time=1, momentum_dump_in_event=False, flag_in_event=0,
+                dist_gap_d=10.0, noegress_frac=0.0)
+    evs = [dict(base, spsd_edge=False, cr128_edge=0), dict(base, spsd_edge=True, cr128_edge=0),
+           dict(base, spsd_edge=False, cr128_edge=2)]
+    vet = tmp_path / 'v.json'; json.dump([dict(kic=1, kind='x', events=evs, kepmag=12)], open(vet, 'w'))
+    lit = tmp_path / 'l.json'; json.dump({}, open(lit, 'w'))
+    out = tmp_path / 'o.json'
+    ver = os.path.join(HERE, '..', '..', 'tools', 'analysis', 'single_transit', 'st_verdict.py')
+    subprocess.run([sys.executable, '-I', ver, str(vet), str(lit), str(out)], check=True, capture_output=True)
+    r = json.load(open(out))
+    assert [o['passes'] for o in r] == [True, False, True]
+    assert 'SPSD flag (bit 1024) in ingress/egress window' in r[1]['fail']
+    assert [o['weight'] for o in r] == [1.0, 1.0, 0.5]
 
 
 def test_spsd_noegress_ignores_slow_trend():

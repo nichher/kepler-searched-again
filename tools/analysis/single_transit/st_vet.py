@@ -65,21 +65,45 @@ def shape_fit(tg, f, t0, dur_h):
     return best
 
 
-SPSD_BITS = 128 | 2048   # cosmic-ray / pixel-sensitivity-dropout flags (KIC 5373679-type false event)
+# Kepler Archive Manual (Table 2-3, QUALITY column): bit 11 = 1024 "SPSD detected" (sudden pixel sensitivity dropout; flagged
+# on the last non-gapped cadence BEFORE the detected drop), bit 8 = 128 cosmic ray corrected in an optimal-aperture pixel,
+# bit 12 = 2048 impulsive outlier removed before cotrending. (An earlier version used 128|2048 as "SPSD"; wrong.)
+SPSD_BIT = 1024    # hard veto when inside an ingress/egress window
+CR_BIT = 128       # soft: down-weight only (Kitty TASK 62)
+IMP_BIT = 2048     # recorded only
+CR_WEIGHT = 0.5    # multiplicative weight in the verdict when a 128 flag sits in an ingress/egress window
+
+
+def edge_masks(t, t0, dur_h):
+    """Ingress and egress windows: box edge t0 -/+ dur/2, each +-W with W = max(dur/4, 2 cadences). The SPSD flag sits on
+    the cadence just before the drop, so the window must reach before the edge as well as after it."""
+    ti, te = t0 - dur_h / 48.0, t0 + dur_h / 48.0
+    W = max(dur_h / 96.0, 2 * S.CAD)
+    fin = np.isfinite(t)
+    return fin & (np.abs(t - ti) <= W), fin & (np.abs(t - te) <= W)
 
 
 def spsd_checks(z, t0, dur_h, flip=False):
-    """Sudden pixel sensitivity dropout (SPSD) veto inputs, from the raw arrays of the light curve:
-    cr_at_ingress: a cadence flagged with SPSD_BITS within +-1 cadence of the box ingress (t0 - dur/2);
+    """SPSD veto inputs, from the raw arrays of the light curve:
+    spsd_edge: a cadence flagged 1024 (SPSD) in the ingress or egress window (hard veto in st_verdict);
+    spsd_in_event: any 1024 cadence from the ingress window to the egress window;
+    cr128_edge / cr128_event: cadences flagged 128 (cosmic ray, optimal aperture) in the edge windows / whole event
+                   (down-weight in st_verdict, no veto); imp2048_edge: 2048 flags in the edge windows (recorded only);
     noegress_frac: (baseline - level 1-3 d after egress) / event depth on the per-quarter normalised PDC flux
                    (flipped if flip), the smaller of a flat and a linear-trend pre-event baseline: ~0 for a transit
                    or a slow trend, ~1 for a step down that does not recover."""
     t, q = z['time'], z['qual']
     ti, te, dd = t0 - dur_h / 48.0, t0 + dur_h / 48.0, dur_h / 24.0
     fin = np.isfinite(t)
-    w = fin & (np.abs(t - ti) <= 1.5 * S.CAD)
-    out = dict(cr_at_ingress=bool(np.any((q[w] & SPSD_BITS) != 0)),
-               cr_in_event=bool(np.any((q[fin & (t >= ti - S.CAD) & (t <= te + S.CAD)] & SPSD_BITS) != 0)))
+    wi, we = edge_masks(t, t0, dur_h)
+    edge = wi | we
+    W = max(dur_h / 96.0, 2 * S.CAD)
+    ev = fin & (t >= ti - W) & (t <= te + W)
+    out = dict(spsd_edge=bool(np.any((q[edge] & SPSD_BIT) != 0)),
+               spsd_in_event=bool(np.any((q[ev] & SPSD_BIT) != 0)),
+               cr128_edge=int(np.sum((q[edge] & CR_BIT) != 0)),
+               cr128_event=int(np.sum((q[ev] & CR_BIT) != 0)),
+               imp2048_edge=int(np.sum((q[edge] & IMP_BIT) != 0)))
     ok = fin & np.isfinite(z['pdc']) & (q == 0)
     tt, ff, qq = t[ok], z['pdc'][ok].astype(float), z['quarter'][ok]
     j = np.argmin(np.abs(tt - t0)) if tt.size else None
