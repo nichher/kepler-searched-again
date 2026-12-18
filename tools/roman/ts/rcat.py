@@ -1,20 +1,18 @@
 """Projected (column-subset) reads of public Roman L4 parquet catalogs over HTTP range requests."""
-import io,time,urllib.request
+import io,os,sys,time
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+from httprange import get_range
 import numpy as np,pyarrow.parquet as pq
 BASE='https://stpubdata.s3.amazonaws.com/roman/public'
 class RangeFile(io.RawIOBase):
+    """Seekable read-only view of a remote object; every request is checked by httprange.get_range."""
     def __init__(s,url,tail=65536):
-        s.url=url; s.pos=0; s.nreq=0
-        b,hdr=s._get(f'bytes=-{tail}')
-        s.size=int(hdr.get('Content-Range').split('/')[-1]); s.tail=b; s.tail0=s.size-len(b)
-    def _get(s,rng):
-        for a in range(4):
-            try:
-                r=urllib.request.urlopen(urllib.request.Request(s.url,headers={'Range':rng}),timeout=120)
-                s.nreq+=1; return r.read(),r.headers
-            except Exception as e:
-                err=e; time.sleep(1+2*a)
-        raise err
+        s.url=url; s.pos=0; s.st={}
+        b,s.size=get_range(url,suffix=tail,stats=s.st)
+        s.tail=b; s.tail0=s.size-len(b)
+    @property
+    def nreq(s): return s.st.get('nreq',0)
+    def _get(s,lo,hi): return get_range(s.url,lo,hi,size=s.size,stats=s.st)[0]
     def readable(s): return True
     def seekable(s): return True
     def tell(s): return s.pos
@@ -25,7 +23,7 @@ class RangeFile(io.RawIOBase):
         lo,hi=s.pos,min(s.size,s.pos+n)
         if hi<=lo: return b''
         if lo>=s.tail0: b=s.tail[lo-s.tail0:hi-s.tail0]
-        else: b,_=s._get(f'bytes={lo}-{hi-1}')
+        else: b=s._get(lo,hi-1)
         s.pos=hi; return b
     def readinto(s,buf):
         b=s.read(len(buf)); buf[:len(b)]=b; return len(b)

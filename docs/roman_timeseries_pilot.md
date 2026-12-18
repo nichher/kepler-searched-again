@@ -84,9 +84,14 @@ commissioning calibration plus photon noise, not the photometry choice. F146 sat
 **Transits inside the 1043 windows.** 19 KOIs have exposures predicted in transit (central 80% of the
 duration). Only 7 of these also have good timing.
 - **Recovered:** one deep eclipsing-binary false positive, with a Kepler depth of 35%. The Roman mean
-  in-transit depth is 11.7 ± 0.2% at the phases sampled (one eclipse, 30 frames). The depth is strongly
-  **chromatic**: 9.6 ± 0.6% in F062/F087 against 6.9 ± 0.4% in F184/F213 (χ² across 8 filters, p ≈ 10⁻¹⁰⁵).
-  This independently confirms the false-positive disposition (a binary with unequal component temperatures).
+  in-transit depth is 11.7 ± 0.2% at the phases sampled (one eclipse, 30 frames). This independently confirms
+  the false-positive disposition. **Correction (Dec 18, RM4 / MAI-2 job 19):** the chromaticity claim made
+  here first (χ² across 8 filters, p ≈ 10⁻¹⁰⁵) is withdrawn. That test used white per-frame errors and
+  out-of-transit points from other visits. With same-visit baselines, correlated-noise (block-mean) errors and
+  a p-value calibrated on 14 shifted-ephemeris controls of the same star (`tools/roman/bulge/chrom.py`), the
+  empirical p is 0.13: not significant. The filters are also taken at different times, so each samples a
+  different eclipse phase, and a cross-filter χ² is confounded by the eclipse shape. No KOI in 1043 has a
+  calibrated chromatic p < 0.05; with 14-40 controls per star the smallest reachable p is ~0.03-0.07.
 - **Not measurable:** a second deep EB false positive (38%). All 33 of its in-transit frames fall in a single
   visit with no out-of-transit baseline. Normalising per visit and pointing makes the depth unrecoverable.
 - **Inconclusive or consistent with Kepler:**
@@ -110,7 +115,7 @@ dips (5.7-5.8σ) fall inside the control distribution, so no off-target source i
 
 **Bottom line for 1043.** Commissioning-epoch precision (0.4-0.7% per frame for Kp 15-18) plus 14-year
 ephemeris drift limit this test to deep (≳1-2%) eclipses with good timing. It works for those: one EB false
-positive is recovered and shown to be chromatic. Testing planet-depth KOIs needs refreshed ephemerides and
+positive is recovered (its chromaticity is not significant once the errors are calibrated). Testing planet-depth KOIs needs refreshed ephemerides and
 either the Roman-Kepler Legacy Survey cadence or difference imaging.
 
 ## B. Programs 1055 (crowded field near M13) and 1054 (early GBTDS, bulge)

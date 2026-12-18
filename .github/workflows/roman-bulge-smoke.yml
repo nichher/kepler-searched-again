@@ -1,0 +1,39 @@
+name: Roman bulge pipeline smoke test (free runner, public data, no spend)
+# Unit tests on synthetic data, then the whole pipeline on a small PUBLIC Roman commissioning cutout
+# (program 1054, detector WFI10, 20 frames, 128x128 px, ~190 MB of checked HTTP range reads from MAST's
+# public S3 bucket). Only the aggregate summary.json is printed; star-level outputs stay on the runner and are
+# not uploaded.
+on:
+  push:
+    branches: [roman-pilot, roman-bulge]
+    paths: ['tools/roman/**', 'tests/py/test_roman_bulge.py', 'src/kfold.c', 'src/kfold.h', '.github/workflows/roman-bulge-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python deps
+        run: python3 -m pip install --quiet numpy scipy astropy pyarrow lz4 asdf pytest
+      - name: Build kfold shared library
+        run: make roman-kfold-lib
+      - name: Unit tests (kfold backend)
+        run: ROMAN_KFOLD_LIB=build/libkfold.so python3 -m pytest -q tests/py/test_roman_bulge.py
+      - name: Unit tests (numpy fallback)
+        run: python3 -m pytest -q tests/py/test_roman_bulge.py
+      - name: Search throughput (synthetic 72-d season, 12.1-min cadence)
+        run: ROMAN_KFOLD_LIB=build/libkfold.so python3 tools/roman/bulge/bench.py 10 12.1 72
+      - name: Fetch a public cutout (1054 / WFI10, 20 frames, 128x128)
+        run: |
+          mkdir -p $RUNNER_TEMP/rb
+          head -20 data/roman/l2_1054_wfi10_g1.txt > $RUNNER_TEMP/rb/names.txt
+          python3 tools/roman/bulge/fetch_series.py 1054 $RUNNER_TEMP/rb/names.txt 1900 2028 1900 2028 $RUNNER_TEMP/rb/series.npz 4
+      - name: End-to-end pipeline with pixel-level injections
+        run: |
+          ROMAN_KFOLD_LIB=build/libkfold.so python3 tools/roman/bulge/pipeline.py $RUNNER_TEMP/rb/series.npz $RUNNER_TEMP/rb/out --inject 40 --thr 7 --durs 0.5,1 --inj-durs 0.5
+          python3 -c "import json,sys; s=json.load(open(sys.argv[1])); assert s['n_lc']>50, s['n_lc']; assert s['injection']['n']>=20; print(json.dumps(s, indent=1))" $RUNNER_TEMP/rb/out/summary.json
+      - name: Season cost estimate (prints only)
+        run: python3 tools/roman/bulge/cost.py

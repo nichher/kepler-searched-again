@@ -1,7 +1,10 @@
 """usage: an43.py RED.npy KOIS.csv - OUTPREFIX TARGETS.csv   (env A_SHIFTS=N: N shifted-ephemeris controls)
 Program 1043: per-filter light curves of Kepler KOI hosts, predicted transits from Kepler ephemerides,
 recovered depths per filter, chromaticity test, neighbour (which source varies) test."""
-import sys,json,csv,re,numpy as np
+import sys,os,json,csv,re,numpy as np
+sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','bulge'))
+from match import match_host   # MAI-2 job 19 #2: nearest source, not the brightest
+import chrom                    # MAI-2 job 19 #1: correlated-noise errors + control-calibrated p-values
 from collections import defaultdict
 from scipy.spatial import cKDTree
 from scipy import stats
@@ -47,9 +50,10 @@ def lc_for(ra0,de0,rad=1.0):
     c=np.cos(np.radians(de0)); pos=[]
     for j,r in enumerate(red):
         d=np.hypot((r['ra_psf']-ra0)*c,r['dec_psf']-de0)*3600
-        m=d<rad
-        if m.any():
-            k=np.where(m)[0][np.argmax(r['aper04_flux'][m])]; pos.append((r['ra_psf'][k],r['dec_psf'][k]))
+        if not len(d): continue
+        mh=match_host(ra0,de0,r['ra_psf'],r['dec_psf'],None,rad=rad)
+        if mh['index'] is not None and not mh['ambiguous']:
+            k=mh['index']; pos.append((r['ra_psf'][k],r['dec_psf'][k]))
     if not pos: return None
     ra1,de1=np.median(np.array(pos),0)
     rows=[]
@@ -96,17 +100,21 @@ for kid,ks in hosts.items():
          kr=dict(disp=k['koi_disposition'],P=P,dur_h=dur*24,kep_depth=float(k['koi_depth'] or 'nan'),sigT_h=float(np.median(sig)*24) if len(sig) else None,
                  n_in=int(intr.sum()),n_tr=int(len(set(N[intr]))),timing_ok=bool(np.median(sig)<0.25*dur))
          dep={}
+         gg=gkey[j]
          for f in np.unique(fl):
-             m=fl==f; yi=y[m&intr]; yo=y[m&oot]; yi=yi[np.isfinite(yi)]; yo=yo[np.isfinite(yo)]
+             m=fl==f
+             # out-of-transit reference from the SAME normalisation groups (visits) as the in-transit points,
+             # so visit offsets do not enter the depth; error from the scatter of n_in-point block means
+             # (correlated noise), not the white per-frame scatter
+             gin=set(gg[m&intr]); mo=m&oot&np.isin(gg,list(gin))
+             yi=y[m&intr]; yi=yi[np.isfinite(yi)]; okk=np.isfinite(y)&mo; yo=y[okk]
              if len(yi)>=1 and len(yo)>=5:
-                 s_=1.4826*np.median(np.abs(yo-np.median(yo)))
-                 dep[f]=(float(1e6*(np.median(yo)-np.mean(yi))),float(1e6*s_*np.sqrt(1/len(yi)+1/len(yo))),int(len(yi)))
+                 e_,meas_=chrom.depth_err(yo,len(yi),groups=gg[okk])
+                 dep[f]=(float(1e6*(np.median(yo)-np.mean(yi))),float(1e6*e_),int(len(yi)),bool(meas_))
          kr['depth']=dep
          if dep:
              d=np.array([v[0] for v in dep.values()]); e=np.array([v[1] for v in dep.values()]); w=1/e**2
              mu=np.sum(w*d)/w.sum(); kr['depth_all']=(float(mu),float(1/np.sqrt(w.sum())))
-             if len(d)>=3:
-                 chi=float(np.sum(w*(d-mu)**2)); kr['chrom_chi2']=chi; kr['chrom_dof']=len(d)-1; kr['chrom_p']=float(stats.chi2.sf(chi,len(d)-1))
              bl=[dep[f] for f in ('f062','f087') if f in dep]; rd=[dep[f] for f in ('f184','f213') if f in dep]
              if bl and rd:
                  wb=np.array([1/x[1]**2 for x in bl]); db=np.sum(wb*np.array([x[0] for x in bl]))/wb.sum(); eb=1/np.sqrt(wb.sum())
@@ -139,7 +147,15 @@ for kid,ks in hosts.items():
              kr['nbrs']=sorted(nb,key=lambda x:-x['sig'])[:5]
          kn_=k['kepoi_name']
          if shift==0: hr['kois'][kn_]=kr
-         elif kr['timing_ok'] and kr['n_in']>0: hr['ctrl'].setdefault(kn_,[]).append(dict(shift=float(shift),depth_all=kr.get('depth_all'),chrom_p=kr.get('chrom_p'),nbr_maxsig=max([n['sig'] for n in kr.get('nbrs',[])],default=None),n_in=kr['n_in']))
+         elif kr['timing_ok'] and kr['n_in']>0: hr['ctrl'].setdefault(kn_,[]).append(dict(shift=float(shift),depth_all=kr.get('depth_all'),depth={f:v[0] for f,v in kr['depth'].items()},nbr_maxsig=max([n['sig'] for n in kr.get('nbrs',[])],default=None),n_in=kr['n_in']))
+    # chromaticity: per-filter depths vs their mean with correlated-noise errors, calibrated on this host's own
+    # shifted-ephemeris controls (A_SHIFTS); without >= 10 controls the test is reported as uncalibrated
+    for kn_,kr in hr['kois'].items():
+        dep=kr.get('depth') or {}
+        if len(dep)<3: continue
+        fs=sorted(dep); C=[[c['depth'].get(f,np.nan) for f in fs] for c in hr['ctrl'].get(kn_,[])]
+        kr['chrom']=chrom.chrom_test([dep[f][0] for f in fs],[dep[f][1] for f in fs],np.array(C) if len(C) else None)
+        kr['chrom']['filters']=fs
     res[kid]=hr
 json.dump(res,open(out+'.json','w'),indent=1,default=float)
 np.save(out+'_lcs.npy',np.array([lcs],dtype=object),allow_pickle=True)

@@ -47,6 +47,12 @@ FFTW_LIBS ?= -lfftw3
 .PHONY: whiten kr_search_cpu
 whiten: $(B)/whiten_units $(B)/whiten_golden
 
+# Roman bulge pipeline: kfold as a shared library for tools/roman/bulge/search.py (ctypes; numpy fallback without it)
+.PHONY: roman-kfold-lib
+roman-kfold-lib: $(B)/libkfold.so
+$(B)/libkfold.so: src/kfold.c src/kfold.h | $(B)
+	$(CC) -O3 -fPIC -shared -fopenmp $< -o $@ -lm
+
 # kr_search with the CPU reference fold instead of CUDA (tests: tests/py/test_inj_mes_e2e.py; not for production)
 CXX ?= g++
 kr_search_cpu: $(B)/kr_search_cpu

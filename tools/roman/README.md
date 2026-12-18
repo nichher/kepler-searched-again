@@ -21,3 +21,5 @@ These are free tools that read public Roman WFI data straight from `s3://stpubda
 | `koi_image_census.py` | Image-level census on a sample of hosts, compared with the catalogue-level census on the same hosts. |
 
 Results so far are summarised in `docs/roman_pilot.md`. Star-level outputs stay private.
+
+- `bulge/`: Galactic Bulge Time Domain Survey transit pipeline (PSF photometry on L2 cutouts, kfold search, flipped control, pixel injections, vetting, cost estimate). See docs/roman_bulge.md.
