@@ -25,9 +25,14 @@ jobs:
           V=$RUNNER_TOOL_CACHE/kr-cpu-venv-arm
           python3 --version
           if "$V/bin/python" -c 'import numpy' 2>/dev/null || { rm -rf "$V"; python3 -m venv "$V" 2>/dev/null; }; then P=$V/bin/python
-          else echo "no venv module: user-site install (runner account's ~/.local)"; P=python3; U="--user --break-system-packages"
-               python3 -m pip --version || { curl -sSfo /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py && python3 /tmp/get-pip.py --user --break-system-packages -q; }; fi
-          $P -m pip install --quiet ${U:-} numpy scipy astropy ${PIP:-}
+          else
+               # no python3-venv: virtualenv from pip --user builds the venv (scripts run python -I, which ignores ~/.local)
+               echo "no venv module: using virtualenv"
+               python3 -m pip --version || { curl -sSfo /tmp/get-pip.py https://bootstrap.pypa.io/get-pip.py && python3 /tmp/get-pip.py --user --break-system-packages -q; }
+               python3 -m pip install --quiet --user --break-system-packages virtualenv && rm -rf "$V" && python3 -m virtualenv -q "$V" && P=$V/bin/python || { echo "::error::no venv"; exit 1; }
+          fi
+          $P -m pip install --quiet numpy scipy astropy ${PIP:-}
+          $P -I -c "import numpy, scipy, astropy; print('deps ok under -I', numpy.__version__)"
           $P -c "import numpy, scipy, astropy; print('deps ok', numpy.__version__)"
           echo "PY=$P" >> "$GITHUB_ENV"
           echo "ARTIFACT_PREFIX=$ARTIFACT_PREFIX" >> "$GITHUB_ENV"
@@ -39,8 +44,11 @@ jobs:
           export PY SHARD_SCRIPT NSHARDS OUT=$PWD/out
           start=$(date +%s)
           echo $PARTS | tr ' ' '\n' | grep . | nice -n 10 xargs -P "$NPAR" -I{} bash -c \
-            '"$SHARD_SCRIPT" {} "$NSHARDS" "$OUT" > /tmp/osl/log{}.txt 2>&1; echo "part {} rc $? $(grep -E "fetched|searched" /tmp/osl/log{}.txt | tr "\n" " ")"'
+            '"$SHARD_SCRIPT" {} "$NSHARDS" "$OUT" > /tmp/osl/log{}.txt 2>&1; echo "part {} rc $? $(grep -E "fetched|searched" /tmp/osl/log{}.txt | tr "\n" " ")"; grep -iE "error|exit|Traceback" /tmp/osl/log{}.txt | tail -3'
           echo "== wall $(( $(date +%s) - start )) s"
+          bad=0; for p in $PARTS; do [ -d "out/$ARTIFACT_PREFIX$p" ] || bad=1; done
+          grep -l "searched: 0 stars" /tmp/osl/log*.txt && bad=1
+          [ "$bad" = 0 ] || { echo "::error::some parts failed (see above)"; tail -5 /tmp/osl/log$(echo $PARTS | cut -d" " -f1).txt; exit 1; }
       - name: Mark parts present
         if: always()
         run: |
