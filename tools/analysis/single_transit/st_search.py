@@ -113,10 +113,15 @@ def events(tg, r, seg):
     v = np.where(fin, r, 0.0); c = fin.astype(float)
     cv = np.r_[0.0, np.cumsum(v)]; cc = np.r_[0.0, np.cumsum(c)]
     # distance to segment edge, in days
+    # distance to the nearest data boundary, counting masked holes (known transits, glitches) longer than
+    # 0.1 d as boundaries too
     edge_d = np.full(r.size, 0.0)
-    for k in np.unique(seg[seg >= 0]):
-        ii = np.flatnonzero(seg == k)
-        edge_d[ii] = np.minimum(ii - ii[0], ii[-1] - ii) * CAD
+    idx = np.flatnonzero(fin)
+    if idx.size:
+        brk = np.flatnonzero(np.diff(idx) > int(0.1 / CAD))
+        for a0, b0 in zip(np.r_[idx[0], idx[brk + 1]], np.r_[idx[brk], idx[-1]]):
+            ii = np.arange(a0, b0 + 1)
+            edge_d[ii] = np.minimum(ii - a0, b0 - ii) * CAD
     out = []
     for dh in DURS_H:
         m = max(2, int(round(dh / 24.0 / CAD)))

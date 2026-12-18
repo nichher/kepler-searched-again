@@ -32,7 +32,10 @@ def one(kic, outdir):
                 parts.append((np.asarray(x['TIME'], np.float64), np.asarray(x['PDCSAP_FLUX'], np.float32),
                               np.asarray(x['SAP_QUALITY'], np.int32), np.full(len(x), q, np.int16)))
         c = [np.concatenate(v) for v in zip(*parts)]
-        np.savez(out, time=c[0], pdc=c[1], qual=c[2], quarter=c[3])
+        tmp = out + '.part.npz'
+        np.savez(tmp, time=c[0], pdc=c[1], qual=c[2], quarter=c[3])
+        np.load(tmp)['time']
+        os.replace(tmp, out)
         return kic, 'ok'
     except Exception as e:
         return kic, f'error {type(e).__name__}'

@@ -28,7 +28,10 @@ def main():
         w.writerow(['kic', 'ntr', 'depth_ppm', 'dur_h', 't1', 't2', 'top_hit', 'cand_hit', 'pool_hit', 'ses_inj'])
         for i in range(int(n)):
             kic = int(rng.choice(kics)); p = os.path.join(lcdir, f'{kic}.npz')
-            z = np.load(p); tt = z['time'][np.isfinite(z['time']) & (z['qual'] == 0)]
+            z = np.load(p); tt = z['time'][np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)]
+            usable = lambda c: (np.sum(np.abs(tt - c) <= dd / 2) >= 0.75 * dd / S.CAD
+                                and np.sum(np.abs(tt - c) <= dd / 2 + S.EDGE + 0.1) >= 0.75 * (dd + 2 * S.EDGE + 0.2) / S.CAD
+                                and not any(a - 0.25 - dd <= c <= b + 0.25 + dd for a, b in gl))
             if tt.size < 1000:
                 continue
             ntr = int(rng.integers(1, 3))
@@ -45,7 +48,7 @@ def main():
                     ts = sorted([ta, tb])
                 else:
                     ts = [ta]
-                if not any(S.mask_known(np.array(ts), known.get(kic, ()), ttv=dd)):
+                if all(usable(c) for c in ts) and not any(S.mask_known(np.array(ts), known.get(kic, ()), ttv=dd + S.EDGE)):
                     break
             else:
                 continue
