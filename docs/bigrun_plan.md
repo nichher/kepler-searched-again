@@ -42,7 +42,9 @@ Cache: kept only for sources with a detection at MES ≥ 7.1 (on-machine vetting
 
 `tools/bigrun/glitch_veto.py` flags a detection when ≥ 50 % of its transit epochs inside the data span fall in a
 mask interval, or fewer than 3 unmasked epochs remain (mask: glitch-mask e8cdcfc3; BKJD 996.3 and 1446.1 stay
-unmasked per the review e0e8e3de). **Why a veto:** masking cadences inside the search changes the whitening
+unmasked per the review e0e8e3de). Default: the 32 mid-data intervals only (2.5 % of the mission); the 114 gap-edge
+intervals (12.6 %) are where the search's edge handling already acts, and using them would flag ~15-20 % of epochs of any
+signal (`--gap-edges` to include them). **Why a veto:** masking cadences inside the search changes the whitening
 input, so results would no longer match NASA's TPS on the same data, and the new passes would not be comparable
 with the 63,278 sources already searched. A veto on the output costs nothing and can be undone.
 

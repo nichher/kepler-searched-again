@@ -8,6 +8,7 @@ NASA-equivalence of the search and its comparability with the earlier normal pas
 'glitch' when its transit epochs fall in mask intervals so often that the signal could be built from them:
   frac = masked epochs / epochs inside the data span (centre within dur/2 of an interval), and
   veto if frac >= --max-frac (0.5) or the unmasked epochs number < --min-left (3, the search's own minimum).
+Default mask: the mid-data intervals only (near_gap = 0); --gap-edges adds the rest.
 The data span per source is the union of the quarters in the cache when available (--cache), else BKJD 120-1592.
 
 Usage: glitch_veto.py OUTDIR [--mask CSV] [--cache DIR] [--out veto.csv] [--min-mes 7.1]
@@ -24,8 +25,11 @@ QB = {0: (120.5, 131.5), 1: (131.5, 164.0), 2: (169.7, 258.5), 3: (260.2, 349.5)
       17: (1559.2, 1591.0)}
 
 
-def load_mask(path):
-    iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(path)))
+def load_mask(path, gap_edges=False):
+    # default: the 32 mid-data intervals (near_gap = 0, 2.5 % of the mission; data/glitch_mask/README.md). The 114
+    # gap-edge intervals (12.6 %) are where the search's own edge handling already acts; --gap-edges adds them.
+    iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(path))
+                if gap_edges or r.get('near_gap', '0') == '0')
     merged = []
     for s, e in iv:                     # merge overlaps so the binary search below is valid
         if merged and s <= merged[-1][1]:
@@ -59,8 +63,9 @@ def main():
     ap.add_argument('--cache'); ap.add_argument('--out', default='glitch_veto.csv')
     ap.add_argument('--min-mes', type=float, default=7.1); ap.add_argument('--max-frac', type=float, default=0.5)
     ap.add_argument('--min-left', type=int, default=3)
+    ap.add_argument('--gap-edges', action='store_true', help='also use the 114 gap-edge intervals')
     a = ap.parse_args()
-    ms, me = load_mask(a.mask)
+    ms, me = load_mask(a.mask, a.gap_edges)
 
     def masked(tc, half):
         k = np.searchsorted(ms, tc + half, side='right') - 1
