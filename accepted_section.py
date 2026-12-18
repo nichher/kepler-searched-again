@@ -229,7 +229,10 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if not 0 < g('depth_ppm') < 50000: f.append('depth')
     # dip not confined to the transit window (modulation, wide eclipse): see wing_frac in vet()
     # warning only: as a failure it cost 4 of 207 held-out confirmed planets (main01+02) for 1 false positive
-    if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3: warn.append('wide-dip')
+    if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3:
+        warn.append('wide-dip')
+        # v2.6.2: a very strong positive wing excess is not a confined transit (inverted/variable light curves)
+        if g('wing_frac') > 0.4 and g('wing_sig') > 10: f.append('wide-dip-strong')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
     if g('shape') < 0.3: warn.append('v-shape')     # v2.5 (MAI-2): computed but unused before; a warning only
