@@ -129,7 +129,7 @@ def harmonic_fit(t, y, P, nharm=3):
     coef, *_ = np.linalg.lstsq(A, y, rcond=None)
     res = y - A @ coef
     s2 = np.sum(res ** 2) / max(1, len(y) - A.shape[1])
-    cov = s2 * np.linalg.inv(A.T @ A)
+    cov = s2 * np.linalg.pinv(A.T @ A)
     out = []
     for h in range(1, nharm + 1):
         a, b = coef[2 * h - 1], coef[2 * h]
@@ -422,14 +422,17 @@ def main():
                 if m:
                     q['meas'][sid] = m
             else:
-                m = measure(t, f, P, a.hp)
+                try:
+                    m = measure(t, f, P, a.hp)
+                except Exception:
+                    m = None
                 if m is None:
                     continue
                 fit, mf, tt, yy = m
                 hf = fit[a.harm - 1]
                 q['meas'][sid] = dict(amp_e=hf['amp'], err_e=hf['err'], a=hf['a'], b=hf['b'],
                                       frac_ppm=1e6 * hf['amp'] / mf, med_flux=mf)
-                series.setdefault(sid, []).append((tt, yy, mf))
+                series.setdefault(sid, []).append((tt, yy / mf, mf, hf))
         # injection into the target and each of the (up to) 3 next-nearest stamp sources, one at a time
         ids = info['sources_in_stamp'][:3] + [x for x in a.include if x in info['sources_in_stamp'][3:]]
         q['inject'] = {}
@@ -479,12 +482,20 @@ def main():
                              depth_ppm=1e6 * d / mf, med_flux=mf, n_tpf=len(lst))
     else:
         for sid, lst in series.items():
+            # (1) relative: the quarters' high-passed series, each divided by the source's own median flux,
+            #     fitted together (phase-coherent over the mission); (2) e-/s: inverse-variance mean of the
+            #     per-quarter cosine and sine components
             tt = np.concatenate([x[0] for x in lst])
             yy = np.concatenate([x[1] for x in lst])
             hf = harmonic_fit(tt, yy, P)[a.harm - 1]
-            mf = float(np.median([x[2] for x in lst]))
-            comb[sid] = dict(amp_e=hf['amp'], err_e=hf['err'], snr=hf['amp'] / hf['err'] if hf['err'] else None,
-                             frac_ppm=1e6 * hf['amp'] / mf, med_flux=mf, n_tpf=len(lst))
+            w = np.array([1 / x[3]['err'] ** 2 for x in lst])
+            ca = float(np.sum([x[3]['a'] for x in lst] * w) / w.sum())
+            cb = float(np.sum([x[3]['b'] for x in lst] * w) / w.sum())
+            e = float(1 / math.sqrt(w.sum()))
+            comb[sid] = dict(amp_ppm=1e6 * hf['amp'], err_ppm=1e6 * hf['err'],
+                             snr=hf['amp'] / hf['err'] if hf['err'] else None,
+                             amp_e=math.hypot(ca, cb), a_e=ca, b_e=cb, err_e=e, snr_e=math.hypot(ca, cb) / e,
+                             med_flux=float(np.median([x[2] for x in lst])), n_tpf=len(lst))
     leak = {}
     for q in per_q:
         for sid_inj, d in q.get('inject', {}).items():
