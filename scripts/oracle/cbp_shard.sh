@@ -55,11 +55,15 @@ nexp=$(wc -l < "$o/expected_kics.txt")
 
 # fetch: errors are data; retried once, then counted as missing (not searched) by cbp_account.py
 REASON="fetch step crashed"
-$PY -I tools/analysis/cbp/cbp_fetch.py "$o/shard.csv" "$lc" 8 > "$o/fetch.log" 2>&1 || echo "part $part fetch exit $?"
+rc=0; "$PY" -I tools/analysis/cbp/cbp_fetch.py "$o/shard.csv" "$lc" 8 > "$o/fetch.log" 2>&1 || rc=$?
+# a fetcher that dies (OOM 137, timeout 124) after writing some 'ok' lines must not look like success
+[ "$rc" -eq 0 ] || { REASON="fetch exit $rc (137=SIGKILL/OOM, 124=timeout) after $(grep -c ' ok ' "$o/fetch.log" || true) ok lines"; echo "part $part fetch exit $rc"; exit 1; }
 if grep -qE '^[0-9]+ ERR' "$o/fetch.log"; then
   { echo kic; grep -E '^[0-9]+ ERR' "$o/fetch.log" | cut -d' ' -f1; } > "$o/retry.csv"
   echo "part $part: retrying $(($(wc -l < "$o/retry.csv") - 1)) fetch errors"
-  "$PY" -I tools/analysis/cbp/cbp_fetch.py "$o/retry.csv" "$lc" 4 > "$o/fetch2.log" 2>&1 || echo "part $part fetch retry exit $?"
+  REASON="fetch retry crashed"
+  rc=0; "$PY" -I tools/analysis/cbp/cbp_fetch.py "$o/retry.csv" "$lc" 4 > "$o/fetch2.log" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || { REASON="fetch retry exit $rc (137=SIGKILL/OOM, 124=timeout)"; echo "part $part fetch retry exit $rc"; exit 1; }
 fi
 nfe=$({ cat "$o/fetch.log"; if [ -f "$o/fetch2.log" ]; then cat "$o/fetch2.log"; fi; } | awk '/^[0-9]+ /{s[$1]=$2} END{for(k in s) if(s[k]!="ok") n++; print n+0}')
 echo "part $part fetched: $((nexp - nfe)) ok of $nexp, $nfe errors"

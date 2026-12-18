@@ -23,8 +23,11 @@ cat > "$W/tools/analysis/cbp/cbp_fetch.py" <<'EOF'
 import csv, os, sys
 bad = os.environ.get('FAKE_BAD_KIC', ''); mode = os.environ.get('FAKE_MODE', '')
 os.makedirs(sys.argv[2], exist_ok=True)
-for r in csv.DictReader(open(sys.argv[1])):
+rows = list(csv.DictReader(open(sys.argv[1])))
+for n, r in enumerate(rows):
     k = r['kic']
+    if mode == 'fetchkill' and k == bad:
+        os.kill(os.getpid(), 9)                                        # dies after writing earlier 'ok' lines
     if mode == 'fetcherr' and k == bad:
         print(k, 'ERR HTTPError', flush=True)
     else:
@@ -138,5 +141,67 @@ grep -q '^NAME_1=FAILED-cbp-part-1' "$T/mark.env" && grep -q '^NAME_0=cbp-part-0
 rm -rf "$W/out"
 run=0; ( cd "$W" && env PY=python3 SHARD_SCRIPT=scripts/oracle/cbp_shard.sh NSHARDS=3 PARTS="0 1 2" NPAR=3 ARTIFACT_PREFIX=cbp-part- CBP_WORKERS=1 RUNNER_TEMP="$T" scripts/oracle/shards_run.sh ) > "$T/log" 2>&1 || run=$?
 expect_rc "shards_run, all parts good" 0 "$run"
+
+
+# 9. fetcher that writes 'ok' lines and then dies (OOM/timeout) must fail the part, not count as fetched
+fresh; shard 0 FAKE_MODE=fetchkill FAKE_BAD_KIC=1007; expect_rc "fetch killed after ok lines" 1 "$rc"
+expect_no_file "fetchkill: no normal part dir" "$P0"
+grep -q 'fetch exit 137' "$F0/REASON" && ok "fetchkill: reason names exit 137" || bad "fetchkill reason: $(cat "$F0/REASON" 2>&1)"
+
+# 10. cbp_account.py directly: duplicate / malformed status, csv row mismatch, non-ok injection, stray stars
+A=$repo/scripts/oracle/cbp_account.py; AD=$T/acct
+acct_setup() { rm -rf "$AD"; mkdir -p "$AD"; printf '1\n2\n3\n' > "$AD/exp"; printf '1 ok 17q\n2 ok 17q\n3 ok 17q\n' > "$AD/fetch"
+  printf '1 ok n=1 1\n2 ok n=1 1\n3 ok n=1 0\n' > "$AD/st"
+  printf 'kic,kind,t\n1,dip,1\n2,dip,1\n' > "$AD/ev"
+  printf '1 ok n=1 2\n2 ok n=1 2\n3 ok n=1 1\n' > "$AD/ist"
+  printf 'kic,kind,t\n1,dip,1\n1,inj,2\n2,dip,1\n2,inj,2\n3,inj,2\n' > "$AD/iev"; }
+acct() { python3 "$A" --expected "$AD/exp" --fetch "$AD/fetch" --status "$AD/st" --events "$AD/ev" "$@" --out "$AD/out" > "$AD/log" 2>&1; }
+acct_inj() { acct --inj-status "$AD/ist" --inj-events "$AD/iev"; }
+acct_setup; acct_inj; expect_rc "account: all good" 0 $?; grep -q 'injected=3 not_injectable=0' "$AD/out" && ok "account: injected 3" || bad "account: $(cat "$AD/out")"
+acct_setup; printf '1 ok n=1 1\n1 ok n=1 1\n2 ok n=1 1\n3 ok n=1 0\n' > "$AD/st"; acct; rc=$?; expect_rc "account: duplicate status line" 1 $rc
+grep -q 'duplicate status' "$AD/out" && ok "account: duplicate reported" || bad "account dup: $(cat "$AD/out")"
+acct_setup; printf '1 ok n=1 1\n2 ok n=1 1\ngarbage line\n3 ok n=1 0\n' > "$AD/st"; acct; expect_rc "account: malformed status line" 1 $?
+grep -q 'malformed' "$AD/out" && ok "account: malformed reported" || bad "account malformed"
+acct_setup; printf 'kic,kind,t\n1,dip,1\n1,dip,2\n2,dip,1\n' > "$AD/ev"; acct; expect_rc "account: per-KIC csv row-count mismatch" 1 $?
+grep -q 'kic 1 status says 1 events, csv has 2' "$AD/out" && ok "account: mismatch message" || bad "account mismatch: $(cat "$AD/out")"
+acct_setup; printf 'kic,kind,t\n1,dip,1\n' > "$AD/ev"; acct; expect_rc "account: truncated csv" 1 $?
+acct_setup; printf '1 ok n=1 1\n2 ok n=1 1\n3 ok n=1 0\n9 ok n=1 0\n' > "$AD/st"; acct; expect_rc "account: status for star outside shard" 1 $?
+acct_setup; printf '1 ok n=1 2\n2 fold-fail 0\n3 ok n=1 1\n' > "$AD/ist"; printf 'kic,kind,t\n1,dip,1\n1,inj,2\n3,inj,2\n' > "$AD/iev"; acct_inj; rc=$?
+grep -q 'injected=2 not_injectable=1' "$AD/out" && grep -q 'not_injectable_kics 2' "$AD/out" && ok "account: fold-fail injection counted as not injected, listed" || bad "account noninj: $(cat "$AD/out")"
+expect_rc "account: non-ok injection status is accounted for (complete)" 0 $rc
+acct_setup; printf 'kic,kind,t\n1,dip,1\n1,inj,2\n2,dip,1\n2,inj,2\n' > "$AD/iev"; acct_inj; expect_rc "account: ok injection status without inj rows" 1 $?
+acct_setup; printf '1 ok n=1 2\n2 ok n=1 2\n' > "$AD/ist"; acct_inj; expect_rc "account: star missing from injection status" 1 $?
+acct_setup; printf '1 ok 17q\n2 ERR HTTPError\n3 ok 17q\n' > "$AD/fetch"; acct; expect_rc "account: fetch error" 1 $?
+
+# 11. post-staging tampering is caught by shards_mark.sh (manifest re-validation before upload)
+mark() { rm -f "$T/mark.env"; ( cd "$T" && GITHUB_ENV="$T/mark.env" PARTS=0 ARTIFACT_PREFIX=cbp-part- "$repo/scripts/oracle/shards_mark.sh" ) > "$T/marklog" 2>&1; }
+tamper_case() { # name command-in-part-dir
+  fresh; shard 0; [ "$rc" = 0 ] || bad "tamper setup: part not built"
+  ( cd "$P0" && eval "$2" ); mark
+  if grep -q '^NAME_0=FAILED-cbp-part-0' "$T/mark.env" && [ ! -e "$P0" ] && [ -s "$F0/REASON" ]; then ok "tamper: $1 -> FAILED-cbp-part-0"; else bad "tamper: $1: $(cat "$T/mark.env" 2>&1)"; fi; }
+fresh; shard 0; mark; grep -q '^NAME_0=cbp-part-0$' "$T/mark.env" && ok "mark: untouched part keeps normal name" || bad "mark untouched: $(cat "$T/mark.env")"
+tamper_case "k.bin.enc deleted" 'rm k.bin.enc'
+tamper_case "k.bin.enc truncated to 0" ': > k.bin.enc'
+tamper_case "k.bin.enc truncated" 'head -c 10 k.bin.enc > x && mv x k.bin.enc'
+tamper_case "data.tgz.enc modified" 'printf X >> data.tgz.enc'
+tamper_case "MANIFEST deleted" 'rm MANIFEST.sha256'
+tamper_case "MANIFEST emptied" ': > MANIFEST.sha256'
+tamper_case "extra file added" 'echo hi > extra.txt'
+tamper_case "data.tgz.enc replaced by symlink" 'cp data.tgz.enc /tmp/.oshard_keep_$$ && rm data.tgz.enc && ln -s /tmp/.oshard_keep_$$ data.tgz.enc'
+rm -f /tmp/.oshard_keep_*
+
+# 12. venv verification (verify_venv.py): synthetic venv with a RECORD
+V=$T/fakevenv; SP=$V/lib/python3.12/site-packages; mkdir -p "$SP/pkg" "$SP/pkg-1.0.dist-info"; printf 'home = /usr/bin\ninclude-system-site-packages = false\n' > "$V/pyvenv.cfg"
+echo 'x = 1' > "$SP/pkg/__init__.py"
+h=$(python3 -c "import hashlib,base64;print(base64.urlsafe_b64encode(hashlib.sha256(open('$SP/pkg/__init__.py','rb').read()).digest()).rstrip(b'=').decode())")
+printf 'pkg/__init__.py,sha256=%s,6\npkg-1.0.dist-info/RECORD,,\n' "$h" > "$SP/pkg-1.0.dist-info/RECORD"
+vv() { python3 -I "$repo/scripts/oracle/verify_venv.py" "$V" > "$T/vvlog" 2>&1; }
+vv; expect_rc "venv verify: pristine" 0 $?
+echo 'x = 2' > "$SP/pkg/__init__.py"; vv; expect_rc "venv verify: modified module" 1 $?; echo 'x = 1' > "$SP/pkg/__init__.py"
+echo 'import os' > "$SP/evil.pth"; vv; expect_rc "venv verify: planted .pth" 1 $?; rm "$SP/evil.pth"
+echo 'import os' > "$SP/sitecustomize.py"; vv; expect_rc "venv verify: planted sitecustomize.py" 1 $?; rm "$SP/sitecustomize.py"
+rm "$SP/pkg/__init__.py"; vv; expect_rc "venv verify: recorded file deleted" 1 $?; echo 'x = 1' > "$SP/pkg/__init__.py"
+vv; expect_rc "venv verify: restored" 0 $?
+printf 'include-system-site-packages = true\n' > "$V/pyvenv.cfg"; vv; expect_rc "venv verify: system site-packages enabled" 1 $?
 
 echo "== $((n - fails))/$n passed"; [ "$fails" = 0 ]

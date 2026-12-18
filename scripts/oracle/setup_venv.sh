@@ -8,10 +8,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 req=$here/requirements-cpu.txt
 stamp=$(sha256sum "$req" | cut -d' ' -f1)-$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')
 python3 --version
+# A cached venv on the persistent runner is reused only if (a) the stamp matches and (b) EVERY installed file still
+# matches its wheel RECORD hash and no unrecorded .py/.pth/.so exists (verify_venv.py, run by the SYSTEM python3 so no
+# venv code executes before it is trusted). Costs ~2 s vs ~30 s for a rebuild; any mismatch rebuilds from scratch.
 if [ -x "$V/bin/python" ] && [ "$(cat "$V/.reqs.stamp" 2>/dev/null)" = "$stamp" ] \
-   && "$V/bin/python" -I -c 'import numpy, scipy, astropy, wotan' 2>/dev/null; then
-  echo "venv $V up to date (stamp $stamp)"
+   && python3 -I "$here/verify_venv.py" "$V"; then
+  echo "venv $V up to date and verified (stamp $stamp)"
 else
+  echo "venv $V missing, stale or failed verification: rebuilding"
   rm -rf "$V"
   if python3 -m venv "$V" 2>/dev/null; then
     "$V/bin/python" -m pip install --quiet --require-hashes --only-binary :all: -r "$req"

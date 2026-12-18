@@ -102,21 +102,27 @@ def main():
         stray = sorted(set(cnt) - exp)
         if stray:
             problems.append(f'{label}: csv has rows for {len(stray)} stars not in this shard')
-        return searched
+        okrows = {k for k in searched if st[k][0].startswith('ok') and (not need_inj or inj.get(k, 0) >= 1)}
+        return searched, okrows
 
-    main_ok = check('search', a.status, a.events, False)
-    inj_ok = None
+    main_ok, _ = check('search', a.status, a.events, False)
+    inj_ok = inj_rows = None
     if a.inj_status:
-        inj_ok = check('inject', a.inj_status, a.inj_events, True)
+        inj_ok, inj_rows = check('inject', a.inj_status, a.inj_events, True)
     done = main_ok if inj_ok is None else (main_ok & inj_ok)
+    # a non-ok injection status (fold-fail, short, eclipse-mask) is accounted for but has no truth rows: it is NOT
+    # "injected"; it is reported separately. injected = ok status AND >= 1 inj row.
+    not_injectable = sorted(inj_ok - inj_rows) if inj_ok is not None else []
     missing = sorted(exp - done)
-    complete = not problems and not missing and not fetch_err
+    complete = not problems and not missing and not fetch_err and (inj_rows is None or len(inj_rows) + len(not_injectable) == len(inj_ok))
     with open(a.out, 'w') as o:
         print(f'expected={len(exp)} fetch_ok={len(exp) - len(fetch_err)} fetch_errors={len(fetch_err)} '
-              f'searched={len(main_ok)}' + (f' injected={len(inj_ok)}' if inj_ok is not None else '') +
+              f'searched={len(main_ok)}' + (f' injected={len(inj_rows)} not_injectable={len(not_injectable)}' if inj_ok is not None else '') +
               f' missing={len(missing)} complete={int(complete)}', file=o)
         if fetch_err:
             print('fetch_error_kics ' + ' '.join(map(str, fetch_err)), file=o)
+        if not_injectable:
+            print('not_injectable_kics ' + ' '.join(map(str, not_injectable)), file=o)
         if missing:
             print('missing_kics ' + ' '.join(map(str, missing)), file=o)
         for p in problems:
