@@ -2,8 +2,9 @@
 
 Input: cbp_search.py events (v2, with n_detrend), the sample CSV (binary periods) and optionally the
 all_known_signals.csv ephemerides. For every star and sign (dips, and the flipped control):
-  * keep clean events: >= 0.3 d from a gap, |depth| <= 5 %, box coverage >= 75 %, found by >= 2 of the
-    detrendings, not at a known KOI/TCE/EB ephemeris, and not in a binary-phase cluster (>= 3 events within
+  * keep clean events (cbp_select.clean_event, the same selector as cbp_group's candidates): >= 0.3 d from
+    a gap, |depth| <= 5 %, box coverage >= 75 %, found by >= 2 of the detrendings, not overlapping a padded
+    eclipse window (in_pad), not at a known KOI/TCE/EB ephemeris, and not in a binary-phase cluster (>= 3 events within
     0.02 in phase: leftover eclipses);
   * for trial planet periods Pp on a log grid from max(3 P_bin, 20 d) to 1500 d, and each event as anchor,
     predict anchor + k Pp; at each prediction take the strongest event within the timing window
@@ -13,6 +14,9 @@ The flipped control gives the S threshold (rate FA per star) and the single-even
 Usage: cbp_qats.py EVENTS.csv SAMPLE.csv KNOWN_CBP.txt OUT_PREFIX [FA] [all_known_signals.csv]
 Writes OUT_PREFIX_strings.csv (best string per star and sign) and OUT_PREFIX_summary.txt."""
 import csv, sys, os, collections, numpy as np
+import importlib.util as _ilu, os as _os
+_sp = _ilu.spec_from_file_location('cbp_select', _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cbp_select.py'))
+SEL = _ilu.module_from_spec(_sp); _sp.loader.exec_module(SEL)   # shared event selector (python -I: no sys.path entry)
 
 ev_f, samp_f, known_f, outp = sys.argv[1:5]
 FA = float(sys.argv[5]) if len(sys.argv) > 5 else 0.02
@@ -40,12 +44,7 @@ def at_known(kic, t):
     return False
 
 
-def clean(e):
-    return (float(e['gap_dist_d']) >= 0.3 and abs(float(e['depth_ppm'])) <= 5e4 and float(e['cover']) >= 0.75
-            and int(e['n_detrend'] or 0) >= 2)
-
-
-rows = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip') and clean(e)]
+rows = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip') and SEL.clean_event(e)]
 by = collections.defaultdict(list)
 for e in rows:
     if not at_known(e['kic'], float(e['t'])):

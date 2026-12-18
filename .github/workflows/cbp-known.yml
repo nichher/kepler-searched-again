@@ -1,0 +1,51 @@
+name: circumbinary search, published-planet regression gate
+# Runs tools/analysis/cbp/cbp_search.py on the 10 published Kepler circumbinary-planet hosts
+# (data/cbp/known_cbp.txt) and fails if tools/analysis/cbp/cbp_known_check.py finds any system below its
+# expected count of published transits recovered (data/cbp/known_cbp_expect.csv) with the committed
+# full-catalogue thresholds (data/cbp/thr.json) and the shared event selector. Output is system-level only
+# (published systems); it is printed and uploaded as the cbp-known-check artifact. No secrets are used.
+on:
+  push:
+    branches: [cbp-pilot]
+    paths: [tools/analysis/cbp/**, data/cbp/thr.json, data/cbp/known_cbp*, .github/workflows/cbp-known.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  known:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: deps
+        run: python3 -m pip install --quiet numpy scipy astropy wotan
+      - name: search the published hosts and check them
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/k/lc
+          python3 - <<'EOF'
+          import csv
+          known = {l.split()[0] for l in open('data/cbp/known_cbp.txt') if l.strip() and not l.startswith('#')}
+          rows = [r for r in csv.DictReader(open('data/cbp/villanova_all.csv')) if r['kic'] in known]
+          assert len(rows) == len(known), (len(rows), len(known))
+          with open('/tmp/k/known.csv', 'w', newline='') as f:
+              w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
+          EOF
+          python3 -I tools/analysis/cbp/cbp_fetch.py /tmp/k/known.csv /tmp/k/lc 8 > /tmp/k/fetch.log 2>&1 || true
+          echo "fetched: $(grep -c -E ' ok | cached' /tmp/k/fetch.log)"
+          python3 -I tools/analysis/cbp/cbp_search.py /tmp/k/known.csv /tmp/k/lc data/cbp/glitch_intervals.csv /tmp/k/ev.csv 4
+          awk '{print $2}' /tmp/k/ev_status.txt | sort | uniq -c
+          python3 -I tools/analysis/cbp/cbp_known_check.py /tmp/k/ev.csv data/cbp/known_cbp.txt data/cbp/thr.json \
+            data/cbp/known_cbp_transits.csv data/cbp/known_cbp_expect.csv /tmp/k/known_check.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cbp-known-check
+          path: /tmp/k/known_check.txt
+          if-no-files-found: ignore
+          retention-days: 30
