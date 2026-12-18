@@ -1,0 +1,104 @@
+diff --git a/scripts/analysis/vq_oracle.sh b/scripts/analysis/vq_oracle.sh
+index 46a6dffb..31c3cc75 100644
+--- a/scripts/analysis/vq_oracle.sh
++++ b/scripts/analysis/vq_oracle.sh
+@@ -1,5 +1,5 @@
+ #!/bin/bash
+-# Vetter queue V05 (branch vetter-queue 506894c3) vs nasa-gpu v2.4 (b8c06e77) on the Oracle runner: held-out DR25
++# Vetter queue V05 (branch vetter-queue e98dec45) vs nasa-gpu v2.4 (b8c06e77) on the Oracle runner: held-out DR25
+ # (438 confirmed, 590 FPs, --known all DR25 KOIs), inverted false alarms (fainv10k, 2,235) and the scorecard (8 per quiet star).
+ set -o pipefail
+ mkdir -p "$OUT"; N=22
+@@ -11,6 +11,8 @@ for v in v24 v25; do
+   f=${F[$v]}
+   seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c "\$PY $f /tmp/vq_ho{}.csv --outdir \$OUT/ho_$v/s{} --cache \$CACHE --min-events 3 --known data/known/dr25_koi_ephem.csv > /tmp/vq_hol_${v}_{}.txt 2>&1; tail -1 /tmp/vq_hol_${v}_{}.txt"
+ done
++echo "################ targets"
++for v in v24 v25; do $PY ${F[$v]} data/revet/heldout/vq_targets.csv --outdir $OUT/tg_$v --cache $CACHE --min-events 3 --known data/known/dr25_koi_ephem.csv > /tmp/vq_tg_$v.txt 2>&1; tail -1 /tmp/vq_tg_$v.txt; done
+ echo "################ fa"
+ C=data/lists/scorecard_fainv10k_cands.csv
+ for i in $(seq 0 $((N - 1))); do head -1 $C > /tmp/vq_fa$i.csv; tail -n +2 $C | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/vq_fa$i.csv; done
+diff --git a/scripts/analysis/vq_summary.py b/scripts/analysis/vq_summary.py
+index ea9c1256..680e6c03 100644
+--- a/scripts/analysis/vq_summary.py
++++ b/scripts/analysis/vq_summary.py
+@@ -8,6 +8,10 @@ def wilson(k, n, z=1.96):
+ truth = {}
+ for r in csv.DictReader(open('data/revet/heldout/heldout_all.csv')):
+     truth[(int(r['kic']), round(float(r['period_d']), 6))] = (r['disposition'], r.get('koi', r.get('label', '')))
++ovr = {r['koi']: r['new_disposition'] for r in csv.DictReader(open('data/revet/heldout/label_overrides.csv'))}
++for k, (d, koi) in list(truth.items()):
++    if koi in ovr:
++        print(f'override {koi}: {d} -> {ovr[koi]}'); truth[k] = (ovr[koi], koi)
+ res = {}
+ for v in ('v24', 'v25'):
+     rows = [r for f in sorted(glob.glob(f'{OUT}/ho_{v}/s*/metrics.csv')) for r in csv.DictReader(open(f))]
+@@ -29,6 +33,34 @@ for disp in ('CONFIRMED', 'FALSE POSITIVE'):
+             print(f'HO {disp} change {k[0]} {k[1]} {truth[k][1]}: v24 {a.get("pass")} [{a.get("fails")}] -> v25 {b.get("pass")} '
+                   f'[{b.get("fails")}] warn={b.get("warn")} sec_phase={b.get("sec_phase")} occ={b.get("occ_max_frac")} '
+                   f'ttv_p={b.get("chi2_p_ttv")} coh={b.get("ttv_coh_p")} rms={b.get("ttv_rms_min")}')
++# secondary-local threshold sweep (v25 rows): rows that pass apart from secondary-local, and would fail at each cut
++for disp in ('CONFIRMED', 'FALSE POSITIVE'):
++    keys = [k for k, d in truth.items() if d[0] == disp and k in res['v25']]
++    line = []
++    for cut in (3.0, 3.5, 4.0, 4.5, 5.0, 6.0):
++        n = 0
++        for k in keys:
++            r = res['v25'][k]; fl = set(str(r.get('fails', '') or '').split()) - {'secondary-local'}
++            try:
++                hit = (float(r['sec_depth_ppm']) > 0.2 * float(r['depth_ppm']) and float(r['sec_sig']) >= 3
++                       and float(r['sec_sig_scan']) >= max(cut, float(r['sec_scan_cut'])) and float(r['sec_half_min']) >= 1.5 and 'secondary-occultation' not in str(r.get('warn', '')))
++            except (KeyError, TypeError, ValueError):
++                hit = False
++            n += (not fl) and hit
++        line.append(f'{cut}:{n}')
++    print(f'SECLOCAL sweep {disp} (otherwise-passing rows that fail): ' + ' '.join(line))
++    for k in keys:
++        r = res['v25'][k]
++        if 'secondary-local' in str(r.get('fails', '')):
++            print(f'   secondary-local {disp} {k} {truth[k][1]}: fails={r.get("fails")} sec_sig={r.get("sec_sig")} scan={r.get("sec_sig_scan")} '
++                  f'sec_ppm={r.get("sec_depth_ppm")} depth={r.get("depth_ppm")} phase={r.get("sec_phase")}')
++for v in ('v24', 'v25'):
++    for f in glob.glob(f'{OUT}/tg_{v}/metrics.csv'):
++        for r in csv.DictReader(open(f)):
++            print(f'TG {v} {r["kic"]} {r["period_d"]}: pass={r.get("pass")} fails=[{r.get("fails")}] warn=[{r.get("warn")}] '
++                  f'sec_sig={r.get("sec_sig")} scan={r.get("sec_sig_scan")} cut={r.get("sec_scan_cut")} half={r.get("sec_half_min")} sec_ppm={r.get("sec_depth_ppm")} phase={r.get("sec_phase")} '
++                  f'depth={r.get("depth_ppm")} scale={r.get("null_chi2red")} chi2_p_clip={r.get("chi2_p_clip")} ttv_p={r.get("chi2_p_ttv")} '
++                  f'coh={r.get("ttv_coh_p")} rms={r.get("ttv_rms_min")} occ={r.get("occ_max_frac")}')
+ TARGETS = {11904151: 'Kepler-10', 5383248: 'Kepler-96', 11807274: 'Kepler-50', 7434875: 'Kepler-247', 8494142: 'Kepler-145',
+            10937029: 'Kepler-553', 4735826: 'K03184', 6021193: 'K02148'}
+ for k in sorted(res['v25']):
+commit 5d71272d9f0d23ede2c3c1f7f69b9913fb6793f2
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 16:22:53 2026 -0800
+
+    vet-oracle sv1: second-opinion vetter inputs (branch second-vetter 83fc1b3d): v2.4 on 6,677 labelled DR25 KOIs + folded views for them and the main06-09 passes
+
+diff --git a/scripts/analysis/sv_oracle.sh b/scripts/analysis/sv_oracle.sh
+new file mode 100755
+index 00000000..915f63b4
+--- /dev/null
++++ b/scripts/analysis/sv_oracle.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# Second-opinion vetter inputs on the Oracle runner (vet-oracle-run, ORACLE_SCRIPT). The vetting step has already run
++# vet_periodic.py on CANDIDATES (data/lists/dr25_labeled_tces.csv). This script folds the same rows, plus the main
++# search's v2.4 passes (data/lists/sv_main_passes.csv), with tools/analysis/fold_views.py, in parallel shards.
++# Outputs in $OUT: views_labeled.csv, views_main.csv. Training and scoring are done offline (second_vetter.py).
++set -o pipefail
++N=22
++fold() {   # fold <input csv> <output csv>
++  local in=$1 out=$2 i
++  for i in $(seq 0 $((N - 1))); do head -1 "$in" > /tmp/sv_in$i.csv; tail -n +2 "$in" | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/sv_in$i.csv; done
++  seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c \
++    "\$PY tools/analysis/fold_views.py /tmp/sv_in{}.csv --out /tmp/sv_out{}.csv --cache \$CACHE --known data/known/dr25_koi_ephem.csv > /tmp/sv_log{}.txt 2>&1; tail -1 /tmp/sv_log{}.txt"
++  head -1 /tmp/sv_out0.csv > "$out"; for i in $(seq 0 $((N - 1))); do tail -n +2 /tmp/sv_out$i.csv >> "$out"; done
++  echo "$out: $(($(wc -l < "$out") - 1)) rows, $(grep -c ',error: ' "$out") errors"
++}
++export PY CACHE
++start=$(date +%s)
++fold data/lists/dr25_labeled_tces.csv "$OUT/views_labeled.csv"
++fold data/lists/sv_main_passes.csv "$OUT/views_main.csv"
++echo "== fold wall $(( $(date +%s) - start )) s"
++# the vetting step's diagnostic plots are not needed here and would make the artifact ~0.5 GB
++find "$OUT/.." -name '*.png' -delete

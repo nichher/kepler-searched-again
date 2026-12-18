@@ -1,0 +1,325 @@
+diff --git a/scripts/analysis/sv_oracle.sh b/scripts/analysis/sv_oracle.sh
+new file mode 100755
+index 00000000..915f63b4
+--- /dev/null
++++ b/scripts/analysis/sv_oracle.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# Second-opinion vetter inputs on the Oracle runner (vet-oracle-run, ORACLE_SCRIPT). The vetting step has already run
++# vet_periodic.py on CANDIDATES (data/lists/dr25_labeled_tces.csv). This script folds the same rows, plus the main
++# search's v2.4 passes (data/lists/sv_main_passes.csv), with tools/analysis/fold_views.py, in parallel shards.
++# Outputs in $OUT: views_labeled.csv, views_main.csv. Training and scoring are done offline (second_vetter.py).
++set -o pipefail
++N=22
++fold() {   # fold <input csv> <output csv>
++  local in=$1 out=$2 i
++  for i in $(seq 0 $((N - 1))); do head -1 "$in" > /tmp/sv_in$i.csv; tail -n +2 "$in" | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/sv_in$i.csv; done
++  seq 0 $((N - 1)) | nice -n 19 xargs -P $N -I{} bash -c \
++    "\$PY tools/analysis/fold_views.py /tmp/sv_in{}.csv --out /tmp/sv_out{}.csv --cache \$CACHE --known data/known/dr25_koi_ephem.csv > /tmp/sv_log{}.txt 2>&1; tail -1 /tmp/sv_log{}.txt"
++  head -1 /tmp/sv_out0.csv > "$out"; for i in $(seq 0 $((N - 1))); do tail -n +2 /tmp/sv_out$i.csv >> "$out"; done
++  echo "$out: $(($(wc -l < "$out") - 1)) rows, $(grep -c ',error: ' "$out") errors"
++}
++export PY CACHE
++start=$(date +%s)
++fold data/lists/dr25_labeled_tces.csv "$OUT/views_labeled.csv"
++fold data/lists/sv_main_passes.csv "$OUT/views_main.csv"
++echo "== fold wall $(( $(date +%s) - start )) s"
++# the vetting step's diagnostic plots are not needed here and would make the artifact ~0.5 GB
++find "$OUT/.." -name '*.png' -delete
+diff --git a/tools/analysis/fold_views.py b/tools/analysis/fold_views.py
+new file mode 100644
+index 00000000..433ce3ce
+--- /dev/null
++++ b/tools/analysis/fold_views.py
+@@ -0,0 +1,116 @@
++#!/usr/bin/env python3
++"""Folded light-curve views for the second-opinion vetter (tools/analysis/second_vetter.py).
++
++For each row of a candidate CSV (kic, period_d, epoch_mjd, duration_h) this reads the cached Kepler long-cadence
++light curves (vet_events.fetch, same cache as vet_periodic.py), keeps quality-0 cadences, removes a running median
++per quarter with the candidate's transits excluded (vet_periodic.detrend), masks other known signals on the star
++(--known, same file as vet_periodic) and writes fixed-length binned views:
++
++  local   LOCAL_BINS bins over +-LOCAL_SPAN durations around the transit
++  sec     SEC_BINS bins over +-LOCAL_SPAN durations around phase 0.5
++  odd/even  LOCAL_BINS bins each, odd and even transits separately
++  global  GLOBAL_BINS bins over the whole phase
++
++Views are flux - 1 (relative units, negative = fainter); the classifier normalises them by the measured depth.
++One CSV row per candidate: the input columns, n_points, depth_local (mean of the central bins), then
++v_local_0.., v_sec_0.., v_odd_0.., v_even_0.., v_global_0... Empty bins are NaN. Errors are reported per row
++in an 'error' column and never stop the run.
++"""
++import argparse, csv, os, sys
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from vet_events import fetch  # noqa: E402
++from vet_periodic import load_lc, detrend, other_mask  # noqa: E402
++
++LOCAL_BINS, SEC_BINS, GLOBAL_BINS, LOCAL_SPAN = 41, 21, 101, 2.0
++
++
++def binned(x, y, lo, hi, n):
++    """median of y in n equal bins of x over [lo, hi); NaN where a bin is empty"""
++    out = np.full(n, np.nan)
++    m = np.isfinite(x) & np.isfinite(y) & (x >= lo) & (x < hi)
++    if not m.any():
++        return out
++    idx = np.minimum(((x[m] - lo) / (hi - lo) * n).astype(int), n - 1)
++    yv = y[m]
++    order = np.argsort(idx, kind='stable')
++    idx, yv = idx[order], yv[order]
++    cuts = np.flatnonzero(np.diff(idx)) + 1
++    for grp_i, grp_y in zip(np.split(idx, cuts), np.split(yv, cuts)):
++        out[grp_i[0]] = np.median(grp_y)
++    return out
++
++
++def views(lc, P, t0, dur_h, others):
++    t = lc['t']; f = lc['pdc']
++    good = (lc['q'] == 0) & np.isfinite(t) & np.isfinite(f)
++    dur = dur_h / 24.0
++    ph = ((t - t0) / P + 0.5) % 1.0 - 0.5                     # phase in [-0.5, 0.5), transit at 0
++    dt = ph * P                                                 # days from the nearest transit
++    intr = np.abs(dt) < 1.0 * dur
++    trend = detrend(t, np.where(good, f, np.nan), lc['qt'], intr, max(3.0 * dur, 0.75))
++    r = f / trend - 1.0
++    ok = good & np.isfinite(r)
++    if others:
++        ok &= ~other_mask(t, P, others)[0]             # skips entries at the candidate's own period and harmonics
++    epoch = np.round(np.nan_to_num((t - t0) / P)).astype(np.int64)
++    x = dt / dur                                                # in transit durations
++    loc = binned(x[ok], r[ok], -LOCAL_SPAN, LOCAL_SPAN, LOCAL_BINS)
++    ph2 = ((t - t0) / P) % 1.0 - 0.5                            # phase with the secondary (0.5) at 0
++    sec = binned((ph2 * P / dur)[ok], r[ok], -LOCAL_SPAN, LOCAL_SPAN, SEC_BINS)
++    odd = binned(x[ok & (epoch % 2 == 1)], r[ok & (epoch % 2 == 1)], -LOCAL_SPAN, LOCAL_SPAN, LOCAL_BINS)
++    even = binned(x[ok & (epoch % 2 == 0)], r[ok & (epoch % 2 == 0)], -LOCAL_SPAN, LOCAL_SPAN, LOCAL_BINS)
++    glob = binned(ph[ok], r[ok], -0.5, 0.5, GLOBAL_BINS)
++    c = LOCAL_BINS // 2
++    core = loc[c - 2:c + 3]
++    depth = -np.nanmean(core) if np.isfinite(core).any() else np.nan
++    return dict(n_points=int(ok.sum()), depth_local=depth), loc, sec, odd, even, glob
++
++
++def read_known(path):
++    known = {}
++    if not path:
++        return known
++    for r in csv.DictReader(open(path)):
++        try:
++            known.setdefault(str(int(r['kic'])), []).append(
++                (float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24))
++        except (KeyError, ValueError):
++            continue
++    return known
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
++    ap.add_argument('candidates')
++    ap.add_argument('--out', required=True)
++    ap.add_argument('--cache', required=True)
++    ap.add_argument('--known', default='')
++    a = ap.parse_args()
++    known = read_known(a.known)
++    names = ([f'v_local_{i}' for i in range(LOCAL_BINS)] + [f'v_sec_{i}' for i in range(SEC_BINS)]
++             + [f'v_odd_{i}' for i in range(LOCAL_BINS)] + [f'v_even_{i}' for i in range(LOCAL_BINS)]
++             + [f'v_global_{i}' for i in range(GLOBAL_BINS)])
++    rows = list(csv.DictReader(open(a.candidates)))
++    base = list(rows[0].keys()) if rows else []
++    with open(a.out, 'w', newline='') as fo:
++        w = csv.writer(fo)
++        w.writerow(base + ['n_points', 'depth_local', 'error'] + names)
++        for row in rows:
++            out = [row.get(k, '') for k in base]
++            try:
++                kic = int(row['kic']); P = float(row['period_d']); t0 = float(row['epoch_mjd']); dh = float(row['duration_h'])
++                oth = known.get(str(kic), ())
++                lc = load_lc(fetch(kic, a.cache))
++                meta, *vs = views(lc, P, t0, dh, oth)
++                out += [meta['n_points'], f"{meta['depth_local']:.6g}", '']
++                out += [f'{v:.6g}' if np.isfinite(v) else '' for v in np.concatenate(vs)]
++            except Exception as e:            # one bad star must not stop the run
++                out += ['', '', f'error: {type(e).__name__}'] + [''] * len(names)
++            w.writerow(out)
++            fo.flush()
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/analysis/second_vetter.py b/tools/analysis/second_vetter.py
+new file mode 100644
+index 00000000..7388faae
+--- /dev/null
++++ b/tools/analysis/second_vetter.py
+@@ -0,0 +1,169 @@
++#!/usr/bin/env python3
++"""Second-opinion vetter: a gradient-boosted classifier trained on DR25 dispositions.
++
++Training rows are DR25 KOIs with a cumulative-table disposition of CONFIRMED (label 1) or FALSE POSITIVE (label 0)
++(data/lists/dr25_labeled_tces.csv), vetted at their DR25 ephemerides with vet_periodic.py v2.4 (main-run mode,
++--min-events 3 --known DR25 KOIs) and folded with fold_views.py. Features: the vetter's numeric diagnostics, a few
++ratios of them, and the folded views normalised by the measured depth (local, secondary, odd-even difference,
++global). The model is scikit-learn's HistGradientBoostingClassifier (no external model code or weights).
++
++  train   python3 second_vetter.py train --metrics M.csv --views V.csv --labels L.csv --model model.pkl
++          [--exclude-koi K04024.01] [--kb-safe]
++          Stars are split 80/20 by KIC (no star in both sets). Isotonic calibration is fitted on out-of-fold
++          predictions of the training stars (5 group folds). Prints AUC, accuracy at 0.5, Brier score, the same
++          for SNR < 20 rows, and the v2.4 pass/fail accuracy on the same test rows.
++  score   python3 second_vetter.py score --metrics M.csv --views V.csv --model model.pkl --out scores.csv
++          Writes kic, period_d, p_planet (calibrated), v24_pass, and a 'disagree' column
++          (v24 pass but p<0.5, or v24 fail but p>=0.5).
++
++Rows are joined on (kic, rounded period) between the metrics and views files. Missing values are left as NaN
++(the model handles them).
++"""
++import argparse, pickle, sys
++import numpy as np
++import pandas as pd
++
++DIAG = ['period_d', 'duration_h', 'n_other', 'n_masked_other', 'crowdsap', 'n_tr', 'depth_ppm', 'snr', 'chi2_p',
++        'chi2_p_drop1', 'null_chi2red', 'chi2_p_cal', 'n_clip', 'chi2_p_clip', 'max_frac', 'snr_clip', 'odd_even_sig',
++        'sec_sig', 'sec_depth_ppm', 'sec_phase', 'sap_ratio', 'crowd_intr', 'wing_frac', 'wing_sig', 'shape', 'cen_sig',
++        'cen_offset_pix', 'cen_sig_det', 'cen_offset_pix_det', 'cen_shift_sig', 'cen_offset_err_arcsec', 'cen_sig_raw',
++        'half_z', 'half_z_all', 'season_p', 'season_p_all', 'season_minfrac', 'ph05_n', 'ph05_snr', 'ph05_frac',
++        'ph05_share']
++# diagnostics that mean something different on KBonus PSF light curves (the SAP aperture is the bright neighbour)
++KB_UNSAFE = ['sap_ratio', 'crowd_intr', 'crowdsap']
++
++
++def key(df):
++    return df['kic'].astype(int).astype(str) + '_' + df['period_d'].astype(float).round(4).astype(str)
++
++
++def features(m, v, kb_safe=False):
++    """feature matrix (DataFrame) for metrics rows m joined with view rows v"""
++    m = m.copy(); m['_k'] = key(m)
++    X = pd.DataFrame(index=m.index)
++    for c in DIAG:
++        if kb_safe and c in KB_UNSAFE:
++            continue
++        X[c] = pd.to_numeric(m[c], errors='coerce') if c in m else np.nan
++    X['log_period'] = np.log10(X['period_d'])
++    X['duty'] = X['duration_h'] / 24.0 / X['period_d']
++    X['sec_ratio'] = X['sec_depth_ppm'] / X['depth_ppm']
++    if not kb_safe:
++        X['sap_over_crowd'] = X['sap_ratio'] / X['crowd_intr'].fillna(X['crowdsap'])
++    if v is not None:
++        v = v.copy(); v['_k'] = key(v); v = v.drop_duplicates('_k').set_index('_k')
++        vv = v.reindex(m['_k'])
++        d = pd.to_numeric(vv['depth_local'], errors='coerce').to_numpy()
++        d = np.where(np.abs(d) > 0, d, np.nan)
++        def block(prefix):
++            cols = [c for c in v.columns if c.startswith(prefix)]
++            return vv[cols].apply(pd.to_numeric, errors='coerce').to_numpy() / d[:, None]
++        loc, sec = block('v_local_'), block('v_sec_')
++        odd, even = block('v_odd_'), block('v_even_')
++        glob = block('v_global_')
++        for name, arr in (('loc', loc), ('sec', sec), ('oe', odd - even), ('glob', glob)):
++            for i in range(arr.shape[1]):
++                X[f'{name}{i}'] = arr[:, i]
++        X['depth_local_ratio'] = d * 1e6 / X['depth_ppm']
++    return X.replace([np.inf, -np.inf], np.nan)
++
++
++def load(metrics, views):
++    m = pd.read_csv(metrics, low_memory=False)
++    v = pd.read_csv(views, low_memory=False) if views else None
++    return m, v
++
++
++def train(a):
++    from sklearn.ensemble import HistGradientBoostingClassifier
++    from sklearn.isotonic import IsotonicRegression
++    from sklearn.metrics import roc_auc_score, accuracy_score, brier_score_loss
++    from sklearn.model_selection import GroupKFold, GroupShuffleSplit
++    m, v = load(a.metrics, a.views)
++    if a.labels:                     # vet_periodic's metrics do not carry the input's extra columns: join them back
++        lab = pd.read_csv(a.labels); lab['_k'] = key(lab)
++        m['_k'] = key(m)
++        m = m.drop(columns=[c for c in ('koi', 'disposition') if c in m]).merge(
++            lab[['_k', 'koi', 'disposition']].drop_duplicates('_k'), on='_k', how='inner').drop(columns='_k')
++    m = m[m['disposition'].isin(['CONFIRMED', 'FALSE POSITIVE'])].copy()
++    if a.exclude_koi:
++        m = m[~m['koi'].isin(a.exclude_koi)]
++    if 'fails' in m:
++        m = m[m['fails'].astype(str) != 'no-data']
++    m = m.reset_index(drop=True)
++    y = (m['disposition'] == 'CONFIRMED').astype(int).to_numpy()
++    X = features(m, v, a.kb_safe)
++    groups = m['kic'].astype(int).to_numpy()
++    tr, te = next(GroupShuffleSplit(1, test_size=0.2, random_state=a.seed).split(X, y, groups))
++    mk = lambda: HistGradientBoostingClassifier(max_iter=400, learning_rate=0.05, max_leaf_nodes=31,
++                                                l2_regularization=1.0, random_state=a.seed)
++    oof = np.full(len(tr), np.nan)
++    for f_tr, f_va in GroupKFold(5).split(X.iloc[tr], y[tr], groups[tr]):
++        clf = mk().fit(X.iloc[tr[f_tr]], y[tr[f_tr]])
++        oof[f_va] = clf.predict_proba(X.iloc[tr[f_va]])[:, 1]
++    iso = IsotonicRegression(out_of_bounds='clip', y_min=0, y_max=1).fit(oof, y[tr])
++    clf = mk().fit(X.iloc[tr], y[tr])
++    p = iso.predict(clf.predict_proba(X.iloc[te])[:, 1])
++    snr = pd.to_numeric(m['snr'], errors='coerce').to_numpy()[te]
++    v24 = (m['pass'].astype(str) == '1').to_numpy()[te]
++    def rep(tag, s):
++        if s.sum() < 10 or len(np.unique(y[te][s])) < 2:
++            print(f'{tag}: too few rows ({s.sum()})'); return
++        print(f'{tag}: n={s.sum()} (planets {y[te][s].sum()}) AUC={roc_auc_score(y[te][s], p[s]):.3f} '
++              f'acc={accuracy_score(y[te][s], p[s] >= 0.5):.3f} brier={brier_score_loss(y[te][s], p[s]):.3f} '
++              f'v2.4 acc={accuracy_score(y[te][s], v24[s]):.3f}')
++    print(f'train rows {len(tr)} ({y[tr].sum()} planets), test rows {len(te)} ({y[te].sum()} planets), '
++          f'{X.shape[1]} features, kb_safe={a.kb_safe}')
++    rep('test all', np.ones(len(te), bool))
++    rep('test snr<20', snr < 20)
++    rep('test snr<12', snr < 12)
++    # calibration table: predicted vs observed planet fraction in 5 bins
++    bins = np.clip((p * 5).astype(int), 0, 4)
++    for b in range(5):
++        s = bins == b
++        if s.any():
++            print(f'  calib p in [{b/5:.1f},{(b+1)/5:.1f}): n={s.sum()} mean p={p[s].mean():.2f} planet frac={y[te][s].mean():.2f}')
++    # final model on all rows for scoring (calibration map from the training-set out-of-fold fit)
++    full = mk().fit(X, y)
++    pickle.dump(dict(model=full, iso=iso, cols=list(X.columns), kb_safe=a.kb_safe), open(a.model, 'wb'))
++    print('saved', a.model)
++
++
++def score(a):
++    m, v = load(a.metrics, a.views)
++    b = pickle.load(open(a.model, 'rb'))
++    X = features(m, v, b['kb_safe']).reindex(columns=b['cols'])
++    p = b['iso'].predict(b['model'].predict_proba(X)[:, 1])
++    out = pd.DataFrame({'kic': m['kic'], 'period_d': m['period_d'], 'p_planet': np.round(p, 3)})
++    if 'pass' in m:
++        out['v24_pass'] = (m['pass'].astype(str) == '1').astype(int)
++        out['disagree'] = np.where((out.v24_pass == 1) & (p < 0.5), 'v24-pass-model-fp',
++                                   np.where((out.v24_pass == 0) & (p >= 0.5), 'v24-fail-model-planet', ''))
++    for c in ('koi', 'disposition', 'fails', 'warn', 'snr', 'depth_ppm'):
++        if c in m:
++            out[c] = m[c]
++    out.to_csv(a.out, index=False)
++    print(f'scored {len(out)} rows -> {a.out}')
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
++    sub = ap.add_subparsers(dest='cmd', required=True)
++    for name in ('train', 'score'):
++        s = sub.add_parser(name)
++        s.add_argument('--metrics', required=True)
++        s.add_argument('--views', default='')
++        s.add_argument('--model', required=True)
++        if name == 'train':
++            s.add_argument('--labels', default='', help='CSV with kic, period_d, koi, disposition (joined on kic + period)')
++            s.add_argument('--exclude-koi', nargs='*', default=[])
++            s.add_argument('--kb-safe', action='store_true', help='drop SAP/crowding diagnostics (for KBonus rows)')
++            s.add_argument('--seed', type=int, default=20261217)
++        else:
++            s.add_argument('--out', required=True)
++    a = ap.parse_args()
++    train(a) if a.cmd == 'train' else score(a)
++
++
++if __name__ == '__main__':
++    sys.exit(main())
