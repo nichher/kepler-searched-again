@@ -19,6 +19,11 @@ def q(sql, name):
     get(tap + urllib.parse.urlencode({'query': sql, 'format': 'csv'}), name)
 q('select kepid,kepoi_name,kepler_name,koi_disposition,koi_pdisposition,koi_period,koi_time0bk,koi_duration,koi_depth,koi_prad '
   'from cumulative', 'cumulative_all.csv')
+# Confirmed planets that are not KOIs (single/double-transit and TTV-found planets such as KIC 10525077 b,
+# Kepler-150 f, Kepler-419 c): pscomppars has no kepid, so hosts are mapped by name with the KOI table's
+# kepler_name column, or parsed from 'KIC nnnn' host names (tools/analysis/single_transit/README.md).
+q("select pl_name,hostname,pl_orbper,pl_tranmid,pl_trandur,disc_year from pscomppars where disc_facility like '%Kepler%'",
+  'pscomppars_kepler.csv')
 for tab in ('q1_q16_tce', 'q1_q17_dr24_tce', 'q1_q17_dr25_tce'):
     q(f'select kepid,tce_plnt_num,tce_period,tce_time0bk,tce_duration,tce_depth,tce_max_mult_ev from {tab}', f'{tab}.csv')
 for host in ('https://vizier.cfa.harvard.edu', 'https://vizier.cds.unistra.fr'):
