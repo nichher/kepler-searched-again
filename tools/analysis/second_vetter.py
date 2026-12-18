@@ -56,7 +56,7 @@ def features(m, v, kb_safe=False):
     m = m.copy(); m['_k'] = key(m)
     X = pd.DataFrame(index=m.index)
     for c in DIAG:
-        if kb_safe and c in KB_UNSAFE:
+        if kb_safe and (c in KB_UNSAFE or c not in m):   # absent columns (e.g. centroid) would be all-NaN and break binning
             continue
         X[c] = pd.to_numeric(m[c], errors='coerce') if c in m else np.nan
     X['log_period'] = np.log10(X['period_d'])
