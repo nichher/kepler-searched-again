@@ -26,6 +26,8 @@ CAD = 0.0204336            # Kepler long cadence, days
 WIDTHS = [4, 6, 8, 12, 16, 24, 36]   # cadences: 2 h .. 18 h
 SNR_MIN = 5.0
 ETV_PAD_H = 3.0
+ECL_CORE_PAD_H = 0.5
+DETREND_WINS = (1.0, 1.5, 2.5)   # v2: an event must survive several detrendings
 DETREND_WIN = 1.5
 
 
@@ -80,12 +82,67 @@ def eclipse_windows(med, nb, cnt, f_resid_sigma, P, k_sig=0.5):
         a0, b0 = wins.pop(0)
         a1, b1 = wins.pop(-1)
         wins.append((a1, b0 + 1.0))
-    # pad: max(0.5 x width, ETV_PAD_H) on each side, in phase
-    out = []
+    return wins
+
+
+def pad_windows(wins, P, frac=0.5, hours=ETV_PAD_H):
+    return [(a - max(frac * (b - a), hours / 24.0 / P), b + max(frac * (b - a), hours / 24.0 / P)) for a, b in wins]
+
+
+def template(med, nb):
+    def f(ph):
+        x = np.mod(ph, 1.0) * nb - 0.5
+        i0 = np.floor(x).astype(int)
+        w = x - i0
+        return med[i0 % nb] * (1 - w) + med[(i0 + 1) % nb] * w
+    return f
+
+
+def etv_divide(t, f, P, t0, wins, tm):
+    """v2 eclipse handling: each individual eclipse is aligned to the folded template by a time shift
+    (eclipse timing variations), the flux is divided by the shifted template, and only the eclipse core
+    plus ECL_CORE_PAD_H is masked. Returns divided flux, mask, and a list of fitted shifts (days)."""
+    r = f / tm((t - t0) / P)
+    m = np.zeros(t.size, bool)
+    shifts = []
     for a, b in wins:
-        w = b - a
-        pad = max(0.5 * w, ETV_PAD_H / 24.0 / P)
-        out.append((a - pad, b + pad))
+        wd = (b - a) * P
+        S = max(0.5 * wd, ETV_PAD_H / 24.0)
+        n0 = int(np.floor((t[0] - t0) / P)) - 1
+        n1 = int(np.ceil((t[-1] - t0) / P)) + 1
+        for n in range(n0, n1 + 1):
+            lo, hi = t0 + (n + a) * P - S, t0 + (n + b) * P + S
+            i, j = np.searchsorted(t, lo), np.searchsorted(t, hi)
+            if j - i < 5:
+                # too few points to fit: mask the padded window as in v1
+                continue
+            tt, ff = t[i:j], f[i:j]
+            ds = np.arange(-S, S + 1e-9, 2.0 / 1440)
+            chi = ((ff[None, :] - tm((tt[None, :] - ds[:, None] - t0) / P)) ** 2).sum(1)
+            bd = float(ds[int(np.argmin(chi))])
+            r[i:j] = ff / tm((tt - bd - t0) / P)
+            pp = ECL_CORE_PAD_H / 24.0 / P
+            core = np.mod((tt - bd - t0) / P - (a - pp), 1.0) <= (b - a) + 2 * pp
+            m[i:j] |= core
+            shifts.append(round(float(bd), 5))
+    # epochs with too few points to fit keep the v1 padded mask
+    pw = pad_windows(wins, P)
+    ph_all = np.mod((t - t0) / P, 1.0)
+    m |= in_windows(ph_all, pw) & ~_fitted(t, t0, P, wins, ETV_PAD_H)
+    return r, m, shifts
+
+
+def _fitted(t, t0, P, wins, padh):
+    """cadences in an epoch window that had >= 5 points (so were handled by the per-eclipse fit)"""
+    out = np.zeros(t.size, bool)
+    for a, b in wins:
+        S = max(0.5 * (b - a) * P, padh / 24.0)
+        n0 = int(np.floor((t[0] - t0) / P)) - 1
+        n1 = int(np.ceil((t[-1] - t0) / P)) + 1
+        for n in range(n0, n1 + 1):
+            i = np.searchsorted(t, t0 + (n + a) * P - S); j = np.searchsorted(t, t0 + (n + b) * P + S)
+            if j - i >= 5:
+                out[i:j] = True
     return out
 
 
@@ -173,17 +230,25 @@ def run_star(args):
     o = np.argsort(t); t, f, qu = t[o], f[o], qu[o]
     inj = []
     if os.environ.get('CBP_INJ'):
-        # injection test: 3 box transits per star at random times, depth log-uniform 200-5000 ppm,
-        # duration 3-15 h (seeded by KIC so runs are reproducible)
+        # injection test, CBP-like: one string of transits per star with planet period
+        # Pp = max(40 d, U(3, 10) x P_bin), each transit shifted by U(-0.2, 0.2) x P_bin (capped at 2 d),
+        # string depth log-uniform 300-3000 ppm (each transit x U(0.8, 1.2)), duration U(4, 12) h
+        # (each x U(0.7, 1.3)); seeded by KIC so runs are reproducible
         rng = np.random.default_rng(kic + 1000 * int(os.environ['CBP_INJ']))
-        for _ in range(3):
-            tc = rng.uniform(t[0] + 1, t[-1] - 1)
-            dep = float(np.exp(rng.uniform(np.log(200e-6), np.log(5000e-6))))
-            dur = float(rng.uniform(3, 15)) / 24
-            f[np.abs(t - tc) < dur / 2] *= (1 - dep)
-            inj.append(dict(t=round(tc, 4), dur_h=round(dur * 24, 2), depth_ppm=round(dep * 1e6, 1), snr=0,
-                            cover=0, gap_dist_d=0, kind='inj', phase=round(float(np.mod((tc - t0) / P, 1.0)), 4),
-                            kic=kic))
+        Pp = max(40.0, float(rng.uniform(3, 10)) * P)
+        dep0 = float(np.exp(rng.uniform(np.log(300e-6), np.log(3000e-6))))
+        dur0 = float(rng.uniform(4, 12))
+        jit = min(0.2 * P, 2.0)
+        tc = t[0] + float(rng.uniform(0, Pp))
+        while tc < t[-1]:
+            tci = tc + float(rng.uniform(-jit, jit))
+            dep = dep0 * float(rng.uniform(0.8, 1.2))
+            dur = dur0 * float(rng.uniform(0.7, 1.3)) / 24
+            f[np.abs(t - tci) < dur / 2] *= (1 - dep)
+            inj.append(dict(t=round(tci, 4), dur_h=round(dur * 24, 2), depth_ppm=round(dep * 1e6, 1), snr=0,
+                            cover=0, gap_dist_d=0, kind='inj', phase=round(float(np.mod((tci - t0) / P, 1.0)), 4),
+                            kic=kic, note=f'Pp={Pp:.2f}'))
+            tc += Pp
     bm = binary_model(t, f, P, t0)
     if bm is None:
         return kic, 'fold-fail', []
@@ -193,37 +258,49 @@ def run_star(args):
     # raise the eclipse threshold for spotted/variable binaries until the windows stay reasonable
     for k_sig in (0.5, 1.0, 2.0, 4.0):
         wins = eclipse_windows(med, nb, cnt, sig, P, k_sig)
-        ecl = in_windows(ph, wins)
-        if ecl.mean() <= 0.25 and len(wins) <= 4:
+        if in_windows(ph, pad_windows(wins, P)).mean() <= 0.25 and len(wins) <= 4:
             break
     gl = in_intervals(t, *mask)
+    if os.environ.get('CBP_V1'):
+        ecl = in_windows(ph, pad_windows(wins, P)); shifts = []
+    else:
+        r, ecl, shifts = etv_divide(t, f, P, t0, wins, template(med, nb))
     keep = ~ecl & ~gl
     ecl_frac = float(ecl.mean())
     if keep.sum() < 2000 or ecl_frac > 0.5:
         return kic, f'eclipse-mask {ecl_frac:.2f}', []
     t1, r1 = t[keep], r[keep]
-    fl = flatten(t1, r1, method='biweight', window_length=DETREND_WIN, edge_cutoff=0.0, break_tolerance=0.5)
-    good = np.isfinite(fl)
-    t1, fl = t1[good], fl[good]
-    # 3-point running median: removes single-cadence spikes (cosmic rays, flares' peaks) of either sign;
-    # every box width searched is >= 4 cadences, so real transits survive
     from scipy.ndimage import median_filter
-    fl = median_filter(fl, size=3, mode='nearest')
+    fls = {}
+    for wl in DETREND_WINS:
+        fl = flatten(t1, r1, method='biweight', window_length=wl, edge_cutoff=0.0, break_tolerance=0.5)
+        # 3-point running median: removes single-cadence spikes of either sign (all boxes are >= 4 cadences)
+        fls[wl] = fl
+    good = np.ones(t1.size, bool)
+    for fl in fls.values():
+        good &= np.isfinite(fl)
+    t1 = t1[good]
+    fls = {k: median_filter(v[good], size=3, mode='nearest') for k, v in fls.items()}
+    fl = fls[DETREND_WIN]
     dt = np.diff(t1)
     gaps_t = np.concatenate([t1[:-1][dt > 0.5], t1[1:][dt > 0.5]])
     ev = []
     for sign, lab in ((1, 'dip'), (-1, 'flip')):
+        others = [box_events(t1, fls[wl], gaps_t, sign) for wl in DETREND_WINS if wl != DETREND_WIN]
         for e in box_events(t1, fl, gaps_t, sign):
-            # phase relative to the binary and distance from the nearest masked eclipse window
-            e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4))
+            # n_detrend: how many detrendings (of len(DETREND_WINS)) find the event within 0.3 d with
+            # at least half the SNR (the main 1.5-d one always counts)
+            nd = 1 + sum(1 for L in others if any(abs(o['t'] - e['t']) <= 0.3 and o['snr'] >= 0.5 * e['snr']
+                                                  for o in L))
+            e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4), n_detrend=nd)
             ev.append(e)
     for e in inj:
-        e['masked'] = int(in_windows(np.array([e['phase']]), wins)[0] or in_intervals(np.array([e['t']]), *mask)[0]
-                          or np.min(np.abs(t1 - e['t'])) > 0.1)
-        e['cover'] = e.pop('masked')    # inj rows only: 'cover' holds 1 = injected into masked/absent data
+        e['masked'] = int(np.min(np.abs(t1 - e['t'])) > 0.1)   # injected into masked or absent data
+        e['cover'] = e.pop('masked')
     ev += inj
     noise = 1.4826 * np.median(np.abs(fl - np.median(fl)))
-    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f}', ev
+    etv = float(np.std(shifts) * 1440) if len(shifts) > 3 else 0.0
+    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f} etv_rms_min={etv:.1f}', ev
 
 
 def main():
@@ -231,7 +308,7 @@ def main():
     nproc = int(sys.argv[5]) if len(sys.argv) > 5 else 2
     mask = load_mask(maskf)
     rows = list(csv.DictReader(open(sample)))
-    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d']
+    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'note']
     stat = open(outf.replace('.csv', '_status.txt'), 'w')
     with open(outf, 'w', newline='') as fo, ProcessPoolExecutor(nproc) as ex:
         w = csv.DictWriter(fo, fieldnames=fields)
@@ -239,7 +316,7 @@ def main():
         for kic, st, ev in ex.map(run_star, [(r, lcdir, mask) for r in rows]):
             print(kic, st, len(ev), file=stat, flush=True)
             for e in ev:
-                w.writerow({k: e[k] for k in fields})
+                w.writerow({k: e.get(k, '') for k in fields})
             fo.flush()
 
 
