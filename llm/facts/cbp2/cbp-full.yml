@@ -1,0 +1,70 @@
+name: circumbinary-planet search, all Kepler EBs (free GitHub runners)
+# Push to branch cbp-pilot touching data/cbp/run.conf (or this file) runs tools/analysis/cbp/cbp_search.py on
+# every Villanova Kepler EB (data/cbp/villanova_all.csv), split over a 20-job matrix. Light curves come from
+# the public STScI S3 mirror. Per-star results are encrypted to tools/analysis/cbp/cbp_pub.pem and uploaded as
+# workflow artifacts; nothing is committed, and logs carry only counts. No secrets are used.
+on:
+  push:
+    branches: [cbp-pilot]
+    paths: [data/cbp/run.conf, .github/workflows/cbp-full.yml]
+permissions:
+  contents: read
+concurrency:
+  group: cbp-full
+  cancel-in-progress: false
+jobs:
+  shard:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: deps
+        run: python3 -m pip install --quiet numpy scipy astropy wotan
+      - name: search
+        run: |
+          set -o pipefail
+          source data/cbp/run.conf
+          mkdir -p /tmp/o /tmp/lc
+          python3 - "${{ matrix.part }}" <<'EOF'
+          import csv, sys
+          part = int(sys.argv[1])
+          rows = list(csv.DictReader(open('data/cbp/villanova_all.csv')))
+          sel = [r for i, r in enumerate(rows) if i % 20 == part]
+          with open('/tmp/o/shard.csv', 'w', newline='') as f:
+              w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(sel)
+          print('stars in shard:', len(sel))
+          EOF
+          python3 -I tools/analysis/cbp/cbp_fetch.py /tmp/o/shard.csv /tmp/lc 8 > /tmp/o/fetch.log 2>&1 || true
+          echo "fetched: $(grep -c ' ok ' /tmp/o/fetch.log) ok, $(grep -c ERR /tmp/o/fetch.log) errors"
+          timeout 260m python3 -I tools/analysis/cbp/cbp_search.py /tmp/o/shard.csv /tmp/lc data/cbp/glitch_intervals.csv /tmp/o/ev.csv 4 || echo "search exit $?"
+          if [ -n "${CBP_INJ_RUN:-}" ]; then
+            CBP_INJ=$CBP_INJ_RUN timeout 120m python3 -I tools/analysis/cbp/cbp_search.py /tmp/o/shard.csv /tmp/lc data/cbp/glitch_intervals.csv /tmp/o/ev_inj.csv 4 || echo "inj exit $?"
+          fi
+          echo "searched: $(wc -l < /tmp/o/ev_status.txt) stars"
+      - name: encrypt
+        if: always()
+        run: |
+          set -e
+          cd /tmp/o
+          tar czf data.tgz ev*.csv ev*_status.txt fetch.log 2>/dev/null || tar czf data.tgz --files-from /dev/null
+          openssl rand -hex 32 > k.bin
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.tgz.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/analysis/cbp/cbp_pub.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in k.bin -out k.bin.enc
+          rm -f k.bin data.tgz ev*.csv ev*_status.txt fetch.log shard.csv
+          ls -l /tmp/o
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cbp-part-${{ matrix.part }}
+          path: |
+            /tmp/o/data.tgz.enc
+            /tmp/o/k.bin.enc
+          retention-days: 14
