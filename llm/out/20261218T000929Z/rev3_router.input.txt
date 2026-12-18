@@ -1,0 +1,255 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+You are reviewing a batch of recent changes (unified diffs, one file per feature branch) to a Kepler DR25 transit-search rerun (Python vetter, analysis tools, bash runner scripts, GitHub Actions workflows that rent GPU machines).
+
+For each diff, report only REAL bugs: wrong results, crashes, silent data loss, wrong statistics, shell quoting/variable-export errors, misconfigured paid-machine selection, or tests that cannot fail. Ignore style, naming, docs and hypothetical future misuse.
+
+For each finding give: diff file name, file, line (diff context), severity (high/medium/low), a one-sentence failure scenario with concrete inputs, and a minimal fix. If a commit looks correct, say "<hash>: no bugs found". Be concise; do not restate the code.
+
+
+===== FILE: llm/facts/rev3/vet_v25_fixes.diff (229 lines) =====
+     1	diff --git a/tests/py/test_vet_v25.py b/tests/py/test_vet_v25.py
+     2	index 6f36230a..cfb384fe 100644
+     3	--- a/tests/py/test_vet_v25.py
+     4	+++ b/tests/py/test_vet_v25.py
+     5	@@ -117,8 +117,29 @@ def test_v25_verdict_rules():
+     6	     assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_phase=0.3))['fails'].split()
+     7	     assert 'secondary' in verdict(occ_max_frac=0.02, **sec)['fails'].split()  # long period: 3 % rule
+     8	     assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_sig=40.0, sec_depth_ppm=30.0))['fails'].split()
+     9	+    assert 'secondary' in verdict(occ_max_frac=0.1, **dict(sec, sec_sig=5.5, sec_depth_ppm=20.0))['fails'].split()  # 20 % EB
+    10	+    assert 'secondary' in verdict(occ_max_frac=0.09, **dict(sec, sec_phase=0.5 + 0.8 * 1.8 / 24 / 0.84))['fails'].split()
+    11	+    o = verdict(occ_max_frac=0.09, cuts={'legacy': 1}, **sec)
+    12	+    assert 'secondary' not in o['fails'].split()
+    13	+    o = dict(BASE, occ_max_frac=0.09, **sec); vp.verdict(o, 3, cuts={'kbonus': 1})
+    14	+    assert 'kb-secondary' not in o['fails'].split() and 'secondary-occultation' in o['warn'], o
+    15	     assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5)['fails'].split()   # legacy row
+    16	     o = verdict(chi2_p_clip=1e-5, chi2_p_ttv=0.2, ttv_coh_p=1e-6)
+    17	     assert 'inconsistent-depths' not in o['fails'].split() and 'inconsistent-depths-ttv' in o['warn']
+    18	     assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5, chi2_p_ttv=0.2, ttv_coh_p=0.3)['fails'].split()
+    19	     assert 'inconsistent-depths' in verdict(chi2_p_clip=1e-5, chi2_p_ttv=1e-5, ttv_coh_p=1e-6)['fails'].split()
+    20	+
+    21	+
+    22	+def test_v25_occ_no_overflow_long_period():
+    23	+    o = run(lc_with(8, 600.0, 0.5, 2000e-6, quarters=4), P=600.0, ep=55010.0, dur_h=0.5)
+    24	+    assert 0 <= o.get('occ_max_frac', 0) < 1e-3 or o['fails'] == 'no-data', o
+    25	+
+    26	+
+    27	+def test_v25_quarter_depth_change_still_fails():
+    28	+    """depths that change by quarter (a blend whose dilution changes with the aperture), no TTV: still a fail"""
+    29	+    lc = lc_with(9, P, DUR, 0.0)
+    30	+    ph = (lc['t'] - EP + 0.5 * P) % P - 0.5 * P
+    31	+    for q, d in enumerate((500e-6, 2500e-6, 800e-6, 2200e-6)):
+    32	+        lc['pdc'][(lc['qt'] == q) & (np.abs(ph) < 0.5 * DUR / 24)] -= d
+    33	+    o = run(lc, P=P, ep=EP, dur_h=DUR)
+    34	+    assert 'inconsistent-depths' in o['fails'].split(), o
+    35	diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+    36	index 6c08b5ba..3ac026b2 100644
+    37	--- a/tools/analysis/vet_periodic.py
+    38	+++ b/tools/analysis/vet_periodic.py
+    39	@@ -12,8 +12,8 @@ transits; window max(1 d, 4 x duration)):
+    40	   odd_even_sig          |depth(odd) - depth(even)| / error (same floor): an EB at twice the period
+    41	   sec_depth_ppm, sec_sig, sec_phase   deepest box dip at phases 0.1-0.9 (secondary eclipse)
+    42	   occ_max_frac          v2.5: largest planetary occultation / transit depth for this P and duration (albedo 1 +
+    43	-                        dayside thermal); a secondary near phase 0.5 within it (3 sigma) only warns
+    44	-                        (secondary-occultation)
+    45	+                        no-redistribution dayside thermal, capped at 0.1); a secondary at phase 0.5 no deeper than it
+    46	+                        only warns (secondary-occultation)
+    47	   chi2_p_ttv, ttv_coh_p, ttv_rms_min   v2.5, only where chi2_p_clip fails: the depth test with each transit at its
+    48	                         own smoothed time (TTVs), the lag-1 correlation p of the timing shifts and their rms
+    49	                         (minutes); both passing turns inconsistent-depths into a warning (inconsistent-depths-ttv)
+    50	@@ -233,7 +233,8 @@ def event_depths(res, ph, epn, dur, nin, sig1, qt=None):
+    51	 def event_shifts(res, ph, epn, ns, dur, nin, smax):
+    52	     """per transit n in ns: the time shift (days, |s| <= smax, steps of one cadence) whose box of one duration is
+    53	     deepest; NaN where no shift leaves >= 50 % of the window's cadences (v2.5 TTV-aware depth test)"""
+    54	-    grid = np.arange(-smax, smax + 1e-9, CAD) if smax >= CAD else np.array([0.0])
+    55	+    m_ = int(math.floor(smax / CAD + 1e-9))
+    56	+    grid = np.arange(-m_, m_ + 1) * CAD                    # symmetric, includes 0 (review: DeepSeek 6, Code Router 11)
+    57	     out = np.full(len(ns), np.nan)
+    58	     for i, n in enumerate(ns):
+    59	         sel = (epn == n) & (np.abs(ph) < 0.5 * dur + smax + 1e-9) & np.isfinite(res)
+    60	@@ -241,19 +242,23 @@ def event_shifts(res, ph, epn, ns, dur, nin, smax):
+    61	         best = -np.inf
+    62	         for s in grid:
+    63	             m = np.abs(pp - s) < 0.5 * dur
+    64	-            if m.sum() >= 0.5 * nin:
+    65	-                dd = -rr[m].mean()
+    66	+            k = int(m.sum())
+    67	+            if k >= 0.5 * nin:
+    68	+                dd = -rr[m].mean() * math.sqrt(k)          # significance, so a half-covered window does not win on noise
+    69	                 if dd > best:
+    70	                     best, out[i] = dd, s
+    71	     return out
+    72	 
+    73	 
+    74	-def running_median(x, k=7):
+    75	-    """median over the k nearest entries in order (NaNs skipped); the TTV curve is smooth in transit number"""
+    76	-    h = k // 2; y = np.full(len(x), np.nan)
+    77	+def loo_median(ns, x, h=3):
+    78	+    """for each transit, the median of the finite x of the OTHER transits within +-h transit numbers (leave-one-out:
+    79	+    a transit is never measured at a time chosen from its own residuals); NaN where x is NaN or no neighbour has one"""
+    80	+    y = np.full(len(x), np.nan)
+    81	     for i in range(len(x)):
+    82	-        v = x[max(0, i - h):i + h + 1]; v = v[np.isfinite(v)]
+    83	-        if v.size: y[i] = np.median(v)
+    84	+        if not np.isfinite(x[i]):
+    85	+            continue
+    86	+        sel = (np.abs(ns - ns[i]) <= h) & (np.arange(len(x)) != i) & np.isfinite(x)
+    87	+        if sel.any(): y[i] = np.median(x[sel])
+    88	     return y
+    89	 
+    90	 
+    91	@@ -563,30 +568,42 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+    92	     out['chi2_p_clip'] = float(stats.chi2.sf(c2 / scale, dk)) if dk > 0 else 1.0
+    93	     # v2.5 TTV-aware depth test (vetter queue V05 a): a linear-ephemeris fold of a planet with transit-timing
+    94	     # variations measures each transit off its centre, so the depths scatter (Kepler-50, Kepler-247 failed
+    95	-    # inconsistent-depths). Only where the linear test fails: each transit's deepest box within +-half a duration (the
+    96	-    # trend mask is +-1 duration), smoothed over the 7 nearest transits (a TTV curve is smooth in transit number; the
+    97	-    # smoothing keeps one transit's noise from choosing its own window), the depths re-measured at the smoothed times
+    98	-    # and put through the same floor, calibration and clip. ttv_coh_p: one-sided p of the lag-1 Spearman correlation of
+    99	-    # the per-transit shifts; noise-picked shifts are independent from transit to transit, real TTVs are not.
+   100	+    # inconsistent-depths). Only where the linear test fails: each transit's most significant box within +-half a
+   101	+    # duration (the trend mask is +-1 duration); each transit re-measured at the leave-one-out median shift of its
+   102	+    # neighbours within +-3 transit numbers (a TTV curve is smooth in transit number; leave-one-out keeps a transit's
+   103	+    # own noise from choosing its window) and put through the same calibration and clip, with the error floor set from
+   104	+    # the re-measured depth. ttv_coh_p: one-sided Spearman p of the shifts of consecutive transits (noise-picked shifts
+   105	+    # are independent from transit to transit, real TTVs are not). The re-measured depth must exceed the linear one (a
+   106	+    # real re-centring deepens the transit), >= 80 % of the transits (and >= 8) must be re-measured, and at most half of
+   107	+    # the shifts may sit at the search edge (a sloped baseline pegs them there) (reviews: DeepSeek, Code Router 2026-12-17).
+   108	     out['chi2_p_ttv'] = np.nan; out['ttv_coh_p'] = np.nan; out['ttv_rms_min'] = np.nan
+   109	     if not _sub and not out['chi2_p_clip'] > 1e-3 and len(tr) >= 8:
+   110	         ns = np.array([x[0] for x in tr])
+   111	-        sh = event_shifts(res, ph, epn, ns, dur, nin, 0.5 * dur)
+   112	+        smax = 0.5 * dur
+   113	+        sh = event_shifts(res, ph, epn, ns, dur, nin, smax)
+   114	         ok = np.isfinite(sh)
+   115	-        if ok.sum() >= 8:
+   116	-            rho, _ = stats.spearmanr(sh[ok][:-1], sh[ok][1:])
+   117	-            nn = int(ok.sum()) - 1
+   118	-            out['ttv_coh_p'] = float(stats.norm.sf(rho * math.sqrt(nn - 1))) if np.isfinite(rho) and nn > 2 else 1.0
+   119	-            sm = running_median(sh)
+   120	+        cons = ok[:-1] & ok[1:] & (np.diff(ns) == 1)
+   121	+        edge = np.abs(sh[ok]) >= np.floor(smax / CAD + 1e-9) * CAD - 1e-9 if ok.any() else np.array([True])
+   122	+        if cons.sum() >= 8:
+   123	+            a1, a2 = sh[:-1][cons], sh[1:][cons]
+   124	+            pc = stats.spearmanr(a1, a2, alternative='greater')[1] if np.ptp(a1) > 0 and np.ptp(a2) > 0 else 1.0
+   125	+            out['ttv_coh_p'] = float(pc) if np.isfinite(pc) else 1.0       # constant shifts: no TTV
+   126	+        sm = loo_median(ns, sh)
+   127	+        if np.isfinite(sm).sum() >= 2:
+   128	             out['ttv_rms_min'] = float(np.nanstd(sm) * 1440)
+   129	-            dt, et = [], []
+   130	-            for n, s0 in zip(ns, sm):
+   131	-                m = (epn == n) & (np.abs(ph - (s0 if np.isfinite(s0) else 0.0)) < 0.5 * dur)
+   132	-                dd, k = box(res, m)
+   133	-                if k >= 0.5 * nin and np.isfinite(dd):
+   134	-                    dt.append(dd); et.append(sig1 * math.sqrt(nin / k))
+   135	-            if len(dt) >= 3:
+   136	-                dt = np.array(dt); wt = 1 / (np.array(et) ** 2 + floor ** 2)
+   137	+        dt, et = [], []
+   138	+        for n, s0 in zip(ns, sm):
+   139	+            if not np.isfinite(s0):
+   140	+                continue
+   141	+            m = (epn == n) & (np.abs(ph - s0) < 0.5 * dur)
+   142	+            dd, k = box(res, m)
+   143	+            if k >= 0.5 * nin and np.isfinite(dd):
+   144	+                dt.append(dd); et.append(sig1 * math.sqrt(nin / k))
+   145	+        if len(dt) >= max(8, math.ceil(0.8 * len(tr))) and np.mean(edge) <= 0.5:
+   146	+            dt = np.array(dt); et = np.array(et)
+   147	+            dm0 = np.sum(dt / et ** 2) / np.sum(1 / et ** 2)
+   148	+            if dm0 > depth > 0:
+   149	+                wt = 1 / (et ** 2 + (0.15 * dm0) ** 2)
+   150	                 kt = np.ones(len(dt), bool); nmt = max(1, int(math.ceil(0.02 * len(dt))))
+   151	                 while kt.sum() > 2 and (~kt).sum() < nmt:
+   152	                     dmt = np.sum(wt[kt] * dt[kt]) / np.sum(wt[kt])
+   153	@@ -632,15 +649,16 @@ def vet(c, files, others=(), _lc=None, _sub=False):
+   154	             if np.isfinite(dd) and dd / es > best[0]:
+   155	                 best = (dd / es, dd, p0)
+   156	     out['sec_sig'] = best[0]; out['sec_depth_ppm'] = best[1] * 1e6 if np.isfinite(best[1]) else np.nan
+   157	-    out['sec_phase'] = round(best[2], 3) if np.isfinite(best[2]) else np.nan
+   158	+    out['sec_phase'] = float(best[2]) if np.isfinite(best[2]) else np.nan     # rounded in round_row (v2.5)
+   159	     # v2.5 (vetter queue V05 b, Kepler-10 b): the largest occultation a planet can give, as a fraction of the transit
+   160	     # depth: reflected light with geometric albedo 1, (R*/a)^2, plus dayside thermal emission with no heat
+   161	     # redistribution, T_day = T* sqrt(R*/a) (2/3)^(1/4), Planck ratio at 650 nm for a 5,800 K star. R*/a = pi T / P
+   162	     # (central transit); capped at 0.1. Short periods only: at P / T > 18 the 3 % rule is already looser.
+   163	-    ra = min(0.5, math.pi * dur / P)
+   164	+    ra = min(0.5, math.pi * dur / P) if P > 0 and dur > 0 else 0.0
+   165	     x = 6.626e-34 * 2.998e8 / (650e-9 * 1.381e-23)          # h c / (lambda k), K
+   166	     tday = 5800.0 * math.sqrt(ra) * (2 / 3) ** 0.25
+   167	-    out['occ_max_frac'] = min(0.1, ra ** 2 + math.expm1(x / 5800.0) / math.expm1(x / tday))
+   168	+    th = math.expm1(x / 5800.0) / math.expm1(x / tday) if tday > 0 and x / tday < 700 else 0.0   # no overflow
+   169	+    out['occ_max_frac'] = min(0.1, ra ** 2 + th)
+   170	     # SAP / PDC
+   171	     sd, _ = box(sres, intr); out['sap_ratio'] = sd / depth if depth > 0 else np.nan
+   172	     # the SAP depth is the plain mean over the in-transit cadences of quarters whose crowding differs, so the ratio a
+   173	@@ -847,7 +865,7 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
+   174	                  sap_ratio=2, crowd_intr=3, wing_frac=3, wing_sig=2, cen_dx_mpix=3, cen_dy_mpix=3, cen_sig=2,
+   175	                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
+   176	                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
+   177	-                 ttv_rms_min=2, occ_max_frac=4)
+   178	+                 ttv_rms_min=2, occ_max_frac=4, sec_phase=3)
+   179	 
+   180	 
+   181	 def round_row(o):
+   182	@@ -869,6 +887,16 @@ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season
+   183	 KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+   184	 
+   185	 
+   186	+def occultation_ok(o):
+   187	+    """v2.5: the secondary is at phase 0.5 (within half a duration) and no deeper than occ_max_frac x depth"""
+   188	+    g = lambda k: o.get(k, np.nan)
+   189	+    P_, dh, sp = g('period_d'), g('duration_h') / 24, g('sec_phase')
+   190	+    if not (np.isfinite(P_ + dh + sp) and P_ > 0):
+   191	+        return False
+   192	+    near05 = abs(sp - 0.5) <= max(0.5 * dh / P_, 0.005)
+   193	+    return bool(near05 and g('occ_max_frac') > 0.03 and g('sec_depth_ppm') <= g('occ_max_frac') * g('depth_ppm'))
+   194	+
+   195	+
+   196	 def verdict(o, min_events, min_snr=7.0, cuts=None):
+   197	     cu = dict(V22_CUTS, **(cuts or {}))
+   198	     if o.get('fails') == 'no-data':
+   199	@@ -882,15 +910,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+   200	     # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
+   201	     # transit depth, eclipsing-binary secondaries usually far more
+   202	     if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'):
+   203	-        # v2.5: a secondary near phase 0.5 (within one duration) no deeper than a planet's occultation can be, by 3 sigma
+   204	-        # (occ_max_frac, from the period and duration), is the planet's own occultation: a warning (Kepler-10 b).
+   205	-        # Rows without occ_max_frac (older versions) keep the 3 % rule.
+   206	-        P_, dh = g('period_d'), g('duration_h') / 24
+   207	-        near05 = np.isfinite(P_ + dh + g('sec_phase')) and P_ > 0 and abs(g('sec_phase') - 0.5) <= dh / P_
+   208	-        es = g('sec_depth_ppm') / (g('sec_sig') / math.sqrt(scale))          # calibrated error of the secondary
+   209	-        allow = g('occ_max_frac') * g('depth_ppm')
+   210	-        if (near05 and g('occ_max_frac') > 0.03 and np.isfinite(allow) and es > 0
+   211	-                and (g('sec_depth_ppm') - allow) / es < 3):
+   212	+        # v2.5: a secondary at phase 0.5 (within half a duration, the scan's resolution) no deeper than a planet's
+   213	+        # occultation can be (occ_max_frac, an upper bound from the period and duration: albedo 1 + no-redistribution
+   214	+        # dayside, so no further error margin) is the planet's own occultation: a warning (Kepler-10 b). Only short
+   215	+        # periods reach occ_max_frac > 0.03. An EB whose secondary is within that bound cannot be told apart by depth
+   216	+        # alone (DeepSeek review): the warning names it. Rows without occ_max_frac (older versions) keep the 3 % rule.
+   217	+        if occultation_ok(o):
+   218	             warn.append('secondary-occultation')
+   219	         else:
+   220	             f.append('secondary')
+   221	@@ -919,7 +944,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+   222	         if np.isfinite(sc) and min_snr <= sc < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
+   223	         if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
+   224	         if (g('sec_sig') / math.sqrt(scale) >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+   225	-                and 'secondary' not in f): f.append('kb-secondary')
+   226	+                and 'secondary' not in f and not occultation_ok(o)): f.append('kb-secondary')   # v2.5 allowance too
+   227	     else:
+   228	         # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
+   229	         # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
