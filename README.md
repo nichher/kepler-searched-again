@@ -159,7 +159,7 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 | **Restricted-period false-alarm calibration** | Calibrating false alarms with a cheaper search restricted to 8-65 days | Small | Did not reproduce the full search's false alarms: harmonics and glitch combinations pile into the band, so false alarms were inflated. Calibration has to use the full period grid | Dropped; full-grid control used instead |
 | **Plain box single-transit search** | A box-shaped single-transit search over the light curves, with flipped light curves as control | Free | The flipped control matched the real data, so what it found was mostly noise | Replaced by a classifier trained on engineering data (in progress) |
 | **Microlensing search** | Searched 197,000 Kepler stars for brief brightenings from a lens passing in front of a star | Small | No credible event. Completeness is about 43% for Einstein timescales of 0.15-1.5 days at S/N above 20 | Done; nothing found |
-| **Self-lensing search in flipped light curves** | The self-lensing search (above) run on 8,733 stars with flipped light curves | Small | None found; both known Kepler self-lensing binaries in the search were recovered | Done; nothing found |
+| **Self-lensing search in flipped light curves** | The self-lensing search (above) run on 8,733 stars with flipped light curves | Small | None found; the two known self-lensing binaries used as checks (KOI-3278 and KIC 3835482) were recovered | Done; nothing found |
 | **Transit-timing search for Gaia DR4 companions** | Light-travel-time shifts in transit times, as a test for companions in Gaia DR4 | Free | The expected signals are about 10 seconds, too small to detect | Dropped |
 
 ## New in Dec 2026
