@@ -1,0 +1,67 @@
+name: perf-opt equivalence bench on ONE Vast.ai RTX 3090 (spends money in bench mode, hard cap $3)
+# push to branch perf-vast-bench -> settings in perf-vast-bench.conf. ACTION=offers lists offers (no spend);
+# ACTION=bench rents one on-demand RTX 3090 (tools/perf/vast_equiv_machine.sh), runs tools/perf/pod_equiv_bench.sh on
+# it, returns bench.log and eq_results.tgz as this run's artifact, destroys the machine and confirms it is gone.
+# Guards: spend gate (rate x HOURS must fit SPEND_CAP), machine self-destroy after HOURS, timeout on every vastai
+# call, job timeout, destroy + list confirmation in an always() step, only this run's label is ever touched.
+on:
+  push:
+    branches: [perf-vast-bench]
+permissions:
+  contents: read
+concurrency:
+  group: perf-vast-bench
+  cancel-in-progress: false
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      KLAB: pv${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Vast CLI and SSH key
+        run: |
+          pip install -q vastai==1.14.0
+          timeout 60 vastai set api-key "$VAST_API_KEY" > /dev/null
+          echo "credit before: $(timeout 60 vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-$GITHUB_RUN_ID"
+      - name: Offers (no spend)
+        run: |
+          source perf-vast-bench.conf
+          timeout 120 vastai search offers "num_gpus=1 gpu_name=RTX_3090 cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=60 dph_total<=$MAX_RATE verified=true rentable=true" -o 'dph_total' --raw \
+            | jq -r '.[0:6][] | "  $\(.dph_total * 1000 | round / 1000)/h  dl $\(.inet_down_cost // "?")/GB  \(.cpu_cores_effective | floor) CPUs \(.cpu_name)  \(.cpu_ram / 1024 | floor) GB  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
+      - name: Bench
+        run: |
+          set -u; source perf-vast-bench.conf
+          [ "$ACTION" = bench ] || { echo "ACTION=$ACTION: nothing rented"; exit 0; }
+          kid=$(timeout 60 vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
+          echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
+          mkdir -p res
+          export MIN_CPU MAX_RATE MAX_DL_COST SPEND_CAP HOURS RUN_MAX_MIN CODE_COMMIT BASE_REF LIST
+          bash tools/perf/vast_equiv_machine.sh 2>&1 | tee res/machine.log
+      - name: Keep results as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-vast-bench-${{ github.run_id }}
+          path: res
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Clean up (this run's machine destroyed and confirmed, SSH key removed)
+        if: always()
+        run: |
+          for t in 1 2 3; do
+            ids=$(timeout 90 vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id') || ids=""
+            [ -n "$ids" ] || break
+            for id in $ids; do echo "destroying leftover $id"; timeout 90 vastai destroy instance "$id" -y || true; done
+            sleep 15
+          done
+          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then timeout 60 vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi
+          n=$(timeout 90 vastai show instances --raw | jq --arg p "$KLAB-" '[.[] | select((.label // "") | startswith($p))] | length') && echo "CONFIRM: instance list read OK; instances of this run still listed: $n"
+          echo "all instances now: $(timeout 90 vastai show instances --raw | jq -r '[.[] | "\(.id):\(.label // "-"):\(.actual_status)"] | join(" ")')"
+          echo "credit after: $(timeout 60 vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          true
