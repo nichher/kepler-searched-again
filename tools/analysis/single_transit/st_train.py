@@ -69,7 +69,11 @@ def star_job(kic):
         tg, r, ev = F.star_events(p, sig, gl)
         out += _rows(kic, 'real', -1, tg, r, ev, g)
         tg2, r2, ev2 = F.star_events(p, sig, gl, invert=True)
-        out += _rows(kic, 'flip', 0, tg2, r2, ev2, g)
+        fr = _rows(kic, 'flip', 0, tg2, r2, ev2, g)
+        for r_ in fr:   # the raw SAP grid is not flipped: its depth has the opposite sign to the flipped PDC depth
+            if r_.get('sap_pdc') is not None:
+                r_['sap_pdc'] = -r_['sap_pdc']
+        out += fr
         tg3, r3, ev3 = F.star_events(p, sig, [])
         ing = lambda e: any(a - 0.25 <= e['t'] <= b + 0.25 for a, b in gl)
         out += _rows(kic, 'glitch', 0, tg3, r3, ev3, g, keep=ing)
@@ -142,7 +146,10 @@ def load(path):
 
 
 def X(rows):
-    return np.array([[np.nan if r.get(k) is None else r[k] for k in F.FEATS] for r in rows], float)
+    a = np.array([[np.nan if r.get(k) is None else r[k] for k in F.FEATS] for r in rows], float)
+    j = F.FEATS.index('n_close')   # real/flipped rows see only the top events (<= 7 others); injected rows see all
+    a[:, j] = np.minimum(a[:, j], 7.0)
+    return a
 
 
 def star_candidates(rows, score, thr1, thr2, sec=0.75):

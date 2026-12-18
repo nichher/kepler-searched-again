@@ -37,12 +37,29 @@ def load_known(path):
         for r in csv.DictReader(f):
             try:
                 kic, p, t0 = int(r['kic']), float(r['period_d']), float(r['epoch_bkjd'])
-                d = float(r['duration_h']) if (r.get('duration_h') or '').strip() else 8.0
+                # blank durations (5 confirmed long-period planets; Kirk EBs, whose stars are excluded from the
+                # candidate lists by eb_stars()): central-transit duration of a Sun-like star at this period
+                d = float(r['duration_h']) if (r.get('duration_h') or '').strip() else max(8.0, 13.0 * (p / 365.25) ** (1 / 3))
             except (ValueError, KeyError, TypeError):
                 continue
             if p > 0 and math.isfinite(p) and math.isfinite(t0):
                 k[kic].append((p, t0, d if math.isfinite(d) and d > 0 else 8.0))
     return k
+
+
+def eb_stars(path):
+    """KICs in the Kirk et al. 2016 eclipsing-binary catalogue. The catalogue gives no eclipse widths here, its
+    secondaries are not masked and a few epochs are implausible, so these stars are dropped from the single/double
+    candidate lists (real and flipped alike) rather than masked; the circumbinary search covers them."""
+    out = set()
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            if r.get('source') == 'EB_Kirk2016':
+                try:
+                    out.add(int(r['kic']))
+                except (ValueError, TypeError):
+                    pass
+    return out
 
 
 def load_glitches(path):

@@ -58,6 +58,8 @@ def job(kic):
                 if e['edge'] or e['ses'] < 5:
                     continue
                 f = F.event_features(e, ev, tg, r, g, None, G['kmag'].get(kic, np.nan))
+                if inv and np.isfinite(f.get('sap_pdc', np.nan)):
+                    f['sap_pdc'] = -f['sap_pdc']   # raw SAP grid is not flipped: same sign convention as real rows
                 row = dict(kic=kic, kind=kind, t=e['t'])
                 row.update({k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in f.items()})
                 rows.append(row)
