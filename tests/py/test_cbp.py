@@ -42,7 +42,8 @@ def write_events(path, rows):
 
 
 def run(script, *args):
-    return subprocess.run([sys.executable, '-I', str(CBP / script), *map(str, args)], capture_output=True, text=True)
+    # no -I: CI installs numpy with pip --user, which isolated mode hides; the scripts load cbp_select by path
+    return subprocess.run([sys.executable, str(CBP / script), *map(str, args)], capture_output=True, text=True)
 
 
 # ---------------------------------------------------------------- finding 1: exact interval overlap
