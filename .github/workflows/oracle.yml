@@ -1,59 +1,55 @@
-name: oracle (self-hosted 24-vCPU Oracle VM) - NASA path on a star list
+name: oracle (self-hosted 24-vCPU Oracle VM) - NASA path on a star list (resumable)
+# Resumable (scripts/nasa_run.sh): results are kept outside the runner temp dir and never wiped, a re-run skips every star already
+# ok, finished stars are pushed to branch nasa-results every 15 min (github.token, contents: write, push-triggered only), and the
+# job FAILS (FAILED artifact, ::error:: list) unless every star of the list ended ok. Pinned: NASA code commit (get_nasa_code.sh),
+# actions by commit SHA, Python deps (hash-pinned venv).
 on:
   push:
-    branches: [oracle-run]
+    branches: [oracle-run, n01-oracle-run]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   run:
     runs-on: [self-hosted, oracle]
     timeout-minutes: 4320
     concurrency: {group: oracle, cancel-in-progress: false}
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Settings
         run: |
-          source oracle.conf
-          echo "LIST=$LIST STAGE=$STAGE NJOBS=${NJOBS:-auto} OCT_TIMEOUT=${OCT_TIMEOUT:-5400} INVERT=${KR_INVERT:-0}"
+          cat oracle.conf | grep -v '^#'
           nproc; free -g | head -2
+      - name: Python deps (hash-pinned venv, runner tool cache)
+        run: |
+          V="$RUNNER_TOOL_CACHE/kr-cpu-venv"
+          scripts/oracle/setup_venv.sh "$V"
+          echo "$V/bin" >> "$GITHUB_PATH"
       - name: NASA code
         run: scripts/get_nasa_code.sh
       - name: Build (CPU mex only)
         run: |
           octave-cli --version | head -1; command -v mkoctfile || echo "mkoctfile missing"
-          make mex-cpu || {
-            M=third_party/kepler-pipeline/source-code/matlab/tps/search/mex
-            mkdir -p /tmp/mexdbg && cd /tmp/mexdbg && mkoctfile --mex -I$GITHUB_WORKSPACE/tests/octave/gate3b/mexcompat \
-              -I$GITHUB_WORKSPACE/$M -o fold_periods.mex $GITHUB_WORKSPACE/$M/fold_periods.c 2>&1 | head -40
-            for f in fold_phases find_ses_in_mes fold_periods median_filter moving_max; do echo "== $f"
-              mkoctfile --mex -I$GITHUB_WORKSPACE/tests/octave/gate3b/mexcompat -I$GITHUB_WORKSPACE/$M -o $f.mex \
-                $GITHUB_WORKSPACE/$M/$f.c 2>&1 | grep -iE 'error|undefined' | head -8; echo "rc ${PIPESTATUS[0]}"; done
-            gcc --version | head -1; cat /etc/os-release | head -2; exit 1; }
-      - name: Search
-        run: |
-          source oracle.conf
-          export LC_ALL=C KR_FAST_TPS=${KR_FAST_TPS:-1} KR_MEX_LOG=1 OCT_TIMEOUT=${OCT_TIMEOUT:-5400} KR_INVERT=${KR_INVERT:-0}
-          export WORK_ROOT=$RUNNER_TEMP/work OUT=$RUNNER_TEMP/out/$STAGE
-          rm -rf "$WORK_ROOT" "$OUT"; mkdir -p "$WORK_ROOT" "$OUT"
-          # leave room for the runner itself and Windows: 3 GB per star plus 3 GB spare, one core free,
-          # searches at the lowest CPU priority (the runner lost contact once when starved)
-          memjobs=$(awk '/MemAvailable/ { print int(($2 / 1024 - 3000) / 3000) }' /proc/meminfo)
-          n=${NJOBS:-$(( $(nproc) / 2 - 1 ))}; [ "$n" -gt "$memjobs" ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
-          echo "running $(grep -c . "$LIST") stars, $n at a time"
-          start=$(date +%s)
-          grep -o '^[0-9]*' "$LIST" | nice -n 19 xargs -P "$n" -I{} bash -c 'scripts/nasa_star.sh {} "$OUT" || true'
-          el=$(( $(date +%s) - start ))
-          echo "== wall $el s for $(ls "$OUT/stars" | wc -l) stars with $n parallel ($(nproc) threads)"
-          head -qn1 "$OUT"/stars/*.txt | awk '{ print $3 }' | sort | uniq -c
-          head -qn1 "$OUT"/stars/*.txt
-          grep -h '^nasatce ' "$OUT"/stars/*.txt || true
-          echo "stars/day at this rate: $(( $(ls "$OUT/stars" | wc -l) * 86400 / (el > 0 ? el : 1) ))"
-      - name: Keep results
-        if: always()
-        uses: actions/upload-artifact@v4
+          make mex-cpu
+      - name: Search (resumable; fails unless every star is ok)
+        run: scripts/nasa_run.sh oracle.conf
+      - name: Keep results (complete run)
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: oracle-results
-          path: ${{ runner.temp }}/out
+          name: oracle-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/nasa-out
+          retention-days: 30
+          if-no-files-found: error
+      - name: Keep results (INCOMPLETE run, FAILED marker inside)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: FAILED-oracle-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/nasa-out
+          retention-days: 30
+          if-no-files-found: warn
