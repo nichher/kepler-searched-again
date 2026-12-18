@@ -36,7 +36,7 @@ now() { date +%s.%N; }
 summ() {   # summ STATUS [extra lines file]: write the summary whole
   { echo "status $PID $1"; [ -n "${2:-}" ] && cat "$2"; true; } > "$OUT/tmp/$PID.bigrun" && mv -f "$OUT/tmp/$PID.bigrun" "$OUT/stars/$PID.txt"
 }
-PASSES=${BR_PASSES:-normal flip scramble inject}
+PASSES=$(echo "${BR_PASSES:-normal flip scramble inject}" | tr "," " ")   # commas allowed (POD_ENV is split on spaces)
 INJ_MOD=${BR_INJ_MOD:-4}
 inject_sel=0; [ $(( $(printf '%s' "$PID" | cksum | cut -d' ' -f1) % INJ_MOD )) = 0 ] && inject_sel=1
 
