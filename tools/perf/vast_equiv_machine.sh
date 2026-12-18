@@ -69,7 +69,7 @@ for a in 1 2 3; do apt-get install -y -q git ca-certificates curl bc >/dev/null 
 git clone -q --filter=blob:none https://github.com/nichher/kepler-tps-rewrite /root/kepler || { echo 1 > /root/exit_status; touch /root/bench.done; exit 1; }
 cd /root/kepler && git checkout -q ${CODE_COMMIT} || { echo 1 > /root/exit_status; touch /root/bench.done; exit 1; }
 { git rev-parse HEAD; git rev-parse ${BASE_REF}; nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; nproc; } > /root/commit.txt 2>&1
-bash tools/perf/pod_equiv_bench.sh ${LIST} ${BASE_REF} 2>&1 | tee /root/bench.log
+bash ${BENCH_SCRIPT:-tools/perf/pod_equiv_bench.sh} ${LIST} ${BASE_REF} ${BENCH_ARGS:-} 2>&1 | tee /root/bench.log
 echo \${PIPESTATUS[0]} > /root/exit_status
 touch /root/bench.done
 RB
