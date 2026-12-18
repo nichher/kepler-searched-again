@@ -231,10 +231,17 @@ def dbin(d):
     return '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
 
 
-def completeness(rows, thrs, kics=None):
+def pool_kind(rows):
+    """'exact' if every injection of the table carries its own pool (inj_pool), 'approximate' if none does,
+    'mixed' otherwise (then report the parts separately with completeness(..., part=...))."""
+    f = [bool(r.get('inj_pool')) for r in rows if r['kind'] in ('inj', 'inj_bg', 'inj_miss')]
+    return 'none' if not f else 'exact' if all(f) else 'approximate' if not any(f) else 'mixed'
+
+
+def completeness(rows, thrs, kics=None, part=None):
     """Injection completeness through the candidate path: per injection, injection_pool() then
     injection_recovered(). rows: the event table with 'score' set on every real/inj/inj_bg row of the stars in
-    `kics` (default all). Returns {thr: {bin: [fraction, n]}} with peak-depth, box-depth (0.9 x peak, the
+    `kics` (default all); part='exact' / 'approximate' keeps only injections with / without their own pool. Returns {thr: {bin: [fraction, n]}} with peak-depth, box-depth (0.9 x peak, the
     trapezoid's mean over its duration), duration and transit-count bins."""
     realby, injby, info = {}, {}, {}
     for r in rows:
@@ -247,6 +254,8 @@ def completeness(rows, thrs, kics=None):
             info.setdefault(r['inj_id'], r)
         elif r['kind'] == 'inj_miss':
             info[r['inj_id']] = r
+    if part is not None:
+        info = {k: v for k, v in info.items() if bool(v.get('inj_pool')) == (part == 'exact')}
     out = {}
     pools = {iid: injection_pool(r, injby.get(iid, []), realby.get(r['kic'], [])) for iid, r in info.items()}
     for thr in thrs:

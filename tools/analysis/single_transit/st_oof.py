@@ -9,7 +9,7 @@ injected times. Event files written before the inj_bg rows existed fall back to 
 st_train.injection_pool). The classifier uses the production features (st_train.MODEL_FEATS: no nshare), as
 st_score.py does. Depth convention: inj_depth is the trapezoid's peak depth (st_inject.trap); the box bins use
 0.9 x that, the trapezoid's mean over its duration.
-Usage: st_oof.py EVENTS.jsonl OUTDIR KNOWN.csv [K]"""
+Usage: st_oof.py EVENTS.jsonl OUTDIR KNOWN.csv [K] [--drop=f1,f2]"""
 import json, os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,8 +26,12 @@ def folds(kics, K, seed=7):
 
 def main():
     from sklearn.ensemble import HistGradientBoostingClassifier
-    path, outdir, known = sys.argv[1:4]
-    K = int(sys.argv[4]) if len(sys.argv) > 4 else 5
+    drop = [x.split('=', 1)[1] for x in sys.argv if x.startswith('--drop=')]
+    args = [x for x in sys.argv[1:] if not x.startswith('--drop=')]
+    path, outdir, known = args[:3]
+    K = int(args[3]) if len(args) > 3 else 5
+    if drop:   # ablation: features left out of the model
+        T.MODEL_FEATS = tuple(k for k in T.MODEL_FEATS if k not in set(drop[0].split(',')))
     os.makedirs(outdir, exist_ok=True)
     ebs = S.eb_stars(known)
     allrows = T.load(path)
@@ -52,10 +56,10 @@ def main():
             fo.write(json.dumps(r) + '\n')
     real = T.event_pool([r for r in ev if r['kind'] == 'real'])
     flip = T.event_pool([r for r in ev if r['kind'] == 'flip'])
+    pk = T.pool_kind(rows)   # 'exact' only when EVERY injection carries its own pool
     comp = T.completeness(rows, THRS)
-    exact = sum(1 for r in rows if r['kind'] in ('inj', 'inj_miss') and r.get('inj_pool'))
-    print('stars', len(fold), 'EB stars dropped', len(ebs & {r['kic'] for r in allrows}),
-          'injection pools', 'exact' if exact else 'approximate (old event file)')
+    parts = {p: T.completeness(rows, THRS, part=p) for p in ('exact', 'approximate')} if pk == 'mixed' else {}
+    print('stars', len(fold), 'EB stars dropped', len(ebs & {r['kic'] for r in allrows}), 'injection pools', pk)
     rep = []
     for thr in THRS:
         cr = T.star_candidates(real, [r['score'] for r in real], thr, thr)
@@ -64,7 +68,9 @@ def main():
                    real_double=sum(c['kind'] == 'double' for c in cr),
                    flip_single=sum(c['kind'] == 'single' for c in cf),
                    flip_double=sum(c['kind'] == 'double' for c in cf),
-                   pools='exact' if exact else 'approximate', completeness=comp[thr])
+                   pools=pk, completeness=comp[thr])
+        for p, c in parts.items():   # a mixed table: the exact and approximate injections separately
+            row['completeness_' + p] = c[thr]
         rep.append(row)
         print(json.dumps(row))
         json.dump(cr, open(os.path.join(outdir, f'cand_real_{thr}.json'), 'w'))

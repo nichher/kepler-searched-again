@@ -65,6 +65,39 @@ def shape_fit(tg, f, t0, dur_h):
     return best
 
 
+SPSD_BITS = 128 | 2048   # cosmic-ray / pixel-sensitivity-dropout flags (KIC 5373679-type false event)
+
+
+def spsd_checks(z, t0, dur_h, flip=False):
+    """Sudden pixel sensitivity dropout (SPSD) veto inputs, from the raw arrays of the light curve:
+    cr_at_ingress: a cadence flagged with SPSD_BITS within +-1 cadence of the box ingress (t0 - dur/2);
+    noegress_frac: (pre-event level - level 1-3 d after egress) / event depth, on the per-quarter normalised PDC
+                   flux (flipped if flip): ~0 for a transit, ~1 for a step down that does not recover."""
+    t, q = z['time'], z['qual']
+    ti, te, dd = t0 - dur_h / 48.0, t0 + dur_h / 48.0, dur_h / 24.0
+    fin = np.isfinite(t)
+    w = fin & (np.abs(t - ti) <= 1.5 * S.CAD)
+    out = dict(cr_at_ingress=bool(np.any((q[w] & SPSD_BITS) != 0)),
+               cr_in_event=bool(np.any((q[fin & (t >= ti - S.CAD) & (t <= te + S.CAD)] & SPSD_BITS) != 0)))
+    ok = fin & np.isfinite(z['pdc']) & (q == 0)
+    tt, ff, qq = t[ok], z['pdc'][ok].astype(float), z['quarter'][ok]
+    j = np.argmin(np.abs(tt - t0)) if tt.size else None
+    out['noegress_frac'] = None
+    if j is not None:
+        s = qq == qq[j]   # same quarter only (PDC levels jump between quarters)
+        tt, ff = tt[s], ff[s] / np.nanmedian(ff[s])
+        if flip:
+            ff = 2.0 - ff
+        pre = ff[(tt >= ti - 2.0) & (tt <= ti - 0.25)]
+        inn = ff[np.abs(tt - t0) <= max(dd / 4, S.CAD)]
+        post = ff[(tt >= te + 1.0) & (tt <= te + 3.0)]
+        if pre.size > 10 and inn.size and post.size > 10:
+            depth = np.median(pre) - np.median(inn)
+            if depth > 0:
+                out['noegress_frac'] = float((np.median(pre) - np.median(post)) / depth)
+    return out
+
+
 def main():
     cand = json.load(open(sys.argv[1]))
     sc = [x for x in (json.loads(l) for l in open(sys.argv[2])) if 't' in x]
@@ -145,6 +178,7 @@ def main():
             k = np.searchsorted(starts, i0, side='right') - 1
             k = max(k, 0)
             e['dist_gap_d'] = float(min(i0 - starts[k], ends[k] - i0) * S.CAD) if starts[k] <= i0 <= ends[k] else 0.0
+            e.update(spsd_checks(z, t0, dur, FLIP))
             evs.append(e)
         out.append(dict(kic=kic, kind=c['kind'], events=evs, dens_rel=dens, kepmag=st.get('kepmag')))
     json.dump(out, open(outp, 'w'), indent=1)

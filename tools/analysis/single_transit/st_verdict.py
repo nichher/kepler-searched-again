@@ -1,4 +1,6 @@
-"""Verdict table from st_vet output. Usage: st_verdict.py VET.json LIT.json OUT.json"""
+"""Verdict table from st_vet output. SPSD veto (cosmic-ray flag 128/2048 within +-1 cadence of ingress, or no egress:
+flux 1-3 d after the event still > 50% of the depth below the pre-event level) is applied when st_vet gave its fields.
+ Usage: st_verdict.py VET.json LIT.json OUT.json"""
 import json, sys
 v = json.load(open(sys.argv[1])); lit = {int(k): x for k, x in json.load(open(sys.argv[2])).items()}
 import numpy as np
@@ -18,6 +20,8 @@ for c in v:
         if e['momentum_dump_in_event']: why.append('momentum dump in event')
         if e['flag_in_event'] > 8: why.append('flagged cadences in event')
         if e['dist_gap_d'] < 1.0: why.append('near gap')
+        if e.get('cr_at_ingress'): why.append('cosmic-ray/SPSD flag at ingress')
+        if e.get('noegress_frac') is not None and e['noegress_frac'] > 0.5: why.append('no egress (step, flux not recovered 1-3 d after)')
         out.append(dict(kic=c['kic'], kind=c['kind'], t=e['t'], score=e['score'], depth_ppm=e['depth_ppm'], dur_h=e['dur_h'], snr=s.get('snr'),
                         kepmag=c.get('kepmag'), p_min_d=pm, fail=why, lit=lit.get(c['kic'], []), passes=not why))
 json.dump(out, open(sys.argv[3], 'w'), indent=1)

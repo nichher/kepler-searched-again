@@ -209,3 +209,36 @@ def _gunzip(p):
     q = p[:-3]
     open(q, 'w').write(gzip.open(p, 'rt').read())
     return q
+
+
+def test_pool_kind_requires_every_injection():
+    a = dict(kic=1, kind='inj', inj_id='a', inj_pool=True)
+    b = dict(kic=1, kind='inj_miss', inj_id='b')
+    assert T.pool_kind([a]) == 'exact'
+    assert T.pool_kind([b]) == 'approximate'
+    assert T.pool_kind([a, b]) == 'mixed'
+    ia = dict(kic=1, inj_id='a', ntr=1, inj_depth=800.0, inj_dur=8.0, inj_t=[400.0], inj_pool=True)
+    ib = dict(kic=1, inj_id='b', ntr=1, inj_depth=800.0, inj_dur=8.0, inj_t=[400.0])
+    rows = [dict(ia, kind='inj', t=400.0, ses=9.0, depth_ppm=800.0, dur_h=8.0, score=0.99, in_pool=True, match=0),
+            dict(ib, kind='inj_miss', label=1)]
+    assert T.completeness(rows, [0.9], part='exact')[0.9]['all'] == [1.0, 1]
+    assert T.completeness(rows, [0.9], part='approximate')[0.9]['all'] == [0.0, 1]
+
+
+def test_spsd_veto_inputs():
+    import st_vet as V
+    cad = S.CAD
+    t = 100.0 + np.arange(int(20 / cad)) * cad
+    q = np.zeros(t.size, int); quarter = np.ones(t.size, int)
+    t0, dur = 110.0, 6.0
+    ing = t0 - dur / 48
+    # transit: box dip that recovers
+    f = np.ones(t.size); f[np.abs(t - t0) <= dur / 48] -= 1e-3
+    z = dict(time=t, qual=q, quarter=quarter, pdc=f)
+    o = V.spsd_checks(z, t0, dur)
+    assert not o['cr_at_ingress'] and abs(o['noegress_frac']) < 0.1
+    # SPSD: cosmic-ray flag at ingress, step down that does not recover within 3 d
+    f2 = np.where(t >= ing, 1 - 1e-3 * np.exp(-(t - ing) / 10.0), 1.0)
+    q2 = q.copy(); q2[np.argmin(np.abs(t - ing))] = 128
+    o2 = V.spsd_checks(dict(time=t, qual=q2, quarter=quarter, pdc=f2), t0, dur)
+    assert o2['cr_at_ingress'] and o2['noegress_frac'] > 0.5
