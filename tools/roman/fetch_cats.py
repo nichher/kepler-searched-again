@@ -20,4 +20,5 @@ with cf.ThreadPoolExecutor(16) as ex:
     for x in ex.map(get,ns):
         if x: res.append(x)
 np.save(out,np.array(res,dtype=object),allow_pickle=True)
-print(len(ns),len(res))
+print(len(ns),len(res)); missing=sorted(set(ns)-{x['n'] for x in res})
+if missing: print('FAILED downloads:',len(missing),missing[:5])

@@ -13,6 +13,7 @@ out=[]
 for s in stars:
     ra,dec=float(s['ra']),float(s['dec'])
     for fp in fps:
+        if len(fp['poly'])!=8: continue
         p=np.array(fp['poly']).reshape(4,2)
         if not Path(p).contains_point((ra,dec)): continue
         df=cat(fp['n']); dra=(df.ra_psf-ra)*np.cos(np.radians(dec))*3600; ddec=(df.dec_psf-dec)*3600; sep=np.hypot(dra,ddec)

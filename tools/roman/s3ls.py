@@ -4,11 +4,12 @@ def ls(prefix,delim='/',maxk=1000,token=None):
     if delim: q['delimiter']=delim
     if token: q['continuation-token']=token
     d=urllib.request.urlopen('https://stpubdata.s3.amazonaws.com/?'+urllib.parse.urlencode(q),timeout=60).read().decode()
-    pre=re.findall(r'<Prefix>([^<]+)</Prefix>',d)[1:] if delim else []
-    keys=re.findall(r'<Key>([^<]+)</Key><LastModified>[^<]+</LastModified><ETag>[^<]+</ETag><ChecksumAlgorithm>[^<]*</ChecksumAlgorithm>(?:<ChecksumType>[^<]*</ChecksumType>)?<Size>(\d+)</Size>',d)
-    if not keys: keys=re.findall(r'<Key>([^<]+)</Key>.*?<Size>(\d+)</Size>',d)
-    nt=re.findall(r'<NextContinuationToken>([^<]+)</NextContinuationToken>',d)
-    return pre,keys,(nt[0] if nt else None)
+    import xml.etree.ElementTree as ET
+    root=ET.fromstring(d); ns={'s':root.tag.split('}')[0].strip('{')}
+    pre=[e.findtext('s:Prefix',namespaces=ns) for e in root.findall('s:CommonPrefixes',ns)]
+    keys=[(e.findtext('s:Key',namespaces=ns),e.findtext('s:Size',namespaces=ns)) for e in root.findall('s:Contents',ns)]
+    nt=root.findtext('s:NextContinuationToken',namespaces=ns)
+    return pre,keys,nt
 if __name__=='__main__':
     p,k,t=ls(sys.argv[1], None if len(sys.argv)>2 else '/')
     for x in p: print('D',x)

@@ -5,8 +5,8 @@ stars=list(csv.DictReader(open(sys.argv[1]))); fps=sum((json.load(open(f)) for f
 ra=np.array([float(s['ra']) for s in stars]); dec=np.array([float(s['dec']) for s in stars])
 hits=[[] for _ in stars]
 for k,fp in enumerate(fps):
+    if len(fp['poly'])!=8: continue
     p=np.array(fp['poly']).reshape(4,2)
-    if p.size!=8: continue
     lo,hi=p.min(0),p.max(0)
     sel=np.where((ra>lo[0])&(ra<hi[0])&(dec>lo[1])&(dec<hi[1]))[0]
     if not len(sel): continue
