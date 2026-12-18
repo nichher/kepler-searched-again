@@ -41,9 +41,11 @@ def _init(lcdir, known, glitch, stars, nin, shared):
     G['shared'] = np.load(shared) if shared and os.path.exists(shared) else None
 
 
-def _rows(kic, kind, label, tg, r, ev, g, extra=None, keep=None):
+def _rows(kic, kind, label, tg, r, ev, g, extra=None, keep=None, which=None):
+    """Feature rows for the events in `which` (default: the scan's pool of `ev`, see top_pool); features such as
+    n_close and ses_ratio2 are computed against the full event list `ev`, as st_scan.py does."""
     out = []
-    for e in ev:
+    for e in (top_pool(ev) if which is None else which):
         if e['edge'] or (keep is not None and not keep(e)):
             continue
         f = F.event_features(e, ev, tg, r, g, G['shared'], G['kmag'].get(kic, np.nan),
@@ -66,17 +68,17 @@ def star_job(kic):
     out = []
     try:
         g = F.raw_grid(p)
-        tg, r, ev = F.star_events(p, sig, gl)
+        tg, r, ev = F.star_events(p, sig, gl, nmax=None)
         out += _rows(kic, 'real', -1, tg, r, ev, g)
-        tg2, r2, ev2 = F.star_events(p, sig, gl, invert=True)
+        tg2, r2, ev2 = F.star_events(p, sig, gl, invert=True, nmax=None)
         fr = _rows(kic, 'flip', 0, tg2, r2, ev2, g)
         for r_ in fr:   # the raw SAP grid is not flipped: its depth has the opposite sign to the flipped PDC depth
             if r_.get('sap_pdc') is not None:
                 r_['sap_pdc'] = -r_['sap_pdc']
         out += fr
-        tg3, r3, ev3 = F.star_events(p, sig, [])
+        tg3, r3, ev3 = F.star_events(p, sig, [], nmax=None)
         ing = lambda e: any(a - 0.25 <= e['t'] <= b + 0.25 for a, b in gl)
-        out += _rows(kic, 'glitch', 0, tg3, r3, ev3, g, keep=ing)
+        out += _rows(kic, 'glitch', 0, tg3, r3, ev3, g, which=top_pool([e for e in ev3 if ing(e)]))
         z = np.load(p)
         tt = z['time'][np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)]
         import st_ttv
@@ -108,11 +110,24 @@ def star_job(kic):
             tgi, ri, evi = F.star_events(p, sig, gl, inject=inj, nmax=None)
             hit = lambda e: any(abs(e['t'] - c) < max(0.5, dd) for c in ts)
             info = dict(inj_id=f'{kic}_{j}', ntr=ntr, inj_depth=round(depth * 1e6, 1), inj_dur=round(dur_h, 2),
-                        inj_t=[round(c, 4) for c in ts])
-            rows = _rows(kic, 'inj', 1, tgi, ri, evi, F.inject_grid(g, inj), extra=info, keep=hit)
-            for r_ in rows:   # which injected transit this event matched
-                r_['match'] = int(np.argmin([abs(r_['t'] - c) for c in ts]))
-            if not rows:
+                        inj_t=[round(c, 4) for c in ts], inj_pool=True)
+            # the injected curve's whole scan pool (so completeness runs the candidate rule on the same events the
+            # scan would score: kind 'inj' if the event matches an injected transit, else 'inj_bg', scored only),
+            # plus matched events outside the pool (training positives, in_pool False)
+            pool = top_pool(evi)
+            inpool = {id(e) for e in pool}
+            sel = pool + [e for e in evi if id(e) not in inpool and not e['edge'] and hit(e)]
+            gi = F.inject_grid(g, inj)
+            rows = []
+            for e in sel:
+                m = hit(e)
+                rr = _rows(kic, 'inj' if m else 'inj_bg', 1 if m else -1, tgi, ri, evi, gi, extra=info, which=[e])
+                for r_ in rr:
+                    r_['in_pool'] = id(e) in inpool
+                    if m:   # which injected transit this event matched
+                        r_['match'] = int(np.argmin([abs(r_['t'] - c) for c in ts]))
+                rows += rr
+            if not any(r_['kind'] == 'inj' for r_ in rows):
                 out.append(dict(kic=kic, kind='inj_miss', label=1, **info))
             out += rows
     except Exception as e:  # one bad star must not stop the run
@@ -145,11 +160,105 @@ def load(path):
         return [json.loads(x) for x in f]
 
 
-def X(rows):
-    a = np.array([[np.nan if r.get(k) is None else r[k] for k in F.FEATS] for r in rows], float)
-    j = F.FEATS.index('n_close')   # real/flipped rows see only the top events (<= 7 others); injected rows see all
-    a[:, j] = np.minimum(a[:, j], 7.0)
+NMAX = 8         # events per star (and kind) that are scored: the top NMAX by SES ...
+SES_POOL = 5.0   # ... among the non-edge events with SES >= SES_POOL (what st_scan.py writes)
+
+
+def top_pool(ev, nmax=NMAX, ses_min=SES_POOL):
+    """The scan's per-star event pool: non-edge events with SES >= ses_min, the nmax highest SES. Rows without an
+    'edge' key count as non-edge (st_scan.py writes only non-edge events)."""
+    lst = [e for e in ev if not e.get('edge') and e.get('ses') is not None and e['ses'] >= ses_min]
+    lst.sort(key=lambda e: -e['ses'])
+    return lst[:nmax]
+
+
+def event_pool(rows, nmax=NMAX, ses_min=SES_POOL):
+    """top_pool() per (kic, kind): the one event selection used for candidate lists (scan and training stars),
+    the flipped control and, per injection, the completeness test."""
+    by = {}
+    for r in rows:
+        by.setdefault((r['kic'], r['kind']), []).append(r)
+    out = []
+    for lst in by.values():
+        out += top_pool(lst, nmax, ses_min)
+    return out
+
+
+MODEL_FEATS = tuple(k for k in F.FEATS if k != 'nshare')   # nshare has another scale in a catalogue scan: post-cut
+
+
+def X(rows, feats=F.FEATS):
+    a = np.array([[np.nan if r.get(k) is None else r[k] for k in feats] for r in rows], float)
+    if 'n_close' in feats:   # n_close counts the star's other events >= 0.75 SES; capped as for a top-8 list
+        j = feats.index('n_close')
+        a[:, j] = np.minimum(a[:, j], 7.0)
     return a
+
+
+def Xm(rows):
+    """Feature matrix of the production classifier (st_score.py): FEATS without nshare."""
+    return X(rows, MODEL_FEATS)
+
+
+def injection_pool(info, inj_rows, real_rows):
+    """The event pool the scan would score on the injected light curve. New event files (info['inj_pool']) hold
+    the injected curve's own pool (kinds inj/inj_bg, in_pool True). Older files hold only the matched events: then
+    the pool is approximated by the star's real-curve events away from the injected transits plus the matched
+    events, cut to the same top_pool (the real rows are themselves only a top-8 list, so a real event displaced by
+    an injection near it cannot be replaced: approximate)."""
+    if info.get('inj_pool'):
+        return top_pool([r for r in inj_rows if r.get('in_pool', True)])
+    ts, dd = info['inj_t'], info['inj_dur'] / 24
+    near = lambda t: any(abs(t - c) < max(0.5, dd) for c in ts)
+    return top_pool([e for e in real_rows if not near(e['t'])] + [r for r in inj_rows if r['kind'] == 'inj'])
+
+
+def injection_recovered(info, pool, thr):
+    """star_candidates() on the injected curve's pool returns a single (one injected transit) or double (two)
+    whose times are the injected ones."""
+    if not any(r['kind'] == 'inj' for r in pool):
+        return False
+    ts, dd = info['inj_t'], info['inj_dur'] / 24
+    near = lambda t: any(abs(t - c) < max(0.5, dd) for c in ts)
+    c = star_candidates(pool, [r['score'] for r in pool], thr, thr)
+    if not c:
+        return False
+    c = c[0]
+    return c['kind'] == ('double' if info['ntr'] == 2 else 'single') and all(near(t) for t in c['t'])
+
+
+def dbin(d):
+    return '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
+
+
+def completeness(rows, thrs, kics=None):
+    """Injection completeness through the candidate path: per injection, injection_pool() then
+    injection_recovered(). rows: the event table with 'score' set on every real/inj/inj_bg row of the stars in
+    `kics` (default all). Returns {thr: {bin: [fraction, n]}} with peak-depth, box-depth (0.9 x peak, the
+    trapezoid's mean over its duration), duration and transit-count bins."""
+    realby, injby, info = {}, {}, {}
+    for r in rows:
+        if kics is not None and r['kic'] not in kics:
+            continue
+        if r['kind'] == 'real':
+            realby.setdefault(r['kic'], []).append(r)
+        elif r['kind'] in ('inj', 'inj_bg'):
+            injby.setdefault(r['inj_id'], []).append(r)
+            info.setdefault(r['inj_id'], r)
+        elif r['kind'] == 'inj_miss':
+            info[r['inj_id']] = r
+    out = {}
+    pools = {iid: injection_pool(r, injby.get(iid, []), realby.get(r['kic'], [])) for iid, r in info.items()}
+    for thr in thrs:
+        bins = {}
+        for iid, r in info.items():
+            ok = injection_recovered(r, pools[iid], thr)
+            d, u = r['inj_depth'], r['inj_dur']
+            for key in ('all', dbin(d), 'box ' + dbin(0.9 * d), '4-8h' if u < 8 else '8-17h' if u < 17 else '17-20h',
+                        f"ntr{r['ntr']}"):
+                bins.setdefault(key, []).append(ok)
+        out[thr] = {k: [round(sum(v) / len(v), 3), len(v)] for k, v in sorted(bins.items())}
+    return out
 
 
 def star_candidates(rows, score, thr1, thr2, sec=0.75):
@@ -199,7 +308,7 @@ def fit_stage(path, outdir, seed=1):
     os.makedirs(outdir, exist_ok=True)
     rows = load(path)
     add_nshare(rows)
-    ev = [r for r in rows if r['kind'] in ('real', 'flip', 'glitch', 'inj')]
+    ev = [r for r in rows if r['kind'] in ('real', 'flip', 'glitch', 'inj', 'inj_bg')]
     kics = sorted({r['kic'] for r in rows})
     rng = np.random.default_rng(seed)
     test = set(rng.choice(kics, size=int(0.4 * len(kics)), replace=False).tolist())
@@ -208,9 +317,9 @@ def fit_stage(path, outdir, seed=1):
                                          l2_regularization=1.0, random_state=seed)
     y = np.array([r['label'] for r in tr])
     w = np.where(y == 1, 1.0, (y == 1).sum() / max(1, (y == 0).sum()))   # balance the classes
-    clf.fit(X(tr), y, sample_weight=w)
+    clf.fit(Xm(tr), y, sample_weight=w)
     te = [r for r in ev if r['kic'] in test]
-    sc = clf.predict_proba(X(te))[:, 1]
+    sc = clf.predict_proba(Xm(te))[:, 1]
     for r, s in zip(te, sc):
         r['score'] = float(s)
     # per-event AUC on held-out stars: injections vs flipped/glitch
@@ -218,38 +327,24 @@ def fit_stage(path, outdir, seed=1):
     lab = [(r['label'], r['score']) for r in te if r['label'] in (0, 1)]
     auc = roc_auc_score([a for a, _ in lab], [b for _, b in lab]) if lab else float('nan')
     rep = dict(n_train_events=len(tr), n_test_stars=len(test), auc_test=auc, thresholds=[])
-    real = [r for r in te if r['kind'] == 'real']
-    flip = [r for r in te if r['kind'] == 'flip']
-    inj = [r for r in te if r['kind'] == 'inj']
-    miss = [r for r in rows if r['kind'] == 'inj_miss' and r['kic'] in test]
-    for thr in (0.5, 0.7, 0.8, 0.9, 0.95, 0.98):
+    real = event_pool([r for r in te if r['kind'] == 'real'])
+    flip = event_pool([r for r in te if r['kind'] == 'flip'])
+    thrs = (0.5, 0.7, 0.8, 0.9, 0.95, 0.98)
+    comp = completeness(rows, thrs, kics=test)   # the same candidate path as the real/flipped lists
+    for thr in thrs:
         cr = star_candidates(real, [r['score'] for r in real], thr, thr)
         cf = star_candidates(flip, [r['score'] for r in flip], thr, thr)
-        # injection completeness: an injection counts if every injected event is matched by a test event
-        # scoring >= thr (per-event; the per-star candidate rule is checked on the real/flipped counts)
-        hit = {}
-        for r in inj:
-            if r['score'] >= thr:
-                hit.setdefault(r['inj_id'], set()).add(r['match'])
-        info = {r['inj_id']: r for r in inj}
-        info.update({r['inj_id']: r for r in miss})
-        bins = {}
-        for iid, r in info.items():
-            ok = len(hit.get(iid, ())) >= r['ntr']   # every injected transit matched by its own event
-            d = r['inj_depth']
-            db = '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
-            bins.setdefault(db, []).append(ok)
         rep['thresholds'].append(dict(
             thr=thr, real_single=sum(c['kind'] == 'single' for c in cr), real_double=sum(c['kind'] == 'double' for c in cr),
             flip_single=sum(c['kind'] == 'single' for c in cf), flip_double=sum(c['kind'] == 'double' for c in cf),
-            completeness={k: round(sum(v) / len(v), 3) for k, v in sorted(bins.items())}))
+            completeness=comp[thr]))
     imp = None
     try:
         from sklearn.inspection import permutation_importance
         lab_rows = [r for r in te if r['label'] in (0, 1)]
-        pi = permutation_importance(clf, X(lab_rows), np.array([r['label'] for r in lab_rows]), n_repeats=3,
+        pi = permutation_importance(clf, Xm(lab_rows), np.array([r['label'] for r in lab_rows]), n_repeats=3,
                                     random_state=seed, scoring='roc_auc')
-        imp = sorted(zip(F.FEATS, pi.importances_mean.round(4).tolist()), key=lambda x: -x[1])
+        imp = sorted(zip(MODEL_FEATS, pi.importances_mean.round(4).tolist()), key=lambda x: -x[1])
     except Exception as e:
         imp = str(e)
     rep['importance'] = imp
@@ -259,6 +354,9 @@ def fit_stage(path, outdir, seed=1):
             fo.write(json.dumps(r) + '\n')
     import pickle
     pickle.dump(clf, open(os.path.join(outdir, 'model.pkl'), 'wb'))
+    # the stars this model was trained on: st_score.py must never use it to score them (same-star leakage)
+    with open(os.path.join(outdir, 'model_train_kics.txt'), 'w') as fo:
+        fo.write('\n'.join(str(k) for k in sorted({r['kic'] for r in tr})) + '\n')
     print(json.dumps({k: v for k, v in rep.items() if k != 'importance'}, indent=1))
     print('importance', imp)
 

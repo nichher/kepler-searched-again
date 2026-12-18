@@ -31,12 +31,34 @@ MERGE = 0.5
 EDGE = 0.5
 
 
+BKJD_OFFSET = 2454833.0          # BKJD = BJD - 2454833
+BKJD_RANGE = (-2000.0, 3000.0)   # plausible epochs (Kepler data span BKJD ~120-1600; epochs may be propagated)
+
+
+def to_bkjd(t0):
+    """Epoch in BKJD from BKJD, full BJD (pscomppars pl_tranmid, ~2.45e6) or BJD - 2400000 (Kirk 2016 bjd0, ~5e4).
+    Returns None for a value that is none of these (e.g. BJD - 2450000), so a mis-converted epoch never masks the
+    wrong times silently."""
+    t0 = float(t0)
+    if not math.isfinite(t0):
+        return None
+    if t0 > 2.4e6:
+        t0 -= BKJD_OFFSET
+    elif 4.0e4 < t0 < 1.0e5:
+        t0 -= BKJD_OFFSET - 2400000.0
+    return t0 if BKJD_RANGE[0] <= t0 <= BKJD_RANGE[1] else None
+
+
 def load_known(path):
+    """kic -> [(period_d, epoch_bkjd, duration_h)]. The epoch column is converted with to_bkjd() (raw BJD and
+    BJD - 2400000 values are accepted); rows whose epoch is out of range after conversion are skipped."""
     k = defaultdict(list)
     with open(path) as f:
         for r in csv.DictReader(f):
             try:
-                kic, p, t0 = int(r['kic']), float(r['period_d']), float(r['epoch_bkjd'])
+                kic, p, t0 = int(r['kic']), float(r['period_d']), to_bkjd(r['epoch_bkjd'])
+                if t0 is None:
+                    continue
                 # blank durations (5 confirmed long-period planets; Kirk EBs, whose stars are excluded from the
                 # candidate lists by eb_stars()): central-transit duration of a Sun-like star at this period
                 d = float(r['duration_h']) if (r.get('duration_h') or '').strip() else max(8.0, 13.0 * (p / 365.25) ** (1 / 3))
