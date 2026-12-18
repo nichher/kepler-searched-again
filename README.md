@@ -6,17 +6,25 @@ search was not built to find.**
 
 [Results page](https://nichher.github.io/kepler-tps-rewrite/) ·
 [Videos](https://nichher.github.io/kepler-tps-rewrite/#videos) ·
-[Rules fixed before results](FREEZE.md)
+[Signals and evidence](candidates/README.md) ·
+[Rules fixed before results](FREEZE.md) ·
+[Reproduce the top signal](https://nichher.github.io/kepler-tps-rewrite/#reproduce)
 
 <a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Project trailer" width="100%"></a>
 
-> **Status (18 Dec 2026):** the main search of about 180,000 stars is done, and the vetter, the GPU search
-> and several side searches have been improved since (see [Current status](#current-status-2026-12-18)).
-> A number of signals survive our checks, but **none is a confirmed planet or a planet candidate yet**, and
-> individual signals are deliberately not listed here until they have been checked further. The K2 and
-> 1-minute-cadence searches have finished (the 1-minute search found no planet); the side projects,
-> including what did not work, are under [Stretch goals](#stretch-goals-what-we-tried). Every signal is checked
-> against the NASA archive, ExoFOP, SIMBAD, arXiv, OpenAlex and published Kepler searches before it is called new.
+<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Top-signal trailer" width="100%"></a>
+
+![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
+
+> **Status (18 Dec 2026):** the top signal of interest is a 24.25-day, about Earth-sized
+> signal beside NASA candidate K04815.01 on KIC 7287677, in no NASA list. A false-alarm test on 17,856
+> noise-only stars (flipped or season-scrambled light curves) passed no signal under 50 days, so this one
+> and three other short-period signals stay on the list. A single
+> 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
+> confirmed planet or a planet candidate yet.** The K2 and 1-minute-cadence searches have finished (38 K2
+> signals of interest; the 1-minute search found no planet); the main side projects, including what did not work, are under
+> [Stretch goals](#stretch-goals-what-we-tried). A check against the NASA archive, ExoFOP, SIMBAD, arXiv, OpenAlex and other published
+> Kepler searches found no earlier report of any of these signals ([details](docs/literature_check.md)). The vetter, the GPU search and several side searches were improved on 18 Dec (see [Current status](#current-status-2026-12-18)).
 > Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
 
 | | |
@@ -113,20 +121,36 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   circumbinary planets.
 - **Comparison with NASA's own TPS code:** in progress. One difference so far was traced to NASA's veto loop
   removing quarter-edge events, which our search does not do.
-- **Signals of interest:** a few survive every check so far. They are not listed here: each needs more checks
-  (and, where possible, other telescopes) first, and **none is a planet candidate yet**.
-- **False-alarm test:** the same search and vetter run on 17,856 stars whose light curves were flipped or
-  season-scrambled. Under 50 days noise passes far fewer signals than the real data; over 50 days it passes
-  about as many, so long-period signals are not candidates on the search alone.
-- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to see), NASA's
-  archive tables, and the literature and archive check `tools/analysis/lit_check.py`: every signal is matched by star
-  and period against the NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, arXiv, OpenAlex
-  and the candidate tables of independent Kepler searches, and labelled KNOWN, EB_STAR, IN_PAPERS or NEW (see
-  "Literature check" under Run). It also found a bug that hid 2,494 known eclipsing binaries from our earlier
-  cross-matches (fixed).
-- **Still running:** the calibrated centroid check (PR #13), the background-stars runs (B02, B03), the
-  unusual-transit wobble false-alarm test and the weirdness search on all ~200,000 stars, the NASA-code
-  comparison, and the vetter auto-improvement loop (see [Stretch goals](#stretch-goals-what-we-tried)).
+- **Signals of interest** (details, and what would confirm or rule out each one, in
+  [candidates/README.md](candidates/README.md) and [FREEZE.md](FREEZE.md)). **None is a planet candidate yet.**
+  - KIC 7287677, 24.25 days: the strongest. About 1.1 Earth radii if it is a planet, beside NASA's
+    candidate K04815.01 (18.37 days) on the same star. Passes every check so far. A pixel check puts the dip's light centre
+    1.2 arcsec from the star, within the normal scatter for signals that are on target, so it neither clears
+    nor blames a neighbour.
+  - KIC 10284655: one 15-hour transit, on the target star by a pixel-level check; about 3.6 Earth radii if a planet.
+  - Kepler-512 (KIC 11259686), 18.52 days: may be an eclipsing binary on a faint star 1.7 arcsec away;
+    a telescope observation can decide.
+  - KIC 12166755, 22.91 days: weak; the period matches the star's rotation, so more likely the star itself.
+  - KIC 11822200, 41.05 days: kept by the false-alarm test.
+- **Checks done:** TESS (`tools/analysis/tess_check.py`; the leading signals are too shallow for TESS to see;
+  it rules out one weaker signal and marks another as a likely eclipsing binary), NASA's archive tables, a
+  literature search, and the false-alarm test: the same search and vetter
+  on 17,856 stars whose light curves were flipped or season-scrambled. Under 50 days noise passed nothing
+  (at most 11.6 false passes expected in main06–09, against 27 new real ones); over 50 days about 20 are
+  expected, against 19 real ones, so long-period signals are not candidates on the search alone.
+- **Literature and archive check (new stage):** `tools/analysis/lit_check.py` checks every candidate against the
+  NASA Exoplanet Archive (KOI, TCE, TOI and planet tables), ExoFOP, SIMBAD, arXiv, OpenAlex and the candidate
+  tables of independent Kepler searches, matching by star and period (ADS and Semantic Scholar join when their
+  keys are set), and labels each one KNOWN, EB_STAR, IN_PAPERS or NEW. It runs on free GitHub runners (see
+  "Literature check" under Run). First run, 245 signals: none of the five signals of interest has an earlier
+  report; 5 weaker signals were already reported (KIC 7037405, a known eclipsing binary; KIC 8867434 and 7592165,
+  candidates from the ARPS search of 2019; KIC 5566612, a phase-curve hot Jupiter candidate from 2017). It also
+  found a bug that hid 2,494 known eclipsing binaries from our earlier cross-matches (fixed).
+  [Full results](docs/literature_check.md).
+- **Still running:** deep checks of the 38 K2 signals of interest, the calibrated centroid check (PR #13),
+  the unusual-transit wobble false-alarm test and the weirdness search on all ~200,000 stars, all on free
+  machines (see [Stretch goals](#stretch-goals-what-we-tried)). The background-stars runs, the NASA-code
+  comparison and the vetter auto-improvement loop are described above.
 
 ## Stretch goals: what we tried
 
@@ -136,22 +160,22 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 
 | Stretch goal | What we tried | Cost | Result | Status |
 |---|---|---|---|---|
-| **K2 search** | The same GPU search on every K2 light curve: 430,745 of 431,030 star-campaigns, 10 RTX 3090s on Vast plus two smaller reruns, and a false-alarm run on ~40,000 flipped light curves | Approved up to $11; exact cost not yet totalled from Vast's bill | 172 strong signals not in NASA's K2 table; the flipped run gave 0 pure-noise detections. After removing catalogued signals, eclipsing binaries and very deep dips, a short list is left for follow-up ([results/k2](https://github.com/nichher/kepler-tps-rewrite/blob/k2-run/results/k2/README.md)) | Search done; follow-up (Gaia neighbours, community K2 catalogs such as Kruse 2019 and Zink 2021, pixel centroids) not done yet |
-| **1-minute-cadence search** | Ultra-short periods (0.06–2 days, 15-minute to 2-hour transits) in the 1-minute light curves: 5,297 stars, 24,254 star-months | About $7 (about 16.7 GPU-hours) | 3,448 detections, 1,498 matching known signals; 46 known ultra-short-period KOIs found, 18 missed. After review fixes, almost every row without a hard flag was a pulsating star; the few left look more likely stellar or from a fainter neighbour than a planet | Done; nothing ruled a planet |
-| **Glow (phase-curve) search** | Reflected light, Doppler beaming and ellipsoidal modulation of close-in planets, which NASA's pipeline never searched, on many-core rented CPUs and free runners (`tools/analysis/glow_search.py`) | First run $4.86; rerun about $5 on Vast plus Oracle and Vultr credits | First run covered 151,734 of 200,038 stars: 102 survivors, 55 of them known. After review fixes the search was rerun on all 200,038 stars: 158 strong signals after sanity cuts, about a third with no known signal. Most would be 20–80 Jupiter masses if real, so brown dwarfs or small stars rather than planets. The lowest-mass ones were checked in depth (season-by-season amplitudes, per-pixel maps, Gaia neighbours) and look like starspots, binaries or neighbouring stars | Rerun and follow-up done; nothing ruled a planet |
+| **K2 search** | The same GPU search on every K2 light curve: 430,745 of 431,030 star-campaigns, 10 RTX 3090s on Vast plus two smaller reruns, and a false-alarm run on ~40,000 flipped light curves | Approved up to $11; exact cost not yet totalled from Vast's bill | 172 strong signals not in NASA's K2 table; the flipped run gave 0 pure-noise detections. 79 already catalogued, 49 look like eclipsing binaries, 6 deeper than 1%, leaving **38 signals of interest** ([results/k2](https://github.com/nichher/kepler-tps-rewrite/blob/k2-run/results/k2/README.md)) | Search done; follow-up (Gaia neighbours, community K2 catalogs such as Kruse 2019 and Zink 2021, pixel centroids) not done yet |
+| **1-minute-cadence search** | Ultra-short periods (0.06–2 days, 15-minute to 2-hour transits) in the 1-minute light curves: 5,297 stars, 24,254 star-months | About $7 (about 16.7 GPU-hours) | 3,448 detections, 1,498 matching known signals; 46 known ultra-short-period KOIs found, 18 missed. After review fixes 67 rows had no hard flag, almost all pulsating stars; the two left (KIC 9776474 at 0.526 days, and a 0.2815-day signal in the theta Cygni aperture) both look more likely stellar or from a fainter neighbour than a planet | Done; nothing ruled a planet |
+| **Glow (phase-curve) search** | Reflected light, Doppler beaming and ellipsoidal modulation of close-in planets, which NASA's pipeline never searched, on many-core rented CPUs and free runners (`tools/analysis/glow_search.py`) | First run $4.86; rerun about $5 on Vast plus Oracle and Vultr credits | First run covered 151,734 of 200,038 stars: 102 survivors, 55 of them known. After review fixes the search was rerun on all 200,038 stars: 158 strong signals after sanity cuts, 51 with no known signal. Most would be 20–80 Jupiter masses if real, so brown dwarfs or small stars rather than planets. The five lowest-mass ones were checked in depth (season-by-season amplitudes, per-pixel maps, Gaia neighbours): four look like starspots, a binary or a neighbouring star, and KIC 8911885 (3.26 days) is still open, though its period matches the star's main brightness variation, so spots are the likelier cause | Rerun and follow-up done; nothing ruled a planet |
 | **Background stars** | Searching the fainter stars that fall in the pixel stamps of Kepler's targets, not just the targets themselves (branch `stretch/background-stars`, PR #12; B02 and B03 on `bigrun-launch`) | About $14 for the first stages (stage 2 about $4.70, full-run part A at most about $9); B02 and B03 are paced to available credit | On 10,000 background sources the real sky passed 1 weak signal (19.6 days, 125 ppm) and the flipped control passed 2, so the test **did not beat noise**. 38 of the 50 searchable DR25 KOI hosts had their KOI recovered. After method fixes, full-run part A searched 47,791 of 65,892 sources; the rest go into a retry | Runs in progress on interruptible Vast GPUs (bid at most $0.15/hour): the B02 calibrated set at about $0.26-0.30 per 1,000 sources so far; B03 (all 406,548 sources) approved and starting, paced to the available credit |
 | **Centroid check** | Measuring whether the light dip moves on the sky (a sign the signal comes from a neighbour), vetter v2.4 (PR #13) | Free (GitHub runners) | Comparing each star with the same test at random times showed the old (v2.3) centroid score was **miscalibrated**: it flagged noise as offsets. After calibration no star reaches 3 sigma, and the offset errors (1 to 15 arcsec) are too large to clear a star either. So the earlier "blend" calls that rested on this score no longer hold; those stars are now "centroid inconclusive". Where the new per-quarter fit can't give an answer, the old pooled test is used as a fallback. Re-vetting all 11,387 main-run signals with it changes about 10 verdicts (about 7 newly pass, 3 newly fail; an estimate until the re-run finishes) | Calibrated version under review |
-| **Short-period signal triage** | Kitty (an AI collaborator) checked the new short-period signals against Gaia neighbours and eclipsing-binary catalogs | Free | From Kitty's notes: a few planet-like, a few unclear, the rest blends, eclipsing binaries or the star itself. The blend calls that used the old centroid score no longer hold and need other evidence (Gaia neighbours, depth by season) | Partly reopened |
-| **False-alarm test** | The same search and vetter on 17,856 stars with flipped or season-scrambled light curves | Small part of the main-run cost | Under 50 days the real data passes clearly more than noise does. Over 50 days, about as many as noise: not candidates on the search alone | Done |
-| **TESS and radial-velocity check** | Looked for the leads in TESS data (`tools/analysis/tess_check.py`) and checked for published radial-velocity data | Free | The leading signals are too shallow for TESS. We found no radial-velocity data that decides any lead | Done |
-| **Literature and catalog check** | Checked every Kepler candidate against NASA's archive tables, ExoFOP, SIMBAD, arXiv, OpenAlex and other published Kepler searches (`tools/analysis/lit_check.py`; the K2 signals are still to check) | Free | None of the leading signals has an earlier report; a few weaker ones were already reported. It also found a bug that hid 2,494 known eclipsing binaries from earlier cross-matches (fixed) | Done |
+| **Short-period signal triage** | Kitty (an AI collaborator) checked the 28 new short-period signals against Gaia neighbours and eclipsing-binary catalogs | Free | From Kitty's notes: 6 planet-like, 2 unclear, the rest blends, eclipsing binaries or the star itself. The blend calls that used the old centroid score no longer hold and need other evidence (Gaia neighbours, depth by season) | Partly reopened |
+| **False-alarm test** | The same search and vetter on 17,856 stars with flipped or season-scrambled light curves | Small part of the main-run cost | Under 50 days, 27 real passes against at most 12 from noise: real signals. Over 50 days, about as many as noise: not candidates on the search alone | Done |
+| **TESS and radial-velocity check** | Looked for the leads in TESS data (`tools/analysis/tess_check.py`) and checked for published radial-velocity data | Free | Leading signals are too shallow for TESS; it rules out one weaker signal and marks another as a likely eclipsing binary. We found no radial-velocity data that decides any lead | Done |
+| **Literature and catalog check** | Checked every Kepler candidate against NASA's archive tables, ExoFOP, SIMBAD, arXiv, OpenAlex and other published Kepler searches (`tools/analysis/lit_check.py`; the K2 signals are still to check) | Free | None of the five signals of interest has an earlier report; 5 weaker signals were already reported (listed above). It also found a bug that hid 2,494 known eclipsing binaries from earlier cross-matches (fixed) | Done |
 | **Self-lensing binaries** | A search for white dwarfs magnifying their companion (upward blips instead of dips) | Small | Worked on the 5 known self-lensing binaries; nothing new in the first 4,349 pilot stars searched | Done; nothing found |
 | **ExoMiner cross-check** | Score new signals with NASA's machine-learning vetter | Free | ExoMiner's released weights do not cover Kepler, so it cannot score new Kepler signals; NASA's published DR25 per-TCE scores are used instead | Not usable for new signals |
 | **Re-whitening** | A different noise whitening to find the later planets of multi-planet systems | Small | Recovered fewer of NASA's later detections (54 of 129, against 64 without it) | Not adopted |
 | **Faster GPU fold** | A rewritten fold kernel | Small | Slower than the existing kernel | Dropped |
 | **Wobble-tolerant search** | A fold that lets each transit shift in time, to catch planets whose transits wobble (timing variations) | Free (GitHub runners) | Mixed: in planted-planet tests at a 1 % false-alarm level the tolerant fold recovered slightly more wobbling planets than the plain fold (e.g. 16 vs 15 of 31), but far fewer steady ones (12 vs 24 of 28), and at 5 % it was tied or behind. No clear overall gain | Dropped; not worth a GPU version. The test had limits (the flipped-curve veto was applied to the noise threshold but not to the planted planets) |
 | **Faster detrending and TLS** | Ported the `wotan` robust detrending to C and CUDA (checked against wotan to about 1e-15), and profiled the limb-darkened Transit Least Squares search (`transitleastsquares` 2.3) on CPUs and a GPU | About $1.45 | The ports are correct but not faster: wotan already does a 4-year light curve in about 12 ms, and the CUDA version is slower than the C one (consumer GPUs are slow in double precision). TLS already ships a fast GPU backend (about 4 s per 4-year star), so no port was needed | Not adopted for speed; TLS kept for re-scoring candidates ([details](https://github.com/nichher/kepler-tps-rewrite/blob/followup-ports/docs/followup_ports.md)) |
-| **Weirdness search** | An anomaly score over every light curve, to find signals that look like neither a planet, a star nor a known glitch, tested on known oddballs | Free | Pilot on 10,000 stars: nothing artificial. Boyajian's (Tabby's) star ranked 6th of 9,860 random stars, and heartbeat binaries mostly land in the top 1%. The oddest unexplained signals were flares and red giants, plus three stars with large repeating bursts (probably pulsating stars) and one star that looks like a heartbeat binary not in published lists | Full run on all ~200,000 stars queued on free runners |
+| **Weirdness search** | An anomaly score over every light curve, to find signals that look like neither a planet, a star nor a known glitch, tested on known oddballs | Free | Pilot on 10,000 stars: nothing artificial. Boyajian's (Tabby's) star ranked 6th of 9,860 random stars, and heartbeat binaries mostly land in the top 1%. The oddest unexplained signals were flares and red giants, plus three stars with large repeating bursts (probably pulsating stars) and KIC 8386982, which looks like a heartbeat binary not in published lists | Full run on all ~200,000 stars queued on free runners |
 | **TESS FFI single-dip pilot** | Looked for single dips in TESS full-frame images for stars in the Kepler field | Free | TESS is too faint and sparse for the Kepler field: 19 of 27 known planets could not be tested at all | Dropped; TESS cannot check single transits here |
 | **Planet-host sub-threshold stage** | A search below the normal threshold (MES 6.5-7.1) on about 3,069 KOI host stars, to find extra planets in known systems, with inverted light curves as the false-alarm control | Small | 31 survivors in the real light curves against about 32 expected from the flipped control, so no excess over noise | Stopped; nothing to follow up |
 | **Restricted-period false-alarm calibration** | Calibrating false alarms with a cheaper search restricted to 8-65 days | Small | Did not reproduce the full search's false alarms: harmonics and glitch combinations pile into the band, so false alarms were inflated. Calibration has to use the full period grid | Dropped; full-grid control used instead |
