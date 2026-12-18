@@ -9,14 +9,17 @@ Contrast curve per target = the shallowest (most conservative) 5-sigma delta-mag
 >= 30 PSF stars (all exposures if none qualifies), written as CC_OUTDIR/<id>_F146.csv in the
 TRICERATOPS format "separation_arcsec,delta_mag" with no header; the saturated core (below the first
 measured separation) is written as delta_mag 0 = no constraint.
-Blend test: a companion dKp magnitudes fainter can mimic an observed depth d only if d * 10^(0.4 dKp) <= 1,
-i.e. dKp <= dm_max = -2.5 log10(d). dKp is bracketed from dF146: optical contrast is at least the
+Blend test: a companion dKp magnitudes fainter than the target, blended into the aperture, can produce an observed depth d only if
+d * (1 + 10^(0.4 dKp)) <= 1 (flux dilution F_c/(F_p+F_c); dm_max = -2.5 log10(d) is the large-dKp limit). dKp is bracketed from dF146: optical contrast is at least the
 near-IR contrast for a redder (cooler/background-reddened) companion, so dKp >= dF146 is the usual case;
-we report the needed eclipse depth for dKp = dF146 (most pessimistic) and for dKp = dF146 + 1.
+we report the needed eclipse depth d*(1+10^(0.4 dKp)) for dKp = dF146 (the most favourable bound, optimistic),
+dF146 + 1 and dF146 + 2 (late-M / reddened background companions).
 """
 import sys, csv, json, glob, math, os
 import numpy as np
 
+# fixed-PA residuals of saturated stars' PSF (empirical, from the Kepler-tile audit): companions at dF146 6-8, 1.2-1.6" on these PAs are flagged psf_art
+SPIKE_PA = [11, 25, 51, 95, 117, 130, 165, 190, 214, 230, 262, 287, 312, 357]
 tg = {t['id']: t for t in csv.DictReader(open(sys.argv[1]))}; img, ccdir, out = sys.argv[2:5]
 os.makedirs(ccdir, exist_ok=True)
 rows = []
@@ -67,12 +70,17 @@ for tid, t in tg.items():
     if not comps:
         rows.append(dict(base, n_comp=0))
     for c in sorted(comps, key=lambda c: c['sep']):
-        need0 = depth * 10 ** (0.4 * c['dF146']) if depth else None
+        # flux dilution: d_obs = d_comp * F_c / (F_p + F_c)  ->  d_comp = d_obs * (1 + 10^(0.4 dKp))
+        need = lambda off: depth * (1.0 + 10 ** (0.4 * (c['dF146'] + off))) if depth else None
+        need0, need1, need2 = need(0), need(1), need(2)
+        art = int(c['ring'] or (6.0 <= c['dF146'] <= 8.0 and 1.2 <= c['sep'] <= 1.6 and min(abs((c['pa'] - a + 180) % 360 - 180) for a in SPIKE_PA) < 4))
         rows.append(dict(base, n_comp=len(comps), sep=round(c['sep'], 2), pa=c['pa'], dE=round(c['dE'], 2), dN=round(c['dN'], 2),
                          dF146=round(c['dF146'], 2), n_det=c['n'], snr=c['snr'], psf_ring=int(c['ring']),
+                         psf_art=art,
                          ecl_needed_dKp_eq_dF146=round(need0, 4) if need0 else None,
-                         ecl_needed_dKp_plus1=round(need0 * 2.512, 4) if need0 else None,
-                         can_host=('' if need0 is None else 'yes' if need0 * 2.512 <= 1 else 'only if dKp~dF146' if need0 <= 1 else 'no')))
+                         ecl_needed_dKp_plus1=round(need1, 4) if need0 else None,
+                         ecl_needed_dKp_plus2=round(need2, 4) if need0 else None,
+                         can_host=('' if need0 is None else 'yes' if need2 <= 1 else 'if dKp<=dF146+1' if need1 <= 1 else 'only if dKp~dF146' if need0 <= 1 else 'no')))
 keys = []
 for r in rows:
     keys += [k for k in r if k not in keys]

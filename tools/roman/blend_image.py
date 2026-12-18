@@ -1,7 +1,7 @@
 """Pixel-level companion search and contrast curves around stars in Roman WFI L2 images.
 
 usage: blend_image.py TARGETS.csv OUTDIR FP.json [FP.json ...]
-  TARGETS.csv: id,ra,dec  (degrees). For each target, every covering exposure (capped by BI_MAXPF per
+  TARGETS.csv: id,ra,dec[,kepmag]  (degrees; kepmag only used with BI_FORCE=1 to start the flux of a saturated host). For each target, every covering exposure (capped by BI_MAXPF per
   program+filter, default 2) is downloaded from the public AWS bucket (L2 ASDF ~200 MB + L4 catalog),
   processed and deleted. Needs: numpy, scipy, pandas, pyarrow, asdf, lz4, matplotlib (Path).
 Per exposure:
@@ -29,6 +29,7 @@ KC = 3                      # matched-filter kernel half-size (px)
 RMAX = 4.5                  # arcsec searched around the target
 BAD = 1 | 2                 # DQ: do-not-use, saturated
 MAXPF = int(os.environ.get('BI_MAXPF', 2))
+FORCE = os.environ.get('BI_FORCE', '') == '1'   # fit the primary at the target (KIC) position instead of the nearest catalog source (saturated hosts missing from the catalog)
 
 
 def fetch(url, tries=3):
@@ -107,7 +108,7 @@ def shifted(P, dx, dy, shape, cx, cy):
     return out
 
 
-def fit_sources(img, w, P, cx, cy, srcs):
+def fit_sources(img, w, P, cx, cy, srcs, prior=None):
     """Joint fit: background + sum F_i PSF(x_i, y_i). srcs: list of (dx, dy, F) starting values (relative to cx, cy)."""
     n = len(srcs)
     def model(p):
@@ -118,13 +119,19 @@ def fit_sources(img, w, P, cx, cy, srcs):
     p0 = [0.0]
     for dx, dy, F in srcs:
         p0 += [F, dx, dy]
-    res = optimize.least_squares(lambda p: ((model(p) - img) * w).ravel(), p0, x_scale='jac', max_nfev=400)
+    def fun(p):
+        r = ((model(p) - img) * w).ravel()
+        if prior is not None:                              # keep the primary within `sig` pixels of its expected position (prior = (x, y, sig))
+            r = np.r_[r, (p[2] - prior[0]) / prior[2] * 1e3 * float(np.median(np.abs(w[w > 0]))), (p[3] - prior[1]) / prior[2] * 1e3 * float(np.median(np.abs(w[w > 0])))]
+        return r
+    res = optimize.least_squares(fun, p0, x_scale='jac', max_nfev=400)
     return res.x, model(res.x)
 
 
-def analyse(tid, ra0, de0, d, dq, err, cat, prog, filt, expname):
+def analyse(tid, ra0, de0, d, dq, err, cat, prog, filt, expname, kp=None):
     good = (cat.kron_flux > 0) & np.isfinite(cat.kron_abmag)
     zp = float(np.nanmedian(cat.kron_abmag[good] + 2.5 * np.log10(cat.kron_flux[good])))
+    cat = cat.assign(ra_psf=cat.ra_psf.where(np.isfinite(cat.ra_psf), cat.ra), dec_psf=cat.dec_psf.where(np.isfinite(cat.dec_psf), cat.dec))
     s = np.hypot((cat.ra_psf - ra0) * math.cos(math.radians(de0)) * 3600, (cat.dec_psf - de0) * 3600)
     if not np.isfinite(s).any() or s.min() > 2.0:
         return dict(id=tid, exp=expname, status='no catalog source within 2" of the target')
@@ -142,10 +149,24 @@ def analyse(tid, ra0, de0, d, dq, err, cat, prog, filt, expname):
     w = np.where(bad, 0.0, 1.0 / np.where(bad, 1.0, e))
     img = np.where(bad, 0.0, img)
     nsat = int(((q & 2) > 0)[R - 3:R + 4, R - 3:R + 4].sum())
+    if FORCE:                                              # saturated bleed trails are not always flagged in DQ: mask the bright core and its trail by value (pixels above 3% of the peak within 20 px, dilated 3 px)
+        kxp, kyp = R + t.x_psf - xi, R + t.y_psf - yi
+        box = img[R - 15:R + 16, R - 15:R + 16]; thr = 0.03 * np.nanmax(box)
+        core = (img > thr) & (np.hypot(*np.mgrid[:img.shape[0], :img.shape[1]] - R) < 20)
+        if core.sum() >= 4:
+            core = ndimage.binary_dilation(core, iterations=3); bad |= core; w = np.where(bad, 0.0, w); nsat = max(nsat, int(core.sum()))
+        img = np.where(bad, 0.0, img)
     cx = cy = float(R)
+    kx, ky = cx + t.x_psf - xi, cy + t.y_psf - yi          # pixel position of the catalog source
     F0 = float(t.psf_flux) / fscale if t.psf_flux > 0 else float(img[R - 2:R + 3, R - 2:R + 3].sum())
-    p, m1 = fit_sources(img, w, P, cx + t.x_psf - xi, cy + t.y_psf - yi, [(0.0, 0.0, F0)])
-    Fp = p[1]; px, py = cx + t.x_psf - xi + p[2], cy + t.y_psf - yi + p[3]
+    if FORCE:                                              # KIC position in pixels: dE,dN = A (dx,dy) + o  ->  (dx,dy) = -A^-1 o for the star at dE=dN=0
+        dk = -np.linalg.solve(A, np.array([oE, oN])); kx, ky = kx + dk[0], ky + dk[1]
+        if kp is not None:                                 # start the flux from the Kepler magnitude (F146 ~ Kp - 0.8 for FGK dwarfs): the masked core carries no flux information
+            F0 = 10 ** (-0.4 * (kp - 0.8 - zp)) / fscale
+        else:
+          F0 = max(F0, 5.0 * float(np.clip(img[int(round(ky)) - 8:int(round(ky)) + 9, int(round(kx)) - 8:int(round(kx)) + 9], 0, None).sum()))
+    p, m1 = fit_sources(img, w, P, kx, ky, [(0.0, 0.0, F0)], prior=(0.0, 0.0, 3.0) if FORCE else None)
+    Fp = p[1]; px, py = kx + p[2], ky + p[3]
     resid = (img - m1) * (w > 0)
     # matched filter on the residual
     iv = w ** 2
@@ -169,15 +190,20 @@ def analyse(tid, ra0, de0, d, dq, err, cat, prog, filt, expname):
         scat[sel] = sd
         lim = 5 * sd
         # matched-filter flux is on the compact-kernel scale: convert to total flux with the kernel's flux fraction
-        curve.append([round(0.5 * (a + b), 3), round(float(-2.5 * math.log10(lim / (Fp * KFRAC))) if lim > 0 else 99.0, 3)])
+        # injection-recovery (inject_test.py): the matched-filter flux is already total flux; at >= 0.6" the 5-sigma curve is
+        # then 0.0-0.5 mag conservative, below 0.6" self-subtraction by the primary fit makes it optimistic, so inside 0.6"
+        # the compact-kernel fraction is kept as a conservative penalty and the curve starts at 0.5"
+        lm = lim / Fp if 0.5 * (a + b) >= 0.6 else lim / (Fp * KFRAC)
+        if 0.5 * (a + b) >= 0.5:
+            curve.append([round(0.5 * (a + b), 3), round(float(-2.5 * math.log10(lm)) if lim > 0 else 99.0, 3)])
     snr = np.where(ok, f / scat, 0); snr2 = np.where(ok, f / ferr, 0)
     peaks = (snr > 5) & (snr2 > 5) & (sepmap > 0.15) & (sepmap < RMAX) & (f == ndimage.maximum_filter(np.where(ok, f, -np.inf), size=5))
     comps = []
     cand = sorted(zip(yy[peaks], xx[peaks]), key=lambda c: -f[c])[:10]
     if cand:
-        srcs = [(px - cx, py - cy, Fp)] + [(c[1] - cx, c[0] - cy, float(f[c]) / KFRAC) for c in cand]
+        srcs = [(px - cx, py - cy, Fp)] + [(c[1] - cx, c[0] - cy, float(f[c])) for c in cand]
         pj, _ = fit_sources(img, w, P, cx, cy, srcs)
-        Fp = pj[1]
+        Fp = pj[1]; px, py = cx + pj[2], cy + pj[3]
         for i, c in enumerate(cand):
             Fc, dx, dy = pj[4 + 3 * i], pj[5 + 3 * i] - pj[2], pj[6 + 3 * i] - pj[3]
             dE, dN = A @ np.array([dx, dy])
@@ -186,7 +212,7 @@ def analyse(tid, ra0, de0, d, dq, err, cat, prog, filt, expname):
             comps.append(dict(sep=round(float(math.hypot(dE, dN)), 3), pa=round(float(math.degrees(math.atan2(dE, dN)) % 360), 1),
                               dE=round(float(dE), 3), dN=round(float(dN), 3), dmag=round(float(-2.5 * math.log10(Fc / Fp)), 3),
                               snr=round(float(snr[c]), 1), mag=round(zp - 2.5 * math.log10(Fc * fscale), 3)))
-    pE, pN = A @ np.array([px - (cx + t.x_psf - xi), py - (cy + t.y_psf - yi)])
+    pE, pN = A @ np.array([px - (cx + t.x_psf - xi), py - (cy + t.y_psf - yi)])   # offset of the fitted primary from the catalog source
     return dict(id=tid, exp=expname, prog=prog, filt=filt, status='ok', zp=round(zp, 4), pixscale=round(pixscale, 5), n_affine=nA,
                 n_psf_stars=npsf, primary_mag=round(zp - 2.5 * math.log10(Fp * fscale), 3), primary_mag_cat=round(zp - 2.5 * math.log10(max(t.psf_flux, 1e-30)), 3),
                 primary_ra=float(t.ra_psf + (pE / 3600) / math.cos(math.radians(de0))), primary_dec=float(t.dec_psf + pN / 3600),
@@ -227,7 +253,7 @@ def main():
             print('FAILED', n, repr(ex)[:200], flush=True); continue
         for i in todo:
             try:
-                r = analyse(tg[i]['id'], float(tg[i]['ra']), float(tg[i]['dec']), d, dq, er, cat, prog, filt, n.replace('_cal.asdf', ''))
+                r = analyse(tg[i]['id'], float(tg[i]['ra']), float(tg[i]['dec']), d, dq, er, cat, prog, filt, n.replace('_cal.asdf', ''), float(tg[i]['kepmag']) if tg[i].get('kepmag') else None)
             except Exception as ex:
                 r = dict(id=tg[i]['id'], exp=n, status='error ' + repr(ex)[:200])
             json.dump(r, open(f"{out}/{tg[i]['id']}__{n.replace('_cal.asdf', '')}.json", 'w'))

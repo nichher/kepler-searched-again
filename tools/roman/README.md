@@ -13,5 +13,11 @@ These are free tools that read public Roman WFI data straight from `s3://stpubda
 | `fetch_cats.py PROG DET FILT OUT.npy` | Downloads the per-exposure L4 source catalogs (parquet, about 4.5 MB each) and keeps the photometry columns. |
 | `build_lc.py IN.npy OUT.npz [psf_flux\|aper04_flux]` | Cross-matches the catalogs into light curves over the largest same-pointing group, with an ensemble zero point. |
 | `lc_quality.py OUT.npz` | Reports precision per exposure and per 1-h bin, and runs a crude 1-h box-dip scan. |
+| `blend_fetch.py` | Fetches every covering exposure's L4 catalogue for a target list (per-exposure sources within a few arcsec). |
+| `blend_image.py TARGETS.csv OUT FP.json...` | PSF-subtracts each target in the L2 image, finds companions (matched filter + joint fit) and writes a 5-sigma contrast curve. `BI_FORCE=1` fits the primary at the target position and masks a saturated core and bleed trail by value. |
+| `blend_report.py` | Merges the exposures: confirmed companions, TRICERATOPS-format contrast curve, blend test d*(1+10^(0.4 dKp)) <= 1 for dKp = dF146 + 0, 1, 2. |
+| `inject_test.py RA DEC EXPOSURE OUT.json` | Injection-recovery test of `blend_image.py` (recovered delta-mag and completeness versus separation and contrast). |
+| `koi_census.py` | Catalogue-level companion census of all KOI hosts in the Kepler tile, with optional Gaia DR3 cross-match. |
+| `koi_image_census.py` | Image-level census on a sample of hosts, compared with the catalogue-level census on the same hosts. |
 
 Results so far are summarised in `docs/roman_pilot.md`. Star-level outputs stay private.
