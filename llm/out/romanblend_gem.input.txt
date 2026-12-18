@@ -1,0 +1,555 @@
+You are an independent senior reviewer (astronomical image analysis, Python). Find real problems; do not pad. Each finding: severity, file and line (listings are numbered), what goes wrong and when, smallest fix. Say "verified correct" briefly for parts you checked.
+
+## This job
+These scripts use Roman Space Telescope WFI F146 calibrated exposures and per-exposure source catalogues (0.11"/pixel, public commissioning data of the Kepler field) to (1) list sources within 4" of target stars, (2) build an empirical PSF, subtract it and search for close companions, (3) measure a 5-sigma contrast curve versus separation, written as separation,delta-mag CSV for the TRICERATOPS false-positive calculator, (4) decide whether a companion is bright enough to host an observed transit depth (delta-mag limit dm_max = -2.5 log10(depth)), and (5) run a companion census over all Kepler Objects of Interest. Known issue to consider: PSF diffraction-ring/spike residuals at ~1.4-1.5" at fixed position angles are detected as fake companions with delta-mag ~7; saturated primaries. Focus on: astrometry (WCS, cos(dec), position-angle convention East of North), photometric zero points and aperture corrections, how the contrast curve is computed (noise in annuli, small-sample statistics, whether a 5-sigma limit is really 5 sigma, effect of PSF-subtraction self-subtraction), saturation handling, artefact rejection, the dm_max logic (dilution, band conversion F146 vs Kepler band), and anything that would make a contrast curve too optimistic.
+
+
+===== FILE: llm/facts/romanblend/blend_fetch.py (97 lines) =====
+     1	"""Pull Roman L4 per-exposure source catalogs around a list of stars (blend audit).
+     2	
+     3	usage: blend_fetch.py TARGETS.csv OUT_PREFIX FP_1087.json [FP_1043.json ...]
+     4	  TARGETS.csv : id,ra,dec[,...]  (degrees, any epoch; matching radius below absorbs proper motion)
+     5	  options (env): BF_R      radius in arcsec kept around each target          (default 6)
+     6	                 BF_MAXPF  max exposures per target per (program, filter)     (default 2; 0 = all)
+     7	                 BF_THREADS download threads                                 (default 8)
+     8	Writes OUT_PREFIX_src.csv   one row per (target, exposure, catalog source within R)
+     9	       OUT_PREFIX_exp.csv   one row per exposure: zeropoint and 5-sigma limiting magnitude
+    10	Catalogs come from the public AWS open-data bucket (stpubdata, no credentials, no egress fee).
+    11	"""
+    12	import sys, os, io, csv, json, urllib.request, concurrent.futures as cf
+    13	import numpy as np, pyarrow.parquet as pq
+    14	from matplotlib.path import Path
+    15	
+    16	R = float(os.environ.get('BF_R', 6)); MAXPF = int(os.environ.get('BF_MAXPF', 2)); NT = int(os.environ.get('BF_THREADS', 8))
+    17	COLS = ['ra_psf', 'dec_psf', 'ra', 'dec', 'psf_flux', 'psf_flux_err', 'aper02_flux', 'kron_flux', 'kron_abmag',
+    18	        'psf_flags', 'warning_flags', 'image_flags', 'is_extended', 'sharpness', 'det_significance', 'psf_gof']
+    19	
+    20	tg = list(csv.DictReader(open(sys.argv[1]))); out = sys.argv[2]
+    21	xy = np.array([[float(t['ra']), float(t['dec'])] for t in tg])
+    22	fps = []
+    23	for f in sys.argv[3:]:
+    24	    for e in json.load(open(f)):
+    25	        if len(e.get('poly', [])) == 8:
+    26	            fps.append(e)
+    27	
+    28	# which exposures cover which targets (bounding box, then polygon); cap per (target, program, filter)
+    29	cover = {}
+    30	for e in fps:
+    31	    p = np.array(e['poly'], float).reshape(4, 2); lo, hi = p.min(0), p.max(0)
+    32	    m = np.where((xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1]))[0]
+    33	    if len(m):
+    34	        for i in m[Path(p).contains_points(xy[m])]:
+    35	            cover.setdefault(int(i), []).append(e['n'])
+    36	need = {}
+    37	for i, ns in cover.items():
+    38	    seen = {}
+    39	    for n in sorted(ns):
+    40	        key = (n[2:6], n.split('_')[-2])           # program, filter
+    41	        seen[key] = seen.get(key, 0) + 1
+    42	        if MAXPF and seen[key] > MAXPF:
+    43	            continue
+    44	        need.setdefault(n, []).append(i)
+    45	print(f'{len(tg)} targets, {len(cover)} covered, {len(need)} catalogs to read', flush=True)
+    46	
+    47	
+    48	def one(n):
+    49	    c = n.replace('_cal.asdf', '_cat.parquet'); prog = n[2:6]
+    50	    url = f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L4/{c}'
+    51	    for k in range(3):
+    52	        try:
+    53	            df = pq.read_table(io.BytesIO(urllib.request.urlopen(url, timeout=120).read()), columns=COLS).to_pandas()
+    54	            break
+    55	        except Exception as ex:      # transient S3/network errors: retry, then report
+    56	            err = repr(ex)
+    57	    else:
+    58	        return n, None, err
+    59	    ra = df.ra_psf.where(np.isfinite(df.ra_psf), df.ra).to_numpy(); de = df.dec_psf.where(np.isfinite(df.dec_psf), df.dec).to_numpy()
+    60	    good = (df.kron_flux > 0) & np.isfinite(df.kron_abmag)
+    61	    zp = float(np.nanmedian(df.kron_abmag[good] + 2.5 * np.log10(df.kron_flux[good]))) if good.sum() > 20 else np.nan
+    62	    snr = (df.psf_flux / df.psf_flux_err).to_numpy(); mag = zp - 2.5 * np.log10(np.clip(df.psf_flux.to_numpy(), 1e-30, None))
+    63	    sel = np.isfinite(snr) & (snr > 3) & (snr < 30) & np.isfinite(mag)
+    64	    if sel.sum() > 30:                # 5-sigma limit from the mag vs log(SNR) relation
+    65	        a, b = np.polyfit(np.log10(snr[sel]), mag[sel], 1); mlim = float(a * np.log10(5) + b)
+    66	    else:
+    67	        mlim = np.nan
+    68	    rows = []
+    69	    for i in need[n]:
+    70	        t0, d0 = xy[i]
+    71	        dE = (ra - t0) * np.cos(np.radians(d0)) * 3600; dN = (de - d0) * 3600; s = np.hypot(dE, dN)
+    72	        for j in np.where(s < R)[0]:
+    73	            r = df.iloc[j]
+    74	            rows.append(dict(id=tg[i]['id'], exp=n, prog=prog, filt=n.split('_')[-2], ra=ra[j], dec=de[j],
+    75	                             sep_kic=round(float(s[j]), 3), psf_flux=float(r.psf_flux), psf_flux_err=float(r.psf_flux_err),
+    76	                             aper02_flux=float(r.aper02_flux), mag=round(float(mag[j]), 3), psf_flags=int(r.psf_flags),
+    77	                             warning_flags=int(r.warning_flags), image_flags=int(r.image_flags), ext=int(bool(r.is_extended)),
+    78	                             sharp=float(r.sharpness), detsig=float(r.det_significance), gof=float(r.psf_gof)))
+    79	    return n, dict(exp=n, prog=prog, filt=n.split('_')[-2], zp=zp, mlim5=mlim, nsrc=len(df)), rows
+    80	
+    81	
+    82	fs = open(out + '_src.csv', 'w'); fe = open(out + '_exp.csv', 'w'); ws = we = None; bad = 0; done = 0
+    83	with cf.ThreadPoolExecutor(NT) as ex:
+    84	    for n, e, rows in ex.map(one, sorted(need)):
+    85	        done += 1
+    86	        if e is None:
+    87	            bad += 1; print('FAILED', n, rows[:200], flush=True); continue
+    88	        if we is None:
+    89	            we = csv.DictWriter(fe, fieldnames=list(e)); we.writeheader()
+    90	        we.writerow(e)
+    91	        for r in rows:
+    92	            if ws is None:
+    93	                ws = csv.DictWriter(fs, fieldnames=list(r)); ws.writeheader()
+    94	            ws.writerow(r)
+    95	        if done % 500 == 0:
+    96	            print(done, 'catalogs', flush=True); fs.flush(); fe.flush()
+    97	print(f'done {done}, failed {bad}')
+
+
+===== FILE: llm/facts/romanblend/blend_image.py (238 lines) =====
+     1	"""Pixel-level companion search and contrast curves around stars in Roman WFI L2 images.
+     2	
+     3	usage: blend_image.py TARGETS.csv OUTDIR FP.json [FP.json ...]
+     4	  TARGETS.csv: id,ra,dec  (degrees). For each target, every covering exposure (capped by BI_MAXPF per
+     5	  program+filter, default 2) is downloaded from the public AWS bucket (L2 ASDF ~200 MB + L4 catalog),
+     6	  processed and deleted. Needs: numpy, scipy, pandas, pyarrow, asdf, lz4, matplotlib (Path).
+     7	Per exposure:
+     8	  1. local pixel->sky affine from the L4 catalog (ra_psf/dec_psf vs x_psf/y_psf of nearby stars);
+     9	  2. empirical PSF: median of registered, normalised stamps of isolated, unsaturated catalog stars nearby;
+    10	  3. fit the target (flux, sub-pixel position, background) on unsaturated pixels and subtract it
+    11	     (pixels with DQ bits 1 or 2 = do-not-use / saturated are excluded everywhere);
+    12	  4. matched-filter flux map of the residual; companions = peaks above 5 x the robust scatter of the map
+    13	     in their separation annulus and above 5 sigma from the error array; refined by a joint fit;
+    14	  5. contrast curve: delta-mag of a 5 x (annulus scatter) point source vs separation, 0.15-4.0".
+    15	Writes OUTDIR/<id>__<exposure>.json, one per target exposure. Fluxes are on the catalog psf_flux scale
+    16	(ratio of fitted PSF fluxes to catalog psf_flux for the PSF stars); magnitudes use the catalog
+    17	kron_abmag zeropoint (F146 etc. AB).
+    18	"""
+    19	import sys, os, io, csv, json, math, time, urllib.request, warnings
+    20	import numpy as np, pandas as pd, pyarrow.parquet as pq
+    21	from scipy import ndimage, optimize
+    22	from matplotlib.path import Path
+    23	warnings.filterwarnings('ignore')
+    24	import asdf
+    25	
+    26	BASE = 'https://stpubdata.s3.amazonaws.com/roman/public'
+    27	H = 12                      # PSF stamp half-size (px)
+    28	KC = 3                      # matched-filter kernel half-size (px)
+    29	RMAX = 4.5                  # arcsec searched around the target
+    30	BAD = 1 | 2                 # DQ: do-not-use, saturated
+    31	MAXPF = int(os.environ.get('BI_MAXPF', 2))
+    32	
+    33	
+    34	def fetch(url, tries=3):
+    35	    for k in range(tries):
+    36	        try:
+    37	            return urllib.request.urlopen(url, timeout=300).read()
+    38	        except Exception as ex:
+    39	            err = ex; time.sleep(5 * (k + 1))
+    40	    raise err
+    41	
+    42	
+    43	def cutout(a, x, y, h):
+    44	    xi, yi = int(round(x)), int(round(y))
+    45	    if yi - h < 0 or xi - h < 0 or yi + h + 1 > a.shape[0] or xi + h + 1 > a.shape[1]:
+    46	        return None, xi, yi
+    47	    return a[yi - h:yi + h + 1, xi - h:xi + h + 1], xi, yi
+    48	
+    49	
+    50	def affine(cat, x0, y0, ra0, de0):
+    51	    """Least-squares (dE, dN) arcsec = A @ (dx, dy) from catalog stars within 400 px."""
+    52	    c = cat[np.isfinite(cat.ra_psf) & np.isfinite(cat.x_psf)]
+    53	    c = c[np.hypot(c.x_psf - x0, c.y_psf - y0) < 400]
+    54	    dx = (c.x_psf - x0).to_numpy(); dy = (c.y_psf - y0).to_numpy()
+    55	    dE = ((c.ra_psf - ra0) * math.cos(math.radians(de0)) * 3600).to_numpy(); dN = ((c.dec_psf - de0) * 3600).to_numpy()
+    56	    M = np.c_[dx, dy, np.ones_like(dx)]
+    57	    aE = np.linalg.lstsq(M, dE, rcond=None)[0]; aN = np.linalg.lstsq(M, dN, rcond=None)[0]
+    58	    return np.array([[aE[0], aE[1]], [aN[0], aN[1]]]), (aE[2], aN[2]), len(c)
+    59	
+    60	
+    61	def build_psf(d, dq, cat, x0, y0, zp):
+    62	    mag = zp - 2.5 * np.log10(np.clip(cat.psf_flux.to_numpy(), 1e-30, None))
+    63	    c = cat.assign(mag=mag)
+    64	    c = c[np.isfinite(c.x_psf) & (np.hypot(c.x_psf - x0, c.y_psf - y0) < 700) & (np.hypot(c.x_psf - x0, c.y_psf - y0) > 30)
+    65	          & (c.mag > 16.5) & (c.mag < 20.5)]
+    66	    xs = cat.x_psf.to_numpy(); ys = cat.y_psf.to_numpy(); fl = cat.psf_flux.to_numpy()
+    67	    stamps, used = [], []
+    68	    for _, s in c.sort_values('mag').iterrows():
+    69	        r = np.hypot(xs - s.x_psf, ys - s.y_psf)
+    70	        if np.any((r > 0.5) & (r < 25) & (fl > 0.02 * s.psf_flux)):
+    71	            continue                                   # a neighbour inside the stamp
+    72	        st, xi, yi = cutout(d, s.x_psf, s.y_psf, H + 2); q, _, _ = cutout(dq, s.x_psf, s.y_psf, H + 2)
+    73	        if st is None or np.any(q & 2):
+    74	            continue                                   # saturated anywhere in the stamp
+    75	        badp = ((q & 1) > 0) | ~np.isfinite(st)
+    76	        if badp[H - 1:H + 6, H - 1:H + 6].any() or badp.mean() > 0.05:
+    77	            continue                                   # bad pixel in the core, or too many bad pixels
+    78	        st = np.where(badp, np.nan, st)
+    79	        st = st - np.nanmedian(np.r_[st[0], st[-1], st[:, 0], st[:, -1]])
+    80	        sh = (yi - s.y_psf, xi - s.x_psf)
+    81	        msk = ndimage.shift((~badp).astype(float), sh, order=1, mode='constant')[2:-2, 2:-2]
+    82	        st = ndimage.shift(np.where(badp, 0.0, st), sh, order=3, mode='nearest')[2:-2, 2:-2]
+    83	        st[msk < 0.99] = np.nan
+    84	        tot = np.nansum(st[H - 6:H + 7, H - 6:H + 7])     # normalise on the inner 13x13 (bad pixels only outside the core)
+    85	        if tot <= 0:
+    86	            continue
+    87	        stamps.append(st / tot); used.append(s.psf_flux / tot)
+    88	        if len(stamps) >= 40:
+    89	            break
+    90	    if len(stamps) < 5:
+    91	        return None, None, len(stamps)
+    92	    P = np.nanmedian(stamps, 0); P = np.where(np.isfinite(P), P, 0.0); P /= P.sum()
+    93	    kin = float(P[H - 6:H + 7, H - 6:H + 7].sum())      # inner-13x13 fraction of the unit-sum PSF
+    94	    # stamps were normalised on the inner 13x13, so catalog flux = used * (fitted total flux * kin)
+    95	    return P, float(np.median(used)) * kin, len(stamps)
+    96	
+    97	
+    98	def shifted(P, dx, dy, shape, cx, cy):
+    99	    """PSF P centred at (cx+dx, cy+dy) in an array of `shape` (pixel indices)."""
+   100	    out = np.zeros(shape)
+   101	    xi, yi = int(round(cx + dx)), int(round(cy + dy))
+   102	    S = ndimage.shift(P, (cy + dy - yi, cx + dx - xi), order=3, mode='constant')
+   103	    y0, x0 = yi - H, xi - H
+   104	    ya, xa = max(0, y0), max(0, x0); yb, xb = min(shape[0], y0 + 2 * H + 1), min(shape[1], x0 + 2 * H + 1)
+   105	    if yb > ya and xb > xa:
+   106	        out[ya:yb, xa:xb] = S[ya - y0:yb - y0, xa - x0:xb - x0]
+   107	    return out
+   108	
+   109	
+   110	def fit_sources(img, w, P, cx, cy, srcs):
+   111	    """Joint fit: background + sum F_i PSF(x_i, y_i). srcs: list of (dx, dy, F) starting values (relative to cx, cy)."""
+   112	    n = len(srcs)
+   113	    def model(p):
+   114	        m = np.full(img.shape, p[0])
+   115	        for i in range(n):
+   116	            m += p[1 + 3 * i] * shifted(P, p[2 + 3 * i], p[3 + 3 * i], img.shape, cx, cy)
+   117	        return m
+   118	    p0 = [0.0]
+   119	    for dx, dy, F in srcs:
+   120	        p0 += [F, dx, dy]
+   121	    res = optimize.least_squares(lambda p: ((model(p) - img) * w).ravel(), p0, x_scale='jac', max_nfev=400)
+   122	    return res.x, model(res.x)
+   123	
+   124	
+   125	def analyse(tid, ra0, de0, d, dq, err, cat, prog, filt, expname):
+   126	    good = (cat.kron_flux > 0) & np.isfinite(cat.kron_abmag)
+   127	    zp = float(np.nanmedian(cat.kron_abmag[good] + 2.5 * np.log10(cat.kron_flux[good])))
+   128	    s = np.hypot((cat.ra_psf - ra0) * math.cos(math.radians(de0)) * 3600, (cat.dec_psf - de0) * 3600)
+   129	    if not np.isfinite(s).any() or s.min() > 2.0:
+   130	        return dict(id=tid, exp=expname, status='no catalog source within 2" of the target')
+   131	    t = cat.loc[s.idxmin()]
+   132	    A, (oE, oN), nA = affine(cat, t.x_psf, t.y_psf, ra0, de0)
+   133	    pixscale = math.sqrt(abs(np.linalg.det(A)))
+   134	    P, fscale, npsf = build_psf(d, dq, cat, t.x_psf, t.y_psf, zp)
+   135	    if P is None:
+   136	        return dict(id=tid, exp=expname, status=f'PSF build failed ({npsf} stars)')
+   137	    R = int(math.ceil(RMAX / pixscale)) + H + 2
+   138	    img, xi, yi = cutout(d, t.x_psf, t.y_psf, R); q, _, _ = cutout(dq, t.x_psf, t.y_psf, R); e, _, _ = cutout(err, t.x_psf, t.y_psf, R)
+   139	    if img is None:
+   140	        return dict(id=tid, exp=expname, status='target too close to the detector edge')
+   141	    bad = ((q & BAD) > 0) | ~np.isfinite(img) | ~np.isfinite(e) | (e <= 0)
+   142	    w = np.where(bad, 0.0, 1.0 / np.where(bad, 1.0, e))
+   143	    img = np.where(bad, 0.0, img)
+   144	    nsat = int(((q & 2) > 0)[R - 3:R + 4, R - 3:R + 4].sum())
+   145	    cx = cy = float(R)
+   146	    F0 = float(t.psf_flux) / fscale if t.psf_flux > 0 else float(img[R - 2:R + 3, R - 2:R + 3].sum())
+   147	    p, m1 = fit_sources(img, w, P, cx + t.x_psf - xi, cy + t.y_psf - yi, [(0.0, 0.0, F0)])
+   148	    Fp = p[1]; px, py = cx + t.x_psf - xi + p[2], cy + t.y_psf - yi + p[3]
+   149	    resid = (img - m1) * (w > 0)
+   150	    # matched filter on the residual
+   151	    iv = w ** 2
+   152	    K = P[H - KC:H + KC + 1, H - KC:H + KC + 1]          # compact core kernel: the masked primary core stays local
+   153	    num = ndimage.correlate(resid * iv, K, mode='constant'); den = ndimage.correlate(iv, K ** 2, mode='constant')
+   154	    with np.errstate(divide='ignore', invalid='ignore'):
+   155	        f = num / den; ferr = 1.0 / np.sqrt(den)
+   156	    KFRAC = float(K.sum())
+   157	    yy, xx = np.mgrid[:img.shape[0], :img.shape[1]]
+   158	    dxp, dyp = xx - px, yy - py
+   159	    sepmap = np.hypot(*(A @ np.vstack([dxp.ravel(), dyp.ravel()]))).reshape(img.shape)
+   160	    cov = ndimage.correlate((w > 0).astype(float), K ** 2, mode='constant') / float((K ** 2).sum())
+   161	    ok = np.isfinite(f) & np.isfinite(ferr) & (cov > 0.7)       # at least 70% of the kernel weight on usable pixels
+   162	    edges = np.arange(0.15, 4.05, 0.1)
+   163	    curve, scat = [], np.full(img.shape, np.nan)
+   164	    for a, b in zip(edges[:-1], edges[1:]):
+   165	        sel = ok & (sepmap >= a) & (sepmap < b)
+   166	        if sel.sum() < 8:
+   167	            continue
+   168	        v = f[sel]; sd = 1.4826 * np.median(np.abs(v - np.median(v)))
+   169	        scat[sel] = sd
+   170	        lim = 5 * sd
+   171	        # matched-filter flux is on the compact-kernel scale: convert to total flux with the kernel's flux fraction
+   172	        curve.append([round(0.5 * (a + b), 3), round(float(-2.5 * math.log10(lim / (Fp * KFRAC))) if lim > 0 else 99.0, 3)])
+   173	    snr = np.where(ok, f / scat, 0); snr2 = np.where(ok, f / ferr, 0)
+   174	    peaks = (snr > 5) & (snr2 > 5) & (sepmap > 0.15) & (sepmap < RMAX) & (f == ndimage.maximum_filter(np.where(ok, f, -np.inf), size=5))
+   175	    comps = []
+   176	    cand = sorted(zip(yy[peaks], xx[peaks]), key=lambda c: -f[c])[:10]
+   177	    if cand:
+   178	        srcs = [(px - cx, py - cy, Fp)] + [(c[1] - cx, c[0] - cy, float(f[c]) / KFRAC) for c in cand]
+   179	        pj, _ = fit_sources(img, w, P, cx, cy, srcs)
+   180	        Fp = pj[1]
+   181	        for i, c in enumerate(cand):
+   182	            Fc, dx, dy = pj[4 + 3 * i], pj[5 + 3 * i] - pj[2], pj[6 + 3 * i] - pj[3]
+   183	            dE, dN = A @ np.array([dx, dy])
+   184	            if Fc <= 0:
+   185	                continue
+   186	            comps.append(dict(sep=round(float(math.hypot(dE, dN)), 3), pa=round(float(math.degrees(math.atan2(dE, dN)) % 360), 1),
+   187	                              dE=round(float(dE), 3), dN=round(float(dN), 3), dmag=round(float(-2.5 * math.log10(Fc / Fp)), 3),
+   188	                              snr=round(float(snr[c]), 1), mag=round(zp - 2.5 * math.log10(Fc * fscale), 3)))
+   189	    pE, pN = A @ np.array([px - (cx + t.x_psf - xi), py - (cy + t.y_psf - yi)])
+   190	    return dict(id=tid, exp=expname, prog=prog, filt=filt, status='ok', zp=round(zp, 4), pixscale=round(pixscale, 5), n_affine=nA,
+   191	                n_psf_stars=npsf, primary_mag=round(zp - 2.5 * math.log10(Fp * fscale), 3), primary_mag_cat=round(zp - 2.5 * math.log10(max(t.psf_flux, 1e-30)), 3),
+   192	                primary_ra=float(t.ra_psf + (pE / 3600) / math.cos(math.radians(de0))), primary_dec=float(t.dec_psf + pN / 3600),
+   193	                n_saturated_core=nsat, companions=sorted(comps, key=lambda c: c['sep']), contrast=curve)
+   194	
+   195	
+   196	def main():
+   197	    tg = list(csv.DictReader(open(sys.argv[1]))); out = sys.argv[2]; os.makedirs(out, exist_ok=True)
+   198	    fps = [e for f in sys.argv[3:] for e in json.load(open(f)) if len(e.get('poly', [])) == 8]
+   199	    xy = np.array([[float(t['ra']), float(t['dec'])] for t in tg])
+   200	    need = {}
+   201	    for e in fps:
+   202	        p = np.array(e['poly'], float).reshape(4, 2); lo, hi = p.min(0), p.max(0)
+   203	        m = np.where((xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1]))[0]
+   204	        for i in (m[Path(p).contains_points(xy[m])] if len(m) else []):
+   205	            need.setdefault(e['n'], []).append(int(i))
+   206	    # cap exposures per (target, program, filter)
+   207	    count, plan = {}, {}
+   208	    for n in sorted(need):
+   209	        for i in need[n]:
+   210	            k = (i, n[2:6], n.split('_')[-2]); count[k] = count.get(k, 0) + 1
+   211	            if MAXPF and count[k] > MAXPF:
+   212	                continue
+   213	            plan.setdefault(n, []).append(i)
+   214	    print(f'{len(tg)} targets, {len(plan)} images', flush=True)
+   215	    for k, n in enumerate(sorted(plan)):
+   216	        todo = [i for i in plan[n] if not os.path.exists(f"{out}/{tg[i]['id']}__{n.replace('_cal.asdf', '')}.json")]
+   217	        if not todo:
+   218	            continue
+   219	        prog, filt = n[2:6], n.split('_')[-2]
+   220	        try:
+   221	            cat = pq.read_table(io.BytesIO(fetch(f"{BASE}/{prog}/L4/{n.replace('_cal.asdf', '_cat.parquet')}"))).to_pandas()
+   222	            tmp = f'{out}/_tmp.asdf'; open(tmp, 'wb').write(fetch(f'{BASE}/{prog}/L2/{n}'))
+   223	            with asdf.open(tmp, lazy_load=True, memmap=False) as af:
+   224	                rr = af.tree['roman']; d = np.asarray(rr['data'], float); dq = np.asarray(rr['dq']); er = np.asarray(rr['err'], float)
+   225	            os.remove(tmp)
+   226	        except Exception as ex:
+   227	            print('FAILED', n, repr(ex)[:200], flush=True); continue
+   228	        for i in todo:
+   229	            try:
+   230	                r = analyse(tg[i]['id'], float(tg[i]['ra']), float(tg[i]['dec']), d, dq, er, cat, prog, filt, n.replace('_cal.asdf', ''))
+   231	            except Exception as ex:
+   232	                r = dict(id=tg[i]['id'], exp=n, status='error ' + repr(ex)[:200])
+   233	            json.dump(r, open(f"{out}/{tg[i]['id']}__{n.replace('_cal.asdf', '')}.json", 'w'))
+   234	        print(k + 1, '/', len(plan), n, flush=True)
+   235	
+   236	
+   237	if __name__ == '__main__':
+   238	    main()
+
+
+===== FILE: llm/facts/romanblend/blend_report.py (80 lines) =====
+     1	"""Merge blend_image.py results per target: confirmed companions, contrast curve, delta-m_max blend test.
+     2	
+     3	usage: blend_report.py TARGETS.csv IMGDIR CC_OUTDIR OUT.csv
+     4	  TARGETS.csv: id,ra,dec[,kepmag,depth_ppm,...]; depth_ppm = observed transit depth (optional)
+     5	A companion is "confirmed" when it is found in >= 2 exposures within 0.2" (or in the only exposure).
+     6	Sources at 1.25-1.65" that appear at >= 3 position angles in one exposure are flagged 'psf-ring'
+     7	(the F146 PSF residual has a ring of knots there for stars with saturated cores).
+     8	Contrast curve per target = the shallowest (most conservative) 5-sigma delta-mag over exposures with
+     9	>= 30 PSF stars (all exposures if none qualifies), written as CC_OUTDIR/<id>_F146.csv in the
+    10	TRICERATOPS format "separation_arcsec,delta_mag" with no header; the saturated core (below the first
+    11	measured separation) is written as delta_mag 0 = no constraint.
+    12	Blend test: a companion dKp magnitudes fainter can mimic an observed depth d only if d * 10^(0.4 dKp) <= 1,
+    13	i.e. dKp <= dm_max = -2.5 log10(d). dKp is bracketed from dF146: optical contrast is at least the
+    14	near-IR contrast for a redder (cooler/background-reddened) companion, so dKp >= dF146 is the usual case;
+    15	we report the needed eclipse depth for dKp = dF146 (most pessimistic) and for dKp = dF146 + 1.
+    16	"""
+    17	import sys, csv, json, glob, math, os
+    18	import numpy as np
+    19	
+    20	tg = {t['id']: t for t in csv.DictReader(open(sys.argv[1]))}; img, ccdir, out = sys.argv[2:5]
+    21	os.makedirs(ccdir, exist_ok=True)
+    22	rows = []
+    23	for tid, t in tg.items():
+    24	    rs = [json.load(open(f)) for f in sorted(glob.glob(f'{img}/{tid}__*.json'))]
+    25	    ok = [r for r in rs if r.get('status') == 'ok']
+    26	    if not ok:
+    27	        rows.append(dict(id=tid, n_exp=len(rs), status=(rs[0]['status'] if rs else 'not covered'))); continue
+    28	    best = [r for r in ok if r['n_psf_stars'] >= 30] or ok
+    29	    pm = float(np.median([r['primary_mag'] for r in best]))
+    30	    # contrast curve: most conservative over the good exposures
+    31	    seps = sorted({c[0] for r in best for c in r['contrast']})
+    32	    cc = []
+    33	    for s in seps:
+    34	        v = [c[1] for r in best for c in r['contrast'] if c[0] == s]
+    35	        if len(v) == len(best):
+    36	            cc.append((s, min(v)))
+    37	    with open(f'{ccdir}/{tid}_F146.csv', 'w') as f:
+    38	        if cc:
+    39	            f.write(f'0.0,0.0\n{cc[0][0] - 0.01:.3f},0.0\n')
+    40	            for s, d in cc:
+    41	                f.write(f'{s:.3f},{d:.3f}\n')
+    42	    # companions
+    43	    for r in ok:
+    44	        ring = [c for c in r['companions'] if 1.25 <= c['sep'] <= 1.65]
+    45	        for c in r['companions']:
+    46	            c['ring'] = len(ring) >= 3 and 1.25 <= c['sep'] <= 1.65
+    47	    comps = []
+    48	    for i, r in enumerate(ok):
+    49	        for c in r['companions']:
+    50	            if c.get('used'):
+    51	                continue
+    52	            grp = [c]
+    53	            for r2 in ok[i + 1:]:
+    54	                for c2 in r2['companions']:
+    55	                    if not c2.get('used') and math.hypot(c['dE'] - c2['dE'], c['dN'] - c2['dN']) < 0.2:
+    56	                        c2['used'] = True; grp.append(c2); break
+    57	            if len(grp) >= min(2, len(ok)):
+    58	                comps.append(dict(sep=np.mean([g['sep'] for g in grp]), pa=grp[0]['pa'], dE=np.mean([g['dE'] for g in grp]), dN=np.mean([g['dN'] for g in grp]),
+    59	                                  dF146=float(np.median([g['mag'] for g in grp])) - pm, n=len(grp), ring=all(g['ring'] for g in grp),
+    60	                                  snr=max(g['snr'] for g in grp)))
+    61	    depth = float(t['depth_ppm']) * 1e-6 if t.get('depth_ppm') not in (None, '') else None
+    62	    dmmax = -2.5 * math.log10(depth) if depth else None
+    63	    base = dict(id=tid, n_exp=len(ok), status='ok', primary_F146=round(pm, 2), n_sat=max(r['n_saturated_core'] for r in ok),
+    64	                inner_sep=cc[0][0] if cc else None, cc_0p5=next((d for s, d in cc if abs(s - 0.5) < 0.01), None),
+    65	                cc_1p0=next((d for s, d in cc if abs(s - 1.0) < 0.01), None), cc_2p0=next((d for s, d in cc if abs(s - 2.0) < 0.01), None),
+    66	                depth_ppm=t.get('depth_ppm', ''), dm_max=round(dmmax, 2) if dmmax else None)
+    67	    if not comps:
+    68	        rows.append(dict(base, n_comp=0))
+    69	    for c in sorted(comps, key=lambda c: c['sep']):
+    70	        need0 = depth * 10 ** (0.4 * c['dF146']) if depth else None
+    71	        rows.append(dict(base, n_comp=len(comps), sep=round(c['sep'], 2), pa=c['pa'], dE=round(c['dE'], 2), dN=round(c['dN'], 2),
+    72	                         dF146=round(c['dF146'], 2), n_det=c['n'], snr=c['snr'], psf_ring=int(c['ring']),
+    73	                         ecl_needed_dKp_eq_dF146=round(need0, 4) if need0 else None,
+    74	                         ecl_needed_dKp_plus1=round(need0 * 2.512, 4) if need0 else None,
+    75	                         can_host=('' if need0 is None else 'yes' if need0 * 2.512 <= 1 else 'only if dKp~dF146' if need0 <= 1 else 'no')))
+    76	keys = []
+    77	for r in rows:
+    78	    keys += [k for k in r if k not in keys]
+    79	w = csv.DictWriter(open(out, 'w'), fieldnames=keys); w.writeheader(); w.writerows(rows)
+    80	print(len(rows), 'rows;', sum(1 for r in rows if r.get('status') == 'ok' and r.get('n_comp', 0) == 0), 'targets with no companion')
+
+
+===== FILE: llm/facts/romanblend/koi_census.py (124 lines) =====
+     1	"""Companion census of Kepler KOI hosts in the Roman 'Kepler mega tile' (program 1087, F146) L4 catalogs.
+     2	
+     3	usage: koi_census.py KOI_SRC.csv KOI_TABLE.csv [GAIA.csv] OUT_PREFIX
+     4	  KOI_SRC.csv   from blend_fetch.py (id = kepid)
+     5	  KOI_TABLE.csv cumulative KOI table: kepid,kepoi_name,koi_disposition,koi_depth,koi_kepmag,koi_steff,...
+     6	  GAIA.csv      optional Gaia DR3 cone results: tid,source_id,ra,dec,phot_g_mean_mag,dist,...
+     7	Method (catalog level; no image re-analysis):
+     8	  * primary = brightest F146 source within 1.0" of the KIC position, per exposure;
+     9	  * companions = sources 0.3-4.0" from the primary with S/N >= 7, seen in every exposure of the host
+    10	    (matched within 0.15"), at least 2 exposures required;
+    11	  * the primary's catalog flux is biased low when its core is saturated (most hosts in 28 s), so the
+    12	    primary F146 magnitude is predicted from Kp and Teff with a relation fitted on unsaturated hosts
+    13	    (psf_flags == 0 and not flagged); delta-F146 uses that prediction when the primary is flagged;
+    14	  * sources at 1.2-1.7" with dF146 > 6.5 are dropped: the F146 PSF residual of saturated stars shows
+    15	    knots there (seen as rings of equal-brightness "sources" around unrelated stars);
+    16	  * blend test per KOI: a companion can host the signal if depth * 10^(0.4 dKp) <= 1; dKp is not
+    17	    measured, so we report two bounds: dKp = dF146 ("can_host_max") and dKp = dF146 + 1 ("can_host").
+    18	Outputs OUT_PREFIX_companions.csv (per host-companion), OUT_PREFIX_koi.csv (per KOI) and prints aggregate counts.
+    19	"""
+    20	import sys, math
+    21	import numpy as np, pandas as pd
+    22	
+    23	src = pd.read_csv(sys.argv[1], dtype={'id': str}); koi = pd.read_csv(sys.argv[2], dtype={'kepid': str})
+    24	gaia = pd.read_csv(sys.argv[3], dtype={'tid': str}) if len(sys.argv) > 5 else None
+    25	out = sys.argv[-1]
+    26	src = src[(src.prog == 1087) & (src.filt == 'f146') & np.isfinite(src.mag) & (src.psf_flux > 0)]
+    27	host = koi.groupby('kepid').agg(kepmag=('koi_kepmag', 'first'), teff=('koi_steff', 'first'), ra=('ra', 'first'), dec=('dec', 'first'))
+    28	
+    29	prim, perexp = {}, {}
+    30	for (k, e), g in src.groupby(['id', 'exp']):
+    31	    c = g[g.sep_kic < 1.0]
+    32	    if not len(c):
+    33	        continue
+    34	    p = c.loc[c.mag.idxmin()]
+    35	    cd = math.cos(math.radians(p.dec))
+    36	    dE = (g.ra - p.ra) * cd * 3600; dN = (g.dec - p.dec) * 3600
+    37	    o = g.assign(dE=dE, dN=dN, sep=np.hypot(dE, dN), snr=g.psf_flux / g.psf_flux_err)
+    38	    o = o[(o.sep >= 0.3) & (o.sep <= 4.0) & (o.snr >= 7)]
+    39	    perexp.setdefault(k, []).append(o)
+    40	    prim.setdefault(k, []).append((p.mag, int(p.psf_flags), p.ra, p.dec))
+    41	
+    42	# primary F146 from Kp, Teff (fit on unsaturated primaries)
+    43	rows = []
+    44	for k, v in prim.items():
+    45	    if k in host.index:
+    46	        rows.append((k, np.median([x[0] for x in v]), max(x[1] for x in v), host.kepmag[k], host.teff[k]))
+    47	P = pd.DataFrame(rows, columns=['kepid', 'mag', 'flag', 'kepmag', 'teff']).set_index('kepid')
+    48	fit = P[(P.flag == 0) & np.isfinite(P.teff) & np.isfinite(P.kepmag) & (P.kepmag > 16.0)]
+    49	x = (fit.teff - 5500) / 1000; y = fit.mag - fit.kepmag
+    50	for _ in range(3):                                         # clipped quadratic
+    51	    co = np.polyfit(x, y, 2); r = y - np.polyval(co, x); s = 1.4826 * np.median(np.abs(r - np.median(r))); m = np.abs(r) < 3 * s; x, y = x[m], y[m]
+    52	print(f'F146-Kp relation from {len(x)} unsaturated hosts: coeffs {np.round(co, 3)}, scatter {s:.2f} mag')
+    53	P['pred'] = P.kepmag + np.polyval(co, (P.teff.fillna(5500) - 5500) / 1000)
+    54	P['pmag'] = np.where(P.flag == 0, P.mag, P.pred)
+    55	print('hosts with a primary:', len(P), ' flagged (saturated) primaries:', int((P.flag != 0).sum()),
+    56	      ' median (catalog - predicted) for flagged:', round(float((P.mag - P.pred)[P.flag != 0].median()), 2))
+    57	
+    58	comp = []
+    59	for k, lst in perexp.items():
+    60	    if k not in P.index or len(lst) < 2:
+    61	        continue
+    62	    a = lst[0]
+    63	    for _, c in a.iterrows():
+    64	        mags = [c.mag]; okc = True
+    65	        for b in lst[1:]:
+    66	            d = np.hypot(b.dE - c.dE, b.dN - c.dN)
+    67	            if len(d) and d.min() < 0.15:
+    68	                mags.append(b.mag[d.idxmin()])
+    69	            else:
+    70	                okc = False; break
+    71	        if not okc:
+    72	            continue
+    73	        dF = float(np.median(mags)) - P.pmag[k]
+    74	        if 1.2 <= c.sep <= 1.7 and dF > 6.5:
+    75	            continue
+    76	        comp.append(dict(kepid=k, sep=round(c.sep, 3), pa=round(math.degrees(math.atan2(c.dE, c.dN)) % 360, 1), dE=round(c.dE, 3), dN=round(c.dN, 3),
+    77	                         F146=round(float(np.median(mags)), 2), dF146=round(dF, 2), n_exp=len(lst), ext=int(c.ext)))
+    78	C = pd.DataFrame(comp)
+    79	nh2 = sum(1 for k, l in perexp.items() if len(l) >= 2 and k in P.index)
+    80	print(f'hosts with >=2 exposures: {nh2}; hosts with >=1 companion 0.3-4": {C.kepid.nunique()} ; companions: {len(C)}')
+    81	
+    82	if gaia is not None and len(C):
+    83	    g = gaia[gaia.tid.isin(P.index)]
+    84	    # Gaia primary = brightest within 1.5"; neighbours relative to it
+    85	    gm = {}
+    86	    for k, gg in g.groupby('tid'):
+    87	        pp = gg[gg.dist < 1.5]
+    88	        if not len(pp):
+    89	            continue
+    90	        p = pp.loc[pp.phot_g_mean_mag.idxmin()]; cd = math.cos(math.radians(p.dec))
+    91	        gm[k] = np.c_[(gg.ra - p.ra) * cd * 3600, (gg.dec - p.dec) * 3600][gg.source_id.to_numpy() != p.source_id]
+    92	    ing = []
+    93	    for _, c in C.iterrows():
+    94	        n = gm.get(c.kepid)
+    95	        ing.append(int(n is not None and len(n) > 0 and np.hypot(n[:, 0] - c.dE, n[:, 1] - c.dN).min() < 0.4) if c.kepid in gm else -1)
+    96	    C['in_gaia'] = ing
+    97	    v = C[C.in_gaia >= 0]
+    98	    print(f'companions on hosts with a Gaia primary: {len(v)}; in Gaia DR3: {int((v.in_gaia == 1).sum())}; new (not in Gaia DR3): {int((v.in_gaia == 0).sum())}')
+    99	    for lo, hi in ((0.3, 1.0), (1.0, 2.0), (2.0, 4.0)):
+   100	        w = v[(v.sep >= lo) & (v.sep < hi)]
+   101	        print(f'  sep {lo}-{hi}": {len(w)} companions, {int((w.in_gaia == 0).sum())} not in Gaia DR3; hosts {w.kepid.nunique()}')
+   102	C.to_csv(out + '_companions.csv', index=False)
+   103	
+   104	# per-KOI blend test
+   105	best = C.sort_values('dF146').groupby('kepid').first() if len(C) else pd.DataFrame()
+   106	K = koi[koi.kepid.isin(P.index)].copy()
+   107	K['n_comp'] = K.kepid.map(C.groupby('kepid').size() if len(C) else {}).fillna(0).astype(int)
+   108	K['min_dF146'] = K.kepid.map(best.dF146 if len(C) else {})
+   109	K['min_dF146_sep'] = K.kepid.map(best.sep if len(C) else {})
+   110	d = K.koi_depth * 1e-6
+   111	K['dm_max'] = -2.5 * np.log10(d.where(d > 0))
+   112	K['can_host_max'] = (K.min_dF146 <= K.dm_max)               # dKp = dF146
+   113	K['can_host'] = (K.min_dF146 + 1 <= K.dm_max)               # dKp = dF146 + 1
+   114	if 'in_gaia' in C:
+   115	    newc = C[C.in_gaia == 0].sort_values('dF146').groupby('kepid').first()
+   116	    K['min_dF146_new'] = K.kepid.map(newc.dF146); K['can_host_new'] = (K.min_dF146_new + 1 <= K.dm_max)
+   117	K.to_csv(out + '_koi.csv', index=False)
+   118	K2 = K[K.kepid.isin([k for k, l in perexp.items() if len(l) >= 2])]
+   119	print('\nper-KOI (hosts with >=2 exposures):')
+   120	for disp, g in K2.groupby('koi_disposition'):
+   121	    line = f'  {disp:15s} n={len(g):5d}  with companion 0.3-4": {int((g.n_comp > 0).sum()):4d} ({100 * (g.n_comp > 0).mean():.1f}%)  companion can host (dKp=dF146+1): {int(g.can_host.sum()):4d}  (dKp=dF146): {int(g.can_host_max.sum()):4d}'
+   122	    if 'can_host_new' in g:
+   123	        line += f'  can host and not in Gaia DR3: {int(g.can_host_new.sum()):4d}'
+   124	    print(line)
