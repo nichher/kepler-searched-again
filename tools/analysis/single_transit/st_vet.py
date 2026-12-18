@@ -71,8 +71,9 @@ SPSD_BITS = 128 | 2048   # cosmic-ray / pixel-sensitivity-dropout flags (KIC 537
 def spsd_checks(z, t0, dur_h, flip=False):
     """Sudden pixel sensitivity dropout (SPSD) veto inputs, from the raw arrays of the light curve:
     cr_at_ingress: a cadence flagged with SPSD_BITS within +-1 cadence of the box ingress (t0 - dur/2);
-    noegress_frac: (pre-event level - level 1-3 d after egress) / event depth, on the per-quarter normalised PDC
-                   flux (flipped if flip): ~0 for a transit, ~1 for a step down that does not recover."""
+    noegress_frac: (baseline - level 1-3 d after egress) / event depth on the per-quarter normalised PDC flux
+                   (flipped if flip), the smaller of a flat and a linear-trend pre-event baseline: ~0 for a transit
+                   or a slow trend, ~1 for a step down that does not recover."""
     t, q = z['time'], z['qual']
     ti, te, dd = t0 - dur_h / 48.0, t0 + dur_h / 48.0, dur_h / 24.0
     fin = np.isfinite(t)
@@ -88,13 +89,22 @@ def spsd_checks(z, t0, dur_h, flip=False):
         tt, ff = tt[s], ff[s] / np.nanmedian(ff[s])
         if flip:
             ff = 2.0 - ff
-        pre = ff[(tt >= ti - 2.0) & (tt <= ti - 0.25)]
-        inn = ff[np.abs(tt - t0) <= max(dd / 4, S.CAD)]
-        post = ff[(tt >= te + 1.0) & (tt <= te + 3.0)]
-        if pre.size > 10 and inn.size and post.size > 10:
-            depth = np.median(pre) - np.median(inn)
-            if depth > 0:
-                out['noegress_frac'] = float((np.median(pre) - np.median(post)) / depth)
+        # local pre-event baseline [ti - 2 d, ti - 0.25 d] on the same per-quarter normalised PDC flux the event
+        # comes from. Two baselines: flat (pre-event median) and the pre-event linear trend extrapolated across the
+        # event; depth and post-egress drop are measured against each, and the smaller fraction is kept, so a slow
+        # trend (which the linear baseline follows) cannot trip the veto, while a step that does not recover
+        # trips both.
+        pw = (tt >= ti - 2.0) & (tt <= ti - 0.25)
+        iw = np.abs(tt - t0) <= max(dd / 4, S.CAD)
+        qw = (tt >= te + 1.0) & (tt <= te + 3.0)
+        if pw.sum() > 10 and iw.any() and qw.sum() > 10:
+            fr = []
+            c = np.polyfit(tt[pw] - t0, ff[pw], 1)
+            for base in (lambda x: np.full(x.size, np.median(ff[pw])), lambda x: np.polyval(c, x - t0)):
+                depth = np.median(base(tt[iw]) - ff[iw])
+                if depth > 0:
+                    fr.append(float(np.median(base(tt[qw]) - ff[qw]) / depth))
+            out['noegress_frac'] = min(fr) if len(fr) == 2 else None
     return out
 
 

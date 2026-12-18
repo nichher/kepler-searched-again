@@ -242,3 +242,13 @@ def test_spsd_veto_inputs():
     q2 = q.copy(); q2[np.argmin(np.abs(t - ing))] = 128
     o2 = V.spsd_checks(dict(time=t, qual=q2, quarter=quarter, pdc=f2), t0, dur)
     assert o2['cr_at_ingress'] and o2['noegress_frac'] > 0.5
+
+
+def test_spsd_noegress_ignores_slow_trend():
+    import st_vet as V
+    t = 100.0 + np.arange(int(20 / S.CAD)) * S.CAD
+    t0, dur = 110.0, 6.0
+    f = 1 - 2e-4 * (t - 100.0)          # slow downward trend: 0.6 ppt over the 3 d after egress
+    f[np.abs(t - t0) <= dur / 48] -= 1e-3
+    o = V.spsd_checks(dict(time=t, qual=np.zeros(t.size, int), quarter=np.ones(t.size, int), pdc=f), t0, dur)
+    assert o['noegress_frac'] < 0.2
