@@ -1,0 +1,297 @@
+Review these two scripts for real bugs.
+1) fold_views.py: for each candidate (kic, period, epoch MJD, duration h) it loads cached Kepler long-cadence light curves (load_lc from vet_periodic.py: 't' in MJD, 'pdc' and 'sap' already divided by each quarter's median, 'q' SAP_QUALITY, 'qt' quarter), keeps quality-0 cadences, divides by a per-quarter running median with in-transit cadences excluded (detrend(t, x, qt, intransit_mask, window_days) returns the trend), masks other known transits (other_mask(t, P, others) returns (mask, n_used) with durations in days and skips entries at the candidate's own period and 2x, 1/2x, 3x, 1/3x), and writes binned median views: local (41 bins over +-2 durations), secondary (21 bins around phase 0.5), odd and even transits, global (101 bins over phase).
+Check: phase conventions (is the secondary view really centred on phase 0.5? is the transit at phase 0 in the local and global views?), epoch parity for odd/even, the binning (edges, the last bin, empty bins, the grouping after argsort), the depth estimate from the central bins, NaN handling, and unit mistakes (hours vs days).
+2) second_vetter.py: a HistGradientBoostingClassifier on vetter diagnostics + views normalised by the depth, labels CONFIRMED=1 / FALSE POSITIVE=0, an 80/20 split grouped by KIC, isotonic calibration fitted on 5-fold grouped out-of-fold predictions of the training part, and a final model refit on all rows reusing that calibration map.
+Check: leakage between train and test (same star in both, labels joined back by kic + rounded period with possible duplicates), whether the calibration map is valid for the refit-on-all model, feature construction errors (division by zero or negative depth, column order at scoring via reindex), the 'disagree' logic, and pandas pitfalls.
+For each real bug: line, concrete failure, fix. If none, say NONE. Under 600 words.
+
+
+===== FILE: llm/facts/sv/fold_views.py (116 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Folded light-curve views for the second-opinion vetter (tools/analysis/second_vetter.py).
+     3	
+     4	For each row of a candidate CSV (kic, period_d, epoch_mjd, duration_h) this reads the cached Kepler long-cadence
+     5	light curves (vet_events.fetch, same cache as vet_periodic.py), keeps quality-0 cadences, removes a running median
+     6	per quarter with the candidate's transits excluded (vet_periodic.detrend), masks other known signals on the star
+     7	(--known, same file as vet_periodic) and writes fixed-length binned views:
+     8	
+     9	  local   LOCAL_BINS bins over +-LOCAL_SPAN durations around the transit
+    10	  sec     SEC_BINS bins over +-LOCAL_SPAN durations around phase 0.5
+    11	  odd/even  LOCAL_BINS bins each, odd and even transits separately
+    12	  global  GLOBAL_BINS bins over the whole phase
+    13	
+    14	Views are flux - 1 (relative units, negative = fainter); the classifier normalises them by the measured depth.
+    15	One CSV row per candidate: the input columns, n_points, depth_local (mean of the central bins), then
+    16	v_local_0.., v_sec_0.., v_odd_0.., v_even_0.., v_global_0... Empty bins are NaN. Errors are reported per row
+    17	in an 'error' column and never stop the run.
+    18	"""
+    19	import argparse, csv, os, sys
+    20	import numpy as np
+    21	
+    22	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    23	from vet_events import fetch  # noqa: E402
+    24	from vet_periodic import load_lc, detrend, other_mask  # noqa: E402
+    25	
+    26	LOCAL_BINS, SEC_BINS, GLOBAL_BINS, LOCAL_SPAN = 41, 21, 101, 2.0
+    27	
+    28	
+    29	def binned(x, y, lo, hi, n):
+    30	    """median of y in n equal bins of x over [lo, hi); NaN where a bin is empty"""
+    31	    out = np.full(n, np.nan)
+    32	    m = np.isfinite(x) & np.isfinite(y) & (x >= lo) & (x < hi)
+    33	    if not m.any():
+    34	        return out
+    35	    idx = np.minimum(((x[m] - lo) / (hi - lo) * n).astype(int), n - 1)
+    36	    yv = y[m]
+    37	    order = np.argsort(idx, kind='stable')
+    38	    idx, yv = idx[order], yv[order]
+    39	    cuts = np.flatnonzero(np.diff(idx)) + 1
+    40	    for grp_i, grp_y in zip(np.split(idx, cuts), np.split(yv, cuts)):
+    41	        out[grp_i[0]] = np.median(grp_y)
+    42	    return out
+    43	
+    44	
+    45	def views(lc, P, t0, dur_h, others):
+    46	    t = lc['t']; f = lc['pdc']
+    47	    good = (lc['q'] == 0) & np.isfinite(t) & np.isfinite(f)
+    48	    dur = dur_h / 24.0
+    49	    ph = ((t - t0) / P + 0.5) % 1.0 - 0.5                     # phase in [-0.5, 0.5), transit at 0
+    50	    dt = ph * P                                                 # days from the nearest transit
+    51	    intr = np.abs(dt) < 1.0 * dur
+    52	    trend = detrend(t, np.where(good, f, np.nan), lc['qt'], intr, max(3.0 * dur, 0.75))
+    53	    r = f / trend - 1.0
+    54	    ok = good & np.isfinite(r)
+    55	    if others:
+    56	        ok &= ~other_mask(t, P, others)[0]             # skips entries at the candidate's own period and harmonics
+    57	    epoch = np.round(np.nan_to_num((t - t0) / P)).astype(np.int64)
+    58	    x = dt / dur                                                # in transit durations
+    59	    loc = binned(x[ok], r[ok], -LOCAL_SPAN, LOCAL_SPAN, LOCAL_BINS)
+    60	    ph2 = ((t - t0) / P) % 1.0 - 0.5                            # phase with the secondary (0.5) at 0
+    61	    sec = binned((ph2 * P / dur)[ok], r[ok], -LOCAL_SPAN, LOCAL_SPAN, SEC_BINS)
+    62	    odd = binned(x[ok & (epoch % 2 == 1)], r[ok & (epoch % 2 == 1)], -LOCAL_SPAN, LOCAL_SPAN, LOCAL_BINS)
+    63	    even = binned(x[ok & (epoch % 2 == 0)], r[ok & (epoch % 2 == 0)], -LOCAL_SPAN, LOCAL_SPAN, LOCAL_BINS)
+    64	    glob = binned(ph[ok], r[ok], -0.5, 0.5, GLOBAL_BINS)
+    65	    c = LOCAL_BINS // 2
+    66	    core = loc[c - 2:c + 3]
+    67	    depth = -np.nanmean(core) if np.isfinite(core).any() else np.nan
+    68	    return dict(n_points=int(ok.sum()), depth_local=depth), loc, sec, odd, even, glob
+    69	
+    70	
+    71	def read_known(path):
+    72	    known = {}
+    73	    if not path:
+    74	        return known
+    75	    for r in csv.DictReader(open(path)):
+    76	        try:
+    77	            known.setdefault(str(int(r['kic'])), []).append(
+    78	                (float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24))
+    79	        except (KeyError, ValueError):
+    80	            continue
+    81	    return known
+    82	
+    83	
+    84	def main():
+    85	    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    86	    ap.add_argument('candidates')
+    87	    ap.add_argument('--out', required=True)
+    88	    ap.add_argument('--cache', required=True)
+    89	    ap.add_argument('--known', default='')
+    90	    a = ap.parse_args()
+    91	    known = read_known(a.known)
+    92	    names = ([f'v_local_{i}' for i in range(LOCAL_BINS)] + [f'v_sec_{i}' for i in range(SEC_BINS)]
+    93	             + [f'v_odd_{i}' for i in range(LOCAL_BINS)] + [f'v_even_{i}' for i in range(LOCAL_BINS)]
+    94	             + [f'v_global_{i}' for i in range(GLOBAL_BINS)])
+    95	    rows = list(csv.DictReader(open(a.candidates)))
+    96	    base = list(rows[0].keys()) if rows else []
+    97	    with open(a.out, 'w', newline='') as fo:
+    98	        w = csv.writer(fo)
+    99	        w.writerow(base + ['n_points', 'depth_local', 'error'] + names)
+   100	        for row in rows:
+   101	            out = [row.get(k, '') for k in base]
+   102	            try:
+   103	                kic = int(row['kic']); P = float(row['period_d']); t0 = float(row['epoch_mjd']); dh = float(row['duration_h'])
+   104	                oth = known.get(str(kic), ())
+   105	                lc = load_lc(fetch(kic, a.cache))
+   106	                meta, *vs = views(lc, P, t0, dh, oth)
+   107	                out += [meta['n_points'], f"{meta['depth_local']:.6g}", '']
+   108	                out += [f'{v:.6g}' if np.isfinite(v) else '' for v in np.concatenate(vs)]
+   109	            except Exception as e:            # one bad star must not stop the run
+   110	                out += ['', '', f'error: {type(e).__name__}'] + [''] * len(names)
+   111	            w.writerow(out)
+   112	            fo.flush()
+   113	
+   114	
+   115	if __name__ == '__main__':
+   116	    main()
+
+
+===== FILE: llm/facts/sv/second_vetter.py (169 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Second-opinion vetter: a gradient-boosted classifier trained on DR25 dispositions.
+     3	
+     4	Training rows are DR25 KOIs with a cumulative-table disposition of CONFIRMED (label 1) or FALSE POSITIVE (label 0)
+     5	(data/lists/dr25_labeled_tces.csv), vetted at their DR25 ephemerides with vet_periodic.py v2.4 (main-run mode,
+     6	--min-events 3 --known DR25 KOIs) and folded with fold_views.py. Features: the vetter's numeric diagnostics, a few
+     7	ratios of them, and the folded views normalised by the measured depth (local, secondary, odd-even difference,
+     8	global). The model is scikit-learn's HistGradientBoostingClassifier (no external model code or weights).
+     9	
+    10	  train   python3 second_vetter.py train --metrics M.csv --views V.csv --labels L.csv --model model.pkl
+    11	          [--exclude-koi K04024.01] [--kb-safe]
+    12	          Stars are split 80/20 by KIC (no star in both sets). Isotonic calibration is fitted on out-of-fold
+    13	          predictions of the training stars (5 group folds). Prints AUC, accuracy at 0.5, Brier score, the same
+    14	          for SNR < 20 rows, and the v2.4 pass/fail accuracy on the same test rows.
+    15	  score   python3 second_vetter.py score --metrics M.csv --views V.csv --model model.pkl --out scores.csv
+    16	          Writes kic, period_d, p_planet (calibrated), v24_pass, and a 'disagree' column
+    17	          (v24 pass but p<0.5, or v24 fail but p>=0.5).
+    18	
+    19	Rows are joined on (kic, rounded period) between the metrics and views files. Missing values are left as NaN
+    20	(the model handles them).
+    21	"""
+    22	import argparse, pickle, sys
+    23	import numpy as np
+    24	import pandas as pd
+    25	
+    26	DIAG = ['period_d', 'duration_h', 'n_other', 'n_masked_other', 'crowdsap', 'n_tr', 'depth_ppm', 'snr', 'chi2_p',
+    27	        'chi2_p_drop1', 'null_chi2red', 'chi2_p_cal', 'n_clip', 'chi2_p_clip', 'max_frac', 'snr_clip', 'odd_even_sig',
+    28	        'sec_sig', 'sec_depth_ppm', 'sec_phase', 'sap_ratio', 'crowd_intr', 'wing_frac', 'wing_sig', 'shape', 'cen_sig',
+    29	        'cen_offset_pix', 'cen_sig_det', 'cen_offset_pix_det', 'cen_shift_sig', 'cen_offset_err_arcsec', 'cen_sig_raw',
+    30	        'half_z', 'half_z_all', 'season_p', 'season_p_all', 'season_minfrac', 'ph05_n', 'ph05_snr', 'ph05_frac',
+    31	        'ph05_share']
+    32	# diagnostics that mean something different on KBonus PSF light curves (the SAP aperture is the bright neighbour)
+    33	KB_UNSAFE = ['sap_ratio', 'crowd_intr', 'crowdsap']
+    34	
+    35	
+    36	def key(df):
+    37	    return df['kic'].astype(int).astype(str) + '_' + df['period_d'].astype(float).round(4).astype(str)
+    38	
+    39	
+    40	def features(m, v, kb_safe=False):
+    41	    """feature matrix (DataFrame) for metrics rows m joined with view rows v"""
+    42	    m = m.copy(); m['_k'] = key(m)
+    43	    X = pd.DataFrame(index=m.index)
+    44	    for c in DIAG:
+    45	        if kb_safe and c in KB_UNSAFE:
+    46	            continue
+    47	        X[c] = pd.to_numeric(m[c], errors='coerce') if c in m else np.nan
+    48	    X['log_period'] = np.log10(X['period_d'])
+    49	    X['duty'] = X['duration_h'] / 24.0 / X['period_d']
+    50	    X['sec_ratio'] = X['sec_depth_ppm'] / X['depth_ppm']
+    51	    if not kb_safe:
+    52	        X['sap_over_crowd'] = X['sap_ratio'] / X['crowd_intr'].fillna(X['crowdsap'])
+    53	    if v is not None:
+    54	        v = v.copy(); v['_k'] = key(v); v = v.drop_duplicates('_k').set_index('_k')
+    55	        vv = v.reindex(m['_k'])
+    56	        d = pd.to_numeric(vv['depth_local'], errors='coerce').to_numpy()
+    57	        d = np.where(np.abs(d) > 0, d, np.nan)
+    58	        def block(prefix):
+    59	            cols = [c for c in v.columns if c.startswith(prefix)]
+    60	            return vv[cols].apply(pd.to_numeric, errors='coerce').to_numpy() / d[:, None]
+    61	        loc, sec = block('v_local_'), block('v_sec_')
+    62	        odd, even = block('v_odd_'), block('v_even_')
+    63	        glob = block('v_global_')
+    64	        for name, arr in (('loc', loc), ('sec', sec), ('oe', odd - even), ('glob', glob)):
+    65	            for i in range(arr.shape[1]):
+    66	                X[f'{name}{i}'] = arr[:, i]
+    67	        X['depth_local_ratio'] = d * 1e6 / X['depth_ppm']
+    68	    return X.replace([np.inf, -np.inf], np.nan)
+    69	
+    70	
+    71	def load(metrics, views):
+    72	    m = pd.read_csv(metrics, low_memory=False)
+    73	    v = pd.read_csv(views, low_memory=False) if views else None
+    74	    return m, v
+    75	
+    76	
+    77	def train(a):
+    78	    from sklearn.ensemble import HistGradientBoostingClassifier
+    79	    from sklearn.isotonic import IsotonicRegression
+    80	    from sklearn.metrics import roc_auc_score, accuracy_score, brier_score_loss
+    81	    from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+    82	    m, v = load(a.metrics, a.views)
+    83	    if a.labels:                     # vet_periodic's metrics do not carry the input's extra columns: join them back
+    84	        lab = pd.read_csv(a.labels); lab['_k'] = key(lab)
+    85	        m['_k'] = key(m)
+    86	        m = m.drop(columns=[c for c in ('koi', 'disposition') if c in m]).merge(
+    87	            lab[['_k', 'koi', 'disposition']].drop_duplicates('_k'), on='_k', how='inner').drop(columns='_k')
+    88	    m = m[m['disposition'].isin(['CONFIRMED', 'FALSE POSITIVE'])].copy()
+    89	    if a.exclude_koi:
+    90	        m = m[~m['koi'].isin(a.exclude_koi)]
+    91	    if 'fails' in m:
+    92	        m = m[m['fails'].astype(str) != 'no-data']
+    93	    m = m.reset_index(drop=True)
+    94	    y = (m['disposition'] == 'CONFIRMED').astype(int).to_numpy()
+    95	    X = features(m, v, a.kb_safe)
+    96	    groups = m['kic'].astype(int).to_numpy()
+    97	    tr, te = next(GroupShuffleSplit(1, test_size=0.2, random_state=a.seed).split(X, y, groups))
+    98	    mk = lambda: HistGradientBoostingClassifier(max_iter=400, learning_rate=0.05, max_leaf_nodes=31,
+    99	                                                l2_regularization=1.0, random_state=a.seed)
+   100	    oof = np.full(len(tr), np.nan)
+   101	    for f_tr, f_va in GroupKFold(5).split(X.iloc[tr], y[tr], groups[tr]):
+   102	        clf = mk().fit(X.iloc[tr[f_tr]], y[tr[f_tr]])
+   103	        oof[f_va] = clf.predict_proba(X.iloc[tr[f_va]])[:, 1]
+   104	    iso = IsotonicRegression(out_of_bounds='clip', y_min=0, y_max=1).fit(oof, y[tr])
+   105	    clf = mk().fit(X.iloc[tr], y[tr])
+   106	    p = iso.predict(clf.predict_proba(X.iloc[te])[:, 1])
+   107	    snr = pd.to_numeric(m['snr'], errors='coerce').to_numpy()[te]
+   108	    v24 = (m['pass'].astype(str) == '1').to_numpy()[te]
+   109	    def rep(tag, s):
+   110	        if s.sum() < 10 or len(np.unique(y[te][s])) < 2:
+   111	            print(f'{tag}: too few rows ({s.sum()})'); return
+   112	        print(f'{tag}: n={s.sum()} (planets {y[te][s].sum()}) AUC={roc_auc_score(y[te][s], p[s]):.3f} '
+   113	              f'acc={accuracy_score(y[te][s], p[s] >= 0.5):.3f} brier={brier_score_loss(y[te][s], p[s]):.3f} '
+   114	              f'v2.4 acc={accuracy_score(y[te][s], v24[s]):.3f}')
+   115	    print(f'train rows {len(tr)} ({y[tr].sum()} planets), test rows {len(te)} ({y[te].sum()} planets), '
+   116	          f'{X.shape[1]} features, kb_safe={a.kb_safe}')
+   117	    rep('test all', np.ones(len(te), bool))
+   118	    rep('test snr<20', snr < 20)
+   119	    rep('test snr<12', snr < 12)
+   120	    # calibration table: predicted vs observed planet fraction in 5 bins
+   121	    bins = np.clip((p * 5).astype(int), 0, 4)
+   122	    for b in range(5):
+   123	        s = bins == b
+   124	        if s.any():
+   125	            print(f'  calib p in [{b/5:.1f},{(b+1)/5:.1f}): n={s.sum()} mean p={p[s].mean():.2f} planet frac={y[te][s].mean():.2f}')
+   126	    # final model on all rows for scoring (calibration map from the training-set out-of-fold fit)
+   127	    full = mk().fit(X, y)
+   128	    pickle.dump(dict(model=full, iso=iso, cols=list(X.columns), kb_safe=a.kb_safe), open(a.model, 'wb'))
+   129	    print('saved', a.model)
+   130	
+   131	
+   132	def score(a):
+   133	    m, v = load(a.metrics, a.views)
+   134	    b = pickle.load(open(a.model, 'rb'))
+   135	    X = features(m, v, b['kb_safe']).reindex(columns=b['cols'])
+   136	    p = b['iso'].predict(b['model'].predict_proba(X)[:, 1])
+   137	    out = pd.DataFrame({'kic': m['kic'], 'period_d': m['period_d'], 'p_planet': np.round(p, 3)})
+   138	    if 'pass' in m:
+   139	        out['v24_pass'] = (m['pass'].astype(str) == '1').astype(int)
+   140	        out['disagree'] = np.where((out.v24_pass == 1) & (p < 0.5), 'v24-pass-model-fp',
+   141	                                   np.where((out.v24_pass == 0) & (p >= 0.5), 'v24-fail-model-planet', ''))
+   142	    for c in ('koi', 'disposition', 'fails', 'warn', 'snr', 'depth_ppm'):
+   143	        if c in m:
+   144	            out[c] = m[c]
+   145	    out.to_csv(a.out, index=False)
+   146	    print(f'scored {len(out)} rows -> {a.out}')
+   147	
+   148	
+   149	def main():
+   150	    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+   151	    sub = ap.add_subparsers(dest='cmd', required=True)
+   152	    for name in ('train', 'score'):
+   153	        s = sub.add_parser(name)
+   154	        s.add_argument('--metrics', required=True)
+   155	        s.add_argument('--views', default='')
+   156	        s.add_argument('--model', required=True)
+   157	        if name == 'train':
+   158	            s.add_argument('--labels', default='', help='CSV with kic, period_d, koi, disposition (joined on kic + period)')
+   159	            s.add_argument('--exclude-koi', nargs='*', default=[])
+   160	            s.add_argument('--kb-safe', action='store_true', help='drop SAP/crowding diagnostics (for KBonus rows)')
+   161	            s.add_argument('--seed', type=int, default=20261217)
+   162	        else:
+   163	            s.add_argument('--out', required=True)
+   164	    a = ap.parse_args()
+   165	    train(a) if a.cmd == 'train' else score(a)
+   166	
+   167	
+   168	if __name__ == '__main__':
+   169	    sys.exit(main())
