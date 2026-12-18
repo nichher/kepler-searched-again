@@ -30,9 +30,9 @@ search was not built to find.**
 
 | | |
 |---|---|
-| **~350x cheaper** | ~$170 for all of DR25 on rented GPUs, against ~$60,000 for NASA's code on rented CPUs (estimate below) |
-| **161 of 162** | confirmed planets recovered on the 8,803-star pilot, judged by rules written before any result |
-| **Bit-identical** | gap filling matches NASA's code bit for bit; noise whitening to 1 part in 10^12 |
+| **Much cheaper** | ~$64-170 for all of DR25 on rented GPUs, against at least ~$36,000 for NASA's code unmodified under Octave (a lower bound) or ~$280-9,150 with a fast median-filter replacement (estimates below) |
+| **161 of 162** | confirmed planets recovered on the 10,000-star pilot (9,982 stars searched), judged by rules written before any result |
+| **Bit-identical** | gap filling matches NASA's code bit for bit; noise whitening to better than 1 part in 10^12 (Kepler-7) |
 | **11 bugs** | found in NASA's released search code, each with a test (table below) |
 
 A validated rewrite of the transit search (TPS) from NASA's open-source
@@ -47,33 +47,37 @@ wobbles, and signals NASA's vetter rejected.
 rebuilt to run on cheap rented GPUs, checked step by step against NASA's own code, so that all of
 Kepler can be searched again, with new searches for the planets NASA's search was not built to find.
 
-**How much faster.** A full NASA search of one star takes about **10 CPU-hours** under Octave:
-on a rented pod, 10 stars ran 6 hours each and had covered only about half of the trial periods
-(53 %) after 5.2 CPU-hours. This rewrite searches a star with **about 1 CPU-minute and 9 GPU-seconds**:
+**How much faster.** A full NASA search of one star takes **more than 6 CPU-hours** under unmodified
+Octave (a lower bound, not a measurement): on a rented pod, 10 stars ran 6 hours each and none finished;
+the fold log showed about half of the trial periods (53 %) covered after 5.2 CPU-hours, which extrapolates
+to roughly 10 CPU-hours but is not a finished run. With a drop-in fast median filter (`KR_FAST_MEX=1`,
+identical output), the NASA path measured 167-5,489 s per star on 20 stars. This rewrite searches a star with **about 1 CPU-minute and 9 GPU-seconds**:
 one rented GPU pod finishes **about 300 stars an hour**.
 
 ![Speed-up per step and cost of a full search](docs/speedup.png)
 
 | | NASA's code (Octave, rented CPUs) | This rewrite (rented GPU pods) |
 |---|---|---|
-| 1 star | ~10 CPU-hours, ~$0.30 | ~12 s of pod time, ~$0.001 |
-| 100 stars (one pod) | ~37 hours on a 27-CPU pod, ~$30 | ~20 minutes, ~$0.08 |
-| 200,000 stars (all of DR25) | ~2 million CPU-hours, ~$60,000 | ~670 pod-hours (~1.5 days on 20 pods), ~$170 |
-| 500,000 stars | ~5 million CPU-hours, ~$150,000 | ~1,700 pod-hours (~3.5 days on 20 pods), ~$425 |
+| 1 star | more than 6 CPU-hours, more than $0.18 (fast median filter: 167-5,489 s, $0.001-0.05) | ~12 s of pod time, ~$0.001 |
+| 100 stars (one pod) | more than 600 CPU-hours (more than ~22 hours on a 27-CPU pod, more than $18) | ~20 minutes, ~$0.08 |
+| 200,000 stars (all of DR25) | more than 1.2 million CPU-hours, more than ~$36,000 (fast median filter: ~$280-9,150) | ~670 pod-hours (~1.5 days on 20 pods), ~$170 (pilot rate: ~$64) |
+| 500,000 stars | more than 3 million CPU-hours, more than ~$90,000 (fast median filter: ~$700-23,000) | ~1,700 pod-hours (~3.5 days on 20 pods), ~$425 |
 
-About **2,000x faster** at the transit fold (the expensive step), 20-100x at the other steps, and
-**about 350x cheaper** overall.
+About **2,000x faster** at the transit fold (the expensive step) and 20-100x at the other steps. Overall
+cost is lower by a large but uncertain factor: roughly 200x or more against unmodified Octave (a lower
+bound), and between about 2x and 140x against NASA's code with the fast median filter. The factor is
+uncertain because NASA's per-star time has not been measured to completion; no single "350x" figure is claimed.
 
 **Does it give NASA's answers?** Yes, where checked: the C ports reproduce NASA's calculations
-bit for bit (gap filling, including its random numbers) or to 1 part in 10^12 (noise whitening); on
-110 test stars the best detection of every star matches NASA's code exactly, and every known
-planet in them is found. The 10,000-star pilot (judged by rules fixed in advance, [FREEZE.md](FREEZE.md))
+bit for bit (gap filling, including its random numbers, on 110 stars) or to better than 1 part in 10^12
+(noise whitening, checked on Kepler-7); on those 110 stars the search recovered 15 of the 31 DR25
+TCEs on 14 of them (14 as the star's best detection), including every known planet's primary. The 10,000-star pilot (9,982 stars searched; judged by rules fixed in advance, [FREEZE.md](FREEZE.md))
 finished on 2026-12-14 and the main run has since searched almost all of the remaining stars (see
 "Current status" below). Along the way, 11 bugs in NASA's code were found (table below).
 
 How the numbers were measured: per-step times on Kepler-7 on one core (this README's results);
-NASA's full search from 10 stars run on a 96-core pod on 2026-12-13 (none finished in 6 hours;
-fold time from its log, lower bound); this rewrite's throughput from the pilot's first hours on
+NASA's full search from 10 stars run on a 96-core pod on 2026-12-13 (none finished in 6 hours, so
+6 CPU-hours per star is a lower bound; the 10-hour figure was an extrapolation from the fold log); this rewrite's throughput from the pilot's first hours on
 RTX A4000 pods ($0.17-0.25/hour); CPU cost at $0.03 per vCPU-hour. NASA's run also applies its
 vetoes, which this rewrite does not yet; that is about half of NASA's time and would add
 little to ours. Pilot numbers will replace the estimates when it finishes.
@@ -93,7 +97,7 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
 
 ## Current status (2026-12-18)
 
-- **Pilot (finished 2026-12-14):** 8,803 of 10,000 stars searched; 161 of 162 confirmed planets on
+- **Pilot (finished 2026-12-14):** 9,982 of 10,000 stars searched (18 failed); 161 of 162 confirmed planets on
   them recovered, and 43% of all DR25 TCEs by the frozen rule (most misses are later TCEs of
   multi-planet systems and signals NASA's own vetoes would reject; see [FREEZE.md](FREEZE.md)).
 - **Main run (main01-main09, ~170,000 stars):** done on rented RTX 3090/4090/A4000 machines on
