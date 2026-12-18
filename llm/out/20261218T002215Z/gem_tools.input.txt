@@ -1,0 +1,747 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+## This job
+You are a second, independent reviewer (a different model family already reviewed some of this code). The files below are analysis tools added or changed on Dec 17, 2026: the periodic-transit vetter v2.4, an anomaly scorer and single-event (microlensing / dip) search, Gaia DR4 cross-match and orbit-window tools, an archive fetcher, and a long-duration transit-grid pilot. Focus on bugs that would change scientific conclusions: wrong units (days vs hours, ppm vs ppt, BKJD vs BJD), off-by-one or phase-wrapping errors, statistics that are inflated or deflated (e.g. dividing a significance by a red-noise factor twice, or once when it should not be), selection cuts that silently drop real signals, and comparisons that use the wrong sign. One known case to check carefully: in vet_periodic_v24.py the secondary-eclipse significance is divided by sqrt(scale); a Gaia-confirmed eclipsing binary (secondary 7.2 sigma raw, 38% of primary depth, eccentric orbit, scale 13.8) passed because of that. Say whether this is a design flaw and propose a robust replacement. List findings by severity, most severe first.
+
+
+===== FILE: llm/facts/gem/label_overrides.py (65 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Disposition overrides for vetter regression / scorecard truth sets.
+     3	
+     4	data/known/label_overrides.csv lists KOIs whose archive disposition is known to be wrong from later published
+     5	work (for example a Gaia DR4 spectroscopic orbit at the transit period showing a stellar companion). Truth-set
+     6	readers call apply() so a 'confirmed planet' that is really an eclipsing binary is scored as a false positive.
+     7	Rows match on kic and period (fractional tolerance 1e-4) or on the KOI name.
+     8	
+     9	Usage as a script: label_overrides.py TRUTH.csv OUT.csv  (columns kic, period_d, disposition[, koi])
+    10	"""
+    11	import csv
+    12	import os
+    13	import sys
+    14	
+    15	DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'data', 'known', 'label_overrides.csv')
+    16	
+    17	
+    18	def load(path=DEFAULT):
+    19	    with open(path, newline='') as fh:
+    20	        return [r for r in csv.DictReader(fh) if r.get('kic', '').strip()]
+    21	
+    22	
+    23	def _match(row, ov):
+    24	    try:
+    25	        if int(float(row['kic'])) != int(ov['kic']):
+    26	            return False
+    27	    except (KeyError, ValueError):
+    28	        return False
+    29	    koi = (row.get('koi') or '').strip()
+    30	    if koi and ov.get('koi') and koi == ov['koi'].strip():
+    31	        return True
+    32	    try:
+    33	        p, q = float(row['period_d']), float(ov['period_d'])
+    34	    except (KeyError, ValueError):
+    35	        return False
+    36	    return q > 0 and abs(p / q - 1) < 1e-4
+    37	
+    38	
+    39	def apply(rows, overrides=None):
+    40	    """Return (rows with dispositions overridden, number changed). Input rows are not modified."""
+    41	    ovs = load() if overrides is None else overrides
+    42	    out, n = [], 0
+    43	    for r in rows:
+    44	        r = dict(r)
+    45	        for ov in ovs:
+    46	            if _match(r, ov) and r.get('disposition') != ov['new_disposition']:
+    47	                r['disposition'] = ov['new_disposition']; n += 1
+    48	                break
+    49	        out.append(r)
+    50	    return out, n
+    51	
+    52	
+    53	def main():
+    54	    if len(sys.argv) != 3:
+    55	        sys.exit(__doc__)
+    56	    with open(sys.argv[1], newline='') as fh:
+    57	        rd = csv.DictReader(fh); rows = list(rd); fields = rd.fieldnames
+    58	    rows, n = apply(rows)
+    59	    with open(sys.argv[2], 'w', newline='') as fh:
+    60	        w = csv.DictWriter(fh, fieldnames=fields); w.writeheader(); w.writerows(rows)
+    61	    print(f'{n} dispositions overridden', file=sys.stderr)
+    62	
+    63	
+    64	if __name__ == '__main__':
+    65	    main()
+
+
+===== FILE: llm/facts/gem/orbit_window_single.py (127 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Single-transit search inside windows predicted from an astrometric (Gaia NSS) orbit.
+     3	
+     4	For each star: the two conjunctions of the companion (true anomaly 90 deg - omega and 270 deg - omega;
+     5	astrometry alone leaves omega ambiguous by 180 deg, so either one can be the transit) are propagated
+     6	into the Kepler window, with a crude 1-sigma width from the periastron-time, period and omega errors.
+     7	The PDCSAP light curve (quality 0) is detrended per quarter with a running median (3 d window, so a
+     8	transit of up to ~1 d survives), then a box search over durations 4-48 h gives the deepest dips.
+     9	Each dip's depth/sigma is calibrated against the same search on the flipped light curve (2 - flux),
+    10	which has the same noise but no real dips. Output: one line per dip with the conjunction it falls
+    11	in (if any) and the flipped-curve false-alarm comparison.
+    12	
+    13	Usage: orbit_window_single.py ORBITS.csv --cache DIR [--top 5]
+    14	ORBITS.csv columns: kic,period,period_error,t_periastron_bkjd,t_periastron_error,eccentricity,
+    15	arg_periastron,arg_periastron_error,m1,m2,rstar
+    16	"""
+    17	import argparse, csv, math, os, sys
+    18	import numpy as np
+    19	from scipy.ndimage import median_filter
+    20	
+    21	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    22	from vet_events import fetch  # noqa: E402
+    23	from astropy.io import fits  # noqa: E402
+    24	
+    25	DURS_H = (4, 6, 9, 13, 18, 24, 32, 48)
+    26	CAD_D = 0.0204336
+    27	
+    28	
+    29	def conjunctions(o, t_lo=100.0, t_hi=1620.0):
+    30	    P, e, w = o['period'], o['eccentricity'], o['arg_periastron']
+    31	    out = []
+    32	    for lab, nu_deg in (('A', 90.0 - w), ('B', 270.0 - w)):
+    33	        nu = math.radians(nu_deg)
+    34	        E = 2 * math.atan2(math.sqrt(1 - e) * math.sin(nu / 2), math.sqrt(1 + e) * math.cos(nu / 2))
+    35	        M = E - e * math.sin(E)
+    36	        t0 = o['t_periastron_bkjd'] + M / (2 * math.pi) * P
+    37	        n0 = math.floor((t_lo - t0) / P) - 1
+    38	        for n in range(n0, n0 + 6):
+    39	            t = t0 + n * P
+    40	            if t_lo < t < t_hi:
+    41	                sig = math.sqrt(o['t_periastron_error'] ** 2 + (n * o['period_error']) ** 2
+    42	                                + (o['arg_periastron_error'] / 360.0 * P) ** 2)
+    43	                out.append((lab, t, sig))
+    44	    return out
+    45	
+    46	
+    47	def expected(o):
+    48	    """Transit duration (h, central) and depth for a 1 R_Jup body; a in AU from Kepler's law."""
+    49	    a_au = ((o['m1'] + o['m2']) * (o['period'] / 365.25) ** 2) ** (1 / 3)
+    50	    rs = o['rstar']
+    51	    dur_h = o['period'] * 24 / math.pi * math.asin(min(1.0, rs * 0.00465 / a_au)) * math.sqrt(1 - o['eccentricity'] ** 2)
+    52	    depth = (0.10045 / rs) ** 2
+    53	    return dur_h, depth, rs * 0.00465 / a_au
+    54	
+    55	
+    56	def load(files):
+    57	    t, f = [], []
+    58	    for fn in files:
+    59	        with fits.open(fn) as h:
+    60	            d = h[1].data
+    61	            m = np.isfinite(d['PDCSAP_FLUX']) & np.isfinite(d['TIME']) & (d['SAP_QUALITY'] == 0)
+    62	            tt = np.asarray(d['TIME'][m], float); ff = np.asarray(d['PDCSAP_FLUX'][m], float)
+    63	        if ff.size < 200:
+    64	            continue
+    65	        ff = ff / median_filter(ff, size=int(3.0 / CAD_D) | 1, mode='nearest')
+    66	        t.append(tt); f.append(ff)
+    67	    t = np.concatenate(t); f = np.concatenate(f); o = np.argsort(t)
+    68	    return t[o], f[o]
+    69	
+    70	
+    71	def box_search(t, f):
+    72	    """Deepest box dips: for each duration, the running mean on a fixed grid; depth/sigma with a robust sigma."""
+    73	    sig = 1.4826 * np.median(np.abs(f - np.median(f)))
+    74	    res = []
+    75	    for dh in DURS_H:
+    76	        w = dh / 24.0
+    77	        grid = np.arange(t[0], t[-1], w / 4)
+    78	        lo = np.searchsorted(t, grid - w / 2); hi = np.searchsorted(t, grid + w / 2)
+    79	        cs = np.concatenate([[0.0], np.cumsum(1 - f)])
+    80	        n = hi - lo
+    81	        ok = n >= 0.6 * w / CAD_D
+    82	        dep = np.where(ok, (cs[hi] - cs[lo]) / np.maximum(n, 1), np.nan)
+    83	        snr = dep / sig * np.sqrt(np.maximum(n, 1))
+    84	        for i in np.where(ok)[0]:
+    85	            res.append((snr[i], grid[i], dh, dep[i], n[i]))
+    86	    res.sort(key=lambda r: -r[0])
+    87	    picked = []
+    88	    for r in res:
+    89	        if all(abs(r[1] - p[1]) > 1.0 for p in picked):
+    90	            picked.append(r)
+    91	        if len(picked) >= 50:
+    92	            break
+    93	    return picked, sig
+    94	
+    95	
+    96	def main():
+    97	    ap = argparse.ArgumentParser()
+    98	    ap.add_argument('orbits'); ap.add_argument('--cache', default='lc_cache'); ap.add_argument('--top', type=int, default=5)
+    99	    a = ap.parse_args()
+   100	    for row in csv.DictReader(open(a.orbits)):
+   101	        o = {k: float(v) for k, v in row.items() if k != 'kic'}
+   102	        kic = int(row['kic'])
+   103	        files = fetch(kic, a.cache)
+   104	        if not files:
+   105	            print(f'{kic} no light curve'); continue
+   106	        t, f = load(files)
+   107	        dur_h, depth, ra = expected(o)
+   108	        conj = conjunctions(o)
+   109	        dips, sig = box_search(t, f)
+   110	        flip, _ = box_search(t, 2 - f)
+   111	        fa = flip[0][0] if flip else float('nan')
+   112	        cov = sum(1 for _ in t) * CAD_D
+   113	        print(f'{kic} N={t.size} span {t[0]:.0f}-{t[-1]:.0f} rms {sig*1e6:.0f} ppm; expected central transit {dur_h:.1f} h, '
+   114	              f'depth {depth*1e6:.0f} ppm for 1 RJ, geometric P(transit) {ra*100:.2f}%; best flipped-curve dip snr {fa:.1f}')
+   115	        for lab, tc, s in conj:
+   116	            inwin = (t > tc - s) & (t < tc + s)
+   117	            print(f'   conj{lab} {tc:.0f}+/-{s:.0f}: Kepler covers {inwin.sum()*CAD_D:.0f} of {2*s:.0f} d')
+   118	        for snr, tm, dh, dep, n in dips[:a.top]:
+   119	            inc = [f'conj{lab}' for lab, tc, s in conj if abs(tm - tc) < s]
+   120	            print(f'   dip t={tm:.2f} dur {dh} h depth {dep*1e6:.0f} ppm snr {snr:.1f} {"in "+",".join(inc) if inc else ""}')
+   121	        # sensitivity: the shallowest box at the expected duration that would beat the flipped maximum
+   122	        n_exp = max(1, dur_h / 24 / CAD_D)
+   123	        print(f'   detectable depth at {dur_h:.0f} h (beats flipped max): {fa*sig/math.sqrt(n_exp)*1e6:.0f} ppm')
+   124	
+   125	
+   126	if __name__ == '__main__':
+   127	    main()
+
+
+===== FILE: llm/facts/gem/gaia_dr4_kepler_xmatch.py (198 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Cross-match Gaia DR4 companion / transit candidates with Kepler targets and KOIs.
+     3	
+     4	Pulls, for the Kepler field box, the Gaia DR4 tables
+     5	  gaiadr4.gaia_exoplanet_candidates   (astrometric, RV and photometric candidates)
+     6	  gaiadr4.vari_planetary_transit      (Gaia photometric transit candidates)
+     7	  gaiadr4.vari_compact_companion      (ellipsoidal compact-companion candidates)
+     8	and, for the matched source_ids, gaiadr4.nss_two_body_orbit and gaiadr4.nss_masses.
+     9	Positions are matched (default 2.5 arcsec) to the Kepler DR25 stellar table and
+    10	joined with the KOI cumulative table, both from the NASA Exoplanet Archive TAP.
+    11	
+    12	Output: one CSV row per (Gaia candidate, KIC match, orbit solution).
+    13	Only public catalogues are queried; no light curves are read.
+    14	
+    15	Usage: python3 tools/gaia_dr4_kepler_xmatch.py OUTDIR [--radius 2.5]
+    16	"""
+    17	import argparse
+    18	import csv
+    19	import io
+    20	import math
+    21	import os
+    22	import sys
+    23	import time
+    24	import urllib.parse
+    25	import urllib.request
+    26	
+    27	GAIA_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
+    28	NEA_TAP = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
+    29	BOX = (279.0, 302.5, 36.0, 53.0)  # RA min, RA max, Dec min, Dec max (deg)
+    30	
+    31	
+    32	def tap(url, query, fmt="csv", timeout=300, tries=3):
+    33	    """Run a synchronous ADQL query and return rows as a list of dicts.
+    34	
+    35	    Column names are lower-cased (the Gaia archive returns some upper-case)."""
+    36	    data = urllib.parse.urlencode(
+    37	        {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": fmt, "QUERY": query}
+    38	    ).encode()
+    39	    last = None
+    40	    for i in range(tries):
+    41	        try:
+    42	            with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=timeout) as r:
+    43	                text = r.read().decode("utf-8", "replace")
+    44	            if text.lstrip().startswith("<"):
+    45	                raise RuntimeError("TAP returned an error document")
+    46	            rows = list(csv.DictReader(io.StringIO(text)))
+    47	            return [{k.lower(): v for k, v in row.items()} for row in rows]
+    48	        except Exception as e:  # network or TAP error: retry with backoff
+    49	            last = e
+    50	            time.sleep(5 * (i + 1))
+    51	    raise RuntimeError(f"TAP query failed after {tries} tries ({type(last).__name__})")
+    52	
+    53	
+    54	def box_where(ra="ra", dec="dec"):
+    55	    a, b, c, d = BOX
+    56	    return f"{ra} BETWEEN {a} AND {b} AND {dec} BETWEEN {c} AND {d}"
+    57	
+    58	
+    59	def fnum(x):
+    60	    try:
+    61	        v = float(x)
+    62	        return v if math.isfinite(v) else None
+    63	    except (TypeError, ValueError):
+    64	        return None
+    65	
+    66	
+    67	class Grid:
+    68	    """Simple 0.01-deg grid index for nearest-neighbour matching on the sky."""
+    69	
+    70	    def __init__(self, rows, cell=0.01):
+    71	        self.cell = cell
+    72	        self.g = {}
+    73	        for r in rows:
+    74	            ra, de = fnum(r.get("ra")), fnum(r.get("dec"))
+    75	            if ra is None or de is None:
+    76	                continue
+    77	            self.g.setdefault((math.floor(ra / cell), math.floor(de / cell)), []).append((ra, de, r))
+    78	
+    79	    def nearest(self, ra, de, radius_arcsec):
+    80	        cdec = math.cos(math.radians(de))
+    81	        # RA cells to scan must widen by 1/cos(dec)
+    82	        nra = int(math.ceil(radius_arcsec / 3600 / cdec / self.cell)) + 1
+    83	        nde = int(math.ceil(radius_arcsec / 3600 / self.cell)) + 1
+    84	        i0, j0 = math.floor(ra / self.cell), math.floor(de / self.cell)
+    85	        best = None
+    86	        for i in range(i0 - nra, i0 + nra + 1):
+    87	            for j in range(j0 - nde, j0 + nde + 1):
+    88	                for r_ra, r_de, row in self.g.get((i, j), ()):
+    89	                    sep = math.hypot((r_ra - ra) * cdec, r_de - de) * 3600
+    90	                    if sep <= radius_arcsec and (best is None or sep < best[0]):
+    91	                        best = (sep, row)
+    92	        return best
+    93	
+    94	
+    95	def main():
+    96	    ap = argparse.ArgumentParser()
+    97	    ap.add_argument("outdir")
+    98	    ap.add_argument("--radius", type=float, default=2.5, help="match radius, arcsec")
+    99	    args = ap.parse_args()
+   100	    os.makedirs(args.outdir, exist_ok=True)
+   101	
+   102	    kic = tap(NEA_TAP, "SELECT kepid,ra,dec,kepmag,teff,radius,mass FROM keplerstellar "
+   103	                       "WHERE st_delivname='q1_q17_dr25_stellar'")
+   104	    koi = tap(NEA_TAP, "SELECT kepid,kepoi_name,koi_disposition,koi_period,koi_depth,koi_prad,"
+   105	                       "koi_model_snr FROM cumulative")
+   106	    print(f"KIC rows {len(kic)}, KOI rows {len(koi)}", file=sys.stderr)
+   107	    kois = {}
+   108	    for r in koi:
+   109	        kois.setdefault(r["kepid"], []).append(r)
+   110	    grid = Grid(kic)
+   111	
+   112	    # The candidate table carries no coordinates: join gaia_source for ra/dec/G.
+   113	    cand = tap(GAIA_TAP, "SELECT c.source_id,c.gaia_candidate_id,c.gaia_confirmed_id,c.known_system,"
+   114	                         "c.origin,c.solution_type,g.ra,g.dec,g.phot_g_mean_mag "
+   115	                         "FROM gaiadr4.gaia_exoplanet_candidates AS c "
+   116	                         "JOIN gaiadr4.gaia_source AS g ON g.source_id=c.source_id WHERE "
+   117	               + box_where("g.ra", "g.dec"))
+   118	    trans = tap(GAIA_TAP, "SELECT t.source_id,t.transit_period,t.transit_depth,t.transit_duration,"
+   119	                          "g.ra,g.dec,g.phot_g_mean_mag FROM gaiadr4.vari_planetary_transit AS t "
+   120	                          "JOIN gaiadr4.gaia_source AS g ON g.source_id=t.source_id WHERE "
+   121	                + box_where("g.ra", "g.dec"))
+   122	    comp = tap(GAIA_TAP, "SELECT v.source_id,v.period,v.mod_min_mass_ratio,g.ra,g.dec,g.phot_g_mean_mag "
+   123	                         "FROM gaiadr4.vari_compact_companion AS v "
+   124	                         "JOIN gaiadr4.gaia_source AS g ON g.source_id=v.source_id WHERE "
+   125	               + box_where("g.ra", "g.dec"))
+   126	    print(f"DR4 in box: candidates {len(cand)}, transits {len(trans)}, compact {len(comp)}", file=sys.stderr)
+   127	
+   128	    matched = []
+   129	    for kind, rows in (("exocand", cand), ("gaia_transit", trans), ("compact", comp)):
+   130	        for r in rows:
+   131	            ra, de = fnum(r.get("ra")), fnum(r.get("dec"))
+   132	            if ra is None or de is None:
+   133	                continue
+   134	            hit = grid.nearest(ra, de, args.radius)
+   135	            if hit:
+   136	                matched.append((kind, r, hit[0], hit[1]))
+   137	
+   138	    # Orbits and masses for the matched sources, in chunks to keep queries short.
+   139	    ids = sorted({m[1]["source_id"] for m in matched})
+   140	    orbits, masses = {}, {}
+   141	    for k in range(0, len(ids), 200):
+   142	        chunk = ",".join(ids[k:k + 200])
+   143	        for r in tap(GAIA_TAP, "SELECT source_id,solution_type,period,period_error,eccentricity,"
+   144	                               "semi_amplitude_primary,mass_function,significance "
+   145	                               f"FROM gaiadr4.nss_two_body_orbit WHERE source_id IN ({chunk})"):
+   146	            orbits.setdefault(r["source_id"], []).append(r)
+   147	        for r in tap(GAIA_TAP, "SELECT source_id,m1,m2,m2_lower,m2_upper,exoplanet_candidate_hrd_proba,"
+   148	                               f"lowmass_candidate_hrd_proba FROM gaiadr4.nss_masses WHERE source_id IN ({chunk})"):
+   149	            masses.setdefault(r["source_id"], []).append(r)
+   150	
+   151	    cols = ["kind", "kepid", "sep_arcsec", "gaia_source_id", "gaia_candidate_id", "known_system", "origin",
+   152	            "cand_solution_type", "G", "kepmag", "teff", "rstar",
+   153	            "gaia_vari_period", "gaia_transit_depth_mmag", "orbit_solution_type", "orbit_period",
+   154	            "orbit_ecc", "orbit_K1_kms", "mass_function", "orbit_significance", "m1", "m2", "m2_lower",
+   155	            "m2_upper", "p_exoplanet", "p_lowmass", "n_koi", "kois", "period_match_koi"]
+   156	    out = os.path.join(args.outdir, "dr4_kepler_xmatch.csv")
+   157	    n = 0
+   158	    with open(out, "w", newline="") as fh:
+   159	        w = csv.DictWriter(fh, fieldnames=cols)
+   160	        w.writeheader()
+   161	        for kind, r, sep, k in matched:
+   162	            sid = r["source_id"]
+   163	            ks = kois.get(k["kepid"], [])
+   164	            ms = (masses.get(sid) or [{}])[0]
+   165	            vari_p = r.get("transit_period") or r.get("period") or ""
+   166	            for o in orbits.get(sid) or [{}]:
+   167	                # Flag a KOI whose period agrees with the Gaia orbit/vari period (or a 2:1 alias) to 1%.
+   168	                pm = []
+   169	                for P in (fnum(o.get("period")), fnum(vari_p)):
+   170	                    if not P:
+   171	                        continue
+   172	                    for q in ks:
+   173	                        kp = fnum(q["koi_period"])
+   174	                        if kp and any(abs(P * f / kp - 1) < 0.01 for f in (0.5, 1, 2)):
+   175	                            pm.append(q["kepoi_name"])
+   176	                w.writerow({
+   177	                    "kind": kind, "kepid": k["kepid"], "sep_arcsec": f"{sep:.2f}", "gaia_source_id": sid,
+   178	                    "gaia_candidate_id": r.get("gaia_candidate_id", ""), "known_system": r.get("known_system", ""),
+   179	                    "origin": r.get("origin", ""), "cand_solution_type": r.get("solution_type", ""),
+   180	                    "G": r.get("phot_g_mean_mag", ""), "kepmag": k.get("kepmag", ""), "teff": k.get("teff", ""),
+   181	                    "rstar": k.get("radius", ""), "gaia_vari_period": vari_p,
+   182	                    "gaia_transit_depth_mmag": r.get("transit_depth", ""),
+   183	                    "orbit_solution_type": o.get("solution_type", ""), "orbit_period": o.get("period", ""),
+   184	                    "orbit_ecc": o.get("eccentricity", ""), "orbit_K1_kms": o.get("semi_amplitude_primary", ""),
+   185	                    "mass_function": o.get("mass_function", ""), "orbit_significance": o.get("significance", ""),
+   186	                    "m1": ms.get("m1", ""), "m2": ms.get("m2", ""), "m2_lower": ms.get("m2_lower", ""),
+   187	                    "m2_upper": ms.get("m2_upper", ""), "p_exoplanet": ms.get("exoplanet_candidate_hrd_proba", ""),
+   188	                    "p_lowmass": ms.get("lowmass_candidate_hrd_proba", ""), "n_koi": len(ks),
+   189	                    "kois": ";".join(f"{q['kepoi_name']}:{q['koi_disposition']}:{q['koi_period']}" for q in ks),
+   190	                    "period_match_koi": ";".join(sorted(set(pm))),
+   191	                })
+   192	                n += 1
+   193	    # Counts only: per-star rows stay in the output file, not in the log.
+   194	    print(f"matched sources {len(ids)}, rows {n} -> {out}", file=sys.stderr)
+   195	
+   196	
+   197	if __name__ == "__main__":
+   198	    main()
+
+
+===== FILE: llm/facts/gem/arch_fetch.py (246 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Field-wide archival spectroscopy / photometry fetch for the Kepler field (free GitHub runner).
+     3	
+     4	The cloud sessions cannot reach DACE, IA2 or the ASAS-SN API, so this runs on a runner. It needs no
+     5	target list for the spectroscopy part: it downloads what the archives hold for the whole Kepler field,
+     6	and the cross-match with any candidate list is done offline elsewhere.
+     7	
+     8	  dace    DACE public spectroscopy (HARPS, HARPS-N, SOPHIE, CORALIE, ESPRESSO ...), anonymous public
+     9	          mode: frame metadata for a grid of cones covering the field, then the public RV time series
+    10	          of every object found.
+    11	  ia2     IA2 TNG archive (HARPS-N), anonymous TAP: lists the tables, then science frames in the field box.
+    12	  sophie  one HEAD-style probe of the OHP SOPHIE archive (records the HTTP status; SOPHIE RVs come via DACE).
+    13	  asassn  ASAS-SN Sky Patrol v2 light curves for an optional coordinate file (columns row,ra,dec; no names).
+    14	
+    15	Usage: arch_fetch.py OUTDIR STEP [STEP ...] [--coords FILE]
+    16	Prints only counts and statuses; per-object results go to OUTDIR.
+    17	"""
+    18	import argparse, csv, io, json, os, sys, time, traceback, urllib.parse, urllib.request
+    19	
+    20	FIELD = dict(ra0=279.5, ra1=302.5, dec0=36.0, dec1=53.0)   # Kepler field box (deg), generous
+    21	IA2 = 'https://archives.ia2.inaf.it/vo/tap/projects'
+    22	
+    23	
+    24	def log(*a):
+    25	    print(*a, flush=True)
+    26	
+    27	
+    28	def get(url, timeout=60, data=None, tries=3):
+    29	    last = None
+    30	    for i in range(tries):
+    31	        try:
+    32	            with urllib.request.urlopen(url, data=data, timeout=timeout) as r:
+    33	                return r.status, r.read()
+    34	        except urllib.error.HTTPError as e:
+    35	            return e.code, e.read()[:2000]
+    36	        except Exception as e:
+    37	            last = e
+    38	            time.sleep(3 * (i + 1))
+    39	    raise last
+    40	
+    41	
+    42	def tap(base, q, timeout=300):
+    43	    """Synchronous ADQL query. The endpoint is BASE/sync (the HARPS pilot called BASE itself and got
+    44	    the service's HTML home page back)."""
+    45	    d = urllib.parse.urlencode({'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': q}).encode()
+    46	    return get(base.rstrip('/') + '/sync', timeout=timeout, data=d)
+    47	
+    48	
+    49	def cones(radius=1.6, step=2.0):
+    50	    """Cone centres on a grid of spacing STEP (deg on the sky) that runs from one box edge past the other, so
+    51	    every point of the box is within STEP/sqrt(2) < RADIUS of a centre, corners included."""
+    52	    import math
+    53	    out, dec = [], FIELD['dec0']
+    54	    while dec <= FIELD['dec1'] + step:
+    55	        dra = step / max(math.cos(math.radians(min(abs(dec) + step, 89.0))), 0.05)
+    56	        ra = FIELD['ra0']
+    57	        while ra <= FIELD['ra1'] + dra:
+    58	            out.append((ra, dec, radius))
+    59	            ra += dra
+    60	        dec += step
+    61	    return out
+    62	
+    63	
+    64	def _region(Spectroscopy, ra, dec, rad, limit=10000, depth=0):
+    65	    """query_region with the server's 10 000-row cap: a cone that comes back full is split into four."""
+    66	    from astropy.coordinates import SkyCoord, Angle
+    67	    import astropy.units as u
+    68	    import math
+    69	    r = Spectroscopy.query_region(SkyCoord(ra * u.deg, dec * u.deg), Angle(rad, u.deg), limit=limit,
+    70	                                  output_format='pandas')
+    71	    if len(r) < limit or depth >= 4:
+    72	        if len(r) >= limit:
+    73	            log('dace: a cone is still full at the finest split; some frames may be missing')
+    74	        return [r]
+    75	    h = rad / math.sqrt(2)
+    76	    c = max(math.cos(math.radians(dec)), 0.05)
+    77	    out = []
+    78	    for sx in (-1, 1):
+    79	        for sy in (-1, 1):
+    80	            out += _region(Spectroscopy, ra + sx * h / 2 / c, dec + sy * h / 2, h, limit, depth + 1)
+    81	    return out
+    82	
+    83	
+    84	def _safe(name):
+    85	    import hashlib
+    86	    base = ''.join(ch if ch.isalnum() or ch in '-_.+' else '_' for ch in name)[:60]
+    87	    return base + '_' + hashlib.sha1(name.encode()).hexdigest()[:8]
+    88	
+    89	
+    90	def step_dace(out):
+    91	    import pandas as pd
+    92	    from dace_query.spectroscopy import Spectroscopy
+    93	    os.makedirs(f'{out}/dace', exist_ok=True)
+    94	    parts, nerr = [], 0
+    95	    for ra, dec, rad in cones():
+    96	        try:
+    97	            parts += _region(Spectroscopy, ra, dec, rad)
+    98	        except Exception as e:
+    99	            nerr += 1
+   100	            log(f'dace cone: {type(e).__name__}')
+   101	    parts = [p for p in parts if p is not None and len(p)]
+   102	    log(f'dace: {sum(len(p) for p in parts)} rows before dedupe, {nerr} cone errors')
+   103	    if not parts:
+   104	        return
+   105	    df = pd.concat(parts, ignore_index=True)
+   106	    key = [c for c in ('file_rootpath', 'file_name', 'obj_id_daceid', 'ins_name', 'obj_date_bjd') if c in df.columns]
+   107	    df = df.astype({c: str for c in key}).drop_duplicates(subset=key or None)
+   108	    df.to_csv(f'{out}/dace/frames.csv.gz', index=False)
+   109	    log(f'dace: {len(df)} frames; columns {list(df.columns)[:60]}')
+   110	    names = set()
+   111	    for c in ('obj_id_catname', 'obj_id_daceid'):
+   112	        if c in df.columns:
+   113	            names |= {str(x) for x in df[c].dropna() if str(x) not in ('', 'nan', 'None')}
+   114	    log(f'dace: {len(names)} object names with frames; fetching public RV time series')
+   115	    ok = 0
+   116	    for n in sorted(names):
+   117	        try:
+   118	            ts = Spectroscopy.get_timeseries(n, sorted_by_instrument=False, output_format='pandas')
+   119	            if ts is not None and len(ts):
+   120	                ts.to_csv(f'{out}/dace/ts_{_safe(n)}.csv.gz', index=False)
+   121	                ok += 1
+   122	        except Exception as e:
+   123	            log(f'dace ts: {type(e).__name__}')
+   124	    log(f'dace: {ok} names with RV time series')
+   125	
+   126	
+   127	def _csv_rows(st, b):
+   128	    txt = b.decode('utf-8', 'replace')
+   129	    if st != 200 or txt.lstrip().startswith('<'):
+   130	        return None
+   131	    return list(csv.DictReader(io.StringIO(txt)))
+   132	
+   133	
+   134	def step_ia2(out):
+   135	    import re
+   136	    os.makedirs(f'{out}/ia2', exist_ok=True)
+   137	    st, b = tap(IA2, "select schema_name, table_name from TAP_SCHEMA.tables")
+   138	    open(f'{out}/ia2/tables.csv', 'wb').write(b)
+   139	    rows = _csv_rows(st, b)
+   140	    log(f'ia2 tables: HTTP {st}, parsed={rows is not None}, n={len(rows or [])}')
+   141	    if st in (401, 403):
+   142	        log('ia2: authentication required for TAP (anonymous access refused)')
+   143	    if not rows:
+   144	        return
+   145	    tabs = [r.get('table_name', '') for r in rows]
+   146	    tok = lambda t: set(re.split(r'[^a-z0-9]+', t.lower()))
+   147	    want = [t for t in tabs if tok(t) & {'tng', 'harps', 'harpsn', 'harps_n', 'giano'} or 'harps' in t.lower()]
+   148	    log(f'ia2 candidate tables: {want}')
+   149	    for t in want:
+   150	        if not re.fullmatch(r'[A-Za-z0-9_.]+', t):
+   151	            log('ia2: skipped a table with an unusual name'); continue
+   152	        st, b = tap(IA2, f"select column_name from TAP_SCHEMA.columns where table_name='{t}'")
+   153	        crow = _csv_rows(st, b) or []
+   154	        cols = [r.get('column_name', '') for r in crow]
+   155	        open(f'{out}/ia2/cols_{t.replace(".", "_")}.txt', 'w').write('\n'.join(cols))
+   156	        lc = {c.lower(): c for c in cols}
+   157	        ra = next((lc[c] for c in ('s_ra', 'ra', 'ra_deg', 'ra_targ', 'tel_targ_alpha') if c in lc), None)
+   158	        de = next((lc[c] for c in ('s_dec', 'dec', 'dec_deg', 'dec_targ', 'tel_targ_delta') if c in lc), None)
+   159	        if not (ra and de):
+   160	            log(f'ia2 {t}: no ra/dec columns among {len(cols)}')
+   161	            continue
+   162	        q = (f'select * from {t} where "{ra}" between {FIELD["ra0"]} and {FIELD["ra1"]} '
+   163	             f'and "{de}" between {FIELD["dec0"]} and {FIELD["dec1"]}')
+   164	        st, b = tap(IA2, q, timeout=900)
+   165	        open(f'{out}/ia2/rows_{t.replace(".", "_")}.csv', 'wb').write(b)
+   166	        r = _csv_rows(st, b)
+   167	        log(f'ia2 {t}: HTTP {st}, rows={len(r) if r is not None else "unparsed"}')
+   168	
+   169	
+   170	def step_sophie(out):
+   171	    os.makedirs(f'{out}/sophie', exist_ok=True)
+   172	    for u in ('https://atlas.obs-hp.fr/sophie/', 'http://atlas.obs-hp.fr/sophie/'):
+   173	        try:
+   174	            st, b = get(u, timeout=30, tries=1)
+   175	            log(f'sophie {u}: HTTP {st}, {len(b)} bytes')
+   176	        except Exception as e:
+   177	            log(f'sophie {u}: {type(e).__name__}')
+   178	
+   179	
+   180	ASAS_WANT = ['asas_sn_id', 'ra_deg', 'dec_deg']
+   181	
+   182	
+   183	def asassn_cone(client, ra, dec, radius_deg):
+   184	    """The client checks requested columns against the schema the server reports; the default column list
+   185	    (master_list asks for 'catalog_sources') fails that check since Dec 2026. Use stellar_main with columns
+   186	    that the reported schema holds, falling back to master_list."""
+   187	    last = None
+   188	    for cat in ('stellar_main', 'master_list'):
+   189	        try:
+   190	            names = list(client.catalogs.__dict__[cat]['col_names'])
+   191	        except Exception:
+   192	            names = []
+   193	        cols = [c for c in ASAS_WANT if c in names] or ['asas_sn_id']
+   194	        try:
+   195	            lcs = client.cone_search(ra_deg=ra, dec_deg=dec, radius=radius_deg, units='deg', catalog=cat,
+   196	                                     cols=cols, download=True, threads=1)
+   197	            return lcs, cat
+   198	        except ValueError as e:
+   199	            last = e
+   200	    raise last
+   201	
+   202	
+   203	def step_asassn(out, coords):
+   204	    os.makedirs(f'{out}/asassn', exist_ok=True)
+   205	    if not coords:
+   206	        log('asassn: no --coords file'); return
+   207	    from pyasassn.client import SkyPatrolClient
+   208	    client = SkyPatrolClient()
+   209	    with open(coords) as fh:
+   210	        rows = list(csv.DictReader(fh))
+   211	    ok = 0
+   212	    for r in rows:
+   213	        try:
+   214	            lcs, cat = asassn_cone(client, float(r['ra']), float(r['dec']), 8.0 / 3600)
+   215	            if lcs is not None and len(lcs.data):
+   216	                rid = str(int(r['row']))
+   217	                lcs.data.to_csv(f"{out}/asassn/{rid}.csv.gz", index=False)
+   218	                try:
+   219	                    lcs.catalog_info.reset_index(drop=False).to_csv(f"{out}/asassn/{rid}_cat.csv", index=False)
+   220	                except Exception:
+   221	                    pass
+   222	                ok += 1
+   223	        except Exception as e:
+   224	            log(f'asassn row: {type(e).__name__}')
+   225	    log(f'asassn: {ok}/{len(rows)} positions with light curves')
+   226	
+   227	
+   228	def main():
+   229	    ap = argparse.ArgumentParser()
+   230	    ap.add_argument('out')
+   231	    ap.add_argument('steps', nargs='+')
+   232	    ap.add_argument('--coords', default='')
+   233	    a = ap.parse_args()
+   234	    os.makedirs(a.out, exist_ok=True)
+   235	    for s in a.steps:
+   236	        t0 = time.time()
+   237	        try:
+   238	            {'dace': lambda: step_dace(a.out), 'ia2': lambda: step_ia2(a.out), 'sophie': lambda: step_sophie(a.out),
+   239	             'asassn': lambda: step_asassn(a.out, a.coords)}[s]()
+   240	        except Exception as e:  # type only: messages can carry object names or positions
+   241	            log(f'step {s} failed: {type(e).__name__}')
+   242	        log(f'step {s}: {time.time() - t0:.0f} s')
+   243	
+   244	
+   245	if __name__ == '__main__':
+   246	    sys.exit(main())
+
+
+===== FILE: llm/facts/gem/pilot_longdur.py (76 lines) =====
+     1	"""Long-duration (>15 h) trial-grid pilot, CPU, synthetic red-noise Kepler-like stars (stretch fork).
+     2	Grid A = DR25 14 durations (1.5-15 h); grid B = A + 18,21,24,30 h.
+     3	Part 1 (injection): per star one trapezoid transit, P 60-300 d, duration 6-36 h, depth 1000 ppm;
+     4	  search a +-2% period window with each grid; record the search's MES at the injected period/epoch.
+     5	Part 2 (false alarms / cost): no injection, KR_INVERT=1, period range 50 d..max (where long durations matter); record the top
+     6	  MES and the wall time for each grid.
+     7	Usage: python3 pilot_longdur.py WT_ROOT OUT.csv N_INJ N_FA"""
+     8	import os, sys, time, subprocess, tempfile, csv
+     9	import numpy as np
+    10	ROOT = os.path.abspath(sys.argv[1]); OUT = sys.argv[2]; NINJ = int(sys.argv[3]); NFA = int(sys.argv[4])
+    11	sys.path.insert(0, os.path.join(ROOT, 'tests', 'py')); sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    12	import test_inj_mes_e2e as E  # noqa: E402
+    13	E.NQ = 12                                  # ~3 yr baseline so 60-300 d periods get >= 3 transits
+    14	A = E.DR25_DURS
+    15	B = A + [18, 21, 24, 30]
+    16	BK = 2454833.0 - 2400000.5
+    17	
+    18	
+    19	def base_env():
+    20	    return {k: v for k, v in os.environ.items() if not k.startswith('KR_')}
+    21	
+    22	
+    23	def export(d, kic, seed, extra):
+    24	    end = E.make_fits(d, kic, seed, True)
+    25	    table = os.path.join(d, 'table.txt')
+    26	    env = base_env(); env.update(extra)
+    27	    r = subprocess.run([sys.executable, E.EXPORT, d, table, str(E.C0), str(end), str(kic)], env=env,
+    28	                       capture_output=True, text=True)
+    29	    assert r.returncode == 0, r.stderr
+    30	    dump = os.path.join(d, 'dump'); E.stand_in_stitch(table, dump, kic)
+    31	    return table, dump
+    32	
+    33	
+    34	def search(dump, durs, extra):
+    35	    env = base_env()
+    36	    env.update(KR_GPU_LOCK_DIR='none', KR_PASSES='1', OMP_NUM_THREADS='2',
+    37	               KR_DURATIONS=','.join(str(x) for x in durs), **extra)
+    38	    t = time.time()
+    39	    r = subprocess.run([E.KRS, dump, '1e-6'], env=env, capture_output=True, text=True, timeout=7200)
+    40	    assert r.returncode == 0, r.stderr[-1500:]
+    41	    tce = [l.split() for l in r.stdout.splitlines() if l.startswith('tce ')]
+    42	    return tce, time.time() - t
+    43	
+    44	
+    45	rows = []
+    46	rng = np.random.default_rng(42)
+    47	for i in range(NINJ):
+    48	    kic = 8100000 + i
+    49	    P = float(np.exp(rng.uniform(np.log(60), np.log(300)))); dh = float(rng.uniform(6, 36))
+    50	    with tempfile.TemporaryDirectory() as d:
+    51	        t0 = 130.0 + BK + float(rng.uniform(0, P))
+    52	        table, dump = export(d, kic, 500 + i, {'KR_INJECT': f'{P:.6f},{t0:.6f},1000,{dh:.3f}'})
+    53	        rec = dict(kind='inj', kic=kic, P=P, dur=dh)
+    54	        for lab, durs in (('A', A), ('B', B)):
+    55	            tce, dt = search(dump, durs, {'KR_MIN_PERIOD': f'{0.98 * P:.6f}', 'KR_MAX_PERIOD': f'{1.02 * P:.6f}'})
+    56	            mes = np.nan; tdur = np.nan
+    57	            if tce:
+    58	                t = tce[0]; ph = (float(t[6]) - t0) / P
+    59	                if abs(float(t[5]) / P - 1) < 0.005 and abs(ph - round(ph)) * P < max(dh / 48, 0.1):
+    60	                    mes = float(t[4])
+    61	            rec[f'mes{lab}'] = mes; rec[f'line{lab}'] = ' '.join(tce[0][:9]) if tce else ''
+    62	        rows.append(rec); print(rec, flush=True)
+    63	for i in range(NFA):
+    64	    kic = 8200000 + i
+    65	    with tempfile.TemporaryDirectory() as d:
+    66	        table, dump = export(d, kic, 900 + i, {'KR_INVERT': '1'})
+    67	        rec = dict(kind='fa', kic=kic)
+    68	        for lab, durs in (('A', A), ('B', B)):
+    69	            tce, dt = search(dump, durs, {'KR_MIN_PERIOD': '50'})
+    70	            rec[f'mes{lab}'] = max((float(t[4]) for t in tce), default=np.nan)
+    71	            rec[f'line{lab}'] = ' '.join(tce[0][:9]) if tce else ''
+    72	            rec[f'sec{lab}'] = round(dt, 1)
+    73	        rows.append(rec); print(rec, flush=True)
+    74	keys = sorted({k for r in rows for k in r})
+    75	with open(OUT, 'w', newline='') as f:
+    76	    w = csv.DictWriter(f, keys); w.writeheader(); w.writerows(rows)
