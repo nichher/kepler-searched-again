@@ -130,21 +130,45 @@ def _prf_file(module, output, cachedir):
     import re, tarfile, urllib.request
     from astropy.utils.data import download_file
     for pat in PRF_NAMES:
-        try:
-            return download_file(PRF_BASE + pat.format(module, output), cache=True)
-        except Exception:
-            pass
+        for attempt in range(3):
+            try:
+                return download_file(PRF_BASE + pat.format(module, output), cache=True)
+            except Exception as e:
+                if '404' in repr(e) or 'Not Found' in repr(e):
+                    break
+                import time
+                time.sleep(3 * (attempt + 1))
     os.makedirs(cachedir, exist_ok=True)
     want = re.compile(r'kplr0?%d\.%d_\d+_prf\.fits(\.gz)?$' % (module, output))
     for root, _, files in os.walk(cachedir):
         for f in files:
             if want.search(f):
                 return os.path.join(root, f)
-    html = urllib.request.urlopen(PRF_BASE, timeout=60).read().decode('latin-1')
+    html = None
+    for attempt in range(5):            # MAST drops connections now and then
+        try:
+            html = urllib.request.urlopen(PRF_BASE, timeout=60).read().decode('latin-1')
+            break
+        except Exception as e:
+            print('PRF folder listing attempt %d failed: %r' % (attempt + 1, e), flush=True)
+            import time
+            time.sleep(5 * (attempt + 1))
+    if html is None:
+        raise RuntimeError('could not list the MAST PRF folder')
     tars = sorted(set(re.findall(r'href="([^"?/]+\.(?:tar|tgz|tar\.gz))"', html)))
     print('PRF folder tarballs:', tars, flush=True)
     for tb in tars:
-        local = download_file(PRF_BASE + tb, cache=True)
+        local = None
+        for attempt in range(4):
+            try:
+                local = download_file(PRF_BASE + tb, cache=True)
+                break
+            except Exception as e:
+                print('PRF tarball %s attempt %d failed: %r' % (tb, attempt + 1, e), flush=True)
+                import time
+                time.sleep(5 * (attempt + 1))
+        if local is None:
+            continue
         with tarfile.open(local) as tf:
             for m in tf.getmembers():
                 if m.isfile() and want.search(os.path.basename(m.name)):
