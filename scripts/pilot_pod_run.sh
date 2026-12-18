@@ -101,17 +101,45 @@ if [ "$PIPE" = kbonus ] || [ "$PIPE" = bigrun ]; then   # KBonus background sour
   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
   echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
   KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+  if [ -n "${KB_VARIANTS_FILE:-}" ]; then
+    [ -s "$KB_VARIANTS_FILE" ] || { echo "KB_VARIANTS_FILE=$KB_VARIANTS_FILE: missing or empty"; exit 1; }
+    export KB_VARIANTS_FILE KB_SHARE=${KB_SHARE:-/root/kbshare}; mkdir -p "$KB_SHARE"
+    echo "runs per source (one download each): $(grep -vE '^(#|$)' "$KB_VARIANTS_FILE" | awk '{ print $1 }' | tr '\n' ' ')"
+  fi
   if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
 fi
 [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
-one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
-  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
-  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
-  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
-                                  rm -rf "/root/work/$1"; }
+one1() {   # one star, one run, under an outer deadline; a star that ends without a result file gets a failure record
+  local o=${2:-$OUT}
+  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$o"; local rc=$?
+  [ "$rc" = 99 ] && return 99           # not started (past STOP_NEW): no file, so it is retried
+  [ -f "$o/stars/$1.txt" ] || { mkdir -p "$o/tmp" "$o/stars"; echo "status $1 fail exit-$rc" > "$o/tmp/$1.txt" && mv "$o/tmp/$1.txt" "$o/stars/$1.txt"
+                                rm -rf "${WORK_ROOT:-/root/work}/$1"; }
   return 0
 }
-export -f one
+# KB_VARIANTS_FILE (pipeline kbonus, perf): several runs of each source in one visit, sharing one download and one
+# conversion of its KBonus file (scripts/kbonus_download.sh KB_SHARE). One line per run:
+#   NAME [list=FILE] [K=V ...]
+# NAME "main" writes to $OUT as a plain run does; any other NAME writes to $OUT/variants/NAME (same layout:
+# stars/, fail/). K=V are that run's settings (e.g. KR_INVERT=1, KR_SCRAMBLE=1, KR_INJECT_RANDOM=1 ...; no spaces
+# inside a value); list=FILE runs it only for the ids in FILE (one per line), e.g. injections on a quarter of
+# the sources. Each run is exactly the command a separate machine run with those settings would execute; only
+# the download step's input is shared. Lines starting with # are ignored. Unset: one plain run per source.
+one() {
+  if [ -z "${KB_VARIANTS_FILE:-}" ]; then one1 "$1"; return 0; fi
+  local name rest kv o lst
+  while read -r name rest <&3; do
+    case "$name" in ''|'#'*) continue;; esac
+    lst=""; local -a envs=()
+    for kv in $rest; do case "$kv" in list=*) lst=${kv#list=};; *=*) envs+=("$kv");; esac; done
+    [ -n "$lst" ] && ! grep -qxF "$1" "$lst" && continue
+    o=$OUT; [ "$name" = main ] || o=$OUT/variants/$name
+    ( for kv in "${envs[@]}"; do export "$kv"; done; one1 "$1" "$o" ) || break    # past STOP_NEW: later runs wait for the retry too
+  done 3< "$KB_VARIANTS_FILE"
+  rm -rf "${KB_SHARE:?}/$(printf '%09d' "$((10#$1))")".*
+  return 0
+}
+export -f one one1
 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
 xrc=$?; echo "xargs exit $xrc"
 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"

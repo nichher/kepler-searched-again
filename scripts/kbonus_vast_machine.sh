@@ -25,15 +25,32 @@ SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
 # hosts could not reach MAST (kbfullA 2026-12-16: the Hong Kong machine got TLS errors from archive.stsci.edu and
 # mast.stsci.edu for its whole slice; override with SKIP_GEO="")
 SKIP_OFFERS=${SKIP_OFFERS:-}; SKIP_GEO=${SKIP_GEO-"China|Hong Kong"}
-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --arg skipo "$SKIP_OFFERS" --arg geo "$SKIP_GEO" \
+# KB_GB_PER_H (perf-opt; default 0 = rank by the hourly rate alone): expected download volume of this machine in GB per
+# hour. Offers are then ranked by what the machine really costs per hour, rate + GB/h x the host's price per downloaded
+# GB (inet_down_cost): on the normal pass the hosts' download fees were half the bill (Part B: GPU $9.70, downloads
+# $10.04). A KBonus run downloads ~6-8 MB per listed source.
+# INTERRUPTIBLE=1 (big run B02, approved 2026-12-17): interruptible (bid) offers; the hourly rate is our bid, set to
+# min_bid x BID_MULT (default 1.3, at least +$0.01) and never above BID_MAX (default 0.15 $/h), plus disk storage.
+# A machine that is outbid stops: see the preemption watch below.
+INTERRUPTIBLE=${INTERRUPTIBLE:-0}; BID_MAX=${BID_MAX:-0.15}; BID_MULT=${BID_MULT:-1.3}; DISK_GB=${MIN_DISK:-40}
+if [ "$INTERRUPTIBLE" = 1 ]; then q="${q/dph_total<=${MAX_RATE:-0.40}/min_bid<=$BID_MAX}"; TYPEARG="--type=bid"; else TYPEARG=""; fi
+offer=$(V search offers "$q" $TYPEARG --storage "$DISK_GB" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --arg skipo "$SKIP_OFFERS" --arg geo "$SKIP_GEO" \
+  --argjson gbh "${KB_GB_PER_H:-0}" --argjson intr "$INTERRUPTIBLE" --argjson bmax "$BID_MAX" --argjson bmult "$BID_MULT" --argjson disk "$DISK_GB" \
   '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
         | select((.id | tostring) as $o | ($skipo | split(" ") | index($o)) | not)
-        | select($geo == "" or ((.geolocation // "") | test($geo) | not))] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+        | select($geo == "" or ((.geolocation // "") | test($geo) | not))
+        | (if $intr == 1 then ([((.min_bid // 99) * $bmult), ((.min_bid // 99) + 0.01)] | max | . * 1000 | ceil / 1000) else null end) as $bid
+        | select($intr == 0 or $bid <= $bmax)
+        | .bid = $bid
+        | .hourly = (if $intr == 1 then $bid + ((.storage_cost // 0) * $disk / 730) else .dph_total end)
+        | .rank_cost = (.hourly + ((.inet_down_cost // 0) * $gbh))]
+   | sort_by(.rank_cost) | .[$r] // .[-1] // empty')   # RANK-th cheapest by real cost per hour: several machines of one type
 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
 # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
 # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
-oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.hourly | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+log "download price \$$(echo "$offer" | jq -r '.inet_down_cost // "?"')/GB (ranking volume ${KB_GB_PER_H:-0} GB/h)"
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
 # The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
 # or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
@@ -46,10 +63,17 @@ if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
 fi
 # self-destroy guard: retries with an HTTP failure check (review 2026-12-16: one curl -s could fail silently)
 guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); for t in 1 2 3 4 5; do curl -sSf --max-time 30 -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/ && break; sleep 60; done) > /root/guard.log 2>&1 &"
-r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk 40 --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --raw)
+BIDARG=""; [ "$INTERRUPTIBLE" = 1 ] && { bid=$(echo "$offer" | jq -r .bid); BIDARG="--bid_price $bid"; log "interruptible: bid \$$bid/h (min_bid \$$(echo "$offer" | jq -r .min_bid)/h), download \$$(echo "$offer" | jq -r '.inet_down_cost // 0')/GB"; }
+r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk "$DISK_GB" --ssh --direct --label "$LABEL" --onstart-cmd "$guard" $BIDARG --raw)
 iid=$(echo "$r" | jq -r '.new_contract // empty')
 [ -n "$iid" ] || { log "create failed: $r"; exit 2; }
 destroy() {   # retry and confirm with the provider (review 2026-12-16: failures used to be silent)
+  # cost record first (safe fields only: no tokens, no onstart): rate, bid, uptime, billed traffic
+  [ -n "${d:-}" ] && timeout 60 vastai show instance "$iid" --raw 2>/dev/null | jq '{id, label, gpu_name, dph_total, dph_base, min_bid,
+    bid_price: (.bid_price // null), is_bid: (.is_bid // null), inet_down_cost, inet_up_cost, storage_cost, disk_space, start_date, end_date,
+    duration: (.duration // null), inet_down_billed: (.inet_down_billed // null), inet_up_billed: (.inet_up_billed // null),
+    actual_status, intended_status, cur_state: (.cur_state // null), geolocation}' > "$d/instance.json" 2>/dev/null
+  echo "$(date -u +%FT%TZ) $iid destroy requested" >> "${d:-/tmp}/destroy.log"
   log "destroying $iid"
   for t in 1 2 3; do
     timeout 60 vastai destroy instance "$iid" -y >/dev/null 2>&1 || timeout 60 vastai destroy instance "$iid" >/dev/null 2>&1
@@ -91,18 +115,40 @@ SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c
 t0=$(date +%s)
 d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
 lastpull=0; fails=0
-pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
-  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) $(ls -d p_* anom post 2>/dev/null) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+pull() {   # every result file so far (small text files) -> $d/live; sha256-checked copy; keep the previous copy if this fails
+  local want got
+  want=$(SSHT 600 'cd /root/out && tar czf /root/live.tgz stars $(test -d vetres && echo vetres) $(ls -d p_* anom post variants/*/stars 2>/dev/null) 2>/dev/null; sha256sum < /root/live.tgz | cut -c1-64' 2>/dev/null | tail -1)
+  if [ ${#want} = 64 ] && SCPT 600 "$S:/root/live.tgz" "$d/live/new.tgz" 2>/dev/null \
+     && got=$(sha256sum < "$d/live/new.tgz" | cut -c1-64) && [ "$got" = "$want" ]; then
     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
-    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
-  else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
+    echo "$(date -u +%FT%TZ) $want" >> "$d/live/pulls.sha256"
+    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results (sha256 ok)$(test -d "$d/live/vetres" && echo ' + vetting')"
+  else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed or sha256 mismatch ($fails in a row)"; fi
 }
+# Preemption watch (interruptible machines; harmless on on-demand ones): every 2 min the provider's status; a machine
+# that is no longer running (outbid -> stopped/exited/offline) twice in a row is PREEMPTED: what was pulled so far is
+# kept, the machine is destroyed, and the wrapper rents a replacement for the shard's sources without a result (exit 6).
+# PREEMPT_TEST_MIN (stage 1 test only): stop this machine ourselves after that many minutes of searching, as the
+# provider would on an outbid, to exercise the same path.
+preempted=0; offcount=0; lastst=0; tested=0
 while ! SSHT 60 'test -f /root/done' 2>/dev/null; do
   [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
   if [ $(( $(date +%s) - lastpull )) -ge $(( ${PULL_MIN:-10} * 60 )) ]; then pull; lastpull=$(date +%s); fi
-  [ "$fails" -ge 6 ] && { log "machine unreachable for 6 pulls: giving up on it (results so far kept)"; break; }
+  if [ -n "${PREEMPT_TEST_MIN:-}" ] && [ "$tested" = 0 ] && [ $(( $(date +%s) - t0 )) -ge $(( PREEMPT_TEST_MIN * 60 )) ]; then
+    pull; lastpull=$(date +%s); log "PREEMPTION TEST: stopping instance $iid now"; V stop instance "$iid" >/dev/null 2>&1; tested=1; fi
+  if [ $(( $(date +%s) - lastst )) -ge 120 ]; then
+    lastst=$(date +%s); js=$(timeout 60 vastai show instance "$iid" --raw 2>/dev/null)
+    a=$(echo "$js" | jq -r '.actual_status // "?"' 2>/dev/null); it=$(echo "$js" | jq -r '.intended_status // "?"' 2>/dev/null)
+    case "$a/$it" in running/running|"?/?"|/) offcount=0;; *) offcount=$((offcount + 1)); log "status $a (intended $it), $offcount";; esac
+    [ "$offcount" -ge 2 ] && { preempted=1; log "PREEMPTED (status $a, intended $it): results pulled so far are kept; shard goes to a replacement"; break; }
+  fi
+  [ "$fails" -ge 3 ] && { log "machine unreachable for 3 pulls: treated as lost (results so far kept)"; preempted=1; break; }
   sleep 60
 done
+if [ "$preempted" = 1 ]; then
+  echo "preempted $(date -u +%FT%TZ)" > "$d/PREEMPTED"; pst=preempted; echo "$pst" > "$d/pod_exit.txt"
+  exit 6   # trap: cost record + destroy
+fi
 pull
 SSHT 120 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
 mkdir -p "$d/batches"

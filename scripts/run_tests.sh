@@ -24,6 +24,7 @@ start() {  # name, expected (pass|fail), command...  [MUST_MATCH=regex: a fail o
 echo "Kepler TPS rewrite tests -- $(date -u +%Y-%m-%dT%H:%MZ), stride $STRIDE, $NCPU cores"
 start octave_regressions      pass octave-cli -q tests/octave/run_all.m                     # longest single-threaded job first
 start regression_phase_count  pass "$B/test_regression_phase_count"
+start gapskip                pass "$B/test_gapskip"
 start api_edges               pass env ASAN_OPTIONS=detect_leaks=0 timeout 60 "$B/test_api_edges"
 MUST_MATCH='heap-buffer-overflow.*' start asan_nasa_overflow_demo fail env ASAN_OPTIONS=detect_leaks=0 "$B/asan_overflow_demo"
 start kernel_equivalence      pass env OMP_NUM_THREADS="${OMP_NUM_THREADS:-$NCPU}" "$B/test_kernel_equiv" "$STRIDE"
@@ -40,6 +41,6 @@ for i in "${!NAMES[@]}"; do
   printf '%-34s %-6s (expected %s) %-7s %5ss\n' "$name" "$got" "$expect" "$res" "$secs"
   [ $res = OK ] || bad=$((bad+1))
 done
-echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
+echo; grep -h "GAPSKIP\|API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
 echo; [ $bad -eq 0 ] && echo "ALL GATE 1-2 TESTS: OK" || echo "PROBLEMS: $bad (logs in $LOG)"
 exit $bad
