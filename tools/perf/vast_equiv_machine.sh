@@ -13,7 +13,7 @@ q="num_gpus=1 gpu_name=RTX_3090 cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=1
 offers=$(V search offers "$q" -o dph_total --raw) || { log "offer search failed"; exit 2; }
 # cheapest by rate + ~6 GB of downloads (baseline tree, 4 runs, CUDA tools) at the host's download price; hosts over MAX_DL_COST $/GB skipped
 list=$(echo "$offers" | jq -c --arg skip "$SKIP_IPS" --argjson mx "${MAX_DL_COST:-0.03}" \
-  '[.[] | select(((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not) and ((.inet_down_cost // 0) <= $mx))] | sort_by(.dph_total + ((.inet_down_cost // 0) * 6)) | .[0:3]')
+  '[.[] | select(((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not) and ((.inet_down_cost // 0) <= $mx) and ((.geolocation // "") | test(", CN$") | not))] | sort_by(.dph_total + ((.inet_down_cost // 0) * 6)) | .[0:3]')
 [ "$(echo "$list" | jq length)" -gt 0 ] || { log "no offer for: $q"; exit 2; }
 HOURS=${HOURS:-3}; CAP=${SPEND_CAP:-3.00}
 guard="(sleep $(printf %.0f "$(echo "$HOURS * 3600" | bc -l)"); for t in 1 2 3 4 5; do curl -sSf --max-time 30 -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/ && break; sleep 60; done) > /root/guard.log 2>&1 &"
