@@ -84,7 +84,7 @@ with the 63,278 sources already searched. A veto on the output costs nothing and
 |---|---|---|
 | G0 (free) | dry run on free runners (`bigrun-dry.yml`, 20 sources) completes every pass; tests pass; DeepSeek + Gemini findings fixed | fix, rerun |
 | G1 (free) | perf-opt reports output equivalence -> merge perf-opt into bigrun (see below) | launch without it (costs below assume no speed-up) |
-| G2 ($0, RunPod only) | RunPod launcher ported from pilot-launch 1766edb, then the mandatory ~$1 two-pod trial that kills one pod mid-run with no data lost | use Vast |
+| G2 (≤ $1, RunPod only; needs Nick's OK as it spends money) | launcher ported (done: `scripts/launch.sh` from pilot-launch 1766edb), then the two-pod trial `bigrun-runpod-trial.conf`: shard 1's pod is deleted uncollected at 40 min; pass = `results/brtrial/missing_all.txt` holds exactly the sources without a verified result, all batches sha256-verified, no pod left, ledger ≤ $1 | use Vast |
 | G3 (B02a) | `gostop.py`: some period bin has real vetted passes clearly above max(flip, scramble) (Poisson p < 1e-3 / 3, Bonferroni over 3 period bins) **and** injection completeness at expected MES 8-12 ≥ 0.5 -> GO | STOP: background search adds nothing beyond the controls; record in the README "didn't work" table; no B03 |
 | G4 | Nick approves B03 with a cap | nothing launched |
 
@@ -97,13 +97,19 @@ under the 30-d cap. RunPod: community RTX 3090 at $0.22/h vs Vast 3090s at $0.15
 fees**, plus a 25 % rerun allowance for RunPod's record (main06 lost ~$15 of results, FREEZE Dec 16 07:00).
 These estimates come before any perf-opt speed-up (the screen kernel is 87 % of GPU time, and 45 % of its samples are zero-weight).
 
-| Stage | Sources | Vast (with long durations) | Vast (without) | RunPod (with, incl. 25 % rerun allowance) |
-|---|---:|---:|---:|---:|
-| B02a: calibrated bundle on `kbonus_full_flip25_pids.txt` (25 % random subsample of the 131,784 list) | 32,946 | ~$18 (~$16 with cheap-bandwidth hosts) | ~$16.5 | ~$19 |
-| B02a without the normal pass (only valid with `BR_LONGDUR=0`: the normal pass exists for these sources) | 32,946 | — | ~$13 | ~$14 |
-| B02 full calibrated set (131,784 list) | 131,784 | ~$66-72 | ~$61-66 | ~$78 |
-| B03: remaining background sources (not in any searched list; list to build, below), full bundle | ~238,000 | ~$130 | ~$120 | ~$140 |
-| B03 normal pass only | ~238,000 | ~$56 | ~$52 | ~$45-55 |
+| Stage | Sources | Vast with long durations | Vast without | RunPod with (incl. 25 % rerun allowance) | RunPod without |
+|---|---:|---:|---:|---:|---:|
+| G2: RunPod two-pod kill trial (`bigrun-runpod-trial.conf`) | 400 | — | — | ≤ $1 (2 × $0.30/h × 1.25 h reserved = $0.75) | — |
+| B02a: calibrated bundle on `kbonus_full_flip25_pids.txt` (25 % random subsample of the 131,784 list) | 32,946 | ~$18 (~$16 with cheap-bandwidth hosts) | ~$16.5 | ~$19.5 | ~$17.5 |
+| B02a without the normal pass (only valid with `BR_LONGDUR=0`: the normal pass exists for these sources) | 32,946 | — | ~$13 | — | ~$14 |
+| B02 full calibrated set (131,784 list) | 131,784 | ~$66-72 | ~$61-66 | ~$78 | ~$71 |
+| B03: remaining background sources (not in any searched list; list to build, below), full bundle | ~238,000 | ~$130 | ~$120 | ~$140 | ~$128 |
+| B03 normal pass only | ~238,000 | ~$56 | ~$52 | ~$43 | ~$39 |
+
+How the columns are built: Vast = GPU $0.11 per 1,000 sources per pass × 3.25 (× 1.10 with long durations) + downloads
+$0.11 per 1,000 (once) + storage $0.015 per 1,000 per pass; RunPod = the same GPU part × 1.2 (dearer 3090s) × 1.25
+(rerun allowance), no download fees. perf-opt's gap skipping measured 1.16x on the fold alone (v1, 60 sources; v2 not
+reported yet) and the fold is only part of a source's GPU-slot time, so these numbers are not lowered for it.
 
 Download note for B03: 45 % of listed sources failed the ≥ 2-good-quarter gate **after** a full 6-8 MB download
 (retry-2 profile). Build the B03 list with the catalog's per-quarter PSF fraction (`make_stage_list.py --min-q 2`)
@@ -153,10 +159,20 @@ commits and pushes `res/` to branch `pilot-results` (flock-serialised). Each mac
 `results/<STAGE>/retry.txt`, and the next stage is `LIST=…/retry.txt` with the same settings. The workflow needs
 `contents: write` for these pushes; the token never reaches a rented machine (code goes as a `git archive`).
 
-RunPod (option, after G2): `pilot.conf` with `PIPELINE=bigrun`, `PODS=8` (account limit), the same `POD_ENV`, and
-`HOURS`/shards sized so a shard finishes (≤ ~2,500 listed sources per pod at 4.5 h). Use only the pilot-launch
-1766edb launcher (collect every 10 min, never delete a pod before a verified copy, `missing.txt`), after the
-two-pod kill trial.
+Resume (both platforms): `scripts/stage_missing.sh STAGE` writes `results/STAGE/missing_all.txt` = every listed source
+without a result file in any verified batch or live copy, plus partial sources (a pass with no result, a transient
+download/convert failure) that have no complete copy. It also covers a machine that vanished before its shard was
+listed (lost host, kill trial), which the per-pod `missing.txt` cannot. The next stage is the same conf with
+`LIST=…/missing_all.txt` (copy it to `data/lists/` first: lists must live there). Vast's `retry.txt` is the same list.
+
+RunPod (option, after G2): branch `pilot-launch`, `pilot.conf` = `bigrun-runpod-trial.conf` with STAGE/LIST/PODS/HOURS
+changed (`PODS=8`, the account limit; `HOURS` so a shard finishes: ≤ ~2,500 listed sources per pod at 4.5 h;
+`BUDGET`/`BUDGET_TAG` set to the approved cap; drop `KILL_TRIAL_MIN`). `KB_VET=0` on RunPod: the collector copies
+only result batches (`scripts/pod_batch.sh`: summaries, every pass, anomaly JSON), so vetting runs afterwards with
+`tools/bigrun/postprocess.sh`, which refetches. The ported launcher collects every 10 min, verifies each batch's
+sha256, pushes to `pilot-results`, and deletes a pod only after that push (or after its unfinished stars are written to
+`missing.txt`); pods have `stopAt` = HOURS and restarts NEVER. The launch workflow (`runpod-pilot.yml`) needs
+`contents: write` to push results, like `bigrun-vast.yml`.
 
 ## Rebase onto perf-opt
 
@@ -176,10 +192,19 @@ B02a; use (b) if perf-opt's runner is the one its equivalence test covered.
 
 - **B02a: already covered** by the ≤ $20 approval (2026-12-17): `bigrun-vast.conf` as above on the 32,946-source subsample.
   Launch only after gate G0, and after G1 if perf-opt lands within the day.
+- **RunPod trial (G2): only if RunPod is wanted.** ≤ $1; it would count against the same ≤ $20 B02 approval
+  (B02a on Vast ~$16-18 + trial ≤ $1 stays under $20). Not needed for the Vast default.
 - **B03: not approved.** The ask, only after G3 says GO: "B03 on Vast, list built with `--min-q 2`, cap $X"
   (estimate ~$130 with the full bundle before any speed-up, ~$56 for a normal pass only).
 
 ## Reviews
+
+Known-signal epoch fix (5859b740), DeepSeek + Gemini (`llm/out/bigrun_known_ds.md`, `bigrun_known_gem.md`), all fixed in
+bcabd208: the BKJD 100-1600 window also threw away valid off-mission reference epochs (now -3000..6000); MJD epochs are
+converted; an epoch-unknown row no longer hides an exact epoch match on the same KIC; a blank/`NA` duration or epoch no
+longer drops the known signal. Tests extended (the old code fails the pre-launch-epoch case).
+
+Bundle review:
 
 DeepSeek Flash and Gemini 3.6 Flash (llm-run db3ebad1; outputs `llm/out/bigrun_review_ds.md`, `bigrun_review_gem.md`).
 Fixed:
