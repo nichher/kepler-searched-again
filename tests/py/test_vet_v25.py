@@ -150,11 +150,13 @@ def test_v25_secondary_local_rule():
     k = dict(sec_sig=7.2, null_chi2red=13.8, sec_depth_ppm=55.0, depth_ppm=145.0, sec_phase=0.632, period_d=8.407,
              duration_h=1.87, occ_max_frac=0.0005)
     assert 'secondary' not in verdict(**k)['fails'].split()                   # the v2.4 rule: 7.2 / sqrt(13.8) = 1.9
+    k = dict(k, sec_scan_cut=4.5, sec_half_min=3.0)
     assert 'secondary-local' in verdict(sec_sig_scan=5.0, **k)['fails'].split()
-    assert verdict(sec_sig_scan=2.0, **k)['pass'] == 1                       # not above the rest of its own scan
+    assert verdict(sec_sig_scan=4.2, **k)['pass'] == 1                       # below the trials-scaled cut
+    assert verdict(sec_sig_scan=5.0, **dict(k, sec_half_min=0.5))['pass'] == 1   # not in both mission halves
     assert verdict(sec_sig_scan=5.0, **dict(k, sec_depth_ppm=20.0))['pass'] == 1   # 14 %: below the depth ratio
     assert verdict(sec_sig_scan=5.0, **dict(k, sec_sig=2.5))['pass'] == 1    # raw sigma < 3
-    assert verdict(**k)['pass'] == 1                                         # older rows without sec_sig_scan
+    assert verdict(**{x: v for x, v in k.items() if x not in ('sec_scan_cut', 'sec_half_min')})['pass'] == 1   # older rows
 
 
 def _red(lc, seed, amp, tau=1 / 24):
@@ -170,3 +172,15 @@ def test_v25_eccentric_secondary_in_red_noise():
     o = run(_red(lc_with(12, 8.4, 1.87, 400e-6, noise=100e-6, sec=(0.632, 150e-6)), 2, 150e-6), P=8.4, ep=EP, dur_h=1.87)
     assert abs(o['sec_phase'] - 0.632) < 0.01 and o['sec_sig_scan'] >= 4, o
     assert 'secondary-local' in o['fails'].split(), o
+
+
+def test_v25_no_secondary_local_false_alarms_in_red_noise():
+    """planets without any secondary on red-noise stars: the scan maximum is noise, never secondary-local"""
+    for sd in range(8):
+        o = run(_red(lc_with(60 + sd, 8.4, 1.87, 300e-6, noise=100e-6), 70 + sd, 300e-6), P=8.4, ep=EP, dur_h=1.87)
+        assert 'secondary-local' not in o['fails'].split(), (sd, o)
+
+
+def test_v25_scan_one_window_no_crash():
+    o = run(lc_with(13, 0.6, 5.5, 2000e-6), P=0.6, ep=EP, dur_h=5.5)      # dur / P ~ 0.38: at most a window or two
+    assert not str(o['fails']).startswith('error'), o
