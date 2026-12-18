@@ -1,0 +1,75 @@
+name: vetter evaluation on free GitHub runners (held-out DR25, inverted false alarms, targets, scorecard)
+# push to branch vq-hosted-run: the vq7 evaluation (scripts/analysis/vq7_oracle.sh) split over 10 hosted jobs (4 processes
+# each), for when the Oracle VM is busy. max-parallel 8: a public repo gets 20 concurrent hosted jobs and the Vast
+# controllers need some. The merge job lays the rows out as vq7_oracle.sh does and writes the same summaries.
+on:
+  push:
+    branches: [vq-hosted-run]
+permissions:
+  contents: read
+jobs:
+  shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        g: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps
+        run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - name: Evaluate this shard
+        run: |
+          G=${{ matrix.g }} N=40 P=4 OUT=$PWD/out CACHE=/tmp/lc_cache PY=python3
+          export OUT CACHE PY
+          mkdir -p $OUT; f=tools/analysis/vet_periodic_v26.py; K=data/known/dr25_koi_ephem.csv
+          IN=data/revet/heldout/heldout_all.csv; C=data/lists/scorecard_fainv10k_cands.csv
+          grep -v '^#' data/lists/scorecard_quiet600.txt | grep -v '^\s*$' > /tmp/sco_all.txt
+          for j in $(seq 0 $((P - 1))); do i=$((G * P + j))
+            head -1 $IN > /tmp/ho$j.csv; tail -n +2 $IN | awk -F, -v n=$N -v i=$i '$1 % n == i' >> /tmp/ho$j.csv
+            head -1 $C > /tmp/fa$j.csv; tail -n +2 $C | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/fa$j.csv
+            awk -v n=$N -v i=$i '(NR - 1) % n == i' /tmp/sco_all.txt > /tmp/sco$j.txt; done
+          if [ "$G" = 0 ]; then $PY $f data/revet/heldout/vq_targets.csv --outdir $OUT/tg_v26 --cache $CACHE --min-events 3 --known $K > /tmp/tg.txt 2>&1; tail -1 /tmp/tg.txt; fi
+          seq 0 $((P - 1)) | xargs -P $P -I{} bash -c "\$PY $f /tmp/ho{}.csv --outdir \$OUT/ho_v26/s$G-{} --cache \$CACHE --min-events 3 --known $K > /tmp/hol{}.txt 2>&1; tail -1 /tmp/hol{}.txt"
+          seq 0 $((P - 1)) | VET_TRANSFORM=invert xargs -P $P -I{} bash -c "\$PY $f /tmp/fa{}.csv --outdir \$OUT/fa_v26/s$G-{} --cache \$CACHE --min-events 3 --known $K > /tmp/fal{}.txt 2>&1; tail -1 /tmp/fal{}.txt"
+          find $OUT -name '*.png' -delete
+          V5=tools/analysis/vet_periodic_v25.py; V6=$f
+          VERS="v25=$V5@sec_mode:raw;oe_mode:emp,v26=$V6,v26raw=$V6@sec_mode:raw,v26scaled=$V6@sec_mode:scaled"
+          seq 0 $((P - 1)) | VERS="$VERS" xargs -P $P -I{} bash -c \
+            "\$PY tools/analysis/vet_scorecard.py /tmp/sco{}.txt \$OUT/inj$G-{}.csv --seed 20330000 --per-star 8 --cache \$CACHE --versions \"\$VERS\" > /tmp/scol{}.txt 2>&1; tail -1 /tmp/scol{}.txt"
+          ls -R $OUT | head -40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vq-shard${{ matrix.g }}
+          path: out
+          retention-days: 30
+  merge:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps
+        run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vq-shard*
+          path: out
+          merge-multiple: true
+      - name: Summaries
+        run: |
+          python3 scripts/analysis/vq7_summary.py out 2>&1 | tee out/vq_summary.txt
+          python3 tools/analysis/scorecard_summary.py --inj "out/inj*.csv" --stars data/lists/scorecard_quiet600.txt --per-star 8 2>&1 | tee out/scorecard_summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vq-merged
+          path: out
+          retention-days: 30
