@@ -18,6 +18,32 @@ set -u -o pipefail
 GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
 V() { vastai "$@"; }
 log() { echo "[$LABEL] $*"; }
+. "$(dirname "$0")/bigrun_lib.sh"
+# Self-destroy guard length (HOURS) vs what the run can take. Under the big-run spend gate (BR_GATED=1, set by
+# .github/workflows/bigrun-vast.yml) HOURS is what the gate priced, so it is never raised here: the machine is not
+# rented instead (review 2026-12-18: raising it silently broke the gate's worst case). Elsewhere it is raised as before.
+need_min=$(br_need_min)
+if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
+  if [ "${BR_GATED:-0}" = 1 ]; then log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min) and the spend gate priced HOURS: not renting"; exit 4; fi
+  log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
+  HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
+fi
+# Job deadline (big run, review 2026-12-18): HARD_BY (epoch s) is when this script must be finished so that the
+# workflow's retry list, cleanup and artifact upload (the only durable copy of the results) still run inside the job
+# timeout. FINAL_MIN (default 40) is kept for the final pull, batching, copying back and the destroy. A machine whose
+# whole run (15 min boot + need_min) cannot end by HARD_BY - FINAL_MIN is not rented (exit 5, not retried); a running
+# one stops waiting at that point and copies back what it has.
+FINAL_MIN=${FINAL_MIN:-40}; WRAP_BY=""
+if [ -n "${HARD_BY:-}" ]; then
+  WRAP_BY=$(( HARD_BY - FINAL_MIN * 60 ))
+  [ $(( $(date +%s) + (15 + need_min) * 60 )) -le "$WRAP_BY" ] || { log "not enough job time left for a ${need_min}-min run (deadline $(date -u -d "@$WRAP_BY" +%TZ)): not renting"; exit 5; }
+fi
+tl() {   # a timeout of at most $1 s that also ends by HARD_BY (at least 10 s)
+  local r
+  [ -n "${HARD_BY:-}" ] || { echo "$1"; return; }
+  r=$(( HARD_BY - $(date +%s) )); [ "$r" -ge 10 ] || r=10
+  if [ "$r" -lt "$1" ]; then echo "$r"; else echo "$1"; fi
+}
 q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true ${EXTRA_Q:-}"
 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
@@ -33,9 +59,16 @@ SKIP_OFFERS=${SKIP_OFFERS:-}; SKIP_GEO=${SKIP_GEO-"China|Hong Kong"}
 # min_bid x BID_MULT (default 1.3, at least +$0.01) and never above BID_MAX (default 0.15 $/h), plus disk storage.
 # A machine that is outbid stops: see the preemption watch below.
 INTERRUPTIBLE=${INTERRUPTIBLE:-0}; BID_MAX=${BID_MAX:-0.15}; BID_MULT=${BID_MULT:-1.3}; DISK_GB=${MIN_DISK:-40}
+# All-in caps per offer (review 2026-12-18): HOURLY_MAX caps the whole hourly cost (bid + disk storage on interruptible
+# offers; dph_total, which includes the --storage below, on on-demand ones); default BID_MAX resp. MAX_RATE.
+# DL_PRICE_MAX ($/GB, optional): offers with a higher (or unknown) download price are skipped. The big-run gate sets
+# both, so what it prices is what is rented.
+if [ "$INTERRUPTIBLE" = 1 ]; then HOURLY_MAX=${HOURLY_MAX:-$BID_MAX}; else HOURLY_MAX=${HOURLY_MAX:-${MAX_RATE:-0.40}}; fi
+DL_PRICE_MAX=${DL_PRICE_MAX:-}
 if [ "$INTERRUPTIBLE" = 1 ]; then q="${q/dph_total<=${MAX_RATE:-0.40}/min_bid<=$BID_MAX}"; TYPEARG="--type=bid"; else TYPEARG=""; fi
 offer=$(V search offers "$q" $TYPEARG --storage "$DISK_GB" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --arg skipo "$SKIP_OFFERS" --arg geo "$SKIP_GEO" \
   --argjson gbh "${KB_GB_PER_H:-0}" --argjson intr "$INTERRUPTIBLE" --argjson bmax "$BID_MAX" --argjson bmult "$BID_MULT" --argjson disk "$DISK_GB" \
+  --argjson hmax "$HOURLY_MAX" --argjson dlmax "${DL_PRICE_MAX:-null}" \
   '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
         | select((.id | tostring) as $o | ($skipo | split(" ") | index($o)) | not)
         | select($geo == "" or ((.geolocation // "") | test($geo) | not))
@@ -43,6 +76,8 @@ offer=$(V search offers "$q" $TYPEARG --storage "$DISK_GB" -o 'dph_total' --raw 
         | select($intr == 0 or $bid <= $bmax)
         | .bid = $bid
         | .hourly = (if $intr == 1 then $bid + ((.storage_cost // 0) * $disk / 730) else .dph_total end)
+        | select(.hourly <= $hmax)
+        | select($dlmax == null or ((.inet_down_cost // 99) <= $dlmax))
         | .rank_cost = (.hourly + ((.inet_down_cost // 0) * $gbh))]
    | sort_by(.rank_cost) | .[$r] // .[-1] // empty')   # RANK-th cheapest by real cost per hour: several machines of one type
 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
@@ -52,21 +87,20 @@ offer=$(V search offers "$q" $TYPEARG --storage "$DISK_GB" -o 'dph_total' --raw 
 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.hourly | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
 log "download price \$$(echo "$offer" | jq -r '.inet_down_cost // "?"')/GB (ranking volume ${KB_GB_PER_H:-0} GB/h)"
 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
-# The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
-# or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
-st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
-vet_min=0; echo "${POD_ENV:-}" | grep -qE '(^| )KB_VET=1( |$)' && vet_min=30   # on-machine vetting after the search
-need_min=$(( 15 + ${RUN_MIN:-30} + st / 60 + 20 + vet_min ))
-if [ "$(echo "${HOURS:-2} * 60 < $need_min" | bc -l)" = 1 ]; then
-  log "HOURS=${HOURS:-2} is shorter than the run can take ($need_min min); raising the guard to that"
-  HOURS=$(echo "scale=2; $need_min / 60" | bc -l)
-fi
+# (HOURS was checked against the run's length, br_need_min, at the top of this script.)
 # self-destroy guard: retries with an HTTP failure check (review 2026-12-16: one curl -s could fail silently)
 guard="(sleep $(printf %.0f "$(echo "${HOURS:-2} * 3600" | bc -l)"); for t in 1 2 3 4 5; do curl -sSf --max-time 30 -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/ && break; sleep 60; done) > /root/guard.log 2>&1 &"
 BIDARG=""; [ "$INTERRUPTIBLE" = 1 ] && { bid=$(echo "$offer" | jq -r .bid); BIDARG="--bid_price $bid"; log "interruptible: bid \$$bid/h (min_bid \$$(echo "$offer" | jq -r .min_bid)/h), download \$$(echo "$offer" | jq -r '.inet_down_cost // 0')/GB"; }
 r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk "$DISK_GB" --ssh --direct --label "$LABEL" --onstart-cmd "$guard" $BIDARG --raw)
 iid=$(echo "$r" | jq -r '.new_contract // empty')
 [ -n "$iid" ] || { log "create failed: $r"; exit 2; }
+instance_listed() {   # 0 = listed, 1 = confirmed absent, 2 = could not read the provider's list (never "absent")
+  local js
+  js=$(timeout 60 vastai show instances --raw 2>/dev/null) || return 2
+  echo "$js" | jq -e 'type == "array"' >/dev/null 2>&1 || return 2
+  if echo "$js" | jq -e --argjson i "$iid" 'any(.[]; .id == $i)' >/dev/null 2>&1; then return 0; fi
+  return 1
+}
 destroy() {   # retry and confirm with the provider (review 2026-12-16: failures used to be silent)
   # cost record first (safe fields only: no tokens, no onstart): rate, bid, uptime, billed traffic
   [ -n "${d:-}" ] && timeout 60 vastai show instance "$iid" --raw 2>/dev/null | jq '{id, label, gpu_name, dph_total, dph_base, min_bid,
@@ -75,12 +109,20 @@ destroy() {   # retry and confirm with the provider (review 2026-12-16: failures
     actual_status, intended_status, cur_state: (.cur_state // null), geolocation}' > "$d/instance.json" 2>/dev/null
   echo "$(date -u +%FT%TZ) $iid destroy requested" >> "${d:-/tmp}/destroy.log"
   log "destroying $iid"
+  # absence is confirmed only from a successful read of the instance list (review 2026-12-18: a failed read -- network or
+  # API error, empty or non-JSON output -- used to count as "destroyed")
+  local t rc=2
   for t in 1 2 3; do
     timeout 60 vastai destroy instance "$iid" -y >/dev/null 2>&1 || timeout 60 vastai destroy instance "$iid" >/dev/null 2>&1
     sleep 10
-    timeout 60 vastai show instances --raw 2>/dev/null | jq -e --argjson i "$iid" 'any(.[]; .id == $i)' >/dev/null 2>&1 || { log "destroyed $iid"; return 0; }
+    instance_listed; rc=$?
+    [ "$rc" = 1 ] && { log "destroyed $iid (confirmed absent from the instance list)"; return 0; }
+    [ "$rc" = 2 ] && log "could not read the instance list to confirm destroying $iid (attempt $t)"
   done
-  log "WARNING: instance $iid still listed after 3 destroy attempts (the workflow's cleanup step tries again)"
+  if [ "$rc" = 2 ]; then log "WARNING: destroy of $iid UNCONFIRMED: the instance list could not be read (the workflow's cleanup step tries again)"
+  else log "WARNING: instance $iid still listed after 3 destroy attempts (the workflow's cleanup step tries again)"; fi
+  echo "$(date -u +%FT%TZ) $iid destroy unconfirmed (list read rc $rc)" >> "${d:-/tmp}/DESTROY_UNCONFIRMED"
+  return 1
 }
 trap destroy EXIT
 echo "$(date -u +%FT%TZ),$STAGE,$LABEL,$iid,$GPU,$rate,${HOURS:-2},$(echo "$rate * ${HOURS:-2}" | bc -l | xargs printf %.3f),${BUDGET_TAG:-main},${GITHUB_SHA:-unknown},vast" >> res/ledger.csv
@@ -110,6 +152,10 @@ SSH 'mkdir -p /root/kepler' && scp -q -o StrictHostKeyChecking=no -P "$P" "$stg/
   || { log "upload failed"; exit 3; }
 rm -rf "$stg"
 stop_new=$(( $(date +%s) + 15 * 60 + ${RUN_MIN:-30} * 60 ))   # ~15 min of setup, then RUN_MIN of searching
+if [ -n "$WRAP_BY" ]; then   # no star may start that cannot finish (STAR_TIMEOUT) before the job deadline's wrap-up
+  st=$(echo "${POD_ENV:-}" | grep -oE 'STAR_TIMEOUT=[0-9]+' | cut -d= -f2); st=${st:-${STAR_TIMEOUT:-3600}}
+  [ "$stop_new" -le $(( WRAP_BY - st )) ] || stop_new=$(( WRAP_BY - st ))
+fi
 SSH "cd /root/kepler && (nohup bash scripts/pilot_pod_run.sh stars.txt ${MODE:-c} ${PIPELINE:-v2} $stop_new $cpus > /root/run.log 2>&1 &); sleep 3; test -f /root/started" \
   || { log "runner did not start"; exit 3; }
 t0=$(date +%s)
@@ -117,13 +163,16 @@ d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
 lastpull=0; fails=0
 pull() {   # every result file so far (small text files) -> $d/live; sha256-checked copy; keep the previous copy if this fails
   local want got
-  want=$(SSHT 600 'cd /root/out && tar czf /root/live.tgz stars $(test -d vetres && echo vetres) $(ls -d p_* anom post variants/*/stars 2>/dev/null) 2>/dev/null; sha256sum < /root/live.tgz | cut -c1-64' 2>/dev/null | tail -1)
-  if [ ${#want} = 64 ] && SCPT 600 "$S:/root/live.tgz" "$d/live/new.tgz" 2>/dev/null \
-     && got=$(sha256sum < "$d/live/new.tgz" | cut -c1-64) && [ "$got" = "$want" ]; then
-    tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
+  want=$(SSHT "$(tl 600)" 'cd /root/out && tar czf /root/live.tgz stars $(test -d vetres && echo vetres) $(ls -d p_* anom post variants/*/stars 2>/dev/null) 2>/dev/null; sha256sum < /root/live.tgz | cut -c1-64' 2>/dev/null | tail -1)
+  # extracted into a scratch dir first and merged only if tar succeeds, so a failed extraction adds no partial files
+  rm -rf "$d/live/.new"
+  if [ ${#want} = 64 ] && SCPT "$(tl 600)" "$S:/root/live.tgz" "$d/live/new.tgz" 2>/dev/null \
+     && got=$(sha256sum < "$d/live/new.tgz" | cut -c1-64) && [ "$got" = "$want" ] \
+     && mkdir -p "$d/live/.new" && tar xzf "$d/live/new.tgz" -C "$d/live/.new" && cp -a "$d/live/.new/." "$d/live/"; then
+    rm -rf "$d/live/new.tgz" "$d/live/.new"; fails=0
     echo "$(date -u +%FT%TZ) $want" >> "$d/live/pulls.sha256"
     log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results (sha256 ok)$(test -d "$d/live/vetres" && echo ' + vetting')"
-  else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed or sha256 mismatch ($fails in a row)"; fi
+  else rm -rf "$d/live/new.tgz" "$d/live/.new"; fails=$((fails + 1)); log "pull failed, sha256 mismatch or extraction failed ($fails in a row)"; fi
 }
 # Preemption watch (interruptible machines; harmless on on-demand ones): every 2 min the provider's status; a machine
 # that is no longer running (outbid -> stopped/exited/offline) twice in a row is PREEMPTED: what was pulled so far is
@@ -133,6 +182,7 @@ pull() {   # every result file so far (small text files) -> $d/live; sha256-chec
 preempted=0; offcount=0; lastst=0; tested=0
 while ! SSHT 60 'test -f /root/done' 2>/dev/null; do
   [ $(( $(date +%s) - t0 )) -lt $(( (need_min - 10) * 60 )) ] || { log "timeout waiting for the run"; break; }
+  [ -z "$WRAP_BY" ] || [ "$(date +%s)" -lt "$WRAP_BY" ] || { log "job deadline: wrapping up now (copying back what is done)"; break; }
   if [ $(( $(date +%s) - lastpull )) -ge $(( ${PULL_MIN:-10} * 60 )) ]; then pull; lastpull=$(date +%s); fi
   if [ -n "${PREEMPT_TEST_MIN:-}" ] && [ "$tested" = 0 ] && [ $(( $(date +%s) - t0 )) -ge $(( PREEMPT_TEST_MIN * 60 )) ]; then
     pull; lastpull=$(date +%s); log "PREEMPTION TEST: stopping instance $iid now"; V stop instance "$iid" >/dev/null 2>&1; tested=1; fi
@@ -150,25 +200,35 @@ if [ "$preempted" = 1 ]; then
   exit 6   # trap: cost record + destroy
 fi
 pull
-SSHT 120 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
+SSHT "$(tl 120)" 'tail -n 25 /root/run.log; grep -c . /root/stars_canon.txt; ls /root/out/stars | wc -l; nvidia-smi --query-gpu=name --format=csv,noheader' || true
 mkdir -p "$d/batches"
-SSHT 1200 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
-SCPT 1800 "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
-SCPT 300 "$S:/root/run.log" "$d/run.log" || true
-SCPT 300 "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+SSHT "$(tl 1200)" 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "batching failed"
+SCPT "$(tl 1800)" "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+SCPT "$(tl 300)" "$S:/root/run.log" "$d/run.log" || true
+SCPT "$(tl 300)" "$S:/root/stars_canon.txt" "$d/expected.txt" || true
 bad=0
 while read -r b size sha n; do                                   # verify every copied batch; re-copy a bad one once
   [ -n "$b" ] || continue
   if [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" != "$sha" ]; then
-    SCPT 900 "$S:/root/out/batches/$b.tgz" "$d/batches/" 2>/dev/null
+    SCPT "$(tl 900)" "$S:/root/out/batches/$b.tgz" "$d/batches/" 2>/dev/null
     [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || { log "BATCH $b CHECKSUM MISMATCH"; bad=$((bad + 1)); }
   fi
 done < "$d/batches.txt"
+# Quarantine (review 2026-12-18): an archive that is not listed in batches.txt or still fails its checksum after the
+# re-copy leaves batches/ (kept in quarantine/ for forensics), so nothing downstream can count its partial contents.
+br_verified_batches "$d" > "$d/batches.verified"
+for t in "$d"/batches/*.tgz; do
+  [ -e "$t" ] || continue
+  grep -qxF "$t" "$d/batches.verified" && continue
+  mkdir -p "$d/quarantine" && mv -f "$t" "$d/quarantine/" && log "quarantined $(basename "$t") (not listed in batches.txt or checksum mismatch)"
+done
 # big run (docs/bigrun_plan.md): push the verified results BEFORE the trap destroys the machine. RES_PUSH_HOOK is a
-# command run on the GitHub runner (never on the machine), serialised with flock by the workflow.
+# command run on the GitHub runner (never on the machine), serialised with flock by the workflow. bigrun-vast.yml does
+# NOT set it (permissions: contents: read, no write token anywhere): there the results' durable copy is the run's
+# artifact, and the job deadline (HARD_BY above) makes sure the artifact step always gets to run.
 if [ -n "${RES_PUSH_HOOK:-}" ]; then bash -c "$RES_PUSH_HOOK" || log "results push failed (kept on the runner; the workflow pushes again)"; fi
 [ "$bad" = 0 ] || log "$bad batch(es) failed verification; their sources are re-listed by the workflow's retry step"
-pst=$(SSHT 60 'cat /root/exit_status 2>/dev/null' || true)   # review 2026-12-16: a failed pod run used to look like success
+pst=$(SSHT "$(tl 60)" 'cat /root/exit_status 2>/dev/null' || true)   # review 2026-12-16: a failed pod run used to look like success
 echo "${pst:-unknown}" > "$d/pod_exit.txt"
-log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min, pod exit ${pst:-unknown}"
+log "done: $(ls "$d/batches" | wc -l) verified batches ($(ls "$d/quarantine" 2>/dev/null | wc -l) quarantined), run took $(( ($(date +%s) - t0) / 60 )) min, pod exit ${pst:-unknown}"
 case "$pst" in 0) ;; *) log "POD RUN FAILED OR UNFINISHED (exit ${pst:-unknown}): see $d/run.log"; exit 4;; esac   # 4: not retried on another offer
