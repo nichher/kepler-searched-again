@@ -143,3 +143,30 @@ def test_v25_quarter_depth_change_still_fails():
         lc['pdc'][(lc['qt'] == q) & (np.abs(ph) < 0.5 * DUR / 24)] -= d
     o = run(lc, P=P, ep=EP, dur_h=DUR)
     assert 'inconsistent-depths' in o['fails'].split(), o
+
+
+def test_v25_secondary_local_rule():
+    """Kepler-1541 b (Gaia DR4 refutes it): raw 7.2 sigma, 38 %-deep secondary at phase 0.632, red-noise scale 13.8"""
+    k = dict(sec_sig=7.2, null_chi2red=13.8, sec_depth_ppm=55.0, depth_ppm=145.0, sec_phase=0.632, period_d=8.407,
+             duration_h=1.87, occ_max_frac=0.0005)
+    assert 'secondary' not in verdict(**k)['fails'].split()                   # the v2.4 rule: 7.2 / sqrt(13.8) = 1.9
+    assert 'secondary-local' in verdict(sec_sig_scan=5.0, **k)['fails'].split()
+    assert verdict(sec_sig_scan=2.0, **k)['pass'] == 1                       # not above the rest of its own scan
+    assert verdict(sec_sig_scan=5.0, **dict(k, sec_depth_ppm=20.0))['pass'] == 1   # 14 %: below the depth ratio
+    assert verdict(sec_sig_scan=5.0, **dict(k, sec_sig=2.5))['pass'] == 1    # raw sigma < 3
+    assert verdict(**k)['pass'] == 1                                         # older rows without sec_sig_scan
+
+
+def _red(lc, seed, amp, tau=1 / 24):
+    rng = np.random.default_rng(seed); a = math.exp(-vp.CAD / tau)
+    g = rng.standard_normal(lc['t'].size) * amp * math.sqrt(1 - a * a); x = np.zeros(lc['t'].size)
+    for i in range(1, x.size):
+        x[i] = a * x[i - 1] + g[i]
+    lc['pdc'] = lc['pdc'] + x; lc['sap'] = lc['sap'] + x
+    return lc
+
+
+def test_v25_eccentric_secondary_in_red_noise():
+    o = run(_red(lc_with(12, 8.4, 1.87, 400e-6, noise=100e-6, sec=(0.632, 150e-6)), 2, 150e-6), P=8.4, ep=EP, dur_h=1.87)
+    assert abs(o['sec_phase'] - 0.632) < 0.01 and o['sec_sig_scan'] >= 4, o
+    assert 'secondary-local' in o['fails'].split(), o
