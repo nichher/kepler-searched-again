@@ -220,7 +220,7 @@ def run_star(args):
     for e in inj:
         e['masked'] = int(in_windows(np.array([e['phase']]), wins)[0] or in_intervals(np.array([e['t']]), *mask)[0]
                           or np.min(np.abs(t1 - e['t'])) > 0.1)
-        e['cover'] = e.pop('masked')
+        e['cover'] = e.pop('masked')    # inj rows only: 'cover' holds 1 = injected into masked/absent data
     ev += inj
     noise = 1.4826 * np.median(np.abs(fl - np.median(fl)))
     return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f}', ev

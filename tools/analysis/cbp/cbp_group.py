@@ -82,7 +82,8 @@ for kic, L in by.items():
             wr = float(a['dur_h']) / float(b['dur_h'])
             if 0.5 <= dr <= 2 and 1 / 3 <= wr <= 3:
                 pairs += 1
-    # strictly periodic dips (every spacing an integer multiple of one period within 0.05 d) point to a
+    # strictly periodic dips (every spacing an integer multiple n of one period, within 0.05 d x n so a
+    # small period error can accumulate) point to a
     # second eclipsing binary blended in the aperture, not a circumbinary planet
     periodic = ''
     ts = [float(e['t']) for e in L]
