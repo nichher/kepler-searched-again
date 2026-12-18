@@ -144,6 +144,23 @@ def in_windows(ph, wins):
     return m
 
 
+def box_overlaps_windows(tc, hw, t0, P, wins):
+    """True if the box [tc - hw, tc + hw] (days) overlaps any phase window (a, b) (a may be < 0, b > 1, as from
+    pad_windows) on the circle of binary phase. Exact interval test: a window narrower than the box, lying
+    between the box's start, centre and end, still counts."""
+    w = 2.0 * hw / P
+    if w >= 1.0:
+        return bool(wins)
+    p0 = float(np.mod((tc - hw - t0) / P, 1.0))          # box start phase; box = [p0, p0 + w]
+    for a, b in wins:
+        if b - a >= 1.0:
+            return True
+        for k in (-2, -1, 0, 1, 2):                      # windows may extend below 0 / above 1
+            if p0 < b + k and p0 + w > a + k:
+                return True
+    return False
+
+
 def box_events(t, f, gaps_t, sign, widths=None):
     """f detrended (1 = baseline). sign=+1 searches dips, -1 searches the flipped curve."""
     x = (1.0 - f) * sign                       # positive = dip in the searched sense
@@ -201,13 +218,22 @@ def box_events(t, f, gaps_t, sign, widths=None):
     return out
 
 
+FLARE_LONG_AMP = 5.0     # long flares (>= 4 cadences): peak above this x sigma ...
+FLARE_SHORT_AMP = 6.0    # short flares (2-3 cadences): peak above this x sigma
+
+
 def clip_flares(fl):
     """Flares (positive, fast rise, slow decay) are astrophysical and one-sided, so they must not set the
     false-alarm scale of the flipped control. A flare here is a run of >= 2 consecutive cadences above
-    FLARE_SIG x robust sigma that is either >= 3 cadences long with its peak (> 4.5 sigma) in the first third,
-    or <= 3 cadences long peaking above 6 sigma; the run plus 1 cadence before and 4 after is set to the
-    baseline. Symmetric bumps are left alone, so the control keeps the red noise that also produces false
-    dips; the status line reports the count of the same pattern on the mirrored (dip) side as a bias check."""
+    FLARE_SIG x robust sigma that is either
+      * >= 4 cadences long, peaking (> FLARE_LONG_AMP sigma) in the first quarter of the run and decayed below
+        half the peak by its last cadence, or
+      * 2-3 cadences long and peaking above FLARE_SHORT_AMP sigma (too short to resolve the rise and decay;
+        the 3-point median that follows the detrending leaves such runs at full height, and they fill the
+        shortest flipped boxes).
+    The run plus 1 cadence before and 4 after is set to the baseline. Longer symmetric bumps are left alone, so
+    the control keeps the red noise that also produces false dips; the status line reports the count of the
+    same pattern on the mirrored (dip) side (mirror=) as a bias check."""
     out = fl.copy()
     sg = 1.4826 * np.median(np.abs(fl - np.median(fl)))
     if not sg > 0:
@@ -221,7 +247,10 @@ def clip_flares(fl):
             continue
         pk = int(np.argmax(fl[a:b]))
         amp = fl[a + pk] - 1.0
-        if L >= 4 and pk <= 0.25 * (L - 1) and amp > 5 * sg and fl[b - 1] - 1.0 < 0.5 * amp:
+        long_flare = (L >= 4 and pk <= 0.25 * (L - 1) and amp > FLARE_LONG_AMP * sg
+                      and fl[b - 1] - 1.0 < 0.5 * amp)
+        short_flare = L <= 3 and amp > FLARE_SHORT_AMP * sg
+        if long_flare or short_flare:
             out[max(0, a - 1):min(fl.size, b + 4)] = 1.0
             n += 1
     return out, n
@@ -331,12 +360,11 @@ def run_star(args):
             oth = (1.5, 3.0) if e['dur_h'] >= LONG_W * CAD * 24 - 0.01 else (1.0, 2.5)
             nd = 1 + sum(1 for wl in oth if any(abs(o['t'] - e['t']) <= 0.3 and o['snr'] >= 0.5 * e['snr']
                                                 for o in allw[wl]))
-            # in_pad: the box overlaps a padded eclipse window (unshifted phase; the pad covers the ETV
+            # in_pad: the box interval overlaps a padded eclipse window (exact circular-interval test on the
+            # unshifted phase; the pad covers the ETV
             # search range), where template-division residuals (ETV, apsidal motion, depth changes) can
             # leave one-sided dips; cbp_group drops these
-            hw = e['dur_h'] / 48.0
-            tt3 = np.array([e['t'] - hw, e['t'], e['t'] + hw])
-            ip = int(in_windows(np.mod((tt3 - t0) / P, 1.0), padw).any())
+            ip = int(box_overlaps_windows(e['t'], e['dur_h'] / 48.0, t0, P, padw))
             e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4), n_detrend=nd,
                      in_pad=ip)
             ev.append(e)

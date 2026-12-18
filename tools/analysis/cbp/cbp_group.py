@@ -1,6 +1,7 @@
 """Rank circumbinary-transit candidates from cbp_search.py events.
 
-1. Clean events: drop those < 0.3 d from a data gap, deeper than 5 %, or with < 75 % of the box covered.
+1. Clean events (cbp_select.clean_event, shared with cbp_qats/cbp_injrec/cbp_known_check): >= 0.3 d from a
+   data gap, |depth| <= 5 %, >= 75 % of the box covered, n_detrend >= 2, not overlapping a padded eclipse window.
 2. Global threshold from the flipped control: the SNR above which flipped events occur at FA_RATE per star.
 3. Per star: dips above the threshold; 'consistent pairs' = pairs whose depths agree within x2 and
    durations within x3 (CBP transits on one star change duration from one conjunction to the next).
@@ -10,18 +11,16 @@
 Usage: cbp_group.py EVENTS.csv KNOWN.txt OUT_PREFIX [FA_RATE] [all_known_signals.csv]
 Writes OUT_PREFIX_thresholds.txt, OUT_PREFIX_thr.json (duration-binned thresholds) and OUT_PREFIX_stars.csv; prints a summary."""
 import csv, sys, collections, numpy as np
+import importlib.util as _ilu, os as _os
+_sp = _ilu.spec_from_file_location('cbp_select', _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cbp_select.py'))
+SEL = _ilu.module_from_spec(_sp); _sp.loader.exec_module(SEL)   # shared event selector (python -I: no sys.path entry)
 
 ev_f, known_f, outp = sys.argv[1:4]
 FA = float(sys.argv[4]) if len(sys.argv) > 4 else 0.02
 known = {l.split()[0]: l.split()[1] for l in open(known_f) if l.strip() and not l.startswith('#')}
 ev = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip')]
 nstar = len({e['kic'] for e in ev}) or 1
-def clean(e):
-    # n_detrend >= 2: the event must survive at least two detrendings; in_pad: boxes overlapping a padded
-    # eclipse window are dropped (eclipse-removal residuals). Old event files without these columns pass.
-    return (float(e['gap_dist_d']) >= 0.3 and abs(float(e['depth_ppm'])) <= 5e4 and float(e['cover']) >= 0.75
-            and int(float(e.get('n_detrend') or 2)) >= 2 and not int(float(e.get('in_pad') or 0)))
-ev = [e for e in ev if clean(e)]
+ev = [e for e in ev if SEL.clean_event(e)]
 # known ephemerides (KOIs, TCEs, Kirk 2016 EBs): a dip within max(duration, 0.3 d) of a predicted
 # transit of any known signal on the same star is labelled 'known' and kept out of the candidate list
 KS = collections.defaultdict(list)
@@ -72,7 +71,7 @@ import json
 json.dump(dict(bins=BINS, thr=THRB, fa=FA, nctl=nctl, k_per_bin=kb), open(f'{outp}_thr.json', 'w'))
 print('thresholds by box duration (h):', ', '.join(f'{lo}-{hi}: {t:.2f}' for (lo, hi), t in zip(BINS, THRB)))
 def above(e):
-    return float(e['snr']) >= THRB[dbin(float(e['dur_h']))]
+    return SEL.above(e, lambda d: THRB[dbin(d)])
 # shared-time flag across stars
 alld = np.sort([float(e['t']) for e in ev if e['kind'] == 'dip'])
 def shared(t):
