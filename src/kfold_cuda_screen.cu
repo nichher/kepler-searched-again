@@ -16,11 +16,9 @@
 // Link against the existing kfold.c implementation.
 
 #include "kfold_cuda.h"
-#include "kfold_screen_tile.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#include <cuda_pipeline.h>
 #include <math_constants.h>
 
 #include <algorithm>
@@ -32,6 +30,10 @@
 #include <cstdio>
 #include <new>
 #include <vector>
+
+#define KGS_FN __device__ __host__ __forceinline__
+#define KGS_SHIFT KF_SHIFT
+#include "kfold_gapskip.h"
 
 namespace certified_fold {
 
@@ -261,7 +263,8 @@ void screen_kernel(
     Q step,
     int min_ses,
     Candidates *__restrict__ lists,
-    int2 *__restrict__ dense)
+    int2 *__restrict__ dense,
+    kgs_runs runs)
 {
     const int p = (int)blockIdx.x;
     const int t = (int)threadIdx.x;
@@ -295,6 +298,20 @@ void screen_kernel(
     __shared__ int shared_count;
     __shared__ int shared_ids[SPARSE_CAP];
 
+    // Gap skipping (src/kfold_gapskip.h): event ranges that are zero-weight samples for every phase of
+    // this period are not read. Same sums bit for bit. Thread r works out the skip range of run r (two
+    // 64-bit divisions, so they are spread over threads); every thread then builds the segment list.
+    __shared__ int skip_first[KGS_MAX_RUNS];
+    __shared__ int skip_last[KGS_MAX_RUNS];
+
+    if (t < runs.count) {
+        int ja = 0, jb = -1;
+        if (!kgs_skip_range(P, phase_position<UNIT>(plan.end - 1, step) + KF_HALF,
+                            runs.start[t], runs.end[t], &ja, &jb)) { ja = 0; jb = -1; }
+        skip_first[t] = ja;
+        skip_last[t] = jb;
+    }
+
     if (t == 0) {
         shared_hi = float_key(-CUDART_INF_F);
         shared_neg_lo = float_key(-CUDART_INF_F);
@@ -311,6 +328,15 @@ void screen_kernel(
 
     int first_zero = INT_MAX;
 
+    // Keep-segments of the event index (as kgs_segments): closed [seg_begin, seg_end), then an open one.
+    int seg_begin[KGS_MAX_RUNS], seg_end[KGS_MAX_RUNS];
+    int nclosed = 0, open_from = 0;
+    if (runs.count > 0) {
+        int sf[KGS_MAX_RUNS], sl[KGS_MAX_RUNS];
+        for (int r = 0; r < runs.count; ++r) { sf[r] = skip_first[r]; sl[r] = skip_last[r]; }
+        nclosed = kgs_segments_from_ranges(sf, sl, runs.count, seg_begin, seg_end, &open_from);
+    }
+
     for (int i = t; i < plan.end; i += T) {
         Acc a0, a1;
         a0.init();
@@ -318,7 +344,46 @@ void screen_kernel(
         if constexpr (UNIT && U != 0) {
             accumulate_unit<U, TABLE, POLICY>(packed, offsets, i, m - 1 + (int)(i <= last_full_phase), P, a0, a1);
         } else {
-        Q q = phase_position<UNIT>(i, step) + KF_HALF;
+        const Q q0 = phase_position<UNIT>(i, step) + KF_HALF;
+
+        // Closed segments: every event exists for every phase (no end-of-data test). Event j goes to
+        // a0 when j is even and to a1 when j is odd, as in the plain loop below.
+        for (int r = 0; r < nclosed; ++r) {
+            int j = seg_begin[r];
+            const int je = seg_end[r];
+            Q qs = q0 + (Q)j * P;
+
+            if ((j & 1) && j < je) {
+                a1.add(read_packed(packed, qs));
+                qs += P;
+                ++j;
+            }
+
+            for (; j + 2 <= je; j += 2) {
+                float2 x0 = read_packed(packed, qs);
+                qs += P;
+                float2 x1 = read_packed(packed, qs);
+                qs += P;
+                a0.add(x0);
+                a1.add(x1);
+            }
+
+            if (j < je) {
+                a0.add(read_packed(packed, qs));
+            }
+        }
+
+        // Open last segment, from event open_from to the end of the data (INT32_MAX: nothing left).
+        Q q = limit + 1;
+
+        if (open_from != INT_MAX) {
+            q = q0 + (Q)open_from * P;
+
+            if ((open_from & 1) && q <= limit) {
+                a1.add(read_packed(packed, q));
+                q += P;
+            }
+        }
 
         // q is biased by KF_HALF throughout.
         //
@@ -440,404 +505,6 @@ void screen_kernel(
         lists[p].count = total;
         lists[p].zero = shared_zero == INT_MAX
                       ? -1 : shared_zero;
-    }
-}
-
-// ------------------------------------------------------------
-// Stage 1, period-tiled variant (KR_SCREEN_TILE=K; unset or 0: screen_kernel above, unchanged).
-//
-// Neighbouring trial periods read almost the same samples: event j of phase i is sample
-// (i*step + KF_HALF + j*P) >> KF_SHIFT, and over K consecutive grid periods these offsets drift
-// by only j*dP. screen_kernel reads every sample once per period (end*m ~ n/step reads per
-// period, all from L2). Here one block screens K consecutive periods. For each chunk of T
-// phases and each group of G events it copies the samples the chunk needs for those events
-// (one window of W samples per event, W ~ T*step + j*(Pmax-Pmin) + 2) to shared memory once,
-// with cp.async double buffering, and every (phase, period) of the chunk reads its sample from
-// there: global/L2 reads drop from K*T*step to about T*step + spread per event and chunk.
-// Index arithmetic: src/kfold_screen_tile.h.
-//
-// Exactness: thread t owns the same phases (t, t+T, ...) of each period as screen_kernel with
-// the same T, every (phase, period) adds the same samples in the same event order to the same
-// two streams (even events a0, odd a1; the two event counts are kept as one int sum, which is
-// all screen_kernel uses), and the per-period finish (bounds, reductions, candidate lists,
-// dense records) is screen_kernel's code. So lists, dense and therefore the refine kernels'
-// outputs are bitwise those of screen_kernel<T, UNIT> (U = 0).
-// ------------------------------------------------------------
-
-struct Acc3 {
-    float n, d, a;
-
-    __device__ __forceinline__
-    void init() { n = d = a = 0.0f; }
-
-    __device__ __forceinline__
-    void add(float2 x, int &count)
-    {
-        n += x.x;
-        d += x.y;
-        a += fabsf(x.x);
-        count += (x.y > 0.0f);
-    }
-};
-
-// Per-period finish of a tile: screen_kernel's code after its phase loop, for period p.
-template<int T>
-__device__ __forceinline__
-void tile_finish(
-    int p, const Plan &plan, const Side &high, const Side &low, int first_zero,
-    Candidates *__restrict__ lists, int2 *__restrict__ dense,
-    int *shared_hi, int *shared_neg_lo, int *shared_zero, int *shared_count, int *shared_ids)
-{
-    const int t = (int)threadIdx.x;
-
-    if (t == 0) {
-        *shared_hi = float_key(-CUDART_INF_F);
-        *shared_neg_lo = float_key(-CUDART_INF_F);
-        *shared_zero = (plan.signed_m < 0)
-                     ? plan.end : INT_MAX;
-        *shared_count = 0;
-    }
-
-    __syncthreads();
-
-    const unsigned mask = 0xffffffffu;
-
-    int wh = __reduce_max_sync(mask, float_key(high.lower));
-    int wl = __reduce_max_sync(mask, float_key(low.lower));
-    int wz = __reduce_min_sync(mask, first_zero);
-
-    if ((t & 31) == 0) {
-        atomicMax(shared_hi, wh);
-        atomicMax(shared_neg_lo, wl);
-        atomicMin(shared_zero, wz);
-    }
-
-    __syncthreads();
-
-    float bh = key_float(*shared_hi);
-    float bl = key_float(*shared_neg_lo);
-
-    if (*shared_zero != INT_MAX) {
-        bh = fmaxf(bh, 0.0f);
-        bl = fmaxf(bl, 0.0f);
-    }
-
-    int2 record = make_int2(-1, -1);
-    int count = 0;
-
-    bool ambiguous =
-        high.second >= bh || low.second >= bl;
-
-    if (ambiguous) {
-        record = make_int2(-2, -1);
-        count = SPARSE_CAP + 1;
-    } else {
-        if (high.id >= 0 && high.first >= bh) {
-            record.x = high.id;
-            count = 1;
-        }
-
-        if (low.id >= 0 && low.first >= bl &&
-            low.id != record.x) {
-            if (count == 0)
-                record.x = low.id;
-            else
-                record.y = low.id;
-
-            ++count;
-        }
-    }
-
-    if (count) {
-        int base = atomicAdd(shared_count, count);
-
-        if (!ambiguous && base + count <= SPARSE_CAP) {
-            shared_ids[base] = record.x;
-
-            if (count == 2)
-                shared_ids[base + 1] = record.y;
-        }
-    }
-
-    __syncthreads();
-
-    const int total = *shared_count;
-
-    if (total > SPARSE_CAP) {
-        dense[(size_t)p * T + t] = record;
-    } else if (t < total) {
-        lists[p].id[t] = shared_ids[t];
-    }
-
-    if (t == 0) {
-        lists[p].count = total;
-        lists[p].zero = *shared_zero == INT_MAX
-                      ? -1 : *shared_zero;
-    }
-
-    // The next period's finish reuses the shared scratch.
-    __syncthreads();
-}
-
-// Window metadata of one (event, period): unit step {offset, imax}, else {F, imax}.
-template<bool UNIT> struct TileMeta;
-template<> struct TileMeta<true> { int r; int imax; };
-template<> struct alignas(16) TileMeta<false> { long long F; int imax; int pad; };
-
-// One event of a group for the K periods of phase i (window row, its K metadata entries).
-template<int K, bool UNIT>
-__device__ __forceinline__
-void tile_event(const __half2 *row, const TileMeta<UNIT> *mg, int i, int t, Q ts, Acc3 *acc, int *cnt)
-{
-    if constexpr (UNIT) {
-        // Two periods' {offset, imax} per 16-byte shared load (K even, entries 16-byte aligned).
-        const int4 *m4 = reinterpret_cast<const int4 *>(mg);
-        #pragma unroll
-        for (int k = 0; k < K; k += 2) {
-            const int4 mm = m4[k / 2];
-            if (i <= mm.y)
-                acc[k].add(__half22float2(row[kst_local_unit(t, mm.x)]), cnt[k]);
-            if (i <= mm.w)
-                acc[k + 1].add(__half22float2(row[kst_local_unit(t, mm.z)]), cnt[k + 1]);
-        }
-    } else {
-        #pragma unroll
-        for (int k = 0; k < K; ++k) {
-            const TileMeta<false> mt = mg[k];
-            if (i <= mt.imax)
-                acc[k].add(__half22float2(row[kst_local(ts, mt.F)]), cnt[k]);
-        }
-    }
-}
-
-template<int T, int K, bool UNIT>
-__global__ void __launch_bounds__(T)
-screen_tile_kernel(
-    const __half2 *__restrict__ packed,
-    const Plan *__restrict__ plans,
-    int np,
-    Q last,
-    Q step,
-    int min_ses,
-    int W,
-    int G,
-    Candidates *__restrict__ lists,
-    int2 *__restrict__ dense)
-{
-    using Meta = TileMeta<UNIT>;
-
-    const int t = (int)threadIdx.x;
-    const int p0 = (int)blockIdx.x * K;
-
-    extern __shared__ __align__(16) unsigned char tile_smem[];
-    // [2][G][W] half2 windows, then [2][G][K] metadata.
-    __half2 *wbuf = reinterpret_cast<__half2 *>(tile_smem);
-    const size_t wbytes = ((size_t)2 * G * W * sizeof(__half2) + 15) & ~(size_t)15;
-    Meta *mbuf = reinterpret_cast<Meta *>(tile_smem + wbytes);
-
-    __shared__ Plan s_plan[K];
-    __shared__ int shared_hi;
-    __shared__ int shared_neg_lo;
-    __shared__ int shared_zero;
-    __shared__ int shared_count;
-    __shared__ int shared_ids[SPARSE_CAP];
-
-    if (t < K) {
-        // Periods past the batch: end -2 (no output); end <= 0 handled as in screen_kernel.
-        s_plan[t] = (p0 + t < np) ? plans[p0 + t] : Plan{0, -2, 0};
-    }
-
-    __syncthreads();
-
-    // Tile summary, computed by every thread (K is small): smallest active period
-    // (it has the most events) and the largest phase count.
-    Q Pmin = 0;
-    int maxend = 0;
-    #pragma unroll
-    for (int k = 0; k < K; ++k) {
-        const Plan pl = s_plan[k];
-        if (pl.end > 0) {
-            if (maxend == 0 || pl.P < Pmin) Pmin = pl.P;
-            maxend = max(maxend, pl.end);
-        }
-    }
-
-    Side high[K], low[K];
-    int first_zero[K];
-    #pragma unroll
-    for (int k = 0; k < K; ++k) {
-        high[k].init();
-        low[k].init();
-        first_zero[k] = INT_MAX;
-    }
-
-    if (maxend > 0) {
-        const Q nmax = last >> KF_SHIFT;          // last sample index
-        const int nchunks = (int)(((long long)maxend + T - 1) / T);
-        const Q ts = UNIT ? ((Q)t << KF_SHIFT) : (Q)t * step;
-
-        // Events of chunk c: the most events any of its periods has (phase 0 of the
-        // period has m events, its other phases m or fewer; extra events fail imax).
-        auto chunk_events = [&](int c) -> int {
-            const int base = c * T;
-            int J = 0;
-            #pragma unroll
-            for (int k = 0; k < K; ++k) {
-                const Plan pl = s_plan[k];
-                if (pl.end > base) {
-                    const int m = pl.signed_m < 0 ? -pl.signed_m : pl.signed_m;
-                    J = max(J, m);
-                }
-            }
-            return J;
-        };
-
-        // Fill buffer b with events [j0, min(j0+G, J)) of chunk c: metadata by plain
-        // stores, windows by cp.async (one commit group per call).
-        auto stage = [&](int c, int j0, int J, int b) {
-            const int base = c * T;
-            const Q qbase = UNIT ? ((Q)base << KF_SHIFT) : (Q)base * step;
-            Meta *mb = mbuf + (size_t)b * G * K;
-
-            for (int e = t; e < G * K; e += T) {
-                const int g = e / K;
-                const int k = e - g * K;
-                const int j = j0 + g;
-                const Plan pl = s_plan[k];
-                const int m = pl.signed_m < 0 ? -pl.signed_m : pl.signed_m;
-                int64_t F = 0;
-                const int imax = (j < J)
-                    ? kst_meta(qbase, j, pl.P, m, pl.end, Pmin, last, step, UNIT, &F)
-                    : -1;
-                Meta mt;
-                if constexpr (UNIT) {
-                    mt.r = (int)(F >> KF_SHIFT);
-                    mt.imax = imax;
-                } else {
-                    mt.F = F;
-                    mt.imax = imax;
-                    mt.pad = 0;
-                }
-                mb[e] = mt;
-            }
-
-            __half2 *wb = wbuf + (size_t)b * G * W;
-            const int ng = min(G, J - j0);
-            for (int g = 0; g < ng; ++g) {
-                const Q start = kst_start(qbase, j0 + g, Pmin);
-                __half2 *row = wb + (size_t)g * W;
-                for (int w = t; w < W; w += T) {
-                    const Q idx = start + w;
-                    if (idx <= nmax)
-                        __pipeline_memcpy_async(row + w, packed + idx, sizeof(__half2));
-                }
-            }
-
-            __pipeline_commit();
-        };
-
-        Acc3 a0[K], a1[K];
-        int cnt[K];
-
-        int c = 0, j0 = 0, b = 0;
-        int J = chunk_events(0);
-
-        stage(0, 0, J, 0);
-
-        while (c < nchunks) {
-            // Prefetch the next step (next event group, or the next chunk's first).
-            int nc = c, nj0 = j0 + G, nJ = J;
-            if (nj0 >= J) {
-                nc = c + 1;
-                nj0 = 0;
-                nJ = nc < nchunks ? chunk_events(nc) : 0;
-            }
-            if (nc < nchunks)
-                stage(nc, nj0, nJ, b ^ 1);
-            else
-                __pipeline_commit();               // keep one group per step
-
-            __pipeline_wait_prior(1);
-            __syncthreads();
-
-            if (j0 == 0) {
-                #pragma unroll
-                for (int k = 0; k < K; ++k) {
-                    a0[k].init();
-                    a1[k].init();
-                    cnt[k] = 0;
-                }
-            }
-
-            const int i = c * T + t;
-            const __half2 *wb = wbuf + (size_t)b * G * W;
-            const Meta *mb = mbuf + (size_t)b * G * K;
-            const int ng = min(G, J - j0);
-
-            // j0 is a multiple of G (even), so event j0+g is even iff g is: a0 / a1 as
-            // screen_kernel's pairs, in increasing event order.
-            #pragma unroll 1
-            for (int g = 0; g < ng; g += 2) {
-                tile_event<K, UNIT>(wb + (size_t)g * W, mb + g * K, i, t, ts, a0, cnt);
-                if (g + 1 < ng)
-                    tile_event<K, UNIT>(wb + (size_t)(g + 1) * W, mb + (g + 1) * K, i, t, ts, a1, cnt);
-            }
-
-            if (nj0 == 0) {
-                // Chunk done: screen_kernel's per-phase code for phase i of each period.
-                #pragma unroll
-                for (int k = 0; k < K; ++k) {
-                    const Plan pl = s_plan[k];
-                    if (i < pl.end) {
-                        const int m = pl.signed_m < 0 ? -pl.signed_m : pl.signed_m;
-                        int ns = cnt[k];
-
-                        if (ns < min_ses) {
-                            first_zero[k] = min(first_zero[k], i);
-                        } else {
-                            float n = a0[k].n + a1[k].n;
-                            float d = a0[k].d + a1[k].d;
-                            float a = a0[k].a + a1[k].a;
-
-                            Bounds bd = make_bounds(n, d, a, m);
-
-                            high[k].add(bd.lo, bd.hi, i);
-                            low[k].add(-bd.hi, -bd.lo, i);
-                        }
-                    }
-                }
-            }
-
-            // Buffer b is refilled two steps from now.
-            __syncthreads();
-
-            c = nc;
-            j0 = nj0;
-            J = nJ;
-            b ^= 1;
-        }
-
-        __pipeline_wait_prior(0);
-    }
-
-    #pragma unroll
-    for (int k = 0; k < K; ++k) {
-        const Plan pl = s_plan[k];
-        const int p = p0 + k;
-
-        if (pl.end == -2)
-            continue;                              // past the batch
-
-        if (pl.end <= 0) {
-            if (t == 0) {
-                lists[p].count = 0;
-                lists[p].zero = (pl.end == 0) ? 0 : -1;
-            }
-            continue;
-        }
-
-        tile_finish<T>(p, pl, high[k], low[k], first_zero[k], lists, dense,
-                       &shared_hi, &shared_neg_lo, &shared_zero, &shared_count, shared_ids);
     }
 }
 
@@ -1089,6 +756,34 @@ struct DeviceBuffer {
     }
 };
 
+// Grow-only device buffer kept for the life of the process: kr_search calls the fold once per trial duration
+// and pass (84+ calls per star), and each call used to cudaMalloc and cudaFree six buffers (~0.2 s per star in
+// nsys, kbprof 2026-12-16). Contents are never assumed zero (cudaMalloc does not zero either), so reuse
+// cannot change a result. Freed by the driver at process exit.
+template<typename T>
+struct CachedBuffer {
+    T *p = nullptr;
+    size_t cap = 0;
+
+    cudaError_t allocate(size_t n)
+    {
+        if (n <= cap && p)
+            return cudaSuccess;
+        if (p) {
+            cudaFree(p);
+            p = nullptr;
+            cap = 0;
+        }
+        size_t want = std::max(n, cap + cap / 4);     // grow by >= 25 % to avoid reallocating every star
+        cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&p), (want ? want : 1) * sizeof(T));
+        if (e == cudaSuccess)
+            cap = want ? want : 1;
+        else
+            p = nullptr;
+        return e;
+    }
+};
+
 struct EventPair {
     cudaEvent_t a = nullptr;
     cudaEvent_t b = nullptr;
@@ -1119,129 +814,21 @@ static int scale_exponent(float largest)
     return 14 - std::ilogb(largest);
 }
 
-// ---- period-tiled screen dispatch (KR_SCREEN_TILE = 2, 4, 8 or 16 periods per block; unset or
-// 0: screen_kernel). A batch whose widest window does not fit the shared-memory budget with at
-// least two events per buffer uses screen_kernel; the counts are printed at exit.
-constexpr int TILE_GMAX = 8;                       // events per buffer (even)
-constexpr size_t TILE_SMEM = 48 * 1024;            // dynamic shared memory budget per block
-
-static long long tile_batches = 0, untiled_batches = 0;
-static int tile_k_used = 0;
-
-static void tile_report()
-{
-    fprintf(stderr, "kfg_fold_periods_screen: KR_SCREEN_TILE=%d: %lld batches tiled, %lld untiled (window too wide)\n",
-            tile_k_used, tile_batches, untiled_batches);
-}
-
-static int screen_tile_k()
-{
-    static int k = -1;
-    if (k < 0) {
-        const char *e = getenv("KR_SCREEN_TILE");
-        k = e ? atoi(e) : 0;
-        if (k != 2 && k != 4 && k != 8 && k != 16) k = 0;
-        if (k) { tile_k_used = k; atexit(tile_report); }
-    }
-    return k;
-}
-
-template<int T, int K, bool UNIT>
-static cudaError_t launch_tile_k(
-    const __half2 *packed, const Plan *plans, int np, Q last, Q step, int min_ses,
-    int W, int G, size_t smem, Candidates *lists, int2 *dense)
-{
-    auto kf = screen_tile_kernel<T, K, UNIT>;
-    if (smem > 48 * 1024) {
-        cudaError_t e = cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        if (e != cudaSuccess) return e;
-    }
-    kf<<<(np + K - 1) / K, T, smem>>>(packed, plans, np, last, step, min_ses, W, G, lists, dense);
-    return cudaGetLastError();
-}
-
-// 0: launched; 1: window too wide for the budget (use screen_kernel); -1: CUDA error.
-template<int T>
-static int launch_tile(
-    int K, const Plan *hplans, const __half2 *packed, const Plan *plans, int np,
-    Q last, Q step, int min_ses, Candidates *lists, int2 *dense)
-{
-    const bool unit = step == KF_ONE;
-    const size_t meta = unit ? sizeof(TileMeta<true>) : sizeof(TileMeta<false>);
-    // Widest window the budget allows with two events per buffer.
-    const int64_t cap = (int64_t)((TILE_SMEM - 2 * 2 * K * meta - 16) / (2 * 2 * sizeof(__half2)));
-
-    int64_t W = 1;
-    for (int s = 0; s < np; s += K) {
-        Q pmin = 0, pmax = 0;
-        int mmax = 0;
-        bool any = false;
-        for (int k = 0; k < K && s + k < np; ++k) {
-            const Plan &pl = hplans[s + k];
-            if (pl.end <= 0) continue;
-            const int m = pl.signed_m < 0 ? -pl.signed_m : pl.signed_m;
-            if (!any || pl.P < pmin) pmin = pl.P;
-            if (!any || pl.P > pmax) pmax = pl.P;
-            mmax = std::max(mmax, m);
-            any = true;
-        }
-        if (!any) continue;
-        const int64_t w = kst_window_width(T, step, mmax, pmin, pmax, cap);
-        if (w < 0) return 1;
-        W = std::max(W, w);
-    }
-
-    auto smem_of = [&](int G) {
-        return (((size_t)2 * G * W * sizeof(__half2) + 15) & ~(size_t)15) + (size_t)2 * G * K * meta;
-    };
-    int G = TILE_GMAX;
-    while (G > 2 && smem_of(G) > TILE_SMEM) G -= 2;
-    if (smem_of(G) > TILE_SMEM) return 1;
-
-    const size_t smem = smem_of(G);
-    cudaError_t e;
-#define KR_TL(K_) (unit ? launch_tile_k<T, K_, true>(packed, plans, np, last, step, min_ses, (int)W, G, smem, lists, dense) \
-                        : launch_tile_k<T, K_, false>(packed, plans, np, last, step, min_ses, (int)W, G, smem, lists, dense))
-    switch (K) {
-    case 2: e = KR_TL(2); break;
-    case 4: e = KR_TL(4); break;
-    case 8: e = KR_TL(8); break;
-    default: e = KR_TL(16); break;
-    }
-#undef KR_TL
-    if (e != cudaSuccess) {
-        fprintf(stderr, "CUDA %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-        return -1;
-    }
-    return 0;
-}
-
 template<int T>
 static int launch_batch(
     const __half2 *packed,
     const float2 *original,
     const Plan *plans,
-    const Plan *hplans,
     int np,
     Q last,
     Q step,
     int min_ses,
     Candidates *lists,
     int2 *dense,
-    Output *out)
+    Output *out,
+    const kgs_runs &runs)
 {
-    bool tiled = false;
-    if (const int tk = screen_tile_k()) {
-        const int rc = launch_tile<T>(tk, hplans, packed, plans, np, last, step, min_ses, lists, dense);
-        if (rc < 0)
-            return -1;
-        tiled = rc == 0;
-        ++(tiled ? tile_batches : untiled_batches);
-    }
-
-    if (tiled) {
-        // screened by screen_tile_kernel
-    } else if (step == KF_ONE) {
+    if (step == KF_ONE) {
         static int tu = -1, tt = 0, tp = 0;
         if (tu < 0) {   /* KR_SCREEN_U (0, 4, 8), KR_SCREEN_TABLE (0/1), KR_SCREEN_POLICY (0 default, 2 ld.cg) */
             tu = getenv("KR_SCREEN_U") ? atoi(getenv("KR_SCREEN_U")) : 0;
@@ -1253,7 +840,7 @@ static int launch_batch(
         const size_t sh = (size_t)MAX_EVENTS * sizeof(int);
 #define KR_SV(U_, TB_, PO_) do { auto kf = screen_kernel<T, true, U_, TB_, PO_>; \
             if (TB_) cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh); \
-            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense); } while (0)
+            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense, runs); } while (0)
         if (tu == 0) KR_SV(0, false, 0);
         else if (tu == 4 && !tt && !tp) KR_SV(4, false, 0);
         else if (tu == 4 && !tt && tp) KR_SV(4, false, 2);
@@ -1267,7 +854,7 @@ static int launch_batch(
     } else {
         screen_kernel<T, false><<<np, T>>>(
             packed, plans, last, step,
-            min_ses, lists, dense);
+            min_ses, lists, dense, runs);
     }
 
     CF_CUDA(cudaGetLastError());
@@ -1397,14 +984,31 @@ static int run(
         hh[i] = __floats2half2_rn(x, y);
     }
 
+    // Zero-weight runs of the packed data (both halves +-0): what the screen may skip (kfold_gapskip.h).
+    // KR_SCREEN_GAPSKIP=0 turns it off (timing comparisons; results are the same either way).
+    kgs_runs runs;
+    runs.count = 0;
+    for (int k = 0; k < KGS_MAX_RUNS; ++k) runs.start[k] = runs.end[k] = 0;
+    {
+        static int gapskip = getenv("KR_SCREEN_GAPSKIP") ? atoi(getenv("KR_SCREEN_GAPSKIP")) : 1;
+        if (gapskip) {
+            std::vector<unsigned char> zero((size_t)n);
+            for (int i = 0; i < n; ++i) {
+                float2 v = __half22float2(hh[i]);
+                zero[i] = (v.x == 0.0f && v.y == 0.0f);
+            }
+            kgs_find_runs(zero.data(), n, &runs);
+        }
+    }
+
     std::vector<Output> results((size_t)n_periods);
 
-    DeviceBuffer<float2> df;
-    DeviceBuffer<__half2> dh;
-    DeviceBuffer<Plan> dp;
-    DeviceBuffer<Output> dout;
-    DeviceBuffer<Candidates> dc;
-    DeviceBuffer<int2> dense;
+    static thread_local CachedBuffer<float2> df;
+    static thread_local CachedBuffer<__half2> dh;
+    static thread_local CachedBuffer<Plan> dp;
+    static thread_local CachedBuffer<Output> dout;
+    static thread_local CachedBuffer<Candidates> dc;
+    static thread_local CachedBuffer<int2> dense;
 
     int capacity = std::min((int)n_periods, BATCH);
 
@@ -1447,14 +1051,14 @@ static int run(
         static int small_max = getenv("KR_SCREEN_SMALL") ? atoi(getenv("KR_SCREEN_SMALL")) : 512;   /* phases: 128-thread blocks up to this */
         if (representative > 0 && representative <= small_max) {
             status = launch_batch<128>(
-                dh.p, df.p, dp.p + base, hp.data() + base, nb,
+                dh.p, df.p, dp.p + base, nb,
                 last, step, min_ses,
-                dc.p, dense.p, dout.p + base);
+                dc.p, dense.p, dout.p + base, runs);
         } else {
             status = launch_batch<256>(
-                dh.p, df.p, dp.p + base, hp.data() + base, nb,
+                dh.p, df.p, dp.p + base, nb,
                 last, step, min_ses,
-                dc.p, dense.p, dout.p + base);
+                dc.p, dense.p, dout.p + base, runs);
         }
 
         if (status != 0)
@@ -1494,13 +1098,6 @@ static int run(
 #undef CF_CUDA
 
 } // namespace certified_fold
-
-extern "C"
-void kfg_screen_tile_stats(long long *tiled, long long *untiled)
-{
-    if (tiled) *tiled = certified_fold::tile_batches;
-    if (untiled) *untiled = certified_fold::untiled_batches;
-}
 
 extern "C"
 int kfg_fold_periods_screen(

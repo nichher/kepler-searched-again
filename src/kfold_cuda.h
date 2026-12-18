@@ -18,8 +18,6 @@ int kfg_fold_periods_screen(const float *corr, const float *norm2, int32_t n,
                             float *max_mes, kf_q *max_lag, float *min_mes, kf_q *min_lag,
                             float *mean_mes_est, float *valid_frac,
                             const kf_hist_spec *hs, double *hist, double *kernel_ms);
-/* KR_SCREEN_TILE (period-tiled screen): batches screened tiled / untiled so far in this process */
-void kfg_screen_tile_stats(long long *tiled, long long *untiled);
 
 #ifdef __cplusplus
 }

@@ -15,9 +15,11 @@ log() { echo "[$LABEL] $*"; }
 q="num_gpus=1 gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 dph_total<=${MAX_RATE:-0.40} verified=true rentable=true ${EXTRA_Q:-}"
 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+# countries whose hosts could not reach GitHub/apt (main08: China) or MAST (kbfullA: Hong Kong); override with SKIP_GEO=""
+SKIP_GEO=${SKIP_GEO-"China|Hong Kong|, CN$|, HK$"}
+offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --arg geo "$SKIP_GEO" \
   '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
-       | select((.geolocation // "") | test(", (CN)$") | not)] | .[$r] // .[-1] // empty')
+       | select($geo == "" or ((.geolocation // "") | test($geo) | not))] | .[$r] // .[-1] // empty')
 # no hosts in mainland China: main08 (2026-12-16) lost 2 machines there that could not reach GitHub or apt   # RANK-th cheapest: several machines of one type
 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
 # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
