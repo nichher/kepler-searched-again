@@ -94,6 +94,11 @@ def detrend(t, f, dur_d, fixed_window=0.0):
     return t[ok], flat[ok]
 
 
+def finite_result(r):
+    return all(np.isfinite(float(getattr(r, k))) for k in ('SDE', 'period', 'T0', 'duration', 'depth', 'transit_count',
+                                                          'distinct_transit_count'))
+
+
 def run_tls(t, f, pmin, pmax, threads):
     import transitleastsquares as tls
     m = tls.transitleastsquares(t, f)
@@ -207,6 +212,12 @@ def main():
                 w.writerow(dict(kic=kic, label=label, error=('load: ' + repr(e))[:200])); fh.flush(); nerr += 1; continue
             win = a.detrend_window if a.detrend_window > 0 else window_class(dur_h / 24)
             wp = P if np.isfinite(P) else (float(rng.choice(wper)) if wper else float('nan'))
+            # a control whose drawn window period TLS cannot search on this star (TLS raises 'cannot convert float NaN
+            # to integer', seen on short periods after masking) falls back to the nearest period (in log) of the list
+            # that fits in half the baseline
+            span = float(t.max() - t.min())
+            fallbacks = [] if np.isfinite(P) else sorted((x for x in wper if x != wp and x * (1 + a.win) <= span / 2),
+                                                         key=lambda x: abs(math.log(x / wp)))
             for var in a.variants.split(','):
                 fv = f if var == 'real' else 2.0 - f
                 try:
@@ -224,7 +235,22 @@ def main():
                                         n_masked=nmask, note=f'untestable: search range starts below {TLS_MIN_PERIOD} d'))
                         fh.flush(); continue
                     try:
-                        r = run_tls(tt, ff, lo, hi, a.threads)
+                        r, err = None, None
+                        for attempt in range(1 + (len(fallbacks) if s == 'window' else 0)):
+                            if attempt:
+                                wp = fallbacks.pop(0); lo, hi = wp * (1 - a.win), wp * (1 + a.win)
+                            try:
+                                r = run_tls(tt, ff, lo, hi, a.threads)
+                                if not finite_result(r):
+                                    r, err = None, ValueError('no finite TLS result (no transit fit)')
+                            except ValueError as e:
+                                r, err = None, e
+                                if 'NaN' not in str(e) and 'finite' not in str(e):
+                                    break
+                            if r is not None:
+                                break
+                        if r is None:
+                            raise err
                         pm, em = match(r, P, ep, dur_h / 24)
                         w.writerow(dict(kic=kic, label=label, variant=var, search=s, period_d=row.get('period_d', ''),
                                         epoch_mjd=row.get('epoch_mjd', ''), duration_h=dur_h,
@@ -237,7 +263,7 @@ def main():
                                         distinct_transit_count=int(r.distinct_transit_count),
                                         period_match=pm, epoch_match=em, detrend_window_d=win, n_masked=nmask, seconds=round(time.perf_counter() - t0, 1)))
                     except ValueError as e:
-                        if 'zero-size array' in str(e) or 'Empty period grid' in str(e):   # nothing left to search after masking
+                        if any(m in str(e) for m in ('zero-size array', 'Empty period grid', 'no finite TLS result')):   # nothing left to search after masking
                             w.writerow(dict(kic=kic, label=label, variant=var, search=s, period_d=row.get('period_d', ''),
                                             epoch_mjd=row.get('epoch_mjd', ''), duration_h=dur_h, detrend_window_d=win,
                                             n_masked=nmask, note=('untestable: ' + str(e))[:120]))

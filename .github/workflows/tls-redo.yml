@@ -1,0 +1,57 @@
+name: TLS re-score control shards listed in data/tls_rescore/redo.txt (free runners)
+# push to branch tls-redo: one job per "W SHARD" line (control stars of shard SHARD, detrend window W), same command
+# line as tls-rescore.yml. Used to finish a run in which some shards did not complete.
+on:
+  push:
+    branches: [tls-redo]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: m
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          items = [dict(w=l.split()[0], shard=l.split()[1]) for l in open('data/tls_rescore/redo.txt') if l.strip()]
+          print('matrix=' + json.dumps(dict(include=items)))
+          PY
+  tls:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pip install --quiet "numpy<2.5" scipy astropy matplotlib wotan "transitleastsquares==2.3.0"
+      - name: TLS (this shard)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          W=${{ matrix.w }}; SHARD=${{ matrix.shard }}
+          { head -1 data/tls_rescore/controls.csv; tail -n +2 data/tls_rescore/controls.csv | awk -v n=20 -v i=$SHARD '(NR - 1) % n == i'; } > /tmp/in.csv
+          python3 tools/analysis/tls_rescore.py /tmp/in.csv out/ctrl_w${W}_$SHARD.csv --cache /tmp/lc_cache \
+            --known data/known/all_known_signals.csv --variants inv --detrend-window $W \
+            --window-periods "$(cat data/tls_rescore/window_periods.txt)" --threads 4 --seed $((9000 + SHARD))
+          python3 - <<'PY'
+          import csv
+          rows = list(csv.DictReader(open('out/ctrl_w${{ matrix.w }}_${{ matrix.shard }}.csv')))
+          assert rows and not any(r['error'] for r in rows), 'error rows in shard output'
+          assert {r['kic'] for r in rows} == {r['kic'] for r in csv.DictReader(open('/tmp/in.csv'))}, 'input star missing from output'
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tls-w${{ matrix.w }}-${{ matrix.shard }}
+          path: out/
+          retention-days: 5
