@@ -1,0 +1,47 @@
+name: Big-run false-alarm vetting (free runners, no spend; docs/bigrun_plan.md)
+# push bigrun-vet.conf to branch bigrun-vet -> every flip / scramble 'new' row (CANDS_*: tools/kbonus/pilot_summary.py
+# output classified on the whole calibration set) is vetted on its own transformed light curve
+# (tools/bigrun/vet_shard.sh: download + convert once, tools/bigrun/cache_variant.py, vet_pilot.sh) with v2.4 (this
+# tree) and v2.5 (tools/analysis/vet_periodic.py from branch vetter-queue). Nothing is rented; results -> artifacts.
+on:
+  push:
+    branches: [bigrun-vet]
+    paths: [bigrun-vet.conf]
+permissions:
+  contents: read
+jobs:
+  vet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 8     # leave hosted-runner slots for the other workflows
+      matrix:
+        mode: [invert, scramble]
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: vetter-queue
+          path: vqsrc
+          persist-credentials: false
+      - name: Python
+        run: python3 -m pip install --quiet --break-system-packages numpy scipy astropy matplotlib pandas
+      - name: v2.5 tree (this tree with vetter-queue's vet_periodic.py)
+        run: |
+          mkdir -p /tmp/vq && git archive HEAD | tar x -C /tmp/vq && cp vqsrc/tools/analysis/vet_periodic.py /tmp/vq/tools/analysis/
+          grep -m1 -o 'v2\.5' /tmp/vq/tools/analysis/vet_periodic.py
+      - name: Vet the shard
+        run: |
+          set -u; source bigrun-vet.conf
+          C=$CANDS_FLIP; [ "${{ matrix.mode }}" = scramble ] && C=$CANDS_SCRAMBLE
+          VET_TREES=". /tmp/vq" VET_JOBS=2 KB_LIST=$LIST bash tools/bigrun/vet_shard.sh "$C" ${{ matrix.mode }} res/${{ matrix.mode }}${{ matrix.shard }} 12 ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bigrun-vet-${{ matrix.mode }}-${{ matrix.shard }}
+          path: res
+          retention-days: 30
