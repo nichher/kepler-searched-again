@@ -49,16 +49,18 @@ KGS_FN int kgs_skip_range(int64_t P, int64_t qmax, int32_t s, int32_t e, int32_t
     return 1;
 }
 
-/* Keep-segments of the event index for one period: closed segments [kb[r], ke[r]) for r < nclosed, then
- * an open last segment starting at *open (its end is the fold's own end-of-data test). Every event of a
- * closed segment exists for every phase (it precedes a sample of a run inside the data). Returns nclosed.
- * Runs must be ascending and disjoint, which makes the skip ranges ascending and disjoint too. */
-KGS_FN int kgs_segments(const kgs_runs *runs, int64_t P, int64_t qmax, int32_t *kb, int32_t *ke, int32_t *open)
+/* Keep-segments of the event index from the per-run skip ranges first[r]..last[r] (last < first: none):
+ * closed segments [kb[r], ke[r]) for r < nclosed, then an open last segment starting at *open (its end is
+ * the fold's own end-of-data test; INT32_MAX: nothing left). Every event of a closed segment exists for
+ * every phase (it precedes a sample of a run inside the data). Returns nclosed. Runs must be ascending and
+ * disjoint, which makes the skip ranges ascending and disjoint too. */
+KGS_FN int kgs_segments_from_ranges(const int32_t *first, const int32_t *last, int count,
+                                    int32_t *kb, int32_t *ke, int32_t *open)
 {
     int n = 0; int32_t next = 0;
-    for (int r = 0; r < runs->count; ++r) {
-        int32_t ja, jb;
-        if (!kgs_skip_range(P, qmax, runs->start[r], runs->end[r], &ja, &jb)) continue;
+    for (int r = 0; r < count; ++r) {
+        int32_t ja = first[r];
+        const int32_t jb = last[r];
         if (ja < next) ja = next;                 /* cannot happen for disjoint runs; keeps segments ordered */
         if (jb < ja) continue;
         kb[n] = next; ke[n] = ja; ++n;            /* may be empty (ja == next): harmless */
@@ -67,6 +69,15 @@ KGS_FN int kgs_segments(const kgs_runs *runs, int64_t P, int64_t qmax, int32_t *
     }
     *open = next;
     return n;
+}
+
+/* The same from the runs (CPU test and reference; the kernel computes the ranges one run per thread). */
+KGS_FN int kgs_segments(const kgs_runs *runs, int64_t P, int64_t qmax, int32_t *kb, int32_t *ke, int32_t *open)
+{
+    int32_t first[KGS_MAX_RUNS], last[KGS_MAX_RUNS];
+    for (int r = 0; r < runs->count; ++r)
+        if (!kgs_skip_range(P, qmax, runs->start[r], runs->end[r], &first[r], &last[r])) { first[r] = 0; last[r] = -1; }
+    return kgs_segments_from_ranges(first, last, runs->count, kb, ke, open);
 }
 
 /* Host side: the up to KGS_MAX_RUNS longest runs (>= KGS_MIN_RUN samples) of zero[i] != 0, ascending. */

@@ -299,21 +299,20 @@ void screen_kernel(
     __shared__ int shared_ids[SPARSE_CAP];
 
     // Gap skipping (src/kfold_gapskip.h): event ranges that are zero-weight samples for every phase of
-    // this period are not read. Same sums bit for bit; one thread works the segments out per period.
-    __shared__ int seg_begin[KGS_MAX_RUNS];
-    __shared__ int seg_end[KGS_MAX_RUNS];
-    __shared__ int seg_closed;
-    __shared__ int seg_open;
+    // this period are not read. Same sums bit for bit. Thread r works out the skip range of run r (two
+    // 64-bit divisions, so they are spread over threads); every thread then builds the segment list.
+    __shared__ int skip_first[KGS_MAX_RUNS];
+    __shared__ int skip_last[KGS_MAX_RUNS];
+
+    if (t < runs.count) {
+        int ja = 0, jb = -1;
+        if (!kgs_skip_range(P, phase_position<UNIT>(plan.end - 1, step) + KF_HALF,
+                            runs.start[t], runs.end[t], &ja, &jb)) { ja = 0; jb = -1; }
+        skip_first[t] = ja;
+        skip_last[t] = jb;
+    }
 
     if (t == 0) {
-        int nc = 0, op = 0;
-        if (runs.count > 0) {
-            int kb[KGS_MAX_RUNS], ke[KGS_MAX_RUNS];
-            nc = kgs_segments(&runs, P, phase_position<UNIT>(plan.end - 1, step) + KF_HALF, kb, ke, &op);
-            for (int r = 0; r < nc; ++r) { seg_begin[r] = kb[r]; seg_end[r] = ke[r]; }
-        }
-        seg_closed = nc;
-        seg_open = op;
         shared_hi = float_key(-CUDART_INF_F);
         shared_neg_lo = float_key(-CUDART_INF_F);
         shared_zero = (plan.signed_m < 0)
@@ -329,8 +328,14 @@ void screen_kernel(
 
     int first_zero = INT_MAX;
 
-    const int nclosed = seg_closed;
-    const int open_from = seg_open;
+    // Keep-segments of the event index (as kgs_segments): closed [seg_begin, seg_end), then an open one.
+    int seg_begin[KGS_MAX_RUNS], seg_end[KGS_MAX_RUNS];
+    int nclosed = 0, open_from = 0;
+    if (runs.count > 0) {
+        int sf[KGS_MAX_RUNS], sl[KGS_MAX_RUNS];
+        for (int r = 0; r < runs.count; ++r) { sf[r] = skip_first[r]; sl[r] = skip_last[r]; }
+        nclosed = kgs_segments_from_ranges(sf, sl, runs.count, seg_begin, seg_end, &open_from);
+    }
 
     for (int i = t; i < plan.end; i += T) {
         Acc a0, a1;
