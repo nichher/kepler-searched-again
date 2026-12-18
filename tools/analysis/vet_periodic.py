@@ -74,6 +74,13 @@ v2.6 (MAI-2 review of v2.5): secondary 'gated' (default): the raw sec_sig counts
 (sec_sig_scan >= sec_scan_cut, or sec_half_min >= 3 in both mission halves), else sec_sig / sqrt(scale) as v2.4;
 odd/even by the Welch t p-value (odd_even_p_emp < 0.0027), falling back to odd_even_sig where the per-class value is
 NaN; --kbonus kb-secondary uses the --sec-mode significance.
+v2.6.1 (OpenRouter code-router + DeepSeek review of v2.6): sec_half_min is in empirical noise units (each half's box
+significance at the secondary's phase against the other phases of that half's scan, (stat - median) / MAD), not the white-noise
+error; where neither confirmation (sec_sig_scan, sec_half_min) can be computed a secondary > 20 % of the transit is judged
+raw (the v2.5 rule) and the row warns 'secondary-unconfirmable'; the global SEC_SCAN_CUT replaces a missing sec_scan_cut; a
+missing odd_even_p_emp is recomputed from odd_even_sig_emp and odd_even_dof_emp (v2.5 rows without dof: |t| >= 3); a parity
+class with < 2 events warns 'odd-even-untested'; welch_dof / two_sided_p return NaN for NaN, zero or infinite inputs; round_row
+keeps every verdict-relevant value on its side of its threshold.
 Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
 difference image); wide-dip when
@@ -693,10 +700,12 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     if np.isfinite(out['odd_even_sig_emp']):
         dof = welch_dof(eo2, no2, ee2, ne2)
         out['odd_even_dof_emp'] = dof
-        out['odd_even_p_emp'] = two_sided_p(out['odd_even_sig_emp'], dof)
+        out['odd_even_p_emp'] = two_sided_p(out['odd_even_sig_emp'], dof)       # NaN for a degenerate class (v2.6.1)
     # secondary eclipse: deepest box dip at phases 0.1-0.9
     phase = ((t - ep) / P) % 1.0
     best = (0.0, np.nan, np.nan); scan = []
+    # v2.6.1: the same scan in each mission half (white-noise box significance per window), for sec_half_min below
+    hlo = t < np.median(t); hscan = []
     for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
         # v2.4: a window whose edge touches the primary's measures the primary (short periods: dur / P > 0.1)
         if min(p0, 1 - p0) * P < dur:
@@ -707,6 +716,11 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             es = sig1 * math.sqrt(nin / k) if k else np.nan
             if np.isfinite(dd):
                 scan.append((p0, dd / es))
+                hrow = [p0]
+                for hm in (hlo, ~hlo):
+                    dh_, kh_ = box(res, m & hm)
+                    hrow.append(dh_ / (sig1 * math.sqrt(nin / kh_)) if kh_ >= nin and np.isfinite(dh_) else np.nan)
+                hscan.append(hrow)
             if np.isfinite(dd) and dd / es > best[0]:
                 best = (dd / es, dd, p0)
     out['sec_sig'] = best[0]; out['sec_depth_ppm'] = best[1] * 1e6 if np.isfinite(best[1]) else np.nan
@@ -730,11 +744,20 @@ def vet(c, files, others=(), _lc=None, _sub=False):
                 out['sec_sig_scan'] = float((best[0] - np.median(oth)) / mad)
                 neff = max(2.0, len(scan) * min(1.0, max(dur / P / 2, 0.002) / (dur / P)))
                 out['sec_scan_cut'] = max(SEC_SCAN_CUT, math.sqrt(2 * math.log(neff)) + 1.5)
-        mb = np.abs(((phase - best[2] + 0.5) % 1) - 0.5) < 0.5 * dur / P
-        tm = np.median(t); hs = []
-        for hm in (t < tm, t >= tm):
-            dd, k = box(res, mb & hm)
-            hs.append(dd / (sig1 * math.sqrt(nin / k)) if k >= nin and np.isfinite(dd) else np.nan)
+        # v2.6.1 (OpenRouter code-router + DeepSeek review of v2.6): the half significance in empirical noise units. Each
+        # half's box significance at the secondary's phase is measured against the other phases of that half's own scan
+        # ((stat - median) / MAD, as sec_sig_scan), not against the white-noise error: on a red-noise star the white-noise
+        # half statistic was inflated like raw sec_sig, and red-noise excursions cleared the cut by chance. A coherent
+        # secondary of full scan significance S gives about S / sqrt(2) in each half. NaN with < 20 finite other windows.
+        hs_ = np.array(hscan); hp = np.abs(((hs_[:, 0] - best[2] + 0.5) % 1) - 0.5)
+        ib = int(np.argmin(hp)); hs = []
+        for j in (1, 2):
+            col = hs_[:, j]; oth_h = col[(hp > dur / P) & np.isfinite(col)]
+            if np.isfinite(col[ib]) and oth_h.size >= 20:
+                mad_h = 1.4826 * np.median(np.abs(oth_h - np.median(oth_h)))
+                hs.append((col[ib] - np.median(oth_h)) / mad_h if mad_h > 0 else np.nan)
+            else:
+                hs.append(np.nan)
         out['sec_half_min'] = float(min(hs)) if np.all(np.isfinite(hs)) else np.nan
     # v2.5 (vetter queue V05 b, Kepler-10 b): the largest occultation a planet can give, as a fraction of the transit
     # depth: reflected light with geometric albedo 1, (R*/a)^2, plus dayside thermal emission with no heat
@@ -970,19 +993,33 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-VERSION = '2.6'
+VERSION = '2.6.1'
 
 
 def welch_dof(e1, n1, e2, n2):
     """Welch-Satterthwaite degrees of freedom of a two-class contrast with errors e1, e2 estimated on n1, n2 degrees of
-    freedom (np.inf: a known error). inf when both errors are known."""
+    freedom (np.inf: a known error). inf when both errors are known. NaN (not a number to compare with) for a NaN, zero,
+    negative or infinite error or a NaN / non-positive degrees of freedom (v2.6.1)"""
+    try:
+        e1, n1, e2, n2 = float(e1), float(n1), float(e2), float(n2)
+    except (TypeError, ValueError):
+        return float('nan')
+    if not (np.isfinite(e1) and np.isfinite(e2) and e1 > 0 and e2 > 0) or np.isnan(n1) or np.isnan(n2) or n1 <= 0 or n2 <= 0:
+        return float('nan')
     t1 = e1 ** 4 / n1 if np.isfinite(n1) else 0.0
     t2 = e2 ** 4 / n2 if np.isfinite(n2) else 0.0
     return float((e1 * e1 + e2 * e2) ** 2 / (t1 + t2)) if t1 + t2 > 0 else np.inf
 
 
 def two_sided_p(t, dof):
-    """two-sided tail of |t| for a Student t with dof degrees of freedom (normal for dof = inf)"""
+    """two-sided tail of |t| for a Student t with dof degrees of freedom (normal for dof = inf). NaN for a NaN or infinite
+    t, or a NaN / non-positive dof: a NaN p means 'use odd_even_sig' in verdict() (v2.6.1)"""
+    try:
+        t, dof = float(t), float(dof)
+    except (TypeError, ValueError):
+        return float('nan')
+    if not np.isfinite(t) or np.isnan(dof) or dof <= 0:
+        return float('nan')
     return float(2 * (stats.norm.sf(abs(t)) if not np.isfinite(dof) else stats.t.sf(abs(t), dof)))
 
 
@@ -994,19 +1031,40 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
                  ttv_rms_min=2, occ_max_frac=4, odd_even_sig_emp=2, cen_sig_det_cal=2, cen_det_null_scale=3, sec_phase=3, sec_sig_scan=2, sec_scan_cut=2,
-                 sec_half_min=2, odd_even_dof_emp=2)
+                 sec_half_min=3, odd_even_dof_emp=2)
+
+
+# verdict thresholds the rounded value must not cross (v2.6.1): a rounded value on the other side of one of them keeps 6
+# decimals, so a row re-scored from the CSV gets the verdict vet() gave
+ROUND_GUARD = dict(sec_sig=(3.0, 5.0), sec_half_min=(1.5, 3.0), odd_even_sig=(3.0,), odd_even_sig_emp=(3.0,), snr=(7.0,),
+                   snr_clip=(7.0,), half_z=(4.0,), cen_sig=(3.0,), sec_sig_scan=(4.0,))
 
 
 def round_row(o):
-    """Round a vetted row for output, in place (after verdict())."""
+    """Round a vetted row for output, in place (after verdict()). Verdict-relevant values keep the side of their
+    thresholds (v2.6.1): sec_sig_scan against sec_scan_cut as well, and the p-values against the 3-sigma tail"""
+    fin = lambda v: isinstance(v, (float, np.floating)) and np.isfinite(v)
+    raw = {k: float(o[k]) for k in OUT_ROUND if fin(o.get(k))}
     for k, n in OUT_ROUND.items():
+        if k not in raw: continue
+        v, r = raw[k], round(raw[k], n)
+        th = list(ROUND_GUARD.get(k, ()))
+        if k == 'sec_half_min': th.append(SEC_HALF_CUT)
+        if k == 'sec_sig_scan': th += [SEC_SCAN_CUT]
+        if any((v >= T) != (r >= T) for T in th):
+            r = round(v, 6)
+        o[k] = r
+    if 'sec_sig_scan' in raw and 'sec_scan_cut' in raw:       # the pair is compared with each other
+        a_, c_ = raw['sec_sig_scan'], raw['sec_scan_cut']
+        if (a_ >= c_) != (o['sec_sig_scan'] >= o['sec_scan_cut']):
+            o['sec_sig_scan'], o['sec_scan_cut'] = round(a_, 6), round(c_, 6)
+    for k in ('season_p', 'season_p_all'):
         v = o.get(k)
-        if isinstance(v, (float, np.floating)) and np.isfinite(v):
-            o[k] = round(float(v), n)
-    for k in ('season_p', 'season_p_all', 'odd_even_p_emp'):
-        v = o.get(k)
-        if isinstance(v, (float, np.floating)) and np.isfinite(v):
-            o[k] = float('%.3g' % v)
+        if fin(v): o[k] = float('%.3g' % v)
+    v = o.get('odd_even_p_emp')                                # compared with OE_P_CUT: 8 digits, exact across the cut
+    if fin(v):
+        r = float('%.8g' % v)
+        o['odd_even_p_emp'] = float(v) if (v < OE_P_CUT) != (r < OE_P_CUT) else r
     return o
 # v2.2 consistency cutoffs (set on held-out main01+02, checked on s20k; see verdict); CLI options override
 V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season_frac=0.3)
@@ -1052,12 +1110,19 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # < the 3-sigma two-sided tail); v2.5 rows without it keep odd_even_sig_emp >= 3; where the per-class value is not
     # finite (a class with < 2 events) the scaled odd_even_sig decides, so a NaN never switches the veto off
     pe, se = g('odd_even_p_emp'), g('odd_even_sig_emp')
+    if not np.isfinite(pe) and np.isfinite(se) and np.isfinite(g('odd_even_dof_emp')):
+        pe = two_sided_p(se, g('odd_even_dof_emp'))       # v2.6.1: p missing, dof present: recompute (v2.5 rows without dof keep t >= 3)
     if cu.get('oe_mode', OE_MODE) == 'emp' and np.isfinite(pe):
         oe_hit = pe < OE_P_CUT
     elif cu.get('oe_mode', OE_MODE) == 'emp' and np.isfinite(se):
         oe_hit = se >= 3
     else:
         oe_hit = g('odd_even_sig') >= 3
+    # v2.6.1: an odd or even class with < 2 events (an empty parity class, one transit per class) gives no per-class
+    # contrast: a warning, not a fail
+    on_, en_ = g('odd_n'), g('even_n')
+    if (np.isfinite(on_) and on_ < 2) or (np.isfinite(en_) and en_ < 2) or not (np.isfinite(se) or np.isfinite(g('odd_even_sig'))):
+        warn.append('odd-even-untested')
     if oe_hit: f.append('odd-even')
     # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
     # transit depth, eclipsing-binary secondaries usually far more
@@ -1076,8 +1141,19 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if mode in ('raw', 'tier'):
         ss = g('sec_sig')
     elif mode == 'gated':
-        sec_conf = (g('sec_sig_scan') >= g('sec_scan_cut')) or (g('sec_half_min') >= cu.get('sec_half_cut', SEC_HALF_CUT))
-        ss = g('sec_sig') if sec_conf else ss_scaled
+        scn, cut_, hm_ = g('sec_sig_scan'), g('sec_scan_cut'), g('sec_half_min')
+        if not np.isfinite(cut_): cut_ = SEC_SCAN_CUT        # v2.6.1: the global floor where the row has no per-star cut
+        has_cols = 'sec_sig_scan' in o or 'sec_half_min' in o
+        if not has_cols:
+            ss = ss_scaled                                   # rows before v2.5: v2.4
+        elif not (np.isfinite(scn) or np.isfinite(hm_)):
+            # v2.6.1: neither confirmation can be computed (too few phase windows, zero MAD, no half coverage): a deep
+            # secondary falls back to the v2.5 raw rule so a red-noise star cannot hide a 40 %-deep 20-sigma dip
+            ss = g('sec_sig') if g('sec_depth_ppm') > 0.2 * g('depth_ppm') else ss_scaled
+            if g('sec_sig') >= 3: warn.append('secondary-unconfirmable')
+        else:
+            sec_conf = (scn >= cut_) or (hm_ >= float(cu.get('sec_half_cut', SEC_HALF_CUT)))
+            ss = g('sec_sig') if sec_conf else ss_scaled
     else:
         ss = ss_scaled
     sec_hit = ss >= 5 and g('sec_depth_ppm') > cu.get('sec_frac', 0.03) * g('depth_ppm')
@@ -1098,7 +1174,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # it. No planetary occultation reaches 20 % (occ_max_frac <= 0.1). Rows without sec_sig_scan: not applied.
     # Needs --known (as the production runs use): an unmasked sibling at a commensurate period folds to one phase too.
     elif (g('depth_ppm') > 0 and g('sec_depth_ppm') > 0.2 * g('depth_ppm') and g('sec_sig') >= 3
-          and g('sec_sig_scan') >= g('sec_scan_cut') and g('sec_half_min') >= 1.5
+          and g('sec_sig_scan') >= (g('sec_scan_cut') if np.isfinite(g('sec_scan_cut')) else SEC_SCAN_CUT) and g('sec_half_min') >= 1.5
           and not occultation_ok(o)):                     # (occultation_ok cannot hold above 20 %: defensive)
         f.append('secondary-local')
     if not g('chi2_p_clip') > 1e-3:

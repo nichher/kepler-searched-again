@@ -150,12 +150,12 @@ def test_v25_secondary_local_rule():
     k = dict(sec_sig=7.2, null_chi2red=13.8, sec_depth_ppm=55.0, depth_ppm=145.0, sec_phase=0.632, period_d=8.407,
              duration_h=1.87, occ_max_frac=0.0005)
     assert 'secondary' in verdict(cuts={'sec_mode': 'raw'}, **k)['fails'].split()   # v2.5 default: raw 7.2 sigma (vq6)
-    # v2.6 default 'gated': the vq6 row of Kepler-1541 b (scan 2.42 < cut 4.49, 3.24 sigma in both halves) still fails
-    assert 'secondary' in verdict(**dict(k, sec_sig_scan=2.42, sec_scan_cut=4.49, sec_half_min=3.24))['fails'].split()
+    # v2.6 default 'gated': a row with scan 2.42 < cut 4.49 but a secondary that replicates in both halves still fails
+    assert 'secondary' in verdict(**dict(k, sec_sig_scan=2.42, sec_scan_cut=4.49, sec_half_min=6.0))['fails'].split()
     # the secondary-local rule backs up the v2.4 'scaled' convention (7.2 / sqrt(13.8) = 1.9), kept as a switch
     vs = lambda **kw: (lambda o: (vp.verdict(o, 3, cuts={'sec_mode': 'scaled'}), o)[1])(dict(BASE, **kw))
     assert 'secondary' not in vs(**k)['fails'].split()
-    k = dict(k, sec_scan_cut=4.5, sec_half_min=3.0)
+    k = dict(k, sec_scan_cut=4.5, sec_half_min=3.5)
     assert 'secondary-local' in vs(sec_sig_scan=5.0, **k)['fails'].split()
     assert vs(sec_sig_scan=4.2, **k)['pass'] == 1                       # below the trials-scaled cut
     assert vs(sec_sig_scan=5.0, **dict(k, sec_half_min=0.5))['pass'] == 1   # not in both mission halves
@@ -199,7 +199,7 @@ def test_v25_sec_modes():
     run_ = lambda m, **x: (lambda o: (vp.verdict(o, 3, cuts={'sec_mode': m}), o)[1])(dict(BASE, **dict(k, **x)))
     assert 'secondary' not in run_('scaled')['fails'].split()
     assert 'secondary' not in (lambda o: (vp.verdict(o, 3), o)[1])(dict(BASE, **k))['fails'].split()   # v2.6 gated, unconfirmed
-    assert 'secondary' in run_('gated', sec_half_min=3.24)['fails'].split()                       # Kepler-1541 b halves
+    assert 'secondary' in run_('gated', sec_half_min=6.0)['fails'].split()                       # replicates in both halves
     assert 'secondary' in run_('raw')['fails'].split()
     assert 'secondary' in run_('tier', sec_sig=3.5)['fails'].split() and 'secondary' not in run_('raw', sec_sig=3.5)['fails'].split()
     assert 'secondary' not in run_('tier', sec_sig=3.5, sec_depth_ppm=12.0)['fails'].split()   # 8 % < 10 %
