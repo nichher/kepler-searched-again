@@ -63,5 +63,15 @@ assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}, cuts=None) == []
 assert fails({'sec_sig': 6.0, 'sec_depth_ppm': 100.0}) == ['secondary']  # not reported twice
 assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0},
              cuts=dict(KB, sec_mode='scaled')) == ['kb-secondary']           # v2.4 secondary convention
-assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0}) == ['secondary']  # v2.5 raw
+assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0},
+             cuts=dict(KB, sec_mode='raw')) == ['secondary']                 # v2.5 raw
+# v2.6 default 'gated': an unconfirmed secondary (no scan / half-mission confirmation) is judged scaled, as v2.4
+assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0}) == ['kb-secondary']
+# v2.6 (MAI-2 review 3): kb-secondary follows --sec-mode. raw 4.5 at scale 4 (scaled 2.25): v2.5 never fired kb-secondary
+kb = {'sec_sig': 4.5, 'sec_depth_ppm': 100.0, 'null_chi2red': 4.0}
+assert fails(kb, cuts=dict(KB, sec_mode='raw')) == ['kb-secondary']
+assert fails(kb, cuts=dict(KB, sec_mode='scaled')) == []
+assert fails(kb) == []                                                     # gated, unconfirmed: scaled 2.25
+assert fails(dict(kb, sec_sig_scan=5.0, sec_scan_cut=4.5)) == ['kb-secondary']   # gated, scan-confirmed: raw 4.5
+assert fails(dict(kb, sec_half_min=3.2)) == ['kb-secondary']                    # gated, both halves >= 3
 print(f'vet_periodic: {n} saved main-run rows reproduce without --kbonus; KBonus v1 cuts act only with --kbonus: ok')
