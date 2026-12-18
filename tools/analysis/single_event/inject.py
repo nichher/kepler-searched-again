@@ -12,13 +12,13 @@ the star's good data, and then runs exactly what production runs:
 There is no rescaling of event significance and no hand-made row: the earlier version synthesised the production row
 from a quarter-level detection (strength rescaled by quarter noise / full-mission noise, n_brt + 1), which is not what
 production measures (it divides by the full-mission residual scatter).
-Injections inside the shared-glitch mask are kept in the table as losses ('in-mask').
+Injections whose DETECTED event centroid (as production sees it, not the injected t0) lies inside the shared-glitch mask are kept in the table as losses ('in-mask'); an injection that is not detected is 'not-detected' wherever it fell.
 tE is the Einstein timescale (the event's full width at half maximum is about 3.5 u0 tE for u0 << 1), not an
 observed duration; the peak S/N is relative to the star's full-mission white noise (noise_ppm).
 Usage: inject.py FULLDIR MASK.csv NINJ SEED OUT.csv FEATURES.csv"""
 import csv, os, sys, glob, math, tempfile, numpy as np
 sys.path.insert(0, os.environ.get('WEIRD_CODE', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from weird_features import features
+from weird_features import features, clean
 from mask_util import Mask
 from stage1 import toks, Population, star_select
 from stage2 import test, credible
@@ -49,14 +49,14 @@ def main():
     rng = np.random.default_rng(seed); out = []
     tmp = tempfile.mkdtemp()
     for p in sorted(glob.glob(os.path.join(lcdir, '*.npz'))):
-        z = dict(np.load(p)); t = z['time']; ok = np.isfinite(t) & np.isfinite(z['pdc']) & (z['qual'] == 0)
-        if ok.sum() < 2500: continue
+        z = dict(np.load(p)); t = z['time']
+        tg = clean(z)[0]                      # exactly the cadences production keeps (quality flags, edges, outliers)
+        if len(tg) < 2500: continue
         kic = os.path.basename(p)[:-4]
         if kic not in prod: continue
         base = features(p)
         if base.get('status') != 'ok': continue
         s = base['noise_ppm'] * 1e-6
-        tg = t[ok]
         for i in range(ninj):
             t0 = float(rng.choice(tg[(tg > tg.min() + 2) & (tg < tg.max() - 2)]))
             tE = 10 ** rng.uniform(math.log10(0.05), math.log10(3)); u0 = rng.uniform(0.05, 1.0)
@@ -67,11 +67,11 @@ def main():
             np.savez(q, **zi)
             r = features(q)                      # production feature extraction on the injected FULL-MISSION light curve
             rec1 = rec2 = False; why = ''; o = None
-            if masked(t0): why = 'in-mask'
-            elif r.get('status') != 'ok': why = 'short'
+            if r.get('status') != 'ok': why = 'short'
             else:
                 near = [e for e in toks(r['brt_top']) if abs(e[0] - t0) < 0.3]
                 if not near: why = 'not-detected'
+                elif masked(max(near, key=lambda e: e[1])[0]): why = 'in-mask'   # production masks the extracted event centroid
                 else:
                     o1, w1 = star_select(r, 'brt', masked, pop)
                     if o1 is None: why = w1

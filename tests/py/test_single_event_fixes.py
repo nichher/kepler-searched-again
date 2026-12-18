@@ -111,3 +111,11 @@ def test_null_is_refitted_and_penalised():
 
 def test_shared_min_option_is_gone():
     assert '--shared-min' not in open(os.path.join(AN, 'weird_score.py')).read().split('"""', 2)[2]
+
+
+def test_injection_cadences_are_productions(tmp_path):
+    # a star whose every cadence carries the reaction-wheel flag 16 is kept by production clean(), so injection must sample it
+    t, f, qtr = _full_mission_star(0.0)
+    z = dict(time=t, pdc=f, sap=f, qual=np.full(t.size, 16, np.int64), quarter=qtr)
+    from weird_features import clean
+    assert len(clean(z)[0]) > 30000 and inject.clean is clean
