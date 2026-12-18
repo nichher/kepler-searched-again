@@ -1,0 +1,74 @@
+name: autovet (LLM improvement loop for the vetter verdict; free GitHub runners, free-tier / near-free LLMs)
+# Branch autovet. Runs on push to autovet.conf and on workflow_dispatch; each run re-dispatches itself ~GAP_MIN minutes after it
+# ends while ENABLED=1 in autovet.conf (schedule: below only fires if this file is on the default branch, so the chain
+# does the 2-hourly cadence). The log branch autovet-log holds state, attempts, diffs, summary.md. Only public DR25 rows go to the
+# LLMs; the locked test split is not in this repository. Stop: ENABLED=0 in autovet.conf.
+on:
+  push:
+    branches: [autovet]
+    paths: [autovet.conf]
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+concurrency:
+  group: autovet
+  cancel-in-progress: false
+permissions:
+  contents: write     # pushes only the log branch autovet-log (step "Push log")
+  actions: write      # re-dispatch of this workflow
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: autovet
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: autovet-log
+          path: log
+          persist-credentials: false
+      - name: Python deps
+        run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - name: Loop
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMENI_API_KEY || secrets.GOOGLE_API_KEY }}
+        run: python3 autovet/loop.py --repo . --log-dir log --conf autovet.conf
+      - name: Push log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd log
+          git config user.name "autovet bot"; git config user.email "actions@users.noreply.github.com"
+          git add -A && git commit -qm "autovet run ${{ github.run_id }} $(date -u +%FT%TZ)" || exit 0
+          for i in 1 2 3; do git push -q "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" HEAD:autovet-log && break || { git pull -q --rebase "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" autovet-log; sleep 5; }; done
+  next:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: autovet
+          persist-credentials: false
+      - name: Wait, then chain the next run while enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          gap=$(grep -E '^GAP_MIN=' autovet.conf | head -1 | sed -E 's/^GAP_MIN=([0-9]+).*/\1/'); gap=${gap:-100}
+          enabled() { gh api "repos/${{ github.repository }}/contents/autovet.conf?ref=autovet" --jq .content | base64 -d | grep -qE '^ENABLED=1'; }
+          for i in $(seq 1 $((gap / 5))); do
+            enabled || { echo "ENABLED=0: chain stops"; exit 0; }
+            pend=$(gh api "repos/${{ github.repository }}/actions/workflows/autovet.yml/runs?status=queued" --jq '.total_count' 2>/dev/null || echo 0)
+            pend2=$(gh api "repos/${{ github.repository }}/actions/workflows/autovet.yml/runs?status=pending" --jq '.total_count' 2>/dev/null || echo 0)
+            if [ "$pend" != 0 ] || [ "$pend2" != 0 ]; then echo "another run is waiting: it continues the chain"; exit 0; fi
+            sleep 300
+          done
+          enabled || { echo "ENABLED=0: chain stops"; exit 0; }
+          gh workflow run autovet.yml --repo "${{ github.repository }}" --ref autovet
