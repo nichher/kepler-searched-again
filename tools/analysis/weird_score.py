@@ -139,7 +139,8 @@ def main():
         small = [k for k in ks if cnt[int(k)] < a.minbin]
         if not small or len(ks) == 1: break
         k = int(small[0]); i = int(np.searchsorted(ks, k))
-        nb = int(ks[i - 1]) if i > 0 else int(ks[i + 1])
+        nbs = [int(ks[j]) for j in (i - 1, i + 1) if 0 <= j < len(ks)]
+        nb = min(nbs, key=lambda j: cnt[j])   # the smaller neighbour, so merges stay local instead of snowballing
         b[b == k] = nb
     Z = np.empty_like(X)
     for k in np.unique(b):
