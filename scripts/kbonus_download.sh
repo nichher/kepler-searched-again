@@ -10,19 +10,24 @@ download() {
   # KB_SHARE=dir (perf: several runs of one source on one machine, scripts/pilot_pod_run.sh KB_VARIANTS_FILE):
   # the converted quarter files of a source are kept there by its first run and reused by the later ones
   # (flipped, scrambled, injected: those transformations happen after this step, in tools/export_tps.py), so the
-  # KBonus file is downloaded and converted once per source instead of once per run. The key holds the
-  # conversion settings; the files reused are byte for byte the ones a fresh download would give. A source
-  # skipped for too few good quarters is remembered too (no second download).
+  # KBonus file is downloaded and converted once per source instead of once per run. The key holds everything the
+  # converted files depend on: the conversion settings, the MAST path the source's row in KB_LIST names (a run
+  # with another KB_LIST may map the same id to another file) and the converter itself (tools/kbonus/kbonus_to_llc.py,
+  # by content hash, so an edited converter never reuses files an older one wrote). The files reused are byte for
+  # byte the ones a fresh download would give. A source skipped for too few good quarters is remembered too (no
+  # second download). Keys: $KICP.<flux>_<psffrac>_<minq>_<hash of path>_<hash of converter>, 12 hex digits each.
+  path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
   local sh="" key
   if [ -n "${KB_SHARE:-}" ]; then
-    key="${KB_FLUX:-psf}_${KB_MIN_PSFFRAC:-0.5}_${KB_MIN_QUARTERS:-2}"; sh="$KB_SHARE/$KICP.$key"
+    [ -n "$path" ] || fail kb-not-in-list
+    key="${KB_FLUX:-psf}_${KB_MIN_PSFFRAC:-0.5}_${KB_MIN_QUARTERS:-2}_$(printf '%s' "$path" | sha256sum | cut -c1-12)_$(sha256sum < tools/kbonus/kbonus_to_llc.py | cut -c1-12)"
+    sh="$KB_SHARE/$KICP.$key"
   fi
   if [ -n "$sh" ] && [ -f "$sh/SKIP" ]; then fail kb-few-good-quarters; fi
   if [ -n "$sh" ] && [ -f "$sh/DONE" ]; then
     cp "$sh"/*_llc.fits "$sh/MANIFEST" "$W/fits/" && cp "$sh/convert.log" "$W/convert.log" || fail share-copy
     DLREUSED=1
   else
-  path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
   [ -n "$path" ] || fail kb-not-in-list
   curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$W/kb.fits" \
       "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
