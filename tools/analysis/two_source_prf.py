@@ -182,14 +182,25 @@ def process_tpf(fn, sources, args, cachedir, inject=None):
         pos.append((x, y))
     pos = np.array(pos)
     inside = (pos[:, 0] > -1.5) & (pos[:, 0] < nx + 0.5) & (pos[:, 1] > -1.5) & (pos[:, 1] < ny + 0.5)
-    keep = [k for k in range(len(sources)) if inside[k]]
+    # free sources: the target, sources up to --dgfree mag fainter than it, and --include ones; fainter stamp
+    # sources go into one composite image (Gaia-G-weighted PRFs) with a single free scale, so a crowded stamp
+    # does not get dozens of degenerate free fluxes
+    G0 = sources[0]['G']
+    inc = set(getattr(args, 'include', []) or [])
+    keep = [k for k in range(len(sources)) if inside[k] and
+            (k == 0 or sources[k]['G'] <= G0 + args.dgfree or sources[k]['source_id'] in inc)]
+    faint = [k for k in range(len(sources)) if inside[k] and k not in keep]
+    fw = np.array([10 ** (-0.4 * (sources[k]['G'] - G0)) for k in faint])
     spl = load_prf(module, output, col0 + nx / 2, row0 + ny / 2, cachedir)
     med = np.median(pix, axis=0)
     npx = pix.shape[1]
 
     def model_imgs(dx, dy):
-        return np.array([prf_image(spl, ccd_cols, ccd_rows, col0 + pos[k, 0] + dx, row0 + pos[k, 1] + dy)
-                         for k in keep])
+        im = [prf_image(spl, ccd_cols, ccd_rows, col0 + pos[k, 0] + dx, row0 + pos[k, 1] + dy) for k in keep]
+        if faint:
+            im.append(sum(w * prf_image(spl, ccd_cols, ccd_rows, col0 + pos[k, 0] + dx, row0 + pos[k, 1] + dy)
+                          for w, k in zip(fw, faint)))
+        return np.array(im)
 
     def resid(p):
         A = np.vstack(list(model_imgs(p[0], p[1])) + [np.ones(npx)]).T
@@ -207,7 +218,7 @@ def process_tpf(fn, sources, args, cachedir, inject=None):
     imgs = model_imgs(dx, dy)
     A0 = np.vstack(list(imgs) + [np.ones(npx)]).T
     c0, *_ = np.linalg.lstsq(A0, med, rcond=None)
-    nk = len(keep)
+    nk = len(keep) + (1 if faint else 0)
     pix0 = pix
     if inject is not None and args.shift != 'percadence':
         kidx, sig = inject
@@ -243,7 +254,7 @@ def process_tpf(fn, sources, args, cachedir, inject=None):
             # Flux ratios from Gaia G (a pair a fraction of a pixel apart has ratios that the roll-smeared image
             # cannot pin down; G stands in for Kp, good to ~0.1-0.2 mag for ordinary colours); the total is
             # scaled to the median image.
-            gG = np.array([sources[k]['G'] for k in keep])
+            gG = np.array([sources[k]['G'] for k in keep] + ([G0] if faint else []))
             cs = 10 ** (-0.4 * (gG - gG.min()))
             cs *= c0[:-1].sum() / cs.sum()
             shifts = fit_shifts(cs)
@@ -305,13 +316,32 @@ def process_tpf(fn, sources, args, cachedir, inject=None):
         shift_rms = None
     lc = {sources[k]['source_id']: coef[j] for j, k in enumerate(keep)}
     info = dict(file=os.path.basename(fn), module=int(module), output=int(output), shift=[float(dx), float(dy)],
-                shift_rms=shift_rms, n_pix=int(npx),
+                shift_rms=shift_rms, n_pix=int(npx), n_faint_fixed=len(faint),
+                faint_scale=float(c0[nk - 1] / max(1e-9, c0[0])) if faint else None,
                 rms_med_resid=float(np.std(resid([dx, dy])) / max(1e-9, np.median(med))),
                 n_cad=int(len(t)), sources_in_stamp=[sources[k]['source_id'] for k in keep],
                 med_flux={sources[k]['source_id']: float(c0[j]) for j, k in enumerate(keep)},
                 sep_pix={sources[k]['source_id']: [float(pos[k, 0] - pos[keep[0], 0]), float(pos[k, 1] - pos[keep[0], 1])]
                          for k in keep})
+    info['_shifts'] = shifts if args.shift == 'percadence' else None
     return t, lc, info
+
+
+def decorrelate(t, f, shifts, mask, slow=1.5):
+    """K2: remove from one source's flux a slow trend (running median over `slow` days) and a quadratic function of
+    the pointing shift (flux exchange from PRF mismatch follows the roll), both fitted on cadences outside the
+    signal windows (`mask`)."""
+    if shifts is None:
+        return f
+    out = ~mask
+    dtc = np.median(np.diff(t))
+    w = max(3, int(round(slow / dtc)) | 1)
+    tr = np.interp(t, t[out], ndimage.median_filter(f[out], size=w, mode='nearest'))
+    r = f - tr
+    sx, sy = shifts[:, 0] - np.median(shifts[:, 0]), shifts[:, 1] - np.median(shifts[:, 1])
+    X = np.c_[np.ones_like(sx), sx, sy, sx * sx, sy * sy, sx * sy]
+    b, *_ = np.linalg.lstsq(X[out], r[out], rcond=None)
+    return f - X @ b + b[0]
 
 
 def transit_depth(t, f, P, t0, dur):
@@ -368,6 +398,8 @@ def main():
     ap.add_argument('--radius', type=float, default=30.0)
     ap.add_argument('--gmax', type=float, default=19.5)
     ap.add_argument('--include', nargs='*', default=[], help='Gaia source_ids always fitted (if in the stamp)')
+    ap.add_argument('--dgfree', type=float, default=4.0, help='sources up to this many mag fainter than the target get '
+                    'their own free flux; fainter ones share one composite')
     ap.add_argument('--hp', type=float, default=2.0, help='high-pass / jitter-smoothing window, days')
     ap.add_argument('--inject-period', type=float, default=0.0, help='harmonic mode: 0 = 1.2345 x period')
     ap.add_argument('--k2', action='store_true')
@@ -411,6 +443,9 @@ def main():
     for fn in sorted(tpfs):
         try:
             t, lc, info = process_tpf(fn, sources, a, cachedir)
+            shifts = info.pop('_shifts')
+            if a.mode == 'transit':
+                lc = {k: decorrelate(t, v, shifts, a.shift_mask(t)) for k, v in lc.items()}
         except Exception as e:
             per_q.append(dict(file=os.path.basename(fn), error=repr(e)[:300]))
             continue
@@ -450,7 +485,9 @@ def main():
                 return amp * np.cos(2 * np.pi * tt / Pi)
         for sid_inj in ids:
             try:
-                ti, lci, _ = process_tpf(fn, sources, a, cachedir, inject=(ids_all.index(sid_inj), sig))
+                ti, lci, ii = process_tpf(fn, sources, a, cachedir, inject=(ids_all.index(sid_inj), sig))
+                if a.mode == 'transit':
+                    lci = {k: decorrelate(ti, v, ii['_shifts'], a.shift_mask(ti)) for k, v in lci.items()}
             except Exception as e:
                 q['inject'][sid_inj] = dict(error=repr(e)[:200])
                 continue
