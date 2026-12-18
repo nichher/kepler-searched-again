@@ -28,9 +28,11 @@ full ~200,000-star run (or a 500,000-star one).
    `report.md`, figures, `retry.txt`, `misses.txt` and `candidates.csv` to branch `reports`.
 5. **Retry** the stars in `retry.txt` as a new stage; the report takes several result sets, later wins.
 
-Tested end to end on the 110-star stage-2 runs: all 110 best detections identical to NASA's code;
-25 of 31 DR25 TCEs recovered under the ephemeris rule, the 6 misses categorised (4 hit the
-pass limit, 2 had the right period at another phase).
+Tested end to end on the 110-star stage-2 runs: all 6,022 checked gap-filling calls were
+bit-identical to NASA's m-file. Against the DR25 TCE table (31 TCEs on 14 of those stars), 15 were
+recovered, 14 as the star's best detection (see FREEZE.md and the README, Stage 2). This is not a
+comparison with NASA's full TPS result: the pipeline runs NASA's Octave code only through quarter
+stitching.
 
 ## At 200,000 or 500,000 stars
 
