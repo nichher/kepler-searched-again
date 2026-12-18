@@ -13,7 +13,10 @@ n=$(ls batches/*.lst 2>/dev/null | wc -l); b=$(printf 'b%04d' "$n")
 if [ -s /tmp/pb_new.lst ]; then
   { sed 's,^,stars/,' /tmp/pb_new.lst
     sed 's,\.txt$,,' /tmp/pb_new.lst | while read -r k; do
-      for f in fail/$k.log fail/$k.search.err; do [ -f "$f" ] && echo "$f"; done; done; } > /tmp/pb_files.lst
+      for f in fail/$k.log fail/$k.search.err fail/$k.convert.log fail/$k.anom.err anom/$k.json single/$k.txt; do [ -f "$f" ] && echo "$f"; done
+      # big run (scripts/bigrun_star.sh): every pass's result and failure logs (written before the summary in stars/)
+      for d in p_*; do [ -d "$d" ] || continue
+        for f in "$d/stars/$k.txt" "$d/fail/$k.log" "$d/fail/$k.search.err"; do [ -f "$f" ] && echo "$f"; done; done; done; } > /tmp/pb_files.lst
   tar czf "batches/$b.tgz.tmp" -T /tmp/pb_files.lst && mv -f "batches/$b.tgz.tmp" "batches/$b.tgz" \
     && cp /tmp/pb_new.lst "batches/$b.lst.tmp" && mv -f "batches/$b.lst.tmp" "batches/$b.lst" || exit 4
 fi

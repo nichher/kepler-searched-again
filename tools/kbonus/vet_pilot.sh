@@ -24,7 +24,9 @@ PY
 
 fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
   local p=$1 path d mode=${INV:+invert}; mode=${mode:-normal}; d=$O/cache/$(printf %09d "$p")
+  mode=${KB_VET_MODE:-$mode}   # big run (tools/bigrun/postprocess.sh): scramble caches are prepared, never downloaded
   [ -s "$d/MANIFEST" ] && [ "$(cat "$d/KBMODE" 2>/dev/null)" = "$mode" ] && return 0   # never reuse the other mode
+  [ "$mode" = scramble ] && { echo "fetch $p: no prepared scramble cache" >&2; return 1; }
   rm -rf "$d"
   path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
   [ -n "$path" ] || { echo "fetch $p: not in list" >&2; return 1; }
@@ -35,7 +37,7 @@ fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
   rm -f "$O/cache/$p.fits"
   echo "$mode" > "$d/KBMODE"
 }
-export -f fetch; export O INV
+export -f fetch; export O INV KB_VET_MODE
 tail -n +2 "$O/tovet_all.csv" | cut -d, -f1 | sort -u > "$O/sources.txt"
 xargs -P 6 -I{} bash -c 'fetch {}' < "$O/sources.txt"   # status checked per source below, not via xargs
 : > "$O/fetch_failed.txt"
