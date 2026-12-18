@@ -818,7 +818,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if cu.get('kbonus'):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
         # tests the neighbour, not this source. The clipped-snr floor is applied above for every mode (v2.4).
-        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes as
+        # KBonus v1 cuts (2026-12-16, docs/background_stars.md 5d): set on the 23 stage-1 flipped passes (23 -> 0 is in-sample) as
         # negatives and 193 confirmed planets as positives; held-out pilot flipped passes 3 -> 0. All three only
         # with --kbonus, so main-run verdicts are unaffected (tests/py/test_vet_kbonus_cuts.py).
         if np.isfinite(sc) and min_snr <= sc < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
