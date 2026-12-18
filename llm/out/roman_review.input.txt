@@ -1,0 +1,231 @@
+Review these small Python tools. They read public Roman Space Telescope WFI commissioning data from the AWS open-data bucket (S3 listing, header range reads, detector footprints from s_region polygons, L4 parquet source catalogs cross-matched into light curves).
+
+Find real bugs only: wrong results, crashes, silent data loss, pagination or retry errors, wrong coordinate handling (RA wrap, cos(dec)), polygon or point-in-polygon mistakes, cross-match radius or units errors, time-sorting or grouping bugs, normalisation or zero-point errors, and statistics errors in the precision and binned-noise estimates.
+
+For each bug give: file:line, what goes wrong, a concrete failing input, and a minimal fix. Skip style. If there are no real bugs, say so.
+
+
+===== FILE: llm/facts/roman/build_lc.py (33 lines) =====
+     1	"""Cross-match per-exposure Roman L4 catalogs into light curves and measure precision."""
+     2	import sys,numpy as np
+     3	from datetime import datetime
+     4	from scipy.spatial import cKDTree
+     5	d=list(np.load(sys.argv[1],allow_pickle=True)); out=sys.argv[2]; FL=sys.argv[3] if len(sys.argv)>3 else 'psf_flux'
+     6	t=np.array([datetime.fromisoformat(x['t0']).timestamp()/86400 for x in d]); o=np.argsort(t); d=[d[i] for i in o]; t=t[o]
+     7	cen=np.array([(np.nanmedian(x['ra_psf']),np.nanmedian(x['dec_psf'])) for x in d])
+     8	key=[(round(a*20)/20,round(b*20)/20) for a,b in cen]
+     9	from collections import Counter
+    10	top=Counter(key).most_common(1)[0][0]; sel=[i for i,k in enumerate(key) if k==top]
+    11	d=[d[i] for i in sel]; t=t[sel]
+    12	print('using largest pointing group',top,len(sel),'of',len(key))
+    13	ref=d[len(d)//2]; good=np.isfinite(ref[FL])&(ref[FL]>0)&(ref['psf_flags']==0)
+    14	rra,rdec=ref['ra_psf'][good],ref['dec_psf'][good]
+    15	cosd=np.cos(np.radians(np.nanmedian(rdec)))
+    16	tree=cKDTree(np.c_[rra*cosd,rdec])
+    17	F=np.full((len(rra),len(d)),np.nan);E=F.copy()
+    18	for j,x in enumerate(d):
+    19	    ok=np.isfinite(x['ra_psf'])&np.isfinite(x[FL])&(x['psf_flags']==0)
+    20	    dist,idx=tree.query(np.c_[x['ra_psf'][ok]*cosd,x['dec_psf'][ok]],distance_upper_bound=0.08/3600)
+    21	    m=np.isfinite(dist)
+    22	    F[idx[m],j]=x[FL][ok][m];E[idx[m],j]=x[FL+'_err'][ok][m]
+    23	# ensemble zero point per exposure from bright, well-covered stars
+    24	cov=np.isfinite(F).mean(1); med=np.nanmedian(F,1)
+    25	br=(cov>0.8)&(med>np.nanpercentile(med[cov>0.8],70))
+    26	zp=np.nanmedian(F[br]/med[br,None],0)
+    27	Fn=F/zp/med[:,None]
+    28	rms=1.4826*np.nanmedian(np.abs(Fn-1),1)
+    29	np.savez_compressed(out,t=t,ra=rra,dec=rdec,F=Fn.astype(np.float32),med=med,cov=cov,rms=rms,zp=zp)
+    30	print('stars',len(rra),'epochs',len(d),'span_d',round(t[-1]-t[0],2),'zp_scatter',round(float(np.nanstd(zp)),4))
+    31	for lo,hi in [(1e5,1e9),(3e4,1e5),(1e4,3e4),(3e3,1e4),(1e3,3e3)]:
+    32	    s=(med>=lo)&(med<hi)&(cov>0.8)
+    33	    if s.sum(): print(f'flux {lo:.0e}-{hi:.0e}: n={s.sum()} median rms per 66s exp = {1e6*np.nanmedian(rms[s]):.0f} ppm')
+
+
+===== FILE: llm/facts/roman/fetch_cats.py (23 lines) =====
+     1	"""Fetch Roman L4 per-exposure source catalogs (public S3) for one program/detector/filter and keep a reduced table."""
+     2	import sys,io,json,urllib.request,concurrent.futures as cf
+     3	import numpy as np,pyarrow.parquet as pq
+     4	prog,det,filt,out=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+     5	r=json.load(open('inventory.json'))
+     6	ns=sorted(n for n in r[prog]['L4']['names'] if f'_wfi{det}_{filt}_' in n and n.endswith('_cat.parquet'))
+     7	cols=['ra_psf','dec_psf','psf_flux','psf_flux_err','aper04_flux','aper04_flux_err','psf_flags','image_flags','is_extended','sharpness']
+     8	def get(n):
+     9	    for a in range(3):
+    10	        try:
+    11	            b=urllib.request.urlopen(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L4/{n}',timeout=180).read();break
+    12	        except Exception: b=None
+    13	    if b is None: return None
+    14	    f=pq.ParquetFile(io.BytesIO(b)); m=f.schema_arrow.metadata
+    15	    t=f.read(columns=cols)
+    16	    return dict(n=n,t0=m[b'roman.meta.exposure.start_time'].decode(),texp=float(m[b'roman.meta.exposure.exposure_time']),
+    17	                **{c:np.asarray(t[c]) for c in cols})
+    18	res=[]
+    19	with cf.ThreadPoolExecutor(16) as ex:
+    20	    for x in ex.map(get,ns):
+    21	        if x: res.append(x)
+    22	np.save(out,np.array(res,dtype=object),allow_pickle=True)
+    23	print(len(ns),len(res))
+
+
+===== FILE: llm/facts/roman/footprints.py (20 lines) =====
+     1	"""Detector footprints (s_region) of public Roman L2 exposures, read from the first ~80 kB of each file."""
+     2	import sys,json,re,urllib.request,concurrent.futures as cf
+     3	prog=sys.argv[1]; filt=sys.argv[2] if len(sys.argv)>2 else None
+     4	r=json.load(open('inventory.json'))
+     5	ns=[n for n in r[prog]['L2']['names'] if (filt is None or f'_{filt}_' in n)]
+     6	def get(n):
+     7	    for a in range(3):
+     8	        try:
+     9	            req=urllib.request.Request(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{n}',headers={'Range':'bytes=60000-80000'})
+    10	            t=urllib.request.urlopen(req,timeout=60).read().decode('latin1');break
+    11	        except Exception: t=''
+    12	    m=re.search(r's_region: POLYGON ICRS\s+([\d\.\-\s]+)',t); st=re.search(r'start_time:\s*!time/time-1.4.0 (\S+)',t)
+    13	    if not m:
+    14	        req=urllib.request.Request(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{n}',headers={'Range':'bytes=0-120000'})
+    15	        t=urllib.request.urlopen(req,timeout=60).read().decode('latin1')
+    16	        m=re.search(r's_region: POLYGON ICRS\s+([\d\.\-\s]+)',t); st=re.search(r'start_time:\s*!time/time-1.4.0 (\S+)',t)
+    17	    v=[float(x) for x in m.group(1).split()] if m else []
+    18	    return dict(n=n,poly=v[:8],t=st.group(1) if st else None)
+    19	with cf.ThreadPoolExecutor(32) as ex: out=list(ex.map(get,ns))
+    20	json.dump(out,open(f'fp_{prog}.json','w')); print(prog,len(out),sum(1 for x in out if len(x['poly'])==8))
+
+
+===== FILE: llm/facts/roman/hdrs.py (12 lines) =====
+     1	import sys,json,re,urllib.request,concurrent.futures as cf
+     2	prog,det,filt=sys.argv[1],sys.argv[2],sys.argv[3]
+     3	r=json.load(open('inventory.json'))
+     4	ns=[n for n in r[prog]['L2']['names'] if f'_wfi{det}_{filt}_' in n]
+     5	def get(n):
+     6	    req=urllib.request.Request(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{n}',headers={'Range':'bytes=0-60000'})
+     7	    t=urllib.request.urlopen(req,timeout=60).read().decode('latin1')
+     8	    g=lambda k:(re.search(k+r':\s*([^\n]+)',t) or [None,None])[1]
+     9	    return dict(n=n,t=g('start_time'),ra=g('target_ra'),dec=g('target_dec'),exp=g('exposure_time'),ma=g('ma_table_name'))
+    10	with cf.ThreadPoolExecutor(24) as ex: out=list(ex.map(get,ns))
+    11	json.dump(out,open(f'hdr_{prog}_{det}_{filt}.json','w'))
+    12	print(prog,len(out))
+
+
+===== FILE: llm/facts/roman/inv.py (21 lines) =====
+     1	import sys,json,re,urllib.request,urllib.parse,concurrent.futures as cf
+     2	from s3ls import ls
+     3	progs=[p.split('/')[2] for p in ls('roman/public/')[0]]
+     4	def walk(prog):
+     5	    out={}
+     6	    for lvl in ('L2','L3','L4'):
+     7	        tok=None;n=0;b=0;names=[]
+     8	        while True:
+     9	            _,k,tok=ls(f'roman/public/{prog}/{lvl}/',None,1000,tok)
+    10	            for key,s in k:
+    11	                n+=1;b+=int(s)
+    12	                if lvl=='L2' and key.endswith('_cal.asdf'): names.append(key.split('/')[-1])
+    13	                if lvl=='L4' and key.endswith('.parquet'): names.append(key.split('/')[-1])
+    14	            if not tok: break
+    15	        out[lvl]=dict(n=n,bytes=b,names=names)
+    16	    return prog,out
+    17	res={}
+    18	with cf.ThreadPoolExecutor(12) as ex:
+    19	    for prog,o in ex.map(walk,progs):
+    20	        res[prog]=o; print(prog,{l:(o[l]['n'],round(o[l]['bytes']/1e12,3)) for l in o},flush=True)
+    21	json.dump(res,open('inventory.json','w'))
+
+
+===== FILE: llm/facts/roman/lc_quality.py (25 lines) =====
+     1	"""Precision after a simple PCA (common-mode) detrend, binned precision, and a crude box search for eclipses."""
+     2	import sys,numpy as np
+     3	z=np.load(sys.argv[1]); t=z['t']; F=z['F'].astype(float); med=z['med']; cov=z['cov']
+     4	use=(cov>0.9)&np.isfinite(med)
+     5	X=F[use]-1; X=np.where(np.isfinite(X),X,0)
+     6	br=med[use]>np.nanpercentile(med[use],80)
+     7	u,s,vt=np.linalg.svd(X[br]-X[br].mean(1,keepdims=True),full_matrices=False)
+     8	V=vt[:4]; coef=X@V.T; R=X-coef@V
+     9	def robust(a): return 1.4826*np.median(np.abs(a-np.median(a,1,keepdims=True)),1)
+    10	r0=robust(X); r1=robust(R)
+    11	nb=int(round((1/24)/np.median(np.diff(t))))  # 1 h bins
+    12	nbin=R.shape[1]//nb
+    13	Rb=R[:,:nbin*nb].reshape(R.shape[0],nbin,nb).mean(2); rb=robust(Rb)
+    14	m=med[use]
+    15	for lo,hi in [(1e5,1e9),(3e4,1e5),(1e4,3e4),(3e3,1e4)]:
+    16	    s_=(m>=lo)&(m<hi)
+    17	    print(f'{lo:.0e}-{hi:.0e} n={s_.sum()} raw {1e6*np.median(r0[s_]):.0f} ppm, PCA {1e6*np.median(r1[s_]):.0f} ppm, 1-h bins {1e6*np.median(rb[s_]):.0f} ppm (white-noise expectation {1e6*np.median(r1[s_])/np.sqrt(nb):.0f})')
+    18	# box search: running 1-h mean dips
+    19	k=nb; cs=np.cumsum(np.c_[np.zeros(len(R)),R],1); run=(cs[:,k:]-cs[:,:-k])/k
+    20	sig=-run.min(1)/(r1/np.sqrt(k)); depth=-run.min(1)
+    21	o=np.argsort(-sig)
+    22	print('epochs',R.shape[1],'span_d',round(t[-1]-t[0],2),'bin size',nb)
+    23	print('top dip candidates (index, flux, 1-h depth ppm, sigma):')
+    24	for i in o[:10]: print(i, round(float(m[i])), round(1e6*depth[i]), round(float(sig[i]),1))
+    25	print('n with >8 sigma 1-h dips:', int((sig>8).sum()), 'of', len(sig))
+
+
+===== FILE: llm/facts/roman/neighbours.py (27 lines) =====
+     1	"""List Roman L4 catalogue sources within R arcsec of each input star (all public exposures covering it)."""
+     2	import sys,io,csv,json,urllib.request,numpy as np,pyarrow.parquet as pq
+     3	from matplotlib.path import Path
+     4	stars=list(csv.DictReader(open(sys.argv[1]))); R=float(sys.argv[2]); fps=sum((json.load(open(f)) for f in sys.argv[3:]),[])
+     5	cache={}
+     6	def cat(n):
+     7	    prog=n[2:6]; c=n.replace('_cal.asdf','_cat.parquet')
+     8	    if c not in cache:
+     9	        b=urllib.request.urlopen(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L4/{c}',timeout=180).read()
+    10	        cache[c]=pq.read_table(io.BytesIO(b),columns=['ra_psf','dec_psf','psf_flux','aper02_flux','psf_flags','is_extended','sharpness']).to_pandas()
+    11	    return cache[c]
+    12	out=[]
+    13	for s in stars:
+    14	    ra,dec=float(s['ra']),float(s['dec'])
+    15	    for fp in fps:
+    16	        p=np.array(fp['poly']).reshape(4,2)
+    17	        if not Path(p).contains_point((ra,dec)): continue
+    18	        df=cat(fp['n']); dra=(df.ra_psf-ra)*np.cos(np.radians(dec))*3600; ddec=(df.dec_psf-dec)*3600; sep=np.hypot(dra,ddec)
+    19	        near=df[sep<R].assign(sep=sep[sep<R],dE=dra[sep<R],dN=ddec[sep<R]).sort_values('sep')
+    20	        if not len(near): out.append(dict(kepid=s['kepid'],exp=fp['n'],note='no source within R')); continue
+    21	        prim=near.iloc[0]
+    22	        for _,x in near.iterrows():
+    23	            out.append(dict(kepid=s['kepid'],exp=fp['n'],sep=round(x.sep,3),dE=round(x.dE,3),dN=round(x.dN,3),
+    24	                 dmag=round(-2.5*np.log10(x.psf_flux/prim.psf_flux),2) if x.psf_flux>0 and prim.psf_flux>0 else None,
+    25	                 flux=round(float(x.psf_flux),1),flags=int(x.psf_flags),ext=bool(x.is_extended)))
+    26	w=csv.DictWriter(open(sys.argv[1].replace('.csv','_nbrs.csv'),'w'),fieldnames=['kepid','exp','sep','dE','dN','dmag','flux','flags','ext','note']);w.writeheader();w.writerows(out)
+    27	print(len(out),'rows')
+
+
+===== FILE: llm/facts/roman/overlap.py (22 lines) =====
+     1	"""Which catalogue stars fall inside public Roman detector footprints, and how many epochs/filters each gets."""
+     2	import sys,json,csv,numpy as np
+     3	from matplotlib.path import Path
+     4	stars=list(csv.DictReader(open(sys.argv[1]))); fps=sum((json.load(open(f)) for f in sys.argv[2:]),[])
+     5	ra=np.array([float(s['ra']) for s in stars]); dec=np.array([float(s['dec']) for s in stars])
+     6	hits=[[] for _ in stars]
+     7	for k,fp in enumerate(fps):
+     8	    p=np.array(fp['poly']).reshape(4,2)
+     9	    if p.size!=8: continue
+    10	    lo,hi=p.min(0),p.max(0)
+    11	    sel=np.where((ra>lo[0])&(ra<hi[0])&(dec>lo[1])&(dec<hi[1]))[0]
+    12	    if not len(sel): continue
+    13	    ins=Path(p).contains_points(np.c_[ra[sel],dec[sel]])
+    14	    for i in sel[ins]: hits[i].append(k)
+    15	out=[]
+    16	for s,h in zip(stars,hits):
+    17	    if h:
+    18	        filts=sorted(set(fps[k]['n'].split('_')[3] for k in h)); ts=sorted(fps[k]['t'] for k in h if fps[k]['t'])
+    19	        out.append(dict(s,n_exp=len(h),filters='/'.join(filts),first=ts[0] if ts else '',last=ts[-1] if ts else ''))
+    20	print('stars in footprints:',len(out),'of',len(stars))
+    21	if out:
+    22	    w=csv.DictWriter(open(sys.argv[1].replace('.csv','_roman.csv'),'w'),fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+
+
+===== FILE: llm/facts/roman/s3ls.py (16 lines) =====
+     1	import sys,re,urllib.request,urllib.parse
+     2	def ls(prefix,delim='/',maxk=1000,token=None):
+     3	    q={'list-type':'2','prefix':prefix,'max-keys':str(maxk)}
+     4	    if delim: q['delimiter']=delim
+     5	    if token: q['continuation-token']=token
+     6	    d=urllib.request.urlopen('https://stpubdata.s3.amazonaws.com/?'+urllib.parse.urlencode(q),timeout=60).read().decode()
+     7	    pre=re.findall(r'<Prefix>([^<]+)</Prefix>',d)[1:] if delim else []
+     8	    keys=re.findall(r'<Key>([^<]+)</Key><LastModified>[^<]+</LastModified><ETag>[^<]+</ETag><ChecksumAlgorithm>[^<]*</ChecksumAlgorithm>(?:<ChecksumType>[^<]*</ChecksumType>)?<Size>(\d+)</Size>',d)
+     9	    if not keys: keys=re.findall(r'<Key>([^<]+)</Key>.*?<Size>(\d+)</Size>',d)
+    10	    nt=re.findall(r'<NextContinuationToken>([^<]+)</NextContinuationToken>',d)
+    11	    return pre,keys,(nt[0] if nt else None)
+    12	if __name__=='__main__':
+    13	    p,k,t=ls(sys.argv[1], None if len(sys.argv)>2 else '/')
+    14	    for x in p: print('D',x)
+    15	    for x,s in k[:200]: print('F',s,x)
+    16	    print('more' if t else 'end')
