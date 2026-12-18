@@ -991,7 +991,9 @@ def analyze(a, sources, tpfs, cachedir):
     def sep(s):
         return 3600 * math.hypot((s['ra'] - s0['ra']) * math.cos(math.radians(s0['dec'])), s['dec'] - s0['dec'])
     cands = [s['source_id'] for s in sources if s['source_id'] in present and
-             (s['source_id'] == tid or sep(s) <= a.cand_arcsec or s['source_id'] in a.include)]
+             (s['source_id'] == tid or sep(s) <= a.cand_arcsec or s['source_id'] in a.include or
+              s['source_id'] == getattr(a, 'target_gaia', None))]
+    label_id = getattr(a, 'target_gaia', None) or tid
     comb_f = combine_harmonic if a.mode == 'harmonic' else combine_transit
     comb, kap, Wd, phi, S_noise, S_ens, tot = comb_f(a, recs, draws, ids_all, cands, ctx)
     cs = [c for c in cands if c in comb]
@@ -999,12 +1001,13 @@ def analyze(a, sources, tpfs, cachedir):
     okd = np.all([np.isfinite(S_ens[c]) for c in cs], axis=0)
     mmax = np.array([max([math.hypot(*draws[d]['sky'][c]) for c in cs if c != tid] or [0.0]) for d in range(len(draws))])
     floors = {c: (max(comb[c].get('err_offphase') or 0.0, 0.0) if a.mode == 'transit' else 0.0) for c in cs}
-    ens = verdict_from_draws({c: S_ens[c][okd] for c in cs}, cs, tid, a.cl, a.zmin, floors, (mmax <= 0.1)[okd])
-    noise_only = verdict_from_draws({c: S_noise[c] for c in cs}, cs, tid, a.cl, a.zmin, floors)
+    ens = verdict_from_draws({c: S_ens[c][okd] for c in cs}, cs, label_id, a.cl, a.zmin, floors, (mmax <= 0.1)[okd])
+    noise_only = verdict_from_draws({c: S_noise[c] for c in cs}, cs, label_id, a.cl, a.zmin, floors)
     ens['n_draws_ok'] = int(okd.sum())
     ens['noise_only'] = noise_only
     ens['signal_mean'] = {c: float(np.mean(S_ens[c][okd])) for c in cs}
     ens['signal_sd'] = {c: float(np.std(S_ens[c][okd])) for c in cs}
+    ens['target_label_id'] = label_id
     ens['pos_radius_px'] = a.pos_radius
     ens['tpf_pos_radius_px'] = a.tpf_pos_radius
     ens['prf_sigma'] = a.prf_sigma
@@ -1065,6 +1068,8 @@ def main():
     ap.add_argument('--ninj', type=int, default=24, help='injection trials per injected source (8 directions x 3 magnitudes)')
     ap.add_argument('--inj-prf-sigma', type=float, default=0.05, help='injection PRF width scale error (fraction)')
     ap.add_argument('--prf-tol', type=float, default=0.02, help='max |lattice sum - 1| of the raw PRF')
+    ap.add_argument('--target-gaia', default=None, help='Gaia source_id of the catalogue target whose "ON TARGET" label '
+                    'is wanted (default: the Gaia source nearest --ra/--dec, which anchors the frame)')
     ap.add_argument('--noinject', action='store_true')
     ap.add_argument('--seed', type=int, default=20241217)
     ap.add_argument('--out', required=True)
