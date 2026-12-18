@@ -5,6 +5,53 @@ It is **uncalibrated**: there is no flipped, scrambled or injection run on these
 the completeness of this pass are not measured. **No candidate claims are made from it.** The calibrated pass
 (flipped + scrambled + injections, ~$45-70 with download fees) is on the task list, after the vetter work.
 
+## Update 2026-12-17 (evening): second retry, all sources now have a result
+
+The 8,870 sources without a result were rerun (stage `kbfullBR2`, Vast run 50138276710, 5 machines, cheap-bandwidth
+hosts). All 8,870 returned a result; the run's cleanup step reported 0 instances left. Cost from invoices: GPU $0.94 +
+downloads $0.11 + storage $0.08 = **$1.13**, so the normal pass cost **~$33.9** in total.
+
+| | Before retry 2 | After retry 2 |
+|---|---:|---:|
+| Listed | 131,784 | 131,784 |
+| Searched (status ok; plus fallback path) | 63,278 (+3) | **68,166 (+4)** |
+| Fewer than 2 quarters pass the PSFFRAC gate | 52,117 | 56,086 |
+| Failed: light-curve download | 4,753 | 4,753 |
+| Failed: Octave stage | 2,762 | 2,774 |
+| Failed: timeout | 1 | 1 |
+| No result | 8,870 | **0** |
+
+Of the 8,870 retried sources, 4,888 were searched, 3,969 fail the quarter gate, 12 failed in the Octave stage and 1
+took the fallback path. The "not searchable" count of 59,633 given below included 4,753 download failures, 2,762 Octave failures and 1
+timeout. With the 12 new Octave failures that makes 7,528 sources (5.7 % of the list) that failed in the run, not at
+the gate; they were not retried here.
+
+The classifier was rerun on all 131,784 results with `--chance-coinc` (70,787 detections at MES >= 7.1 on 43,915
+sources): leak 2,551, target 511, systematic 44,707, **new 23,018 on 18,341 sources** (1,565 of them on retry-2
+sources). All 23,018 were vetted again with `vet_periodic.py --kbonus`, now vetter **v2.4** (nasa-gpu b8c06e77), on free
+runners (run 50175955531; 0 download failures, 613 rows without usable data).
+
+| Period | Submitted | Pass |
+|---|---:|---:|
+| 0.5-3 d | 1,609 | 40 |
+| 3-10 d | 1,469 | 50 |
+| 10-20 d | 3,487 | 13 |
+| 20-30 d | 16,453 | 9 |
+| **All** | **23,018** | **112 vetter passes on 112 sources (0.49 %)** |
+
+Compared with the 96 passes reported below: 95 pass again, 1 no longer passes, and 17 are added (7 on retry-2 sources, 10 from
+the v2.3 -> v2.4 vetter change and reclassified rows). 46 of the 112 are deeper than 1,000 ppm (6 deeper than 1 %);
+26 carry a warning other than `no-wcs` (v2.4 sets `no-wcs` on every KBonus row because the PSF light curves have no
+pixel WCS; it carries no information here). `candidates/kbonus/kbfull_passes.csv` is still the 96-row list from before
+the retry.
+
+A catalogue-wide period-only match of the 112 passes against all KOIs and Kirk et al. (2016) eclipsing binaries (same
+period, 2x or 0.5x, within 2e-5) gives 25 matches where 19 are expected by chance, so period alone shows no measurable
+contamination from distant known signals; a test with sky position and CCD channel is still needed. Gaia DR4 radial
+velocities suggest that at least one of the earlier passes is an eclipsing binary (being checked).
+
+Nothing in the conclusions below changes: the pass is uncalibrated and no candidate is claimed.
+
 ## What was searched
 
 List `data/lists/kbonus_full.txt`: 131,784 KBonus background sources, G < 18, PSF photometry in >= 4 quarters, with

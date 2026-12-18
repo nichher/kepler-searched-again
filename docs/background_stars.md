@@ -294,6 +294,8 @@ list, the flipped-light-curve control must set the threshold, as in the main run
 
 **Full normal pass (2026-12-17): see `docs/background_stars_normal_pass.md`.** 63,278 sources searched (~$32.8 with
 download fees), 96 vetter passes on 21,651 new detections, uncalibrated: no candidate claims.
+After the second retry (same day): all 131,784 sources have a result, 68,166 searched (~$33.9), 112 vetter passes on
+23,018 new detections with vetter v2.4, still uncalibrated.
 
 Updated after the control (2026-12-16):
 - Do not build a new extraction: KBonus is the PSF photometry this needed.
