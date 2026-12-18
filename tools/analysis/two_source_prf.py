@@ -132,11 +132,16 @@ def harmonic_fit(t, y, P, nharm=3):
     cov = s2 * np.linalg.pinv(A.T @ A)
     out = []
     for h in range(1, nharm + 1):
-        a, b = coef[2 * h - 1], coef[2 * h]
+        ia, ib = 2 * h - 1, 2 * h
+        a, b = coef[ia], coef[ib]
         amp = math.hypot(a, b)
-        # error of the amplitude (radial) and the vector components
-        ea, eb = math.sqrt(cov[2 * h - 1, 2 * h - 1]), math.sqrt(cov[2 * h, 2 * h])
-        out.append(dict(h=h, a=a, b=b, amp=amp, err=math.sqrt((a * ea) ** 2 + (b * eb) ** 2) / amp if amp else ea))
+        ea, eb = math.sqrt(cov[ia, ia]), math.sqrt(cov[ib, ib])
+        if amp > 0:
+            var = (a * a * cov[ia, ia] + b * b * cov[ib, ib] + 2 * a * b * cov[ia, ib]) / amp ** 2
+            err = math.sqrt(max(var, 0.0))
+        else:
+            err = ea
+        out.append(dict(h=h, a=a, b=b, ea=ea, eb=eb, amp=amp, err=err))
     return out
 
 
@@ -328,15 +333,18 @@ def process_tpf(fn, sources, args, cachedir, inject=None):
 
 
 def decorrelate(t, f, shifts, mask, slow=1.5):
-    """K2: remove from one source's flux a slow trend (running median over `slow` days) and a quadratic function of
-    the pointing shift (flux exchange from PRF mismatch follows the roll), both fitted on cadences outside the
-    signal windows (`mask`)."""
+    """K2: remove from one source's flux a quadratic function of the pointing shift (flux exchange from PRF
+    mismatch follows the roll), fitted on cadences outside the signal windows (`mask`) after taking out a slow
+    trend (running median over `slow` days, on the series with the windows filled by interpolation). The slow
+    trend itself is left in: transit_depth() fits local baselines. The PRF is the one for the stamp centre
+    (it changes negligibly across a stamp)."""
     if shifts is None:
         return f
     out = ~mask
     dtc = np.median(np.diff(t))
     w = max(3, int(round(slow / dtc)) | 1)
-    tr = np.interp(t, t[out], ndimage.median_filter(f[out], size=w, mode='nearest'))
+    ff = np.where(out, f, np.interp(t, t[out], f[out]))
+    tr = ndimage.median_filter(ff, size=w, mode='nearest')
     r = f - tr
     sx, sy = shifts[:, 0] - np.median(shifts[:, 0]), shifts[:, 1] - np.median(shifts[:, 1])
     X = np.c_[np.ones_like(sx), sx, sy, sx * sx, sy * sy, sx * sy]
@@ -468,7 +476,7 @@ def main():
                 hf = fit[a.harm - 1]
                 q['meas'][sid] = dict(amp_e=hf['amp'], err_e=hf['err'], a=hf['a'], b=hf['b'],
                                       frac_ppm=1e6 * hf['amp'] / mf if mf > 0 else None, med_flux=mf)
-                if mf > 0 and np.isfinite(hf['err']) and hf['err'] > 0:
+                if mf > 0 and np.isfinite(hf['err']) and hf['err'] > 0 and hf['ea'] > 0 and hf['eb'] > 0:
                     series.setdefault(sid, []).append((tt, yy / mf, mf, hf))
         # injection into the target and each of the (up to) 3 next-nearest stamp sources, one at a time
         ids = info['sources_in_stamp'][:3] + [x for x in a.include if x in info['sources_in_stamp'][3:]]
@@ -527,10 +535,12 @@ def main():
             tt = np.concatenate([x[0] for x in lst])
             yy = np.concatenate([x[1] for x in lst])
             hf = harmonic_fit(tt, yy, P)[a.harm - 1]
-            w = np.array([1 / x[3]['err'] ** 2 for x in lst])
-            ca = float(np.sum([x[3]['a'] for x in lst] * w) / w.sum())
-            cb = float(np.sum([x[3]['b'] for x in lst] * w) / w.sum())
-            e = float(1 / math.sqrt(w.sum()))
+            wa = np.array([1 / x[3]['ea'] ** 2 for x in lst])
+            wb = np.array([1 / x[3]['eb'] ** 2 for x in lst])
+            ca = float(np.sum([x[3]['a'] for x in lst] * wa) / wa.sum())
+            cb = float(np.sum([x[3]['b'] for x in lst] * wb) / wb.sum())
+            eca, ecb = 1 / math.sqrt(wa.sum()), 1 / math.sqrt(wb.sum())
+            e = float(math.sqrt((ca * eca) ** 2 + (cb * ecb) ** 2) / max(math.hypot(ca, cb), 1e-12))
             comb[sid] = dict(amp_ppm=1e6 * hf['amp'], err_ppm=1e6 * hf['err'],
                              snr=hf['amp'] / hf['err'] if hf['err'] else None,
                              amp_e=math.hypot(ca, cb), a_e=ca, b_e=cb, err_e=e, snr_e=math.hypot(ca, cb) / e,
