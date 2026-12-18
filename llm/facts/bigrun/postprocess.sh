@@ -1,0 +1,47 @@
+#!/bin/bash
+# Post-processing for a big-run output directory (scripts/bigrun_star.sh; docs/bigrun_plan.md). Runs on the GPU
+# machine once its stars are done (BR_VET=1 in scripts/pilot_pod_run.sh) or later on a CPU runner (free GitHub
+# runner / Oracle) from the collected results plus a fresh fetch. Per pass (normal, flip, scramble):
+#   1. tools/kbonus/pilot_summary.py --chance-coinc: classify detections (leak / target / systematic / new);
+#      known signals from KNOWN (scripts/analysis/known_signals_all.sh output, incl. the confirmed-planet table)
+#   2. vetter caches prepared from the big-run cache with the SAME transformation the pass searched
+#      (tools/bigrun/cache_variant.py: normal | invert | scramble), so nothing is downloaded again and a false-alarm
+#      pass is never vetted on the real light curve
+#   3. tools/kbonus/vet_pilot.sh (vet_periodic.py v2.4 --kbonus) on the 'new' detections
+# Then: tools/bigrun/glitch_veto.py on all passes; injection-recovery table from p_inject; tools/bigrun/gostop.py
+# (flipped / scrambled control vs real, by period and MES bin). Self-lensing filter (tools/bigrun/slb/) runs on the
+# vetted flip pass off-machine (needs Gaia stellar parameters; see docs/bigrun_plan.md).
+# Usage: postprocess.sh OUTDIR LIST [KNOWN.csv]   env: BR_CACHE (default /root/brcache), VET_JOBS
+set -uo pipefail
+OUT=$1; LIST=$2; KNOWN=${3:-data/known/all_known_signals.csv}
+CACHE=${BR_CACHE:-/root/brcache}; P=$OUT/post; mkdir -p "$P"
+rc=0
+for pass in normal flip scramble; do
+  R=$OUT/p_$pass; [ -d "$R/stars" ] || continue
+  D=$P/$pass; mkdir -p "$D/cache"
+  python3 tools/kbonus/pilot_summary.py "$LIST" "$R" --known "$KNOWN" --chance-coinc --out "$D/cands.csv" > "$D/summary.txt" 2>&1 \
+    || { echo "postprocess: summary failed for $pass" >&2; rc=1; continue; }
+  mode=normal; [ "$pass" = flip ] && mode=invert; [ "$pass" = scramble ] && mode=scramble
+  python3 - "$D/cands.csv" > "$D/vet_sources.txt" <<'PY'
+import csv, sys
+print('\n'.join(sorted({r['kic'] for r in csv.DictReader(open(sys.argv[1]))
+                        if r['class'] == 'new' and int(r['pass']) <= 3 and float(r['period_d']) < 30})))
+PY
+  while read -r pid; do
+    [ -n "$pid" ] || continue
+    src=$CACHE/$(printf %09d "$pid")
+    [ -s "$src/MANIFEST" ] && python3 tools/bigrun/cache_variant.py "$src" "$D/cache" "$mode" \
+      || echo "postprocess: no big-run cache for $pid ($pass); vet_pilot fetches it (normal/invert) or skips it (scramble)" >&2
+  done < "$D/vet_sources.txt"
+  KB_VET_MODE=$mode KB_LIST=$LIST bash tools/kbonus/vet_pilot.sh "$D/cands.csv" "$D" $([ "$pass" = flip ] && echo invert) \
+    > "$D/driver.log" 2>&1 || { echo "postprocess: vetting failed for $pass (see $D/driver.log)" >&2; rc=1; }
+done
+python3 tools/bigrun/glitch_veto.py "$OUT" --cache "$CACHE" --out "$P/glitch_veto.csv" || rc=1
+if [ -d "$OUT/p_inject/stars" ]; then
+  grep -h '^injmes' "$OUT"/p_inject/stars/*.txt > "$P/injmes.txt" 2>/dev/null || true
+  python3 tools/bigrun/gostop.py "$P" --injmes "$P/injmes.txt" > "$P/gostop.txt" || rc=1
+else
+  python3 tools/bigrun/gostop.py "$P" > "$P/gostop.txt" || rc=1
+fi
+cat "$P/gostop.txt"
+exit $rc

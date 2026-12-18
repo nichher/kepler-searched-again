@@ -1,0 +1,123 @@
+diff --git a/scripts/kbonus_vast_machine.sh b/scripts/kbonus_vast_machine.sh
+index 8391cde2..3d385f61 100644
+--- a/scripts/kbonus_vast_machine.sh
++++ b/scripts/kbonus_vast_machine.sh
+@@ -18,11 +18,17 @@ set -u -o pipefail
+ GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+ V() { vastai "$@"; }
+ log() { echo "[$LABEL] $*"; }
+-q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
++q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true ${EXTRA_Q:-}"
+ # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+ SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
++# offers that never booted before (space-separated offer ids; the wrapper adds each failed one) and countries whose
++# hosts could not reach MAST (kbfullA 2026-12-16: the Hong Kong machine got TLS errors from archive.stsci.edu and
++# mast.stsci.edu for its whole slice; override with SKIP_GEO="")
++SKIP_OFFERS=${SKIP_OFFERS:-}; SKIP_GEO=${SKIP_GEO-"China|Hong Kong"}
++offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --arg skipo "$SKIP_OFFERS" --arg geo "$SKIP_GEO" \
++  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
++        | select((.id | tostring) as $o | ($skipo | split(" ") | index($o)) | not)
++        | select($geo == "" or ((.geolocation // "") | test($geo) | not))] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+ # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+ # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+ # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+@@ -86,7 +92,7 @@ t0=$(date +%s)
+ d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
+ lastpull=0; fails=0
+ pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
+-  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
++  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) $(ls -d p_* anom post 2>/dev/null) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
+     log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
+   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
+@@ -104,10 +110,18 @@ SSHT 1200 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "ba
+ SCPT 1800 "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+ SCPT 300 "$S:/root/run.log" "$d/run.log" || true
+ SCPT 300 "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+-while read -r b size sha n; do                                   # verify every copied batch
++bad=0
++while read -r b size sha n; do                                   # verify every copied batch; re-copy a bad one once
+   [ -n "$b" ] || continue
+-  [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
++  if [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" != "$sha" ]; then
++    SCPT 900 "$S:/root/out/batches/$b.tgz" "$d/batches/" 2>/dev/null
++    [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || { log "BATCH $b CHECKSUM MISMATCH"; bad=$((bad + 1)); }
++  fi
+ done < "$d/batches.txt"
++# big run (docs/bigrun_plan.md): push the verified results BEFORE the trap destroys the machine. RES_PUSH_HOOK is a
++# command run on the GitHub runner (never on the machine), serialised with flock by the workflow.
++if [ -n "${RES_PUSH_HOOK:-}" ]; then bash -c "$RES_PUSH_HOOK" || log "results push failed (kept on the runner; the workflow pushes again)"; fi
++[ "$bad" = 0 ] || log "$bad batch(es) failed verification; their sources are re-listed by the workflow's retry step"
+ pst=$(SSHT 60 'cat /root/exit_status 2>/dev/null' || true)   # review 2026-12-16: a failed pod run used to look like success
+ echo "${pst:-unknown}" > "$d/pod_exit.txt"
+ log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min, pod exit ${pst:-unknown}"
+diff --git a/scripts/pilot_pod_run.sh b/scripts/pilot_pod_run.sh
+index 500f8eb2..52ba2110 100755
+--- a/scripts/pilot_pod_run.sh
++++ b/scripts/pilot_pod_run.sh
+@@ -87,8 +87,10 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
+ export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
+ export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+ [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+-if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
++if [ "$PIPE" = kbonus ] || [ "$PIPE" = bigrun ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+   STAR=scripts/kbonus_star.sh
++  # bigrun (docs/bigrun_plan.md): one download per source, every pass + CPU add-ons (scripts/bigrun_star.sh)
++  [ "$PIPE" = bigrun ] && { STAR=scripts/bigrun_star.sh; export BR_CACHE=${BR_CACHE:-/root/brcache}; mkdir -p "$BR_CACHE"; }
+   # vet_periodic.py (KB_VET) needs scipy + matplotlib + pandas; kbs2 lost its on-machine vetting without them
+   apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib python3-pandas >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
+   python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
+@@ -112,6 +114,12 @@ export -f one
+ xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+ echo "xargs exit $?"
+ echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
++if [ "$PIPE" = bigrun ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # all passes vetted here, on the cached light curves
++  echo "big-run post-processing start $(date -u)"
++  VET_JOBS=$NJOBS BR_CACHE=$BR_CACHE bash tools/bigrun/postprocess.sh "$OUT" "${KB_LIST:-data/lists/kbonus_pilot.txt}" \
++    "${BR_KNOWN:-data/known/all_known_signals.csv}" > "$OUT/post_driver.log" 2>&1 || { mkdir -p "$OUT/post"; echo failed > "$OUT/post/POST_FAILED"; }
++  echo "big-run post-processing end $(date -u)"; tail -25 "$OUT/post_driver.log"
++fi
+ if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
+   echo "vetting start $(date -u)"
+   mkdir -p "$OUT/vetres"
+diff --git a/scripts/pod_batch.sh b/scripts/pod_batch.sh
+index 51b76157..314c607b 100755
+--- a/scripts/pod_batch.sh
++++ b/scripts/pod_batch.sh
+@@ -13,7 +13,10 @@ n=$(ls batches/*.lst 2>/dev/null | wc -l); b=$(printf 'b%04d' "$n")
+ if [ -s /tmp/pb_new.lst ]; then
+   { sed 's,^,stars/,' /tmp/pb_new.lst
+     sed 's,\.txt$,,' /tmp/pb_new.lst | while read -r k; do
+-      for f in fail/$k.log fail/$k.search.err; do [ -f "$f" ] && echo "$f"; done; done; } > /tmp/pb_files.lst
++      for f in fail/$k.log fail/$k.search.err fail/$k.convert.log fail/$k.anom.err anom/$k.json single/$k.txt; do [ -f "$f" ] && echo "$f"; done
++      # big run (scripts/bigrun_star.sh): every pass's result and failure logs (written before the summary in stars/)
++      for d in p_*; do [ -d "$d" ] || continue
++        for f in "$d/stars/$k.txt" "$d/fail/$k.log" "$d/fail/$k.search.err"; do [ -f "$f" ] && echo "$f"; done; done; done; } > /tmp/pb_files.lst
+   tar czf "batches/$b.tgz.tmp" -T /tmp/pb_files.lst && mv -f "batches/$b.tgz.tmp" "batches/$b.tgz" \
+     && cp /tmp/pb_new.lst "batches/$b.lst.tmp" && mv -f "batches/$b.lst.tmp" "batches/$b.lst" || exit 4
+ fi
+diff --git a/tools/kbonus/vet_pilot.sh b/tools/kbonus/vet_pilot.sh
+index 0359f9fb..662313bf 100755
+--- a/tools/kbonus/vet_pilot.sh
++++ b/tools/kbonus/vet_pilot.sh
+@@ -24,7 +24,9 @@ PY
+ 
+ fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
+   local p=$1 path d mode=${INV:+invert}; mode=${mode:-normal}; d=$O/cache/$(printf %09d "$p")
++  mode=${KB_VET_MODE:-$mode}   # big run (tools/bigrun/postprocess.sh): scramble caches are prepared, never downloaded
+   [ -s "$d/MANIFEST" ] && [ "$(cat "$d/KBMODE" 2>/dev/null)" = "$mode" ] && return 0   # never reuse the other mode
++  [ "$mode" = scramble ] && { echo "fetch $p: no prepared scramble cache" >&2; return 1; }
+   rm -rf "$d"
+   path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
+   [ -n "$path" ] || { echo "fetch $p: not in list" >&2; return 1; }
+@@ -35,7 +37,7 @@ fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
+   rm -f "$O/cache/$p.fits"
+   echo "$mode" > "$d/KBMODE"
+ }
+-export -f fetch; export O INV
++export -f fetch; export O INV KB_VET_MODE
+ tail -n +2 "$O/tovet_all.csv" | cut -d, -f1 | sort -u > "$O/sources.txt"
+ xargs -P 6 -I{} bash -c 'fetch {}' < "$O/sources.txt"   # status checked per source below, not via xargs
+ : > "$O/fetch_failed.txt"

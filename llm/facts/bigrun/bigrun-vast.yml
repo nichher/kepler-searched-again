@@ -1,0 +1,118 @@
+name: Big background-star run on Vast.ai (spends money in bench mode; docs/bigrun_plan.md)
+# KBonus stretch goal (docs/background_stars.md). push to branch kbonus-vast -> settings in kbonus-vast.conf.
+# Same machinery as vast.yml, but results stay in this run's artifact (nothing is pushed to pilot-results).
+# ACTION=offers lists the cheapest offers (no spend);
+# ACTION=bench rents one machine per GPU type (scripts/vast_bench.sh), runs part of LIST, copies the
+# results to branch pilot-results (results/$STAGE/) and destroys every machine it rented.
+on:
+  push:
+    branches: [bigrun-launch]
+    paths: [bigrun-vast.conf]
+permissions:
+  contents: write          # incremental pushes of verified results to branch pilot-results (rented machines never get the token)
+concurrency:                 # runs may overlap: each run labels its machines kr<run id>-... and cleans up only those
+  group: bigrun-vast-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  vast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      KLAB: br${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Vast CLI and SSH key
+        run: |
+          pip install -q vastai==1.14.0
+          vastai set api-key "$VAST_API_KEY" > /dev/null
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-$GITHUB_RUN_ID"
+      - name: Offers
+        run: |
+          source bigrun-vast.conf
+          for g in $GPUS RTX_A4000 RTX_A5000 RTX_5090 L4 RTX_4070_Ti; do
+            echo "== $g"
+            vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 verified=true rentable=true" -o 'dph_total' --raw \
+              | jq -r '.[0:4][] | "  $\(.dph_total * 1000 | round / 1000)/h  \(.cpu_cores_effective | floor) CPUs \(.cpu_name)  \(.cpu_ram / 1024 | floor) GB  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
+          done
+      - name: GPU test (ACTION=gputest)
+        if: always()
+        run: |
+          set -u; source bigrun-vast.conf
+          [ "$ACTION" = gputest ] || { echo "ACTION=$ACTION"; exit 0; }
+          r=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true); echo "ssh key: ${kid:-not parsed: $(echo "$r" | head -c 200)}"; echo "$kid" > /tmp/ssh_key_id
+          export TEST_SCRIPT MAX_RATE MIN_CPU
+          declare -A rank; i=0
+          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/gt_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
+          for j in $(seq 0 $((i - 1))); do cat /tmp/gt_$j.log; done
+      - name: Bench
+        if: always()
+        run: |
+          set -u; source bigrun-vast.conf
+          [ "$ACTION" = bench ] || { echo "ACTION=$ACTION: nothing rented"; exit 0; }
+          kid=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
+          echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
+          source scripts/res_git.sh
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          res_setup
+          # every PUSH_MIN minutes, and by each machine before it is destroyed: commit + push res/ (flock-serialised)
+          export RES_PUSH_HOOK="cd $PWD && flock /tmp/res_push.lock bash -c 'source scripts/res_git.sh; res_push \"bigrun $STAGE machine done\"'"
+          ( while sleep $(( ${PUSH_MIN:-15} * 60 )); do flock /tmp/res_push.lock bash -c "source scripts/res_git.sh; res_push 'bigrun $STAGE live $(date -u +%FT%TZ)'" >> /tmp/push.log 2>&1; done ) &
+          pusher=$!
+          [ -f res/ledger.csv ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > res/ledger.csv
+          export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG PULL_MIN NUM_GPUS EXTRA_Q SKIP_GEO; export MIN_INET="${MIN_INET:-200}" MIN_DISK="${MIN_DISK:-40}"
+          n=$(echo $GPUS | wc -w); i=0
+          declare -A rank
+          for g in $GPUS; do                      # a type listed k times gets its k cheapest offers
+            r=${rank[$g]:-0}; rank[$g]=$((r + 1))
+            awk -v n="$n" -v i="$i" '(NR - 1) % n == i' "$LIST" > /tmp/list_$i.txt
+            ( skipo=""; skip="${SKIP_IPS:-137.175.22.196 38.34.175.110}"   # a host that never answers SSH or a lost offer: rent another (kbprof, 2026-12-16)
+              for t in 1 2 3; do
+                rc=0; SKIP_IPS="$skip" SKIP_OFFERS="$skipo" bash scripts/kbonus_vast_machine.sh "$g" /tmp/list_$i.txt "$r" >> /tmp/bench_$i.log 2>&1 || rc=$?
+                [ $rc = 2 ] || [ $rc = 3 ] || break
+                ip=$(grep -oE 'ssh://root@[0-9.]+' /tmp/bench_$i.log | tail -1 | cut -d@ -f2); skip="$skip $ip"; o=$(grep -oE 'offer [0-9]+:' /tmp/bench_$i.log | tail -1 | tr -dc 0-9); skipo="$skipo $o"
+                echo "[machine $i] attempt $t ended with exit $rc; retrying with another offer (skip $ip)" >> /tmp/bench_$i.log; sleep 15
+              done ) &
+            i=$((i + 1)); sleep 20
+          done
+          wait
+          for j in $(seq 0 $((n - 1))); do echo "################ machine $j"; cat /tmp/bench_$j.log; done
+          # retry list: listed stars with no result file on any machine (live pulls or final batches)
+          mkdir -p /tmp/got; for b in res/results/$STAGE/*/batches/*.tgz; do [ -f "$b" ] && tar xzf "$b" -C /tmp/got 2>/dev/null; done
+          { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*stars/*.txt'; } | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/got.txt
+          mkdir -p res/results/$STAGE                     # exists even when no machine returned anything
+          grep -E '^[0-9]+$' "$LIST" | sort -u | comm -23 - /tmp/got.txt > res/results/$STAGE/retry.txt
+          # a source whose summary lists a pass without a result (timeout, stop-new) is retried too; finished passes are kept
+          # by scripts/search_star.sh's result check, so a retry redoes only the missing passes (no rework)
+          { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*/stars/*.txt' -not -path '*/p_*'; } \
+            | xargs -r grep -l -E '^pass [a-z]+ (no-result|not-started)' 2>/dev/null | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/partial.txt
+          sort -u res/results/$STAGE/retry.txt /tmp/partial.txt -o res/results/$STAGE/retry.txt
+          echo "results $(wc -l < /tmp/got.txt) of $(grep -cE '^[0-9]+$' "$LIST"); partial $(wc -l < /tmp/partial.txt); retry list $(wc -l < res/results/$STAGE/retry.txt) -> res/results/$STAGE/retry.txt"
+          kill $pusher 2>/dev/null || true
+          flock /tmp/res_push.lock bash -c "source scripts/res_git.sh; res_push 'bigrun $STAGE final'" || echo "final push failed: results stay in the artifact"
+      - name: Keep results as an artifact too (if the push failed, nothing is lost)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bigrun-vast-${{ github.run_id }}
+          path: |
+            res/results
+            res/ledger.csv
+            /tmp/bench_*.log
+            /tmp/push.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Clean up (every rented machine destroyed, SSH key removed)
+        if: always()
+        run: |
+          for id in $(vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'); do
+            echo "destroying leftover $id"; vastai destroy instance "$id" -y || vastai destroy instance "$id"
+          done
+          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi
+          echo "instances now: $(vastai show instances --raw | jq length)"
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          true
