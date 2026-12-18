@@ -113,7 +113,7 @@ f1 = sorted([r['max_single'] for r in out if r['kind'] == 'flip' and not r['know
 thrS = max(fS[k - 1] if len(fS) >= k else 0, 10.0)
 thr1 = max(f1[k - 1] if len(f1) >= k else 0, 7.0)
 with open(f'{outp}_strings.csv', 'w', newline='') as fo:
-    w = csv.DictWriter(fo, fieldnames=list(out[0].keys())); w.writeheader()
+    w = csv.DictWriter(fo, fieldnames=['kic', 'kind', 'known', 'n_events', 'max_single', 'S', 'Pp', 'n_used', 'times', 'snrs', 'depths']); w.writeheader()
     w.writerows(sorted(out, key=lambda r: (r['kind'], -r['S'])))
 lines = [f'control stars {nctl}; FA {FA}/star -> k={k}',
          f'single-event threshold (flipped): {thr1:.2f}', f'string threshold S (flipped): {thrS:.2f}']

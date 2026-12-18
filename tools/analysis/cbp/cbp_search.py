@@ -114,7 +114,7 @@ def etv_divide(t, f, P, t0, wins, tm):
             lo, hi = t0 + (n + a) * P - S, t0 + (n + b) * P + S
             i, j = np.searchsorted(t, lo), np.searchsorted(t, hi)
             if j - i < 5:
-                # too few points to fit: mask the padded window as in v1
+                m[i:j] = True          # too few points to fit: mask this epoch's padded window
                 continue
             tt, ff = t[i:j], f[i:j]
             ds = np.arange(-S, S + 1e-9, 2.0 / 1440)
@@ -125,25 +125,7 @@ def etv_divide(t, f, P, t0, wins, tm):
             core = np.mod((tt - bd - t0) / P - (a - pp), 1.0) <= (b - a) + 2 * pp
             m[i:j] |= core
             shifts.append(round(float(bd), 5))
-    # epochs with too few points to fit keep the v1 padded mask
-    pw = pad_windows(wins, P)
-    ph_all = np.mod((t - t0) / P, 1.0)
-    m |= in_windows(ph_all, pw) & ~_fitted(t, t0, P, wins, ETV_PAD_H)
     return r, m, shifts
-
-
-def _fitted(t, t0, P, wins, padh):
-    """cadences in an epoch window that had >= 5 points (so were handled by the per-eclipse fit)"""
-    out = np.zeros(t.size, bool)
-    for a, b in wins:
-        S = max(0.5 * (b - a) * P, padh / 24.0)
-        n0 = int(np.floor((t[0] - t0) / P)) - 1
-        n1 = int(np.ceil((t[-1] - t0) / P)) + 1
-        for n in range(n0, n1 + 1):
-            i = np.searchsorted(t, t0 + (n + a) * P - S); j = np.searchsorted(t, t0 + (n + b) * P + S)
-            if j - i >= 5:
-                out[i:j] = True
-    return out
 
 
 def in_windows(ph, wins):

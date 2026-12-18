@@ -127,7 +127,7 @@ def main():
         if A.shape[0] >= 2 and B.shape[0] >= 10:
             img = np.nanmean(B, 0)
             diff = img - np.nanmean(A, 0)
-            err = np.nanstd(B, 0) / np.sqrt(A.shape[0])
+            err = np.sqrt(np.nanvar(B, 0) / B.shape[0] + np.nanvar(A, 0) / A.shape[0])
             yy, xx = np.indices(img.shape)
             w_img = np.where(np.isfinite(img) & (img > 0), img, 0)
             pos = np.isfinite(diff) & (diff > 0)
@@ -144,7 +144,8 @@ def main():
                     peak_snr_pixel=[int(peak[0]), int(peak[1])], brightest_pixel=[int(brightest[0]), int(brightest[1])],
                     peak_pixel_snr=round(float((diff / err)[peak]), 2),
                     frac_dip_outside_aperture=round(float(w_dif[~opt].sum() / w_dif.sum()), 3),
-                    total_dip_snr=round(float(np.nansum(diff[opt]) / np.sqrt(np.nansum(err[opt] ** 2))), 2))
+                    total_dip_snr=(round(float(np.nansum(diff[opt]) / np.sqrt(np.nansum(err[opt] ** 2))), 2)
+                                   if np.nansum(err[opt] ** 2) > 0 else None))
     # same-channel neighbours
     rows = search(dict(sci_channel=chan, sci_data_quarter=q, ktc_target_type='LC', max_records=3000))
     rng = np.random.default_rng(kic)
