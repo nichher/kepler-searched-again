@@ -1,0 +1,890 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+## This job
+Code for a single/double-transit detector on Kepler light curves (not the TPS port). st_search finds box-shaped dips; st_feat computes per-event features (flux shape, SAP/PDC depth ratio, centroid, pos_corr, background, quality flags, gap distance); st_train builds labelled events (injected transits = 1, events on the flipped light curve and at shared-glitch times = 0) and trains a gradient-boosted classifier with whole stars held out; st_oof scores every star out of fold and compares candidate counts on real vs flipped light curves, with injection completeness computed through the same per-star selection; st_scan produces real and flipped events for the whole catalogue. Find bugs that would bias the real-vs-flipped comparison (any feature or code path that lets the classifier tell flipped rows from real ones other than by transit-likeness), label leakage from injections, mistakes in the completeness logic in st_oof.py, and train/scan mismatches (the scan uses every event with SES >= 5 and nmax=None; training real/flipped rows use the default top-event list). List findings by severity with line numbers and the smallest fix.
+
+
+===== FILE: llm/facts/st3/st_oof.py (90 lines) =====
+     1	"""Out-of-fold scoring: K folds by star, so every star's events are scored by a model that never saw that star.
+     2	Writes OUTDIR/oof.jsonl (rows with 'score'), candidate lists, and a report of real-vs-flipped candidate counts
+     3	and injection completeness. Completeness goes through the SAME per-star selection as the candidate list: the
+     4	injected star's event list is its real-curve events (minus any within the injected windows) plus the events
+     5	matched to the injection, and the injection counts only if star_candidates() returns a single/double whose
+     6	times are the injected ones. Depth convention: inj_depth is the trapezoid's peak depth (st_inject.trap); the
+     7	mean depth over the full duration (what a box measures) is 0.9 x that, reported as 'box' bins.
+     8	Usage: st_oof.py EVENTS.jsonl OUTDIR KNOWN.csv [K]"""
+     9	import json, os, sys
+    10	import numpy as np
+    11	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    12	import st_train as T
+    13	import st_search as S
+    14	
+    15	
+    16	def dbin(d):
+    17	    return '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
+    18	
+    19	
+    20	def main():
+    21	    from sklearn.ensemble import HistGradientBoostingClassifier
+    22	    path, outdir, known = sys.argv[1:4]
+    23	    K = int(sys.argv[4]) if len(sys.argv) > 4 else 5
+    24	    os.makedirs(outdir, exist_ok=True)
+    25	    ebs = S.eb_stars(known)
+    26	    rows = [r for r in T.load(path) if r['kic'] not in ebs]
+    27	    T.add_nshare(rows)
+    28	    ev = [r for r in rows if r['kind'] in ('real', 'flip', 'glitch', 'inj')]
+    29	    kics = np.array(sorted({r['kic'] for r in rows}))
+    30	    fold = dict(zip(kics.tolist(), np.random.default_rng(7).permutation(len(kics)) % K))
+    31	    for k in range(K):
+    32	        tr = [r for r in ev if fold[r['kic']] != k and r['label'] in (0, 1)]
+    33	        te = [r for r in ev if fold[r['kic']] == k]
+    34	        y = np.array([r['label'] for r in tr])
+    35	        w = np.where(y == 1, 1.0, (y == 1).sum() / max(1, (y == 0).sum()))
+    36	        clf = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=15,
+    37	                                             l2_regularization=1.0, random_state=k)
+    38	        clf.fit(T.X(tr), y, sample_weight=w)
+    39	        for r, s in zip(te, clf.predict_proba(T.X(te))[:, 1]):
+    40	            r['score'] = float(s)
+    41	    with open(os.path.join(outdir, 'oof.jsonl'), 'w') as fo:
+    42	        for r in ev:
+    43	            fo.write(json.dumps(r) + '\n')
+    44	    real = [r for r in ev if r['kind'] == 'real']
+    45	    flip = [r for r in ev if r['kind'] == 'flip']
+    46	    inj = [r for r in ev if r['kind'] == 'inj']
+    47	    miss = [r for r in rows if r['kind'] == 'inj_miss']
+    48	    realby = {}
+    49	    for r in real:
+    50	        realby.setdefault(r['kic'], []).append(r)
+    51	    injby = {}
+    52	    for r in inj:
+    53	        injby.setdefault(r['inj_id'], []).append(r)
+    54	    info = {r['inj_id']: r for r in inj}
+    55	    info.update({r['inj_id']: r for r in miss})
+    56	    rep = []
+    57	    print('stars', len(kics), 'EB stars dropped', len(ebs & {r['kic'] for r in T.load(path)}))
+    58	    for thr in (0.5, 0.7, 0.8, 0.9, 0.95, 0.98):
+    59	        cr = T.star_candidates(real, [r['score'] for r in real], thr, thr)
+    60	        cf = T.star_candidates(flip, [r['score'] for r in flip], thr, thr)
+    61	        bins = {}
+    62	        for iid, r in info.items():
+    63	            ts, dd = r['inj_t'], r['inj_dur'] / 24
+    64	            near = lambda t: any(abs(t - c) < max(0.5, dd) for c in ts)
+    65	            lst = [e for e in realby.get(r['kic'], []) if not near(e['t'])] + injby.get(iid, [])
+    66	            ok = False
+    67	            if injby.get(iid):
+    68	                c = T.star_candidates(lst, [e['score'] for e in lst], thr, thr)
+    69	                if c:
+    70	                    c = c[0]
+    71	                    want = 'double' if r['ntr'] == 2 else 'single'
+    72	                    ok = c['kind'] == want and all(near(t) for t in c['t'])
+    73	            d, u = r['inj_depth'], r['inj_dur']
+    74	            for key in (dbin(d), 'box ' + dbin(0.9 * d), '4-8h' if u < 8 else '8-14h' if u < 17 else '17-20h',
+    75	                        f"ntr{r['ntr']}"):
+    76	                bins.setdefault(key, []).append(ok)
+    77	        row = dict(thr=thr, real_single=sum(c['kind'] == 'single' for c in cr),
+    78	                   real_double=sum(c['kind'] == 'double' for c in cr),
+    79	                   flip_single=sum(c['kind'] == 'single' for c in cf),
+    80	                   flip_double=sum(c['kind'] == 'double' for c in cf),
+    81	                   completeness={k: [round(sum(v) / len(v), 3), len(v)] for k, v in sorted(bins.items())})
+    82	        rep.append(row)
+    83	        print(json.dumps(row))
+    84	        json.dump(cr, open(os.path.join(outdir, f'cand_real_{thr}.json'), 'w'))
+    85	        json.dump(cf, open(os.path.join(outdir, f'cand_flip_{thr}.json'), 'w'))
+    86	    json.dump(rep, open(os.path.join(outdir, 'report.json'), 'w'), indent=1)
+    87	
+    88	
+    89	if __name__ == '__main__':
+    90	    main()
+
+
+===== FILE: llm/facts/st3/st_train.py (272 lines) =====
+     1	"""Build the event table for the engineering-data classifier, train it and measure it against injections and the
+     2	flipped-curve control, holding out whole stars.
+     3	
+     4	Stage 'events' (per star, in parallel), writes JSONL rows {kic, kind, label, ev features...}:
+     5	  real     top events of the light curve as observed                         (label -1, scored only)
+     6	  flip     top events of the flipped light curve (brightenings)              (label 0)
+     7	  glitch   events inside shared-glitch intervals on the real light curve      (label 0; mask not applied)
+     8	  inj      events matching injected 1-2 trapezoid transits (100-2000 ppm, 4-20 h)  (label 1)
+     9	Stage 'fit': star-level split (seeded) into train/test, HistGradientBoosting on FEATS, then on the test stars:
+    10	  injection completeness by depth/duration, and candidate counts real vs flipped per score threshold.
+    11	Usage:
+    12	  st_train.py events LCDIR KNOWN GLITCH STARS.csv KICS OUT.jsonl [n_inj_per_star] [workers]
+    13	  st_train.py fit EVENTS.jsonl OUTDIR
+    14	"""
+    15	import csv
+    16	import json
+    17	import math
+    18	import os
+    19	import sys
+    20	from multiprocessing import Pool
+    21	
+    22	import numpy as np
+    23	
+    24	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    25	import st_search as S  # noqa: E402
+    26	import st_feat as F  # noqa: E402
+    27	from st_inject import trap  # noqa: E402
+    28	
+    29	G = {}
+    30	
+    31	
+    32	def _init(lcdir, known, glitch, stars, nin, shared):
+    33	    G.update(lcdir=lcdir, known=S.load_known(known), gl=S.load_glitches(glitch), nin=nin)
+    34	    G['kmag'] = {}
+    35	    with open(stars) as f:
+    36	        for r in csv.DictReader(f):
+    37	            try:
+    38	                G['kmag'][int(r['kic'])] = float(r['kepmag'])
+    39	            except (ValueError, TypeError):
+    40	                pass
+    41	    G['shared'] = np.load(shared) if shared and os.path.exists(shared) else None
+    42	
+    43	
+    44	def _rows(kic, kind, label, tg, r, ev, g, extra=None, keep=None):
+    45	    out = []
+    46	    for e in ev:
+    47	        if e['edge'] or (keep is not None and not keep(e)):
+    48	            continue
+    49	        f = F.event_features(e, ev, tg, r, g, G['shared'], G['kmag'].get(kic, np.nan),
+    50	                             self_kic_times=[x['t'] for x in ev])
+    51	        row = dict(kic=kic, kind=kind, label=label, t=e['t'])
+    52	        row.update({k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in f.items()})
+    53	        if extra:
+    54	            row.update(extra)
+    55	        out.append(row)
+    56	    return out
+    57	
+    58	
+    59	def star_job(kic):
+    60	    p = os.path.join(G['lcdir'], f'{kic}.npz')
+    61	    if not os.path.exists(p):
+    62	        return []
+    63	    sig = G['known'].get(kic, ())
+    64	    gl = G['gl']
+    65	    rng = np.random.default_rng(kic)
+    66	    out = []
+    67	    try:
+    68	        g = F.raw_grid(p)
+    69	        tg, r, ev = F.star_events(p, sig, gl)
+    70	        out += _rows(kic, 'real', -1, tg, r, ev, g)
+    71	        tg2, r2, ev2 = F.star_events(p, sig, gl, invert=True)
+    72	        fr = _rows(kic, 'flip', 0, tg2, r2, ev2, g)
+    73	        for r_ in fr:   # the raw SAP grid is not flipped: its depth has the opposite sign to the flipped PDC depth
+    74	            if r_.get('sap_pdc') is not None:
+    75	                r_['sap_pdc'] = -r_['sap_pdc']
+    76	        out += fr
+    77	        tg3, r3, ev3 = F.star_events(p, sig, [])
+    78	        ing = lambda e: any(a - 0.25 <= e['t'] <= b + 0.25 for a, b in gl)
+    79	        out += _rows(kic, 'glitch', 0, tg3, r3, ev3, g, keep=ing)
+    80	        z = np.load(p)
+    81	        tt = z['time'][np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)]
+    82	        import st_ttv
+    83	        out.append(dict(kic=kic, kind='cov', seg=st_ttv.segments(tt)))
+    84	        if tt.size < 1000:
+    85	            return out
+    86	        for j in range(G['nin']):
+    87	            ntr = int(rng.integers(1, 3))
+    88	            depth = float(np.exp(rng.uniform(math.log(100), math.log(2000)))) * 1e-6
+    89	            dur_h = float(rng.uniform(4, 20))
+    90	            dd = dur_h / 24
+    91	            ok = False
+    92	            for _ in range(50):
+    93	                ts = [float(rng.choice(tt))]
+    94	                if ntr == 2:
+    95	                    tb = ts[0] + float(rng.uniform(300, 900)) * (1 if rng.random() < 0.5 else -1)
+    96	                    if not np.any(np.abs(tt - tb) < 0.02):
+    97	                        continue
+    98	                    ts = sorted(ts + [tb])
+    99	                good = all(np.sum(np.abs(tt - c) <= dd / 2) >= 0.75 * dd / S.CAD for c in ts)
+   100	                good &= not any(a - 0.25 - dd <= c <= b + 0.25 + dd for a, b in gl for c in ts)
+   101	                good &= not any(S.mask_known(np.array(ts), sig, ttv=dd + S.EDGE))
+   102	                if good:
+   103	                    ok = True
+   104	                    break
+   105	            if not ok:
+   106	                continue
+   107	            inj = lambda t, ts=ts: np.prod([trap(t, c, dd, depth) for c in ts], axis=0)
+   108	            tgi, ri, evi = F.star_events(p, sig, gl, inject=inj, nmax=None)
+   109	            hit = lambda e: any(abs(e['t'] - c) < max(0.5, dd) for c in ts)
+   110	            info = dict(inj_id=f'{kic}_{j}', ntr=ntr, inj_depth=round(depth * 1e6, 1), inj_dur=round(dur_h, 2),
+   111	                        inj_t=[round(c, 4) for c in ts])
+   112	            rows = _rows(kic, 'inj', 1, tgi, ri, evi, F.inject_grid(g, inj), extra=info, keep=hit)
+   113	            for r_ in rows:   # which injected transit this event matched
+   114	                r_['match'] = int(np.argmin([abs(r_['t'] - c) for c in ts]))
+   115	            if not rows:
+   116	                out.append(dict(kic=kic, kind='inj_miss', label=1, **info))
+   117	            out += rows
+   118	    except Exception as e:  # one bad star must not stop the run
+   119	        print(kic, 'error', type(e).__name__, e, file=sys.stderr)
+   120	    return out
+   121	
+   122	
+   123	def events_stage(lcdir, known, glitch, stars, kicf, out, nin=3, workers=2, shared=None):
+   124	    kics = [int(x) for x in open(kicf).read().split()]
+   125	    done = set()
+   126	    if os.path.exists(out):
+   127	        with open(out) as f:
+   128	            for line in f:
+   129	                try:
+   130	                    done.add(json.loads(line)['kic'])
+   131	                except Exception:
+   132	                    pass
+   133	    todo = [k for k in kics if k not in done]
+   134	    with Pool(workers, _init, (lcdir, known, glitch, stars, nin, shared)) as pool, open(out, 'a') as fo:
+   135	        for i, rows in enumerate(pool.imap_unordered(star_job, todo, chunksize=4)):
+   136	            for row in rows:
+   137	                fo.write(json.dumps(row) + '\n')
+   138	            fo.flush()
+   139	            if i % 50 == 0:
+   140	                print(i, len(todo), flush=True)
+   141	
+   142	
+   143	def load(path):
+   144	    with open(path) as f:
+   145	        return [json.loads(x) for x in f]
+   146	
+   147	
+   148	def X(rows):
+   149	    a = np.array([[np.nan if r.get(k) is None else r[k] for k in F.FEATS] for r in rows], float)
+   150	    j = F.FEATS.index('n_close')   # real/flipped rows see only the top events (<= 7 others); injected rows see all
+   151	    a[:, j] = np.minimum(a[:, j], 7.0)
+   152	    return a
+   153	
+   154	
+   155	def star_candidates(rows, score, thr1, thr2, sec=0.75):
+   156	    """Per star, events ranked by classifier score:
+   157	    double: the two best both score >= thr2, are >= 2 d apart, depths and durations within a factor 2, and every
+   158	            other event of the star has SES < sec x the weaker one's SES;
+   159	    single: otherwise, the best scores >= thr1 and every other event has SES < sec x its SES (as st_search)."""
+   160	    by = {}
+   161	    for r, s in zip(rows, score):
+   162	        by.setdefault(r['kic'], []).append((s, r))
+   163	    out = []
+   164	    for kic, lst in by.items():
+   165	        lst.sort(key=lambda x: -x[0])
+   166	        s1, a = lst[0]
+   167	        if len(lst) >= 2:
+   168	            s2, b = lst[1]
+   169	            rest = [r['ses'] for _, r in lst[2:]]
+   170	            if (s2 >= thr2 and abs(a['t'] - b['t']) >= 2.0
+   171	                    and max(a['depth_ppm'], b['depth_ppm']) <= 2 * min(a['depth_ppm'], b['depth_ppm'])
+   172	                    and max(a['dur_h'], b['dur_h']) <= 2 * min(a['dur_h'], b['dur_h'])
+   173	                    and all(x < sec * min(a['ses'], b['ses']) for x in rest)):
+   174	                out.append(dict(kic=kic, kind='double', t=[a['t'], b['t']], score=[s1, s2]))
+   175	                continue
+   176	        others = [r['ses'] for _, r in lst[1:]]
+   177	        if s1 >= thr1 and all(x < sec * a['ses'] for x in others):
+   178	            out.append(dict(kic=kic, kind='single', t=[a['t']], score=[s1]))
+   179	    return out
+   180	
+   181	
+   182	def add_nshare(rows, w=0.25):
+   183	    """nshare = number of other stars with an event within +-w d: flipped events against the flipped table,
+   184	    everything else against the real-curve table (the same rule for the candidate list and its control)."""
+   185	    tabs = {}
+   186	    for kind in ('real', 'flip'):
+   187	        lst = sorted((r['t'], r['kic']) for r in rows if r['kind'] == kind)
+   188	        tabs[kind] = (np.array([x[0] for x in lst]), np.array([x[1] for x in lst]))
+   189	    for r in rows:
+   190	        if 't' not in r:
+   191	            continue
+   192	        tt, kk = tabs['flip' if r['kind'] == 'flip' else 'real']
+   193	        lo, hi = np.searchsorted(tt, r['t'] - w), np.searchsorted(tt, r['t'] + w)
+   194	        r['nshare'] = float(len(set(kk[lo:hi].tolist()) - {r['kic']}))
+   195	
+   196	
+   197	def fit_stage(path, outdir, seed=1):
+   198	    from sklearn.ensemble import HistGradientBoostingClassifier
+   199	    os.makedirs(outdir, exist_ok=True)
+   200	    rows = load(path)
+   201	    add_nshare(rows)
+   202	    ev = [r for r in rows if r['kind'] in ('real', 'flip', 'glitch', 'inj')]
+   203	    kics = sorted({r['kic'] for r in rows})
+   204	    rng = np.random.default_rng(seed)
+   205	    test = set(rng.choice(kics, size=int(0.4 * len(kics)), replace=False).tolist())
+   206	    tr = [r for r in ev if r['kic'] not in test and r['label'] in (0, 1)]
+   207	    clf = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=15,
+   208	                                         l2_regularization=1.0, random_state=seed)
+   209	    y = np.array([r['label'] for r in tr])
+   210	    w = np.where(y == 1, 1.0, (y == 1).sum() / max(1, (y == 0).sum()))   # balance the classes
+   211	    clf.fit(X(tr), y, sample_weight=w)
+   212	    te = [r for r in ev if r['kic'] in test]
+   213	    sc = clf.predict_proba(X(te))[:, 1]
+   214	    for r, s in zip(te, sc):
+   215	        r['score'] = float(s)
+   216	    # per-event AUC on held-out stars: injections vs flipped/glitch
+   217	    from sklearn.metrics import roc_auc_score
+   218	    lab = [(r['label'], r['score']) for r in te if r['label'] in (0, 1)]
+   219	    auc = roc_auc_score([a for a, _ in lab], [b for _, b in lab]) if lab else float('nan')
+   220	    rep = dict(n_train_events=len(tr), n_test_stars=len(test), auc_test=auc, thresholds=[])
+   221	    real = [r for r in te if r['kind'] == 'real']
+   222	    flip = [r for r in te if r['kind'] == 'flip']
+   223	    inj = [r for r in te if r['kind'] == 'inj']
+   224	    miss = [r for r in rows if r['kind'] == 'inj_miss' and r['kic'] in test]
+   225	    for thr in (0.5, 0.7, 0.8, 0.9, 0.95, 0.98):
+   226	        cr = star_candidates(real, [r['score'] for r in real], thr, thr)
+   227	        cf = star_candidates(flip, [r['score'] for r in flip], thr, thr)
+   228	        # injection completeness: an injection counts if every injected event is matched by a test event
+   229	        # scoring >= thr (per-event; the per-star candidate rule is checked on the real/flipped counts)
+   230	        hit = {}
+   231	        for r in inj:
+   232	            if r['score'] >= thr:
+   233	                hit.setdefault(r['inj_id'], set()).add(r['match'])
+   234	        info = {r['inj_id']: r for r in inj}
+   235	        info.update({r['inj_id']: r for r in miss})
+   236	        bins = {}
+   237	        for iid, r in info.items():
+   238	            ok = len(hit.get(iid, ())) >= r['ntr']   # every injected transit matched by its own event
+   239	            d = r['inj_depth']
+   240	            db = '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
+   241	            bins.setdefault(db, []).append(ok)
+   242	        rep['thresholds'].append(dict(
+   243	            thr=thr, real_single=sum(c['kind'] == 'single' for c in cr), real_double=sum(c['kind'] == 'double' for c in cr),
+   244	            flip_single=sum(c['kind'] == 'single' for c in cf), flip_double=sum(c['kind'] == 'double' for c in cf),
+   245	            completeness={k: round(sum(v) / len(v), 3) for k, v in sorted(bins.items())}))
+   246	    imp = None
+   247	    try:
+   248	        from sklearn.inspection import permutation_importance
+   249	        lab_rows = [r for r in te if r['label'] in (0, 1)]
+   250	        pi = permutation_importance(clf, X(lab_rows), np.array([r['label'] for r in lab_rows]), n_repeats=3,
+   251	                                    random_state=seed, scoring='roc_auc')
+   252	        imp = sorted(zip(F.FEATS, pi.importances_mean.round(4).tolist()), key=lambda x: -x[1])
+   253	    except Exception as e:
+   254	        imp = str(e)
+   255	    rep['importance'] = imp
+   256	    json.dump(rep, open(os.path.join(outdir, 'report.json'), 'w'), indent=1)
+   257	    with open(os.path.join(outdir, 'test_scores.jsonl'), 'w') as fo:
+   258	        for r in te:
+   259	            fo.write(json.dumps(r) + '\n')
+   260	    import pickle
+   261	    pickle.dump(clf, open(os.path.join(outdir, 'model.pkl'), 'wb'))
+   262	    print(json.dumps({k: v for k, v in rep.items() if k != 'importance'}, indent=1))
+   263	    print('importance', imp)
+   264	
+   265	
+   266	if __name__ == '__main__':
+   267	    if sys.argv[1] == 'events':
+   268	        a = sys.argv[2:]
+   269	        events_stage(a[0], a[1], a[2], a[3], a[4], a[5], int(a[6]) if len(a) > 6 else 3,
+   270	                     int(a[7]) if len(a) > 7 else 2, a[8] if len(a) > 8 else None)
+   271	    elif sys.argv[1] == 'fit':
+   272	        fit_stage(sys.argv[2], sys.argv[3])
+
+
+===== FILE: llm/facts/st3/st_search.py (215 lines) =====
+     1	"""Single- and double-transit search on Kepler long-cadence light curves (pilot).
+     2	
+     3	NASA's TPS (and our port of it) needs >= 3 transits, so planets with 1-2 transits in the 4-year data are never
+     4	TCEs. This searches each light curve for individual box-shaped dips instead:
+     5	  1. Quality-0 PDCSAP cadences; known transits/eclipses (any catalogue signal of the star, +- 0.75 x duration
+     6	     + TTV pad) and shared-glitch intervals set to NaN.
+     7	  2. Per segment (split at gaps > 0.75 d): running median over WINDOW days removed (keeps dips up to ~20 h).
+     8	  3. For each trial duration: box mean of the residual at every cadence (>= 75 % coverage); its noise is the
+     9	     robust (MAD) scatter of all box means at that duration, so correlated noise is included.
+    10	     SES = -box_mean / scatter (dips positive). Local maxima >= SES_MIN, one per duration-width.
+    11	  4. Events within MERGE days merge over durations (best SES kept). Events near segment edges are flagged.
+    12	Candidates (per star):
+    13	  single: best event SES >= T1, no other event >= SECOND x its SES.
+    14	  double: two best events each >= T2, depths within a factor 2, durations within a factor 2, separation
+    15	          >= 2 d, and no third event >= SECOND x the weaker one.
+    16	--invert searches the flipped light curve (brightenings): the false-alarm control.
+    17	Usage: st_search.py LCDIR KNOWN.csv GLITCH.csv OUT.csv [--invert] [--kics FILE]
+    18	KNOWN.csv: kic,period_d,epoch_bkjd,duration_h (any number of rows per star). GLITCH.csv: start_bkjd,end_bkjd.
+    19	Output: one row per star with its 5 best events (time_bkjd, ses, dur_h, depth_ppm, edge).
+    20	"""
+    21	import argparse, csv, json, math, os, sys
+    22	from collections import defaultdict
+    23	import numpy as np
+    24	from scipy.ndimage import median_filter
+    25	
+    26	CAD = 0.0204336   # long cadence, days
+    27	DURS_H = (3.0, 4.5, 6.0, 8.0, 10.5, 13.5, 17.0, 20.0)
+    28	WINDOW = 3.0       # days, running-median detrend
+    29	SES_MIN = 4.0
+    30	MERGE = 0.5
+    31	EDGE = 0.5
+    32	
+    33	
+    34	def load_known(path):
+    35	    k = defaultdict(list)
+    36	    with open(path) as f:
+    37	        for r in csv.DictReader(f):
+    38	            try:
+    39	                kic, p, t0 = int(r['kic']), float(r['period_d']), float(r['epoch_bkjd'])
+    40	                # blank durations (5 confirmed long-period planets; Kirk EBs, whose stars are excluded from the
+    41	                # candidate lists by eb_stars()): central-transit duration of a Sun-like star at this period
+    42	                d = float(r['duration_h']) if (r.get('duration_h') or '').strip() else max(8.0, 13.0 * (p / 365.25) ** (1 / 3))
+    43	            except (ValueError, KeyError, TypeError):
+    44	                continue
+    45	            if p > 0 and math.isfinite(p) and math.isfinite(t0):
+    46	                k[kic].append((p, t0, d if math.isfinite(d) and d > 0 else 8.0))
+    47	    return k
+    48	
+    49	
+    50	def eb_stars(path):
+    51	    """KICs in the Kirk et al. 2016 eclipsing-binary catalogue. The catalogue gives no eclipse widths here, its
+    52	    secondaries are not masked and a few epochs are implausible, so these stars are dropped from the single/double
+    53	    candidate lists (real and flipped alike) rather than masked; the circumbinary search covers them."""
+    54	    out = set()
+    55	    with open(path) as f:
+    56	        for r in csv.DictReader(f):
+    57	            if r.get('source') == 'EB_Kirk2016':
+    58	                try:
+    59	                    out.add(int(r['kic']))
+    60	                except (ValueError, TypeError):
+    61	                    pass
+    62	    return out
+    63	
+    64	
+    65	def load_glitches(path):
+    66	    iv = []
+    67	    with open(path) as f:
+    68	        for r in csv.DictReader(f):
+    69	            iv.append((float(r['start_bkjd']), float(r['end_bkjd'])))
+    70	    return iv
+    71	
+    72	
+    73	def mask_known(t, signals, ttv=0.3):
+    74	    m = np.zeros(t.size, bool)
+    75	    for p, t0, d in signals:
+    76	        w = 0.75 * d / 24.0 + ttv
+    77	        ph = (t - t0) / p
+    78	        m |= np.abs(ph - np.round(ph)) * p <= w
+    79	    return m
+    80	
+    81	
+    82	def prepare(npz, signals, glitches, invert=False, inject=None):
+    83	    """Returns (t, r, seg_id) with r the detrended relative flux (NaN where masked)."""
+    84	    z = np.load(npz)
+    85	    t, f, q = z['time'].astype(float), z['pdc'].astype(float), z['qual']
+    86	    ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
+    87	    t, f, qq = t[ok], f[ok], z['quarter'][ok]
+    88	    o = np.argsort(t); t, f, qq = t[o], f[o], qq[o]
+    89	    for qu in np.unique(qq):
+    90	        s = qq == qu
+    91	        f[s] = f[s] / np.nanmedian(f[s])
+    92	    if inject is not None:
+    93	        f = f * inject(t)
+    94	    if invert:
+    95	        f = 2.0 - f
+    96	    bad = mask_known(t, signals)
+    97	    for a, b in glitches:
+    98	        bad |= (t >= a - 0.25) & (t <= b + 0.25)
+    99	    # put on a regular cadence grid so box sums are index windows
+   100	    i = np.round((t - t[0]) / CAD).astype(int)
+   101	    n = i[-1] + 1
+   102	    g = np.full(n, np.nan); g[i] = f
+   103	    tg = t[0] + np.arange(n) * CAD
+   104	    # segments: split where the data (before masking) have a gap > 0.75 d
+   105	    fin = np.isfinite(g)
+   106	    g[i[bad]] = np.nan
+   107	    seg = np.full(n, -1)
+   108	    idx = np.flatnonzero(fin)
+   109	    if idx.size == 0:
+   110	        return tg, g, seg
+   111	    gaps = np.flatnonzero(np.diff(idx) > 0.75 / CAD)
+   112	    starts = np.r_[idx[0], idx[gaps + 1]]; ends = np.r_[idx[gaps], idx[-1]]
+   113	    r = np.full(n, np.nan)
+   114	    w = int(round(WINDOW / CAD)) | 1
+   115	    for k, (a, b) in enumerate(zip(starts, ends)):
+   116	        x = g[a:b + 1].copy()
+   117	        good = np.isfinite(x)
+   118	        if good.sum() < 0.5 / CAD or not good.any():
+   119	            continue
+   120	        xi = x.copy()
+   121	        xi[~good] = np.interp(np.flatnonzero(~good), np.flatnonzero(good), x[good]) if (~good).any() else xi[~good]
+   122	        trend = median_filter(xi, size=min(w, (len(xi) | 1)), mode='reflect')
+   123	        rr = x / trend - 1.0
+   124	        r[a:b + 1] = rr; seg[a:b + 1] = k
+   125	    return tg, r, seg
+   126	
+   127	
+   128	def events(tg, r, seg):
+   129	    fin = np.isfinite(r)
+   130	    v = np.where(fin, r, 0.0); c = fin.astype(float)
+   131	    cv = np.r_[0.0, np.cumsum(v)]; cc = np.r_[0.0, np.cumsum(c)]
+   132	    # distance to segment edge, in days
+   133	    # distance to the nearest data boundary, counting masked holes (known transits, glitches) longer than
+   134	    # 0.1 d as boundaries too
+   135	    edge_d = np.full(r.size, 0.0)
+   136	    idx = np.flatnonzero(fin)
+   137	    if idx.size:
+   138	        brk = np.flatnonzero(np.diff(idx) > int(0.1 / CAD))
+   139	        for a0, b0 in zip(np.r_[idx[0], idx[brk + 1]], np.r_[idx[brk], idx[-1]]):
+   140	            ii = np.arange(a0, b0 + 1)
+   141	            edge_d[ii] = np.minimum(ii - a0, b0 - ii) * CAD
+   142	    out = []
+   143	    for dh in DURS_H:
+   144	        m = max(2, int(round(dh / 24.0 / CAD)))
+   145	        h = m // 2
+   146	        s = cv[m:] - cv[:-m]; nn = cc[m:] - cc[:-m]
+   147	        mean = np.where(nn >= 0.75 * m, s / np.maximum(nn, 1), np.nan)
+   148	        fm = np.isfinite(mean)
+   149	        if fm.sum() < 100:
+   150	            continue
+   151	        med = np.median(mean[fm]); sc = 1.4826 * np.median(np.abs(mean[fm] - med))
+   152	        if not sc > 0:
+   153	            continue
+   154	        ses = np.where(fm, -(mean - med) / sc, -np.inf)
+   155	        cand = np.flatnonzero(ses >= SES_MIN)
+   156	        taken = np.zeros(ses.size, bool)
+   157	        for j in cand[np.argsort(-ses[cand])]:
+   158	            if taken[max(0, j - m):j + m].any():
+   159	                continue
+   160	            taken[j] = True
+   161	            ctr = j + h
+   162	            out.append(dict(t=float(tg[ctr]), ses=float(ses[j]), dur_h=dh, depth_ppm=float(-(mean[j] - med) * 1e6),
+   163	                            edge=bool(edge_d[ctr] < EDGE)))
+   164	    out.sort(key=lambda e: -e['ses'])
+   165	    merged = []
+   166	    for e in out:
+   167	        if all(abs(e['t'] - x['t']) > MERGE for x in merged):
+   168	            merged.append(e)
+   169	    return merged
+   170	
+   171	
+   172	def classify(ev, t1, t2, second=0.75):
+   173	    ev = [e for e in ev if not e['edge']]
+   174	    if not ev:
+   175	        return None
+   176	    a = ev[0]
+   177	    if len(ev) >= 2:
+   178	        b = ev[1]
+   179	        rest = ev[2:]
+   180	        if (a['ses'] >= t2 and b['ses'] >= t2 and abs(a['t'] - b['t']) >= 2.0
+   181	                and max(a['depth_ppm'], b['depth_ppm']) <= 2 * min(a['depth_ppm'], b['depth_ppm'])
+   182	                and max(a['dur_h'], b['dur_h']) <= 2 * min(a['dur_h'], b['dur_h'])
+   183	                and (not rest or rest[0]['ses'] < second * b['ses'])):
+   184	            return dict(kind='double', t=[a['t'], b['t']], ses=[a['ses'], b['ses']])
+   185	        if a['ses'] >= t1 and b['ses'] < second * a['ses']:
+   186	            return dict(kind='single', t=[a['t']], ses=[a['ses']])
+   187	        return None
+   188	    if a['ses'] >= t1:
+   189	        return dict(kind='single', t=[a['t']], ses=[a['ses']])
+   190	    return None
+   191	
+   192	
+   193	def main():
+   194	    ap = argparse.ArgumentParser()
+   195	    ap.add_argument('lcdir'); ap.add_argument('known'); ap.add_argument('glitch'); ap.add_argument('out')
+   196	    ap.add_argument('--invert', action='store_true'); ap.add_argument('--kics')
+   197	    a = ap.parse_args()
+   198	    known = load_known(a.known); gl = load_glitches(a.glitch)
+   199	    kics = ([int(x) for x in open(a.kics).read().split()] if a.kics
+   200	            else sorted(int(x[:-4]) for x in os.listdir(a.lcdir) if x.endswith('.npz')))
+   201	    with open(a.out, 'w') as fo:
+   202	        for kic in kics:
+   203	            p = os.path.join(a.lcdir, f'{kic}.npz')
+   204	            if not os.path.exists(p):
+   205	                continue
+   206	            try:
+   207	                ev = events(*prepare(p, known.get(kic, ()), gl, a.invert))
+   208	            except Exception as e:
+   209	                print(kic, 'error', type(e).__name__, e, file=sys.stderr); continue
+   210	            fo.write(json.dumps(dict(kic=kic, ev=ev[:8])) + '\n'); fo.flush()
+   211	    return 0
+   212	
+   213	
+   214	if __name__ == '__main__':
+   215	    sys.exit(main())
+
+
+===== FILE: llm/facts/st3/st_scan.py (104 lines) =====
+     1	"""Catalogue-wide single/double-transit scan for one shard (free GitHub runner).
+     2	
+     3	For each KIC: fetch the long-cadence light curve with engineering columns (fetch2.fetch_one, in memory),
+     4	find the top events of the real and of the flipped light curve (known signals and shared-glitch intervals
+     5	masked) and compute st_feat features for every event with SES >= 5 (real and flipped alike, so the control is built the same way). Nothing per star is
+     6	printed; the output file is encrypted by the workflow. Scoring with the classifier and the cross-star
+     7	'nshare' feature are computed offline on the decrypted, merged tables.
+     8	Usage: st_scan.py KICLIST SHARD NSHARDS KNOWN.csv GLITCH.csv STARS.csv OUT.jsonl [workers]
+     9	"""
+    10	import csv
+    11	import json
+    12	import math
+    13	import os
+    14	import sys
+    15	import tempfile
+    16	from multiprocessing import Pool
+    17	
+    18	import numpy as np
+    19	
+    20	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    21	import st_search as S  # noqa: E402
+    22	import st_feat as F  # noqa: E402
+    23	import fetch2  # noqa: E402
+    24	
+    25	G = {}
+    26	
+    27	
+    28	def _init(known, glitch, stars):
+    29	    G['known'] = S.load_known(known)
+    30	    G['gl'] = S.load_glitches(glitch)
+    31	    G['kmag'] = {}
+    32	    with open(stars) as f:
+    33	        for r in csv.DictReader(f):
+    34	            try:
+    35	                G['kmag'][int(r['kic'])] = float(r['kepmag'])
+    36	            except (ValueError, TypeError):
+    37	                pass
+    38	
+    39	
+    40	def job(kic):
+    41	    try:
+    42	        z = fetch2.fetch_one(kic)
+    43	    except Exception:
+    44	        return kic, 'fetch_error', []
+    45	    if z is None:
+    46	        return kic, 'none', []
+    47	    fd, p = tempfile.mkstemp(suffix='.npz')
+    48	    os.close(fd)
+    49	    try:
+    50	        np.savez(p, **z)
+    51	        g = F.raw_grid(p)
+    52	        sig = G['known'].get(kic, ())
+    53	        out = []
+    54	        for kind, inv in (('real', False), ('flip', True)):
+    55	            tg, r, ev = F.star_events(p, sig, G['gl'], invert=inv, nmax=None)
+    56	            rows = []
+    57	            for e in ev:
+    58	                if e['edge'] or e['ses'] < 5:
+    59	                    continue
+    60	                f = F.event_features(e, ev, tg, r, g, None, G['kmag'].get(kic, np.nan))
+    61	                if inv and np.isfinite(f.get('sap_pdc', np.nan)):
+    62	                    f['sap_pdc'] = -f['sap_pdc']   # raw SAP grid is not flipped: same sign convention as real rows
+    63	                row = dict(kic=kic, kind=kind, t=e['t'])
+    64	                row.update({k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in f.items()})
+    65	                rows.append(row)
+    66	            out += rows
+    67	        if out:   # data segments for the TTV-link period test (st_ttv.py)
+    68	            import st_ttv
+    69	            ok = np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)
+    70	            out.append(dict(kic=kic, kind='cov', seg=st_ttv.segments(z['time'][ok])))
+    71	        return kic, 'ok', out
+    72	    except Exception as e:
+    73	        return kic, f'error {type(e).__name__}', []
+    74	    finally:
+    75	        os.remove(p)
+    76	
+    77	
+    78	def main():
+    79	    kicf, shard, nsh, known, glitch, stars, outp = sys.argv[1:8]
+    80	    workers = int(sys.argv[8]) if len(sys.argv) > 8 else 4
+    81	    shard, nsh = int(shard), int(nsh)
+    82	    kics = [int(x) for x in open(kicf).read().split()]
+    83	    kics = kics[shard::nsh]
+    84	    done = set()
+    85	    if os.path.exists(outp + '.done'):
+    86	        done = {int(x) for x in open(outp + '.done').read().split()}
+    87	    todo = [k for k in kics if k not in done]
+    88	    stat = {}
+    89	    with Pool(workers, _init, (known, glitch, stars)) as pool, open(outp, 'a') as fo, \
+    90	            open(outp + '.done', 'a') as fd:
+    91	        for i, (kic, st, rows) in enumerate(pool.imap_unordered(job, todo, chunksize=2)):
+    92	            stat[st.split()[0]] = stat.get(st.split()[0], 0) + 1
+    93	            for r in rows:
+    94	                fo.write(json.dumps(r) + '\n')
+    95	            fd.write(f'{kic}\n')
+    96	            if i % 200 == 0:
+    97	                fo.flush()
+    98	                fd.flush()
+    99	                print(i, len(todo), stat, flush=True)
+   100	    print('final', stat, flush=True)
+   101	
+   102	
+   103	if __name__ == '__main__':
+   104	    main()
+
+
+===== FILE: llm/facts/st3/st_feat.py (174 lines) =====
+     1	"""Per-event features for single/double-transit candidates: transit shape plus Kepler engineering channels.
+     2	
+     3	The events come from st_search.events() on the PDCSAP light curve. For each event this adds features that a
+     4	real transit should not have and an instrumental dip often does (Hansen & Dittmann 2024 used the same kind of
+     5	channels as CNN inputs):
+     6	  shape:     pre/post level step, asymmetry of the two halves, U-vs-V, local noise ratio, rank vs the star's
+     7	             other events
+     8	  SAP vs PDC depth ratio
+     9	  centroid:  MOM_CENTR1/2 in-event shift (z-score vs local out-of-event scatter)
+    10	  pointing:  POS_CORR1/2 in-event excursion (z)
+    11	  background: SAP_BKG in-event excursion (z)
+    12	  flags:     quality flags within +-1 d / +-2 d (any; desaturation 32; attitude/safe/coarse/earth/manual/
+    13	             discontinuity 1|2|4|8|128|256), distance to the nearest data gap (> 0.5 d), quarter phase
+    14	  crowding:  number of other stars with an event within +-0.25 d (from a shared event-time table)
+    15	Input npz files come from fetch2.py (time, pdc, sap, bkg, c1, c2, p1, p2, qual, quarter, chan).
+    16	"""
+    17	import math
+    18	import os
+    19	import sys
+    20	
+    21	import numpy as np
+    22	
+    23	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    24	import st_search as S  # noqa: E402
+    25	
+    26	FEATS = ('ses', 'depth_ppm', 'dur_h', 'ses_ratio2', 'n_close', 'step_z', 'asym_z', 'uv_ratio', 'noise_ratio',
+    27	         'sap_pdc', 'cen_z', 'pos_z', 'bkg_z', 'flag1', 'flag2', 'desat2', 'bad2', 'gap_d', 'qphase',
+    28	         'nshare', 'kepmag')
+    29	
+    30	DESAT = 32
+    31	BAD = 1 | 2 | 4 | 8 | 128 | 256
+    32	
+    33	
+    34	def raw_grid(npz):
+    35	    """Engineering arrays on the same regular cadence grid S.prepare() uses (quality-0, finite cadences)."""
+    36	    z = np.load(npz)
+    37	    t = z['time'].astype(float)
+    38	    f = z['pdc'].astype(float)
+    39	    q = z['qual']
+    40	    ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
+    41	    o = np.argsort(t[ok])
+    42	    tt = t[ok][o]
+    43	    i = np.round((tt - tt[0]) / S.CAD).astype(int)
+    44	    n = i[-1] + 1
+    45	    g = {}
+    46	    for k in ('sap', 'bkg', 'c1', 'c2', 'p1', 'p2'):
+    47	        a = np.full(n, np.nan)
+    48	        a[i] = z[k][ok][o].astype(float)
+    49	        g[k] = a
+    50	    qq = z['quarter'][ok][o]
+    51	    sapn = g['sap'].copy()
+    52	    for qu in np.unique(qq):   # per-quarter normalisation, as for PDC
+    53	        s = i[qq == qu]
+    54	        sapn[s] = sapn[s] / np.nanmedian(sapn[s])
+    55	    g['sapn'] = sapn
+    56	    g['quarter'] = np.full(n, -1, int)
+    57	    g['quarter'][i] = qq
+    58	    # all cadences (any quality) for the flag features
+    59	    allok = np.isfinite(t)
+    60	    oa = np.argsort(t[allok])
+    61	    g['flag_t'] = t[allok][oa]
+    62	    g['flag_q'] = q[allok][oa]
+    63	    g['t0'] = tt[0]
+    64	    return g
+    65	
+    66	
+    67	def _z(a, ctr, h, win):
+    68	    """(z, m): in-event mean m minus the local out-of-event linear baseline, and m over the out-of-event
+    69	    scatter of a box mean (z)."""
+    70	    lo, hi = max(0, ctr - win), min(a.size, ctr + win + 1)
+    71	    x = a[lo:hi]
+    72	    if np.sum(np.isfinite(x)) < 3 * (2 * h + 1):
+    73	        return np.nan, np.nan
+    74	    # remove a local linear trend from out-of-event points
+    75	    idx = np.arange(lo, hi)
+    76	    inn = np.abs(idx - ctr) <= h
+    77	    out = ~inn & np.isfinite(x)
+    78	    if out.sum() < 10 or not np.isfinite(x[inn]).any():
+    79	        return np.nan, np.nan
+    80	    c = np.polyfit(idx[out], x[out], 1)
+    81	    r = x - np.polyval(c, idx)
+    82	    m = np.nanmean(r[inn])
+    83	    ro = r[out]
+    84	    sc = 1.4826 * np.median(np.abs(ro - np.median(ro))) / math.sqrt(max(1, inn.sum()))
+    85	    return (float(m / sc) if sc > 0 else np.nan), float(m)
+    86	
+    87	
+    88	def event_features(e, evs, tg, r, g, shared_t=None, kepmag=np.nan, self_kic_times=None):
+    89	    dd = e['dur_h'] / 24.0
+    90	    ctr = int(round((e['t'] - tg[0]) / S.CAD))
+    91	    mbox = max(2, int(round(dd / S.CAD)))   # the box length st_search used for this duration
+    92	    h = mbox // 2
+    93	    m = 2 * h + 1
+    94	    win = max(5 * h, int(round(1.5 / S.CAD)))
+    95	    f = dict(ses=e['ses'], depth_ppm=e['depth_ppm'], dur_h=e['dur_h'])
+    96	    others = [x['ses'] for x in evs if abs(x['t'] - e['t']) > S.MERGE]
+    97	    f['ses_ratio2'] = (max(others) / e['ses']) if others and e['ses'] > 0 else 0.0
+    98	    f['n_close'] = float(sum(1 for s in others if s >= 0.75 * e['ses']))
+    99	
+   100	    def seg(a, b):
+   101	        a, b = max(0, a), min(r.size, b)
+   102	        x = r[a:b]
+   103	        x = x[np.isfinite(x)]
+   104	        return x
+   105	
+   106	    pre, post = seg(ctr - h - 2 * m, ctr - h - m // 2), seg(ctr + h + m // 2, ctr + h + 2 * m)
+   107	    loc = seg(ctr - win, ctr + win)
+   108	    sc = 1.4826 * np.median(np.abs(loc - np.median(loc))) if loc.size > 20 else np.nan
+   109	    if pre.size > 3 and post.size > 3 and sc > 0:
+   110	        f['step_z'] = abs(np.mean(pre) - np.mean(post)) / (sc / math.sqrt(min(pre.size, post.size)))
+   111	    else:
+   112	        f['step_z'] = np.nan
+   113	    a1, a2 = seg(ctr - h, ctr), seg(ctr + 1, ctr + h + 1)
+   114	    if a1.size > 1 and a2.size > 1 and sc > 0:
+   115	        f['asym_z'] = abs(np.mean(a1) - np.mean(a2)) / (sc * math.sqrt(1 / a1.size + 1 / a2.size))
+   116	    else:
+   117	        f['asym_z'] = np.nan
+   118	    core, wings = seg(ctr - h // 2, ctr + h // 2 + 1), np.r_[seg(ctr - h, ctr - h // 2), seg(ctr + h // 2 + 1, ctr + h + 1)]
+   119	    f['uv_ratio'] = (np.mean(wings) / np.mean(core)) if core.size and wings.size and np.mean(core) < 0 else np.nan
+   120	    fin = r[np.isfinite(r)]
+   121	    gsc = 1.4826 * np.median(np.abs(fin - np.median(fin))) if fin.size > 100 else np.nan
+   122	    f['noise_ratio'] = sc / gsc if gsc and gsc > 0 else np.nan
+   123	    # SAP depth: same box on the per-quarter-normalised SAP flux, local linear baseline
+   124	    sm = _z(g['sapn'], ctr, h, win)[1]
+   125	    pm = _z(np.where(np.isfinite(r), r, np.nan), ctr, h, win)[1]
+   126	    f['sap_pdc'] = (sm / pm) if np.isfinite(sm) and np.isfinite(pm) and pm != 0 else np.nan   # depth ratio
+   127	    c1, c2 = _z(g['c1'], ctr, h, win)[0], _z(g['c2'], ctr, h, win)[0]
+   128	    f['cen_z'] = math.hypot(c1, c2) if np.isfinite(c1) and np.isfinite(c2) else np.nan
+   129	    p1, p2 = _z(g['p1'], ctr, h, win)[0], _z(g['p2'], ctr, h, win)[0]
+   130	    f['pos_z'] = math.hypot(p1, p2) if np.isfinite(p1) and np.isfinite(p2) else np.nan
+   131	    f['bkg_z'] = abs(_z(g['bkg'], ctr, h, win)[0])
+   132	    ft, fq = g['flag_t'], g['flag_q']
+   133	    w1 = np.abs(ft - e['t']) <= 1.0
+   134	    w2 = np.abs(ft - e['t']) <= 2.0
+   135	    f['flag1'] = float(np.sum(fq[w1] != 0))
+   136	    f['flag2'] = float(np.sum(fq[w2] != 0))
+   137	    f['desat2'] = float(np.sum((fq[w2] & DESAT) != 0))
+   138	    f['bad2'] = float(np.sum((fq[w2] & BAD) != 0))
+   139	    # distance to the nearest data gap > 0.5 d (thermal settling after safe modes / downlinks)
+   140	    dts = np.diff(ft)
+   141	    gi = np.flatnonzero(dts > 0.5)
+   142	    edges = np.r_[ft[gi], ft[gi + 1], ft[0], ft[-1]]
+   143	    f['gap_d'] = float(np.min(np.abs(edges - e['t']))) if edges.size else np.nan
+   144	    qn = g['quarter']
+   145	    qv = qn[min(max(ctr, 0), qn.size - 1)]
+   146	    if qv >= 0:
+   147	        tq = tg[qn == qv]
+   148	        f['qphase'] = float((e['t'] - tq[0]) / max(tq[-1] - tq[0], 1e-3))
+   149	    else:
+   150	        f['qphase'] = np.nan
+   151	    if shared_t is not None and shared_t.size:
+   152	        k = int(np.searchsorted(shared_t, e['t'] + 0.25) - np.searchsorted(shared_t, e['t'] - 0.25))
+   153	        if self_kic_times is not None:
+   154	            k -= int(np.sum(np.abs(np.asarray(self_kic_times) - e['t']) <= 0.25))
+   155	        f['nshare'] = float(max(k, 0))
+   156	    else:
+   157	        f['nshare'] = np.nan
+   158	    f['kepmag'] = kepmag
+   159	    return f
+   160	
+   161	
+   162	def star_events(npz, signals, glitches, invert=False, inject=None, nmax=8):
+   163	    tg, r, seg = S.prepare(npz, signals, glitches, invert, inject)
+   164	    ev = S.events(tg, r, seg)
+   165	    return tg, r, (ev if nmax is None else ev[:nmax])
+   166	
+   167	
+   168	def inject_grid(g, inject):
+   169	    """Copy of a raw_grid with an injected signal applied to the flux-like channel (normalised SAP) too; the
+   170	    centroid, pointing and background channels are left alone, as a real transit on the target would."""
+   171	    h = dict(g)
+   172	    tgrid = g['t0'] + np.arange(g['sapn'].size) * S.CAD
+   173	    h['sapn'] = g['sapn'] * inject(tgrid)
+   174	    return h
