@@ -25,3 +25,30 @@ br_verified_batches() {
     [ "$(sha256sum < "$f" | cut -c1-64)" = "$sha" ] && echo "$f"
   done < "$m/batches.txt"
 }
+
+# Every provider call is bounded (review 2026-12-18: a hung `vastai show instance` could eat the whole job budget).
+# VAST_TIMEOUT (s, default 120) per call; -k so a CLI that ignores TERM is killed too.
+V() { timeout -k 10 "${VAST_TIMEOUT:-120}" vastai "$@"; }
+
+# Marker that a destroy could not be confirmed. Written under res/results/$STAGE/ (a FILE there, never a subdirectory:
+# every subdirectory of the stage dir is a machine) so it is part of the artifact and found by the stage summary and the
+# workflow's cleanup even when the machine's own directory does not exist yet. $1 = label, $2 = instance id, $3 = text.
+br_mark_unconfirmed() {
+  local dir=${BR_MARK_DIR:-res/results/${STAGE:-unknown}}
+  mkdir -p "$dir" 2>/dev/null
+  echo "$(date -u +%FT%TZ) $2 $3" >> "$dir/DESTROY_UNCONFIRMED.$1.$2" 2>/dev/null \
+    || echo "::error::could not write the DESTROY_UNCONFIRMED marker for instance $2 under $dir"
+  echo "::error::destroy of instance $2 ($1) NOT confirmed: $3"
+}
+
+# Download guard (review 2026-12-18: Vast cannot hard-cap download traffic, only the per-GB price can be filtered).
+# br_dl_used_gb JSON RX_BYTES: GB downloaded so far = the larger of the instance record's inet_down_billed (Vast reports
+# KB) and the machine's own received bytes (RX_BYTES, from /proc/net/dev; empty if unreadable). Prints 0 if neither is known.
+br_dl_used_gb() {
+  local kb rx=${2:-}
+  kb=$(echo "$1" | jq -r '(.inet_down_billed // 0) | numbers' 2>/dev/null); kb=${kb:-0}
+  [[ "$rx" =~ ^[0-9]+$ ]] || rx=0
+  echo "$kb $rx" | awk '{a=$1/1e6; b=$2/1e9; printf "%.3f\n", (a > b ? a : b)}'
+}
+# br_dl_over USED_GB PRICE_PER_GB SHARE_USD: exit 0 if USED_GB x PRICE exceeds this machine's share of the download budget.
+br_dl_over() { awk -v u="$1" -v p="$2" -v s="$3" 'BEGIN{exit !(s != "" && u * p > s + 0)}'; }
