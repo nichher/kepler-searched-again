@@ -50,18 +50,30 @@ for fn in filter(None, a.targets.split(',')):
 
 known = collections.defaultdict(list)
 n_bad_epoch = 0
+
+
+def num(x):
+    """float, or nan for blank / whitespace / NA / any other unparseable marker (DeepSeek review 2026-12-17: a bad
+    duration or epoch used to drop the whole known signal)"""
+    try: return float(x)
+    except (TypeError, ValueError): return float('nan')
+
+
 for r in csv.DictReader(open(a.known)):
-    try:
-        e = float(r['epoch_bkjd'] or 'nan')
-        # epoch sanity (MAI-2 review 2026-12-17: the known list had EB epochs of -49345 to -81 "BKJD" and a table whose
-        # BJD mid-times were never converted): full BJD is converted; anything still outside BKJD 100-1600 cannot be
-        # trusted, so that signal's epoch is unknown (nan) and it matches on period alone (see leak_match)
-        if e > 2.4e6: e -= 2454833.0
-        if not 100.0 <= e <= 1600.0: e = float('nan'); n_bad_epoch += 1
-        known[int(r['kic'])].append((float(r['period_d']), e + BKJD_TO_MJD,
-                                     float(r['duration_h'] or 'nan'), r['label'], r['source'], r['disposition']))
-    except ValueError:
-        pass
+    try: kic, P = int(r['kic']), float(r['period_d'])
+    except (TypeError, ValueError): continue   # only an unusable KIC or period drops a known signal
+    e = num(r['epoch_bkjd'])
+    # epoch sanity (MAI-2 review 2026-12-17: the known list had EB epochs down to -49345 "BKJD" and a table whose BJD
+    # mid-times were never converted). Full BJD and MJD are converted. A reference epoch does not have to fall inside
+    # the mission (pre-launch ground or post-mission follow-up mid-times fold onto Kepler events just as well; DeepSeek
+    # + Gemini review 2026-12-17), so only epochs outside BKJD -3000..6000 (1999-2025) are treated as unknown and
+    # match on period alone (see leak_match)
+    if e > 2.4e6: e -= 2454833.0
+    elif 40000.0 < e < 80000.0: e -= BKJD_TO_MJD
+    if not -3000.0 <= e <= 6000.0:
+        if math.isfinite(e) or r['epoch_bkjd'].strip(): n_bad_epoch += 1
+        e = float('nan')
+    known[kic].append((P, e + BKJD_TO_MJD, num(r['duration_h']), r['label'], r['source'], r['disposition']))
 if n_bad_epoch: print(f'known signals with an unusable epoch (matched on period alone): {n_bad_epoch}', file=sys.stderr)
 
 betka = collections.defaultdict(list)
@@ -79,10 +91,9 @@ def pmatch(p, q):
 
 def leak_match(d, kics):
     for k in kics:
-        for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
-            if not pmatch(d['P'], P): continue
-            if not math.isfinite(E):   # epoch unusable: period (or harmonic) match alone counts, tagged
-                return f'{lab}:{srcn}:{disp}:kic{k}:epoch-unknown' + (':self' if k == kics[0] and k else '')
+        cand = [m for m in known.get(k, ()) if pmatch(d['P'], m[0])]
+        for (P, E, dur, lab, srcn, disp) in cand:
+            if not math.isfinite(E): continue
             tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
             # epochs must agree modulo the SHORTER of the two periods: for an alias (2x, 0.5x, 3x, ...) every event of
             # the longer-period signal falls on an event of the shorter one (review 2026-12-16: harmonics used to be
@@ -91,6 +102,11 @@ def leak_match(d, kics):
             ph = ((d['E'] - E) / base) % 1.0
             if min(ph, 1 - ph) * base < tol:
                 return f'{lab}:{srcn}:{disp}:kic{k}' + (':self' if k == kics[0] and k else '')
+        # epoch unusable: period (or harmonic) match alone counts, tagged; only after every usable epoch of this KIC
+        # failed (Gemini review 2026-12-17: an epoch-unknown row listed first used to hide an exact match)
+        for (P, E, dur, lab, srcn, disp) in cand:
+            if not math.isfinite(E):
+                return f'{lab}:{srcn}:{disp}:kic{k}:epoch-unknown' + (':self' if k == kics[0] and k else '')
     return ''
 
 
