@@ -7,7 +7,7 @@ vetted passes per period bin (0.5-3, 3-10, 10-30 d) and MES bin (7.1-8, 8-10, 10
 The noise expectation in a bin is the larger of the flip and scramble counts (each pass searches the same sources),
 floored at 0.5. p = P(N >= real | Poisson(noise)). Optional --injmes: injection completeness (fraction of injections
 with expected MES >= 7.1 that the search measured at >= 7.1), from p_inject injmes lines.
-Gate for the full run (B03): GO only if some period bin has p < 1e-3 (real passes clearly above the controls) AND the
+Gate for the full run (B03): GO only if some period bin has p < 1e-3 / 3 (Bonferroni over the 3 bins) (real passes clearly above the controls) AND the
 measured completeness at expected MES 8-12 is >= 0.5; otherwise STOP (the background search adds nothing that the
 controls do not), as in the stage-1/2 stop rule of docs/background_stars.md.
 Usage: gostop.py POST [--injmes FILE]"""
@@ -19,14 +19,31 @@ MB = [(7.1, 8), (8, 10), (10, 15), (15, 1e9)]
 
 
 def pois_sf(n, mu):
+    """P(N >= n) for N ~ Poisson(mu), summed in log space (no overflow for large n or mu)."""
     if n <= 0:
         return 1.0
-    return max(0.0, 1.0 - sum(math.exp(-mu) * mu ** k / math.factorial(k) for k in range(n)))
+    k0 = n
+    lt = -mu + k0 * math.log(mu) - math.lgamma(k0 + 1)   # log P(N = n)
+    tot, k = 0.0, k0
+    while True:
+        t = math.exp(lt)
+        tot += t
+        if k > mu and t < 1e-17 * max(tot, 1e-300):
+            break
+        k += 1
+        lt += math.log(mu) - math.log(k)
+        if k > k0 + 100000:
+            break
+    return min(1.0, tot)
 
 
 def load(post, ps, veto):
     m = os.path.join(post, ps, 'vet', 'metrics.csv'); c = os.path.join(post, ps, 'cands.csv')
     if not (os.path.exists(m) and os.path.exists(c)):
+        return None
+    ff = os.path.join(post, ps, 'fetch_failed.txt')   # candidates that could not be vetted: the count would be low
+    if os.path.exists(ff) and open(ff).read().split():
+        print(f'{ps}: {len(open(ff).read().split())} sources not vetted (fetch_failed.txt): pass incomplete')
         return None
     mes = {(r['kic'], round(float(r['period_d']), 4)): float(r['mes']) for r in csv.DictReader(open(c))}
     out = []
@@ -58,8 +75,8 @@ def main():
                 veto.add((r['pass_'], (str(r['pid']), round(float(r['period_d']), 4))))
     res = {ps: load(a.post, ps, veto) for ps in ('normal', 'flip', 'scramble')}
     print('vetted passes after the shared-glitch veto:', {k: (len(v) if v is not None else 'missing') for k, v in res.items()})
-    if res['normal'] is None or (res['flip'] is None and res['scramble'] is None):
-        print('VERDICT: INCOMPLETE (need the normal pass and at least one control)'); return
+    if any(v is None for v in res.values()):
+        print('VERDICT: INCOMPLETE (every pass must be fully vetted: normal, flip, scramble)'); return
     cnt = {ps: Counter() for ps in res}
     for ps, rows in res.items():
         for P, m in rows or []:
@@ -91,7 +108,8 @@ def main():
                 n += 1; k += M >= 7.1
         comp = k / n if n else None
         print(f'injection completeness at expected MES 8-12: {k}/{n}' + (f' = {comp:.2f}' if n else ''))
-    go = best < 1e-3 and comp is not None and comp >= 0.5   # no injection pass: no GO
+    alpha = 1e-3 / len(PB)   # Bonferroni over the period bins
+    go = best < alpha and comp is not None and comp >= 0.5   # no injection pass: no GO
     print(f'VERDICT: {"GO" if go else "STOP"} (best period-bin p = {best:.2e}'
           + (f', completeness {comp:.2f}' if comp is not None else ', completeness not measured') + ')')
 

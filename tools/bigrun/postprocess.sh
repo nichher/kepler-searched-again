@@ -7,6 +7,7 @@
 #   2. vetter caches prepared from the big-run cache with the SAME transformation the pass searched
 #      (tools/bigrun/cache_variant.py: normal | invert | scramble), so nothing is downloaded again and a false-alarm
 #      pass is never vetted on the real light curve
+#      (off-machine, a source whose cache is gone is downloaded and converted once more, the same way)
 #   3. tools/kbonus/vet_pilot.sh (vet_periodic.py v2.4 --kbonus) on the 'new' detections
 # Then: tools/bigrun/glitch_veto.py on all passes; injection-recovery table from p_inject; tools/bigrun/gostop.py
 # (flipped / scrambled control vs real, by period and MES bin). Self-lensing filter (tools/bigrun/slb/) runs on the
@@ -15,6 +16,15 @@
 set -uo pipefail
 OUT=$1; LIST=$2; KNOWN=${3:-data/known/all_known_signals.csv}
 CACHE=${BR_CACHE:-/root/brcache}; P=$OUT/post; mkdir -p "$P"
+refetch() {   # refetch PID DIR: the source's KBonus file -> converted quarters in DIR (same settings as the search)
+  local pid=$1 d=$2 path
+  path=$(awk -v p="$pid" '$1 == p { print $3; exit }' "$LIST"); [ -n "$path" ] || return 1
+  mkdir -p "$d" && curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$d/kb.fits" \
+    "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" || { rm -rf "$d"; return 1; }
+  python3 tools/kbonus/kbonus_to_llc.py "$d/kb.fits" "$d" "$pid" --flux "${KB_FLUX:-flat}" --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" \
+    --min-quarters "${KB_MIN_QUARTERS:-2}" > "$d/convert.log" 2>&1 || { rm -rf "$d"; return 1; }
+  rm -f "$d/kb.fits"
+}
 rc=0
 for pass in normal flip scramble; do
   R=$OUT/p_$pass; [ -d "$R/stars" ] || continue
@@ -30,8 +40,9 @@ PY
   while read -r pid; do
     [ -n "$pid" ] || continue
     src=$CACHE/$(printf %09d "$pid")
-    [ -s "$src/MANIFEST" ] && python3 tools/bigrun/cache_variant.py "$src" "$D/cache" "$mode" \
-      || echo "postprocess: no big-run cache for $pid ($pass); vet_pilot fetches it (normal/invert) or skips it (scramble)" >&2
+    # off-machine (cache gone): download and convert once, exactly as scripts/bigrun_star.sh did, then transform
+    [ -s "$src/MANIFEST" ] || refetch "$pid" "$src" || { echo "postprocess: cannot fetch $pid ($pass)" >&2; continue; }
+    python3 tools/bigrun/cache_variant.py "$src" "$D/cache" "$mode" || echo "postprocess: cache_variant failed for $pid ($pass)" >&2
   done < "$D/vet_sources.txt"
   KB_VET_MODE=$mode KB_LIST=$LIST bash tools/kbonus/vet_pilot.sh "$D/cands.csv" "$D" $([ "$pass" = flip ] && echo invert) \
     > "$D/driver.log" 2>&1 || { echo "postprocess: vetting failed for $pass (see $D/driver.log)" >&2; rc=1; }

@@ -25,7 +25,13 @@ PID=$((10#$PID)); P9=$(printf '%09d' "$PID")
 HERE=$(cd "$(dirname "$0")" && pwd)
 CACHE=${BR_CACHE:-/root/brcache}; C=$CACHE/$P9
 mkdir -p "$OUT/stars" "$OUT/tmp" "$OUT/fail" "$CACHE"
-if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$PID.txt" ]; then echo "$PID: summary exists" >&2; exit 0; fi
+# A complete summary ends the source. A summary with an unfinished pass, or a transient download / convert failure,
+# is redone: passes whose result already exists are skipped by search_star.sh's own check (no rework on this machine).
+if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$PID.txt" ] \
+   && ! grep -qE '^pass [a-z]+ (no-result|not-started)' "$OUT/stars/$PID.txt" \
+   && ! grep -qE '^status [0-9]+ fail (download|convert)' "$OUT/stars/$PID.txt"; then
+  echo "$PID: summary exists" >&2; exit 0
+fi
 now() { date +%s.%N; }
 summ() {   # summ STATUS [extra lines file]: write the summary whole
   { echo "status $PID $1"; [ -n "${2:-}" ] && cat "$2"; true; } > "$OUT/tmp/$PID.bigrun" && mv -f "$OUT/tmp/$PID.bigrun" "$OUT/stars/$PID.txt"

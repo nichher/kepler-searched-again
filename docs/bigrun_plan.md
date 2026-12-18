@@ -32,9 +32,10 @@ before the search sees them, and injections are added after the flattening, so t
 that loss. The long-duration gain measured on Kepler PDC (stretch-ext) is therefore an upper bound here. Set
 `BR_LONGDUR=0` to save the ~10 % GPU if that matters more.
 
-Resume: a rerun skips any source whose summary exists, and inside a source `search_star.sh` skips any pass whose
-result is already `ok`, so a retry redoes only unfinished passes. The retry list adds every source whose summary
-lists a pass as `no-result` or `not-started`.
+Resume: on the same machine, a rerun skips a source whose summary is complete. A source whose summary lists a pass
+as `no-result` or `not-started`, or that failed to download or convert, is redone, and `search_star.sh` skips the
+passes already `ok`, so nothing is searched twice. The workflow's retry list adds those sources to the unstarted ones.
+A retry runs on a new machine, so a partial source's finished passes are searched again there (a small fraction).
 
 Cache: kept only for sources with a detection at MES ≥ 7.1 (on-machine vetting), else deleted at once.
 
@@ -60,7 +61,9 @@ with the 63,278 sources already searched. A veto on the output costs nothing and
 3. `vet_periodic.py` v2.4 `--kbonus`. The vetter-queue fixes (TTV depth test, eccentric secondaries; the
    secondary test currently divides by sqrt(scale), which lets an eccentric EB through) are on their own branch:
    pull them in when they merge into nasa-gpu, before post-processing B02a.
-4. `glitch_veto.py`, injection table (`injmes` lines), `tools/bigrun/gostop.py` (below).
+4. `glitch_veto.py`, injection table (`injmes` lines), `tools/bigrun/gostop.py` (below). Off-machine, a source whose
+   cache is gone is downloaded and converted once more with the same settings. `gostop.py` reports INCOMPLETE if
+   any pass has candidates that could not be vetted (`fetch_failed.txt`), so a control is never undercounted.
 5. Self-lensing: `tools/bigrun/slb/slb_filter.py` + `slb_shape.py` on the vetted flip pass, off-machine.
    They need stellar mass and radius per source: build `STELLAR.csv` (kepid=pid, radius, logg) from Gaia DR3
    `radius_gspphot` / `logg_gspphot` for the list's `gaia_source_id` (free TAP query).
@@ -72,7 +75,7 @@ with the 63,278 sources already searched. A veto on the output costs nothing and
 | G0 (free) | dry run on free runners (`bigrun-dry.yml`, 20 sources) completes every pass; tests pass; DeepSeek + Gemini findings fixed | fix, rerun |
 | G1 (free) | perf-opt reports output equivalence -> merge perf-opt into bigrun (see below) | launch without it (costs below assume no speed-up) |
 | G2 ($0, RunPod only) | RunPod launcher ported from pilot-launch 1766edb, then the mandatory ~$1 two-pod trial that kills one pod mid-run with no data lost | use Vast |
-| G3 (B02a) | `gostop.py`: some period bin has real vetted passes clearly above max(flip, scramble) (Poisson p < 1e-3) **and** injection completeness at expected MES 8-12 ≥ 0.5 -> GO | STOP: background search adds nothing beyond the controls; record in the README "didn't work" table; no B03 |
+| G3 (B02a) | `gostop.py`: some period bin has real vetted passes clearly above max(flip, scramble) (Poisson p < 1e-3 / 3, Bonferroni over 3 period bins) **and** injection completeness at expected MES 8-12 ≥ 0.5 -> GO | STOP: background search adds nothing beyond the controls; record in the README "didn't work" table; no B03 |
 | G4 | Nick approves B03 with a cap | nothing launched |
 
 ## Stages and cost
@@ -160,3 +163,21 @@ runner lacks), and set `KB_GB_PER_H` in `bigrun-vast.conf`.
   Launch only after gate G0, and after G1 if perf-opt lands within the day.
 - **B03: not approved.** The ask, only after G3 says GO: "B03 on Vast, list built with `--min-q 2`, cap $X"
   (estimate ~$130 with the full bundle before any speed-up, ~$56 for a normal pass only).
+
+## Reviews
+
+DeepSeek Flash and Gemini 3.6 Flash (llm-run db3ebad1; outputs `llm/out/bigrun_review_ds.md`, `bigrun_review_gem.md`).
+Fixed:
+- a retry of a source with an unfinished pass exited early on the old summary (both reviewers);
+- `gostop.py`'s Poisson tail overflowed for counts above ~170 (both); it is now summed in log space and checked against `scipy.stats.poisson.sf`;
+- the push credential is held in step-scoped `GIT_CONFIG_*` variables, not written to `.git/config`;
+- an off-machine scramble pass with missing caches undercounted the control (now refetched, and gostop says INCOMPLETE);
+- transient download and convert failures are retried;
+- Bonferroni correction over the period bins;
+- the glitch veto's data span comes from the cached TIME column.
+
+Checked and not changed:
+- `cache_variant.py` scramble does write NaN when the source quarter is missing, and keeps Q0/Q17 as `export_tps.py` does (tested on a real source);
+- `KB_FULL_QUARTERS=99` is the same default as `kbonus_download.sh`;
+- `injmes` lines are in the per-pass results;
+- the anomaly add-on finds `KEPLERID` (ran on a real source).

@@ -9,7 +9,8 @@ NASA-equivalence of the search and its comparability with the earlier normal pas
   frac = masked epochs / epochs inside the data span (centre within dur/2 of an interval), and
   veto if frac >= --max-frac (0.5) or the unmasked epochs number < --min-left (3, the search's own minimum).
 Default mask: the mid-data intervals only (near_gap = 0); --gap-edges adds the rest.
-The data span per source is the union of the quarters in the cache when available (--cache), else BKJD 120-1592.
+The data span per source is, per cached quarter, its first..last valid time (--cache); without a cache the
+mission's quarter boundaries are used and the row says span=approx.
 
 Usage: glitch_veto.py OUTDIR [--mask CSV] [--cache DIR] [--out veto.csv] [--min-mes 7.1]
   OUTDIR holds p_<pass>/stars/<pid>.txt from scripts/bigrun_star.sh."""
@@ -40,21 +41,21 @@ def load_mask(path, gap_edges=False):
 
 
 def span(cache, pid):
+    """(data span segments, exact?) : per cached quarter, first..last time with finite flux (BKJD); without a
+    cache the approximate quarter boundaries of the whole mission (flagged in the output)."""
     if cache:
         d = os.path.join(cache, f'{pid:09d}')
-        qs = set()
-        for p in glob.glob(os.path.join(d, '*_llc.fits')):
-            m = re.search(r'q(\d+)', os.path.basename(p).lower())
-            if m:
-                qs.add(int(m.group(1)))
-        if not qs and os.path.exists(os.path.join(d, 'MANIFEST')):
-            for line in open(os.path.join(d, 'MANIFEST')):
-                m = re.search(r'\bq(\d+)\b', line.lower())
-                if m:
-                    qs.add(int(m.group(1)))
-        if qs:
-            return [QB[q] for q in sorted(qs) if q in QB]
-    return [(120.5, 1591.0)]
+        segs = []
+        for p in sorted(glob.glob(os.path.join(d, '*_llc.fits'))):
+            from astropy.io import fits
+            with fits.open(p, memmap=False) as h:
+                t = np.asarray(h[1].data['TIME'], float); f = np.asarray(h[1].data['PDCSAP_FLUX'], float)
+            ok = np.isfinite(t) & np.isfinite(f)
+            if ok.any():
+                segs.append((t[ok].min(), t[ok].max()))
+        if segs:
+            return segs, True
+    return [QB[q] for q in sorted(QB)], False
 
 
 def main():
@@ -80,7 +81,8 @@ def main():
             x = line.split()
             if not x or x[0] != 'tce' or float(x[4]) < a.min_mes:
                 continue
-            sp = sp or span(a.cache, pid)
+            if sp is None:
+                sp, exact = span(a.cache, pid)
             P, ep, dur = float(x[5]), float(x[6]) - MJD_BKJD, float(x[3]) / 24
             n_in = n_m = 0
             for lo, hi in sp:
@@ -91,7 +93,7 @@ def main():
             veto = n_in > 0 and (frac >= a.max_frac or n_in - n_m < a.min_left)
             rows.append(dict(pid=pid, pass_=ps, search_pass=x[2], mes=x[4], period_d=x[5], epoch_mjd=x[6], duration_h=x[3],
                              epochs_in_data=n_in, epochs_masked=n_m, masked_frac=round(frac, 3) if n_in else '',
-                             glitch_veto=int(veto)))
+                             glitch_veto=int(veto), span='cache' if exact else 'approx'))
     with open(a.out, 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ['pid'])
         w.writeheader(); w.writerows(rows)

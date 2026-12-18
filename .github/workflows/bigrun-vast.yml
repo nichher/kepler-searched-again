@@ -57,7 +57,10 @@ jobs:
           kid=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
           echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
           source scripts/res_git.sh
-          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # push credential only in this step's environment (git reads GIT_CONFIG_*), never written to .git/config; ssh does
+          # not forward it, and machines get the code as a git archive
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           res_setup
           # every PUSH_MIN minutes, and by each machine before it is destroyed: commit + push res/ (flock-serialised)
           export RES_PUSH_HOOK="cd $PWD && flock /tmp/res_push.lock bash -c 'source scripts/res_git.sh; res_push \"bigrun $STAGE machine done\"'"
@@ -86,10 +89,10 @@ jobs:
           { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*stars/*.txt'; } | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/got.txt
           mkdir -p res/results/$STAGE                     # exists even when no machine returned anything
           grep -E '^[0-9]+$' "$LIST" | sort -u | comm -23 - /tmp/got.txt > res/results/$STAGE/retry.txt
-          # a source whose summary lists a pass without a result (timeout, stop-new) is retried too; finished passes are kept
-          # by scripts/search_star.sh's result check, so a retry redoes only the missing passes (no rework)
+          # a source whose summary lists a pass without a result (timeout, stop-new) or a transient download / convert failure
+          # is retried too. A retry runs on a new machine, so its finished passes are searched again (a small fraction of sources)
           { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*/stars/*.txt' -not -path '*/p_*'; } \
-            | xargs -r grep -l -E '^pass [a-z]+ (no-result|not-started)' 2>/dev/null | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/partial.txt
+            | xargs -r grep -l -E '^pass [a-z]+ (no-result|not-started)|^status [0-9]+ fail (download|convert)' 2>/dev/null | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/partial.txt
           sort -u res/results/$STAGE/retry.txt /tmp/partial.txt -o res/results/$STAGE/retry.txt
           echo "results $(wc -l < /tmp/got.txt) of $(grep -cE '^[0-9]+$' "$LIST"); partial $(wc -l < /tmp/partial.txt); retry list $(wc -l < res/results/$STAGE/retry.txt) -> res/results/$STAGE/retry.txt"
           kill $pusher 2>/dev/null || true
