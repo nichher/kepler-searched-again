@@ -1,0 +1,521 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+You are reviewing a batch of recent changes (unified diffs, one file per feature branch) to a Kepler DR25 transit-search rerun (Python vetter, analysis tools, bash runner scripts, GitHub Actions workflows that rent GPU machines).
+
+For each diff, report only REAL bugs: wrong results, crashes, silent data loss, wrong statistics, shell quoting/variable-export errors, misconfigured paid-machine selection, or tests that cannot fail. Ignore style, naming, docs and hypothetical future misuse.
+
+For each finding give: diff file name, file, line (diff context), severity (high/medium/low), a one-sentence failure scenario with concrete inputs, and a minimal fix. If a commit looks correct, say "<hash>: no bugs found". Be concise; do not restate the code.
+
+
+===== FILE: llm/facts/rev5/A_gapskip_searchcore.diff (425 lines) =====
+     1	diff --git a/Makefile b/Makefile
+     2	index 0ec28c3d..0d34588f 100644
+     3	--- a/Makefile
+     4	+++ b/Makefile
+     5	@@ -10,7 +10,7 @@ PATCHED := compute_trial_transit_durations locate_strongest_statistics \
+     6	            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
+     7	 
+     8	 .PHONY: all test quick clean fixed mex mex-gpu check-nasa kbonus-mex
+     9	-all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
+    10	+all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/test_gapskip $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
+    11	 
+    12	 check-nasa:
+    13	 	@test -d $(NASA_MEX) || { echo "NASA code not found at $(KEPLER_PIPELINE). Run scripts/get_nasa_code.sh or set KEPLER_PIPELINE."; exit 1; }
+    14	@@ -32,6 +32,10 @@ $(B)/test_kernel_equiv: tests/c/test_kernel_equiv.c tests/c/synth.h $(B)/kfold.o
+    15	 $(B)/test_regression_phase_count: tests/c/test_regression_phase_count.c tests/c/synth.h $(B)/kfold.o
+    16	 	$(CC) $(CFLAGS) $< $(B)/kfold.o -o $@ -lm
+    17	 
+    18	+# gap skipping of the screening fold (src/kfold_gapskip.h): same accumulators bit for bit, CPU only
+    19	+$(B)/test_gapskip: tests/c/test_gapskip.c src/kfold_gapskip.h | $(B)
+    20	+	$(CC) -O2 -Wall -Wextra -ffp-contract=off $< -o $@ -lm
+    21	+
+    22	 $(B)/test_api_edges: tests/c/test_api_edges.c src/kfold.c src/kfold.h | $(B)
+    23	 	$(CC) -g -O1 -fopenmp -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall $< src/kfold.c -o $@ -lm
+    24	 
+    25	diff --git a/scripts/run_tests.sh b/scripts/run_tests.sh
+    26	index 99545179..99c72916 100755
+    27	--- a/scripts/run_tests.sh
+    28	+++ b/scripts/run_tests.sh
+    29	@@ -24,6 +24,7 @@ start() {  # name, expected (pass|fail), command...  [MUST_MATCH=regex: a fail o
+    30	 echo "Kepler TPS rewrite tests -- $(date -u +%Y-%m-%dT%H:%MZ), stride $STRIDE, $NCPU cores"
+    31	 start octave_regressions      pass octave-cli -q tests/octave/run_all.m                     # longest single-threaded job first
+    32	 start regression_phase_count  pass "$B/test_regression_phase_count"
+    33	+start gapskip                pass "$B/test_gapskip"
+    34	 start api_edges               pass env ASAN_OPTIONS=detect_leaks=0 timeout 60 "$B/test_api_edges"
+    35	 MUST_MATCH='heap-buffer-overflow.*' start asan_nasa_overflow_demo fail env ASAN_OPTIONS=detect_leaks=0 "$B/asan_overflow_demo"
+    36	 start kernel_equivalence      pass env OMP_NUM_THREADS="${OMP_NUM_THREADS:-$NCPU}" "$B/test_kernel_equiv" "$STRIDE"
+    37	@@ -40,6 +41,6 @@ for i in "${!NAMES[@]}"; do
+    38	   printf '%-34s %-6s (expected %s) %-7s %5ss\n' "$name" "$got" "$expect" "$res" "$secs"
+    39	   [ $res = OK ] || bad=$((bad+1))
+    40	 done
+    41	-echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
+    42	+echo; grep -h "GAPSKIP\|API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
+    43	 echo; [ $bad -eq 0 ] && echo "ALL GATE 1-2 TESTS: OK" || echo "PROBLEMS: $bad (logs in $LOG)"
+    44	 exit $bad
+    45	diff --git a/src/kfold_cuda_screen.cu b/src/kfold_cuda_screen.cu
+    46	index a49bf59f..0810323d 100644
+    47	--- a/src/kfold_cuda_screen.cu
+    48	+++ b/src/kfold_cuda_screen.cu
+    49	@@ -31,6 +31,10 @@
+    50	 #include <new>
+    51	 #include <vector>
+    52	 
+    53	+#define KGS_FN __device__ __host__ __forceinline__
+    54	+#define KGS_SHIFT KF_SHIFT
+    55	+#include "kfold_gapskip.h"
+    56	+
+    57	 namespace certified_fold {
+    58	 
+    59	 constexpr int MAX_EVENTS = 4096;
+    60	@@ -259,7 +263,8 @@ void screen_kernel(
+    61	     Q step,
+    62	     int min_ses,
+    63	     Candidates *__restrict__ lists,
+    64	-    int2 *__restrict__ dense)
+    65	+    int2 *__restrict__ dense,
+    66	+    kgs_runs runs)
+    67	 {
+    68	     const int p = (int)blockIdx.x;
+    69	     const int t = (int)threadIdx.x;
+    70	@@ -293,7 +298,22 @@ void screen_kernel(
+    71	     __shared__ int shared_count;
+    72	     __shared__ int shared_ids[SPARSE_CAP];
+    73	 
+    74	+    // Gap skipping (src/kfold_gapskip.h): event ranges that are zero-weight samples for every phase of
+    75	+    // this period are not read. Same sums bit for bit; one thread works the segments out per period.
+    76	+    __shared__ int seg_begin[KGS_MAX_RUNS];
+    77	+    __shared__ int seg_end[KGS_MAX_RUNS];
+    78	+    __shared__ int seg_closed;
+    79	+    __shared__ int seg_open;
+    80	+
+    81	     if (t == 0) {
+    82	+        int nc = 0, op = 0;
+    83	+        if (runs.count > 0) {
+    84	+            int kb[KGS_MAX_RUNS], ke[KGS_MAX_RUNS];
+    85	+            nc = kgs_segments(&runs, P, phase_position<UNIT>(plan.end - 1, step) + KF_HALF, kb, ke, &op);
+    86	+            for (int r = 0; r < nc; ++r) { seg_begin[r] = kb[r]; seg_end[r] = ke[r]; }
+    87	+        }
+    88	+        seg_closed = nc;
+    89	+        seg_open = op;
+    90	         shared_hi = float_key(-CUDART_INF_F);
+    91	         shared_neg_lo = float_key(-CUDART_INF_F);
+    92	         shared_zero = (plan.signed_m < 0)
+    93	@@ -309,6 +329,9 @@ void screen_kernel(
+    94	 
+    95	     int first_zero = INT_MAX;
+    96	 
+    97	+    const int nclosed = seg_closed;
+    98	+    const int open_from = seg_open;
+    99	+
+   100	     for (int i = t; i < plan.end; i += T) {
+   101	         Acc a0, a1;
+   102	         a0.init();
+   103	@@ -316,7 +339,46 @@ void screen_kernel(
+   104	         if constexpr (UNIT && U != 0) {
+   105	             accumulate_unit<U, TABLE, POLICY>(packed, offsets, i, m - 1 + (int)(i <= last_full_phase), P, a0, a1);
+   106	         } else {
+   107	-        Q q = phase_position<UNIT>(i, step) + KF_HALF;
+   108	+        const Q q0 = phase_position<UNIT>(i, step) + KF_HALF;
+   109	+
+   110	+        // Closed segments: every event exists for every phase (no end-of-data test). Event j goes to
+   111	+        // a0 when j is even and to a1 when j is odd, as in the plain loop below.
+   112	+        for (int r = 0; r < nclosed; ++r) {
+   113	+            int j = seg_begin[r];
+   114	+            const int je = seg_end[r];
+   115	+            Q qs = q0 + (Q)j * P;
+   116	+
+   117	+            if ((j & 1) && j < je) {
+   118	+                a1.add(read_packed(packed, qs));
+   119	+                qs += P;
+   120	+                ++j;
+   121	+            }
+   122	+
+   123	+            for (; j + 2 <= je; j += 2) {
+   124	+                float2 x0 = read_packed(packed, qs);
+   125	+                qs += P;
+   126	+                float2 x1 = read_packed(packed, qs);
+   127	+                qs += P;
+   128	+                a0.add(x0);
+   129	+                a1.add(x1);
+   130	+            }
+   131	+
+   132	+            if (j < je) {
+   133	+                a0.add(read_packed(packed, qs));
+   134	+            }
+   135	+        }
+   136	+
+   137	+        // Open last segment, from event open_from to the end of the data (INT32_MAX: nothing left).
+   138	+        Q q = limit + 1;
+   139	+
+   140	+        if (open_from != INT_MAX) {
+   141	+            q = q0 + (Q)open_from * P;
+   142	+
+   143	+            if ((open_from & 1) && q <= limit) {
+   144	+                a1.add(read_packed(packed, q));
+   145	+                q += P;
+   146	+            }
+   147	+        }
+   148	 
+   149	         // q is biased by KF_HALF throughout.
+   150	         //
+   151	@@ -758,7 +820,8 @@ static int launch_batch(
+   152	     int min_ses,
+   153	     Candidates *lists,
+   154	     int2 *dense,
+   155	-    Output *out)
+   156	+    Output *out,
+   157	+    const kgs_runs &runs)
+   158	 {
+   159	     if (step == KF_ONE) {
+   160	         static int tu = -1, tt = 0, tp = 0;
+   161	@@ -772,7 +835,7 @@ static int launch_batch(
+   162	         const size_t sh = (size_t)MAX_EVENTS * sizeof(int);
+   163	 #define KR_SV(U_, TB_, PO_) do { auto kf = screen_kernel<T, true, U_, TB_, PO_>; \
+   164	             if (TB_) cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh); \
+   165	-            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense); } while (0)
+   166	+            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense, runs); } while (0)
+   167	         if (tu == 0) KR_SV(0, false, 0);
+   168	         else if (tu == 4 && !tt && !tp) KR_SV(4, false, 0);
+   169	         else if (tu == 4 && !tt && tp) KR_SV(4, false, 2);
+   170	@@ -786,7 +849,7 @@ static int launch_batch(
+   171	     } else {
+   172	         screen_kernel<T, false><<<np, T>>>(
+   173	             packed, plans, last, step,
+   174	-            min_ses, lists, dense);
+   175	+            min_ses, lists, dense, runs);
+   176	     }
+   177	 
+   178	     CF_CUDA(cudaGetLastError());
+   179	@@ -916,6 +979,23 @@ static int run(
+   180	         hh[i] = __floats2half2_rn(x, y);
+   181	     }
+   182	 
+   183	+    // Zero-weight runs of the packed data (both halves +-0): what the screen may skip (kfold_gapskip.h).
+   184	+    // KR_SCREEN_GAPSKIP=0 turns it off (timing comparisons; results are the same either way).
+   185	+    kgs_runs runs;
+   186	+    runs.count = 0;
+   187	+    for (int k = 0; k < KGS_MAX_RUNS; ++k) runs.start[k] = runs.end[k] = 0;
+   188	+    {
+   189	+        static int gapskip = getenv("KR_SCREEN_GAPSKIP") ? atoi(getenv("KR_SCREEN_GAPSKIP")) : 1;
+   190	+        if (gapskip) {
+   191	+            std::vector<unsigned char> zero((size_t)n);
+   192	+            for (int i = 0; i < n; ++i) {
+   193	+                float2 v = __half22float2(hh[i]);
+   194	+                zero[i] = (v.x == 0.0f && v.y == 0.0f);
+   195	+            }
+   196	+            kgs_find_runs(zero.data(), n, &runs);
+   197	+        }
+   198	+    }
+   199	+
+   200	     std::vector<Output> results((size_t)n_periods);
+   201	 
+   202	     static thread_local CachedBuffer<float2> df;
+   203	@@ -968,12 +1048,12 @@ static int run(
+   204	             status = launch_batch<128>(
+   205	                 dh.p, df.p, dp.p + base, nb,
+   206	                 last, step, min_ses,
+   207	-                dc.p, dense.p, dout.p + base);
+   208	+                dc.p, dense.p, dout.p + base, runs);
+   209	         } else {
+   210	             status = launch_batch<256>(
+   211	                 dh.p, df.p, dp.p + base, nb,
+   212	                 last, step, min_ses,
+   213	-                dc.p, dense.p, dout.p + base);
+   214	+                dc.p, dense.p, dout.p + base, runs);
+   215	         }
+   216	 
+   217	         if (status != 0)
+   218	diff --git a/src/kfold_gapskip.h b/src/kfold_gapskip.h
+   219	new file mode 100644
+   220	index 00000000..74e43a50
+   221	--- /dev/null
+   222	+++ b/src/kfold_gapskip.h
+   223	@@ -0,0 +1,90 @@
+   224	+/* kfold_gapskip: event ranges of a fold that lie wholly inside a zero-weight run, for every phase.
+   225	+ *
+   226	+ * The screening fold (src/kfold_cuda_screen.cu) reads, for period P and phase i, the samples
+   227	+ * (q0(i) + j*P) >> KF_SHIFT for events j = 0, 1, ..., with q0(i) = i*step + KF_HALF, i < n_phases.
+   228	+ * A sample whose packed correlation and normalization are both zero adds exactly nothing to the FP32
+   229	+ * accumulators (x + 0 == x bit for bit; the valid-sample count only counts normalization > 0). Stars
+   230	+ * with long gaps (KBonus background sources: off-stamp quarters; any star: missing quarters) spend much
+   231	+ * of the fold reading such samples. For a zero run [s, e) of samples, every phase's event j is inside
+   232	+ * the run when
+   233	+ *     (KF_HALF + j*P) >> KF_SHIFT >= s          (smallest position: phase 0)
+   234	+ *     (qmax    + j*P) >> KF_SHIFT <= e - 1      (largest position: qmax = q0(n_phases - 1))
+   235	+ * so events ja..jb (inclusive) can be skipped for all phases of this period. Events keep their index:
+   236	+ * even events still go to accumulator 0 and odd ones to accumulator 1, in the original order, so the
+   237	+ * sums, the certified bounds and therefore the screen's candidates are unchanged bit for bit.
+   238	+ * No assumption on the duration list or period grid: the runs come from the data of each fold call.
+   239	+ *
+   240	+ * Shared by the CUDA kernel (KGS_FN = __device__ inline) and the CPU unit test tests/c/test_gapskip.c. */
+   241	+#ifndef KFOLD_GAPSKIP_H
+   242	+#define KFOLD_GAPSKIP_H
+   243	+#include <stdint.h>
+   244	+
+   245	+#ifndef KGS_FN
+   246	+#define KGS_FN static inline
+   247	+#endif
+   248	+#ifndef KGS_SHIFT
+   249	+#define KGS_SHIFT 40
+   250	+#endif
+   251	+
+   252	+#define KGS_MAX_RUNS 8        /* zero runs kept per fold call (the longest ones) */
+   253	+#define KGS_MIN_RUN 512       /* shorter runs are not worth a segment */
+   254	+
+   255	+typedef struct { int32_t start[KGS_MAX_RUNS], end[KGS_MAX_RUNS]; int32_t count; } kgs_runs;   /* [start, end) samples, ascending, disjoint */
+   256	+
+   257	+/* Skip range of one run for one period: events *ja..*jb (inclusive); returns 0 when there is none.
+   258	+ * P > 0; 0 <= s < e; qmax >= KF_HALF is the largest biased start position over the phases folded. */
+   259	+KGS_FN int kgs_skip_range(int64_t P, int64_t qmax, int32_t s, int32_t e, int32_t *ja, int32_t *jb)
+   260	+{
+   261	+    const int64_t half = (int64_t)1 << (KGS_SHIFT - 1);
+   262	+    /* j*P + half >= s << SHIFT   <=>   j >= ceil(((s << SHIFT) - half) / P), and j >= 0 */
+   263	+    int64_t lo = ((int64_t)s << KGS_SHIFT) - half;
+   264	+    int64_t a = lo <= 0 ? 0 : (lo + P - 1) / P;
+   265	+    /* j*P + qmax < e << SHIFT   <=>   j <= floor(((e << SHIFT) - 1 - qmax) / P) */
+   266	+    int64_t hi = ((int64_t)e << KGS_SHIFT) - 1 - qmax;
+   267	+    if (hi < 0) return 0;
+   268	+    int64_t b = hi / P;
+   269	+    if (b < a || a > INT32_MAX) return 0;
+   270	+    if (b > INT32_MAX) b = INT32_MAX;
+   271	+    *ja = (int32_t)a; *jb = (int32_t)b;
+   272	+    return 1;
+   273	+}
+   274	+
+   275	+/* Keep-segments of the event index for one period: closed segments [kb[r], ke[r]) for r < nclosed, then
+   276	+ * an open last segment starting at *open (its end is the fold's own end-of-data test). Every event of a
+   277	+ * closed segment exists for every phase (it precedes a sample of a run inside the data). Returns nclosed.
+   278	+ * Runs must be ascending and disjoint, which makes the skip ranges ascending and disjoint too. */
+   279	+KGS_FN int kgs_segments(const kgs_runs *runs, int64_t P, int64_t qmax, int32_t *kb, int32_t *ke, int32_t *open)
+   280	+{
+   281	+    int n = 0; int32_t next = 0;
+   282	+    for (int r = 0; r < runs->count; ++r) {
+   283	+        int32_t ja, jb;
+   284	+        if (!kgs_skip_range(P, qmax, runs->start[r], runs->end[r], &ja, &jb)) continue;
+   285	+        if (ja < next) ja = next;                 /* cannot happen for disjoint runs; keeps segments ordered */
+   286	+        if (jb < ja) continue;
+   287	+        kb[n] = next; ke[n] = ja; ++n;            /* may be empty (ja == next): harmless */
+   288	+        if (jb == INT32_MAX) { *open = INT32_MAX; return n; }
+   289	+        next = jb + 1;
+   290	+    }
+   291	+    *open = next;
+   292	+    return n;
+   293	+}
+   294	+
+   295	+/* Host side: the up to KGS_MAX_RUNS longest runs (>= KGS_MIN_RUN samples) of zero[i] != 0, ascending. */
+   296	+static inline void kgs_find_runs(const unsigned char *zero, int32_t n, kgs_runs *out)
+   297	+{
+   298	+    int32_t bs[KGS_MAX_RUNS], be[KGS_MAX_RUNS]; int cnt = 0;
+   299	+    for (int32_t i = 0; i < n;) {
+   300	+        if (!zero[i]) { ++i; continue; }
+   301	+        int32_t s = i; while (i < n && zero[i]) ++i;
+   302	+        int32_t len = i - s;
+   303	+        if (len < KGS_MIN_RUN) continue;
+   304	+        if (cnt < KGS_MAX_RUNS) { bs[cnt] = s; be[cnt] = i; ++cnt; }
+   305	+        else {                                   /* replace the shortest kept run if this one is longer */
+   306	+            int m = 0; for (int k = 1; k < cnt; ++k) if (be[k] - bs[k] < be[m] - bs[m]) m = k;
+   307	+            if (len > be[m] - bs[m]) { for (int k = m; k + 1 < cnt; ++k) { bs[k] = bs[k + 1]; be[k] = be[k + 1]; } bs[cnt - 1] = s; be[cnt - 1] = i; }
+   308	+        }
+   309	+    }
+   310	+    out->count = cnt;                             /* kept in scan order = ascending (removal keeps order) */
+   311	+    for (int k = 0; k < KGS_MAX_RUNS; ++k) { out->start[k] = k < cnt ? bs[k] : 0; out->end[k] = k < cnt ? be[k] : 0; }
+   312	+}
+   313	+#endif
+   314	diff --git a/tests/c/test_gapskip.c b/tests/c/test_gapskip.c
+   315	new file mode 100644
+   316	index 00000000..2d2d62bb
+   317	--- /dev/null
+   318	+++ b/tests/c/test_gapskip.c
+   319	@@ -0,0 +1,106 @@
+   320	+/* CPU check of src/kfold_gapskip.h: the screening fold's phase loop with and without gap skipping must
+   321	+ * give the same accumulators bit for bit (sums, absolute sums, valid counts, per accumulator), for unit
+   322	+ * and fractional phase steps, runs at the start, middle and end of the data, and -0.0 samples.
+   323	+ * The loops below mirror screen_kernel in src/kfold_cuda_screen.cu (generic path). No GPU needed. */
+   324	+#include "../../src/kfold_gapskip.h"
+   325	+#include <math.h>
+   326	+#include <stdio.h>
+   327	+#include <stdlib.h>
+   328	+#include <string.h>
+   329	+
+   330	+#define SHIFT KGS_SHIFT
+   331	+#define HALF ((int64_t)1 << (SHIFT - 1))
+   332	+typedef struct { float n, d, a; int count; } acc;
+   333	+static void add(acc *A, float x, float y) { A->n += x; A->d += y; A->a += fabsf(x); A->count += (y > 0.0f); }
+   334	+static uint64_t st = 0x9E3779B97F4A7C15ull;
+   335	+static double urand(void) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (double)(st >> 11) / 9007199254740992.0; }
+   336	+
+   337	+static void plain(const float *x, const float *y, int64_t q0, int64_t P, int64_t limit, acc *a0, acc *a1) {
+   338	+  int64_t q = q0;
+   339	+  while (q <= limit - P) {
+   340	+    int k0 = (int)(q >> SHIFT); q += P; int k1 = (int)(q >> SHIFT); q += P;
+   341	+    add(a0, x[k0], y[k0]); add(a1, x[k1], y[k1]);
+   342	+  }
+   343	+  if (q <= limit) { int k = (int)(q >> SHIFT); add(a0, x[k], y[k]); }
+   344	+}
+   345	+static long reads_skip, reads_plain;
+   346	+static void skipping(const float *x, const float *y, int64_t q0, int64_t P, int64_t limit, int nclosed,
+   347	+                     const int32_t *kb, const int32_t *ke, int32_t open, acc *a0, acc *a1) {
+   348	+  for (int r = 0; r < nclosed; ++r) {
+   349	+    int j = kb[r]; const int je = ke[r]; int64_t qs = q0 + (int64_t)j * P;
+   350	+    if ((j & 1) && j < je) { int k = (int)(qs >> SHIFT); add(a1, x[k], y[k]); qs += P; ++j; reads_skip++; }
+   351	+    for (; j + 2 <= je; j += 2) {
+   352	+      int k0 = (int)(qs >> SHIFT); qs += P; int k1 = (int)(qs >> SHIFT); qs += P;
+   353	+      add(a0, x[k0], y[k0]); add(a1, x[k1], y[k1]); reads_skip += 2;
+   354	+    }
+   355	+    if (j < je) { int k = (int)(qs >> SHIFT); add(a0, x[k], y[k]); reads_skip++; }
+   356	+  }
+   357	+  int64_t q = limit + 1;
+   358	+  if (open != INT32_MAX) {
+   359	+    q = q0 + (int64_t)open * P;
+   360	+    if ((open & 1) && q <= limit) { int k = (int)(q >> SHIFT); add(a1, x[k], y[k]); q += P; reads_skip++; }
+   361	+  }
+   362	+  while (q <= limit - P) {
+   363	+    int k0 = (int)(q >> SHIFT); q += P; int k1 = (int)(q >> SHIFT); q += P;
+   364	+    add(a0, x[k0], y[k0]); add(a1, x[k1], y[k1]); reads_skip += 2;
+   365	+  }
+   366	+  if (q <= limit) { int k = (int)(q >> SHIFT); add(a0, x[k], y[k]); reads_skip++; }
+   367	+}
+   368	+
+   369	+int main(void) {
+   370	+  long bad = 0, cases = 0, skipped_ranges = 0;
+   371	+  for (int trial = 0; trial < 60; ++trial) {
+   372	+    int n = 3000 + (int)(urand() * 40000);
+   373	+    float *x = malloc(n * sizeof *x), *y = malloc(n * sizeof *y);
+   374	+    unsigned char *z = malloc(n);
+   375	+    for (int i = 0; i < n; ++i) { x[i] = (float)(urand() * 2 - 1); y[i] = (float)(urand() + 0.01); }
+   376	+    int nr = (int)(urand() * 12);
+   377	+    for (int r = 0; r < nr; ++r) {                 /* zero runs, some touching the ends, some short */
+   378	+      int len = urand() < 0.3 ? (int)(urand() * 400) : 500 + (int)(urand() * n / 3);
+   379	+      int s = (int)(urand() * n); if (urand() < 0.15) s = 0; if (urand() < 0.15) s = n - len;
+   380	+      if (s < 0) s = 0;
+   381	+      for (int i = s; i < s + len && i < n; ++i) { x[i] = urand() < 0.5 ? 0.0f : -0.0f; y[i] = 0.0f; }
+   382	+    }
+   383	+    for (int i = 0; i < n; ++i) z[i] = (x[i] == 0.0f && y[i] == 0.0f);
+   384	+    kgs_runs runs; kgs_find_runs(z, n, &runs);
+   385	+    for (int r = 0; r < runs.count; ++r) {         /* runs: inside the data, all zero, ascending, disjoint */
+   386	+      if (runs.start[r] < 0 || runs.end[r] > n || runs.end[r] - runs.start[r] < KGS_MIN_RUN) bad++;
+   387	+      if (r && runs.start[r] < runs.end[r - 1]) bad++;
+   388	+      for (int i = runs.start[r]; i < runs.end[r]; ++i) if (!z[i]) { bad++; break; }
+   389	+    }
+   390	+    int64_t last = (int64_t)(n - 1) << SHIFT, limit = last + HALF;
+   391	+    for (int pi = 0; pi < 300; ++pi) {
+   392	+      double Pd = pi < 20 ? 3.0 + urand() * 30 : (pi < 200 ? 30 + urand() * 600 : 600 + urand() * (n / 3.0));
+   393	+      int64_t P = (int64_t)llround(Pd * (double)((int64_t)1 << SHIFT));
+   394	+      double sd = (pi % 3 == 0) ? 1.0 : 0.05 + urand() * 0.95;
+   395	+      int64_t step = (pi % 3 == 0) ? ((int64_t)1 << SHIFT) : (int64_t)llround(sd * (double)((int64_t)1 << SHIFT));
+   396	+      int64_t nph = (P + step - 1) / step;
+   397	+      int end = (int)nph; if (urand() < 0.2) end = 1 + (int)(urand() * (double)(nph - 1));   /* partial plans (active < nph) */
+   398	+      int32_t kb[KGS_MAX_RUNS], ke[KGS_MAX_RUNS], open;
+   399	+      int nc = kgs_segments(&runs, P, (int64_t)(end - 1) * step + HALF, kb, ke, &open);
+   400	+      skipped_ranges += nc;
+   401	+      int stride = end > 400 ? end / 200 : 1;
+   402	+      for (int i = 0; i < end; i += stride) {
+   403	+        int64_t q0 = (int64_t)i * step + HALF;
+   404	+        acc p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, s0 = {0, 0, 0, 0}, s1 = {0, 0, 0, 0};
+   405	+        plain(x, y, q0, P, limit, &p0, &p1);
+   406	+        reads_plain += (limit - q0) / P + 1;
+   407	+        skipping(x, y, q0, P, limit, nc, kb, ke, open, &s0, &s1);
+   408	+        cases++;
+   409	+        if (memcmp(&p0, &s0, sizeof p0) || memcmp(&p1, &s1, sizeof p1)) {
+   410	+          if (bad < 5) fprintf(stderr, "mismatch trial %d P %.3f step %.3f phase %d\n", trial, Pd, sd, i);
+   411	+          bad++;
+   412	+        }
+   413	+      }
+   414	+      { int i = end - 1; int64_t q0 = (int64_t)i * step + HALF;        /* the last phase always */
+   415	+        acc p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, s0 = {0, 0, 0, 0}, s1 = {0, 0, 0, 0};
+   416	+        plain(x, y, q0, P, limit, &p0, &p1); skipping(x, y, q0, P, limit, nc, kb, ke, open, &s0, &s1); cases++;
+   417	+        reads_plain += (limit - q0) / P + 1;
+   418	+        if (memcmp(&p0, &s0, sizeof p0) || memcmp(&p1, &s1, sizeof p1)) bad++; }
+   419	+    }
+   420	+    free(x); free(y); free(z);
+   421	+  }
+   422	+  printf("GAPSKIP: %ld phase folds, %ld mismatches, %ld skip ranges used, reads %.1f%% of the plain loop\n",
+   423	+         cases, bad, skipped_ranges, 100.0 * reads_skip / (double)reads_plain);
+   424	+  return bad != 0 || skipped_ranges == 0;
+   425	+}
+
+
+===== FILE: llm/facts/rev5/A_vet_secmode.diff (67 lines) =====
+     1	diff --git a/tests/py/test_vet_v25.py b/tests/py/test_vet_v25.py
+     2	index 31b10cfa..02aeb919 100644
+     3	--- a/tests/py/test_vet_v25.py
+     4	+++ b/tests/py/test_vet_v25.py
+     5	@@ -184,3 +184,13 @@ def test_v25_no_secondary_local_false_alarms_in_red_noise():
+     6	 def test_v25_scan_one_window_no_crash():
+     7	     o = run(lc_with(13, 0.6, 5.5, 2000e-6), P=0.6, ep=EP, dur_h=5.5)      # dur / P ~ 0.38: at most a window or two
+     8	     assert not str(o['fails']).startswith('error'), o
+     9	+
+    10	+
+    11	+def test_v25_sec_modes():
+    12	+    k = dict(sec_sig=7.2, null_chi2red=13.8, sec_depth_ppm=55.0, depth_ppm=145.0, sec_phase=0.632, period_d=8.4,
+    13	+             duration_h=1.87, occ_max_frac=0.0005)
+    14	+    run_ = lambda m, **x: (lambda o: (vp.verdict(o, 3, cuts={'sec_mode': m}), o)[1])(dict(BASE, **dict(k, **x)))
+    15	+    assert 'secondary' not in run_('scaled')['fails'].split()
+    16	+    assert 'secondary' in run_('raw')['fails'].split()
+    17	+    assert 'secondary' in run_('tier', sec_sig=3.5)['fails'].split() and 'secondary' not in run_('raw', sec_sig=3.5)['fails'].split()
+    18	+    assert 'secondary' not in run_('tier', sec_sig=3.5, sec_depth_ppm=12.0)['fails'].split()   # 8 % < 10 %
+    19	diff --git a/tools/analysis/vet_periodic.py b/tools/analysis/vet_periodic.py
+    20	index 2797bb09..09c6e41c 100644
+    21	--- a/tools/analysis/vet_periodic.py
+    22	+++ b/tools/analysis/vet_periodic.py
+    23	@@ -922,6 +922,7 @@ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season
+    24	 KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+    25	 
+    26	 
+    27	+SEC_MODE = 'scaled'      # v2.5 secondary significance mode (verdict cuts['sec_mode'] / --sec-mode): scaled | raw | tier
+    28	 SEC_SCAN_CUT = 4.0       # v2.5 secondary-local: significance of the secondary against its own phase scan
+    29	 
+    30	 
+    31	@@ -947,7 +948,15 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
+    32	     if g('odd_even_sig') >= 3: f.append('odd-even')
+    33	     # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
+    34	     # transit depth, eclipsing-binary secondaries usually far more
+    35	-    if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'):
+    36	+    # secondary significance (v2.5 sec_mode, coordinator / Gemini review): 'scaled' (v2.4, sec_sig / sqrt(scale)),
+    37	+    # 'raw' (sec_sig as measured: noise_per_window already takes the larger of white and red noise, so dividing by the
+    38	+    # per-transit chi2 scale may count the red noise twice), 'tier' (raw, plus raw >= 3 when sec / depth >= 0.10)
+    39	+    mode = cu.get('sec_mode', SEC_MODE)
+    40	+    ss = g('sec_sig') if mode in ('raw', 'tier') else g('sec_sig') / math.sqrt(scale)
+    41	+    sec_hit = ss >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+    42	+    if mode == 'tier' and not sec_hit:
+    43	+        sec_hit = g('sec_sig') >= 3 and g('sec_depth_ppm') >= 0.10 * g('depth_ppm')
+    44	+    if sec_hit:
+    45	         # v2.5: a secondary at phase 0.5 (within half a duration, the scan's resolution) no deeper than a planet's
+    46	         # occultation can be (occ_max_frac, an upper bound from the period and duration: albedo 1 + no-redistribution
+    47	         # dayside, so no further error margin) is the planet's own occultation: a warning (Kepler-10 b). Only short
+    48	@@ -1144,6 +1153,8 @@ def main():
+    49	     ap.add_argument('--season-max-p', type=pos_float, default=V22_CUTS['season_p'], help='season chi2 p below this ... (1e-3)')
+    50	     ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
+    51	     ap.add_argument('--kbonus', action='store_true', help='KBonus background sources: no SAP/PDC test, snr on clipped events')
+    52	+    ap.add_argument('--sec-mode', default=SEC_MODE, choices=('scaled', 'raw', 'tier'),
+    53	+                    help='secondary significance: scaled (v2.4, / sqrt(null_chi2red)), raw, tier (raw + >= 3 sigma at >= 10 %% depth)')
+    54	     ap.add_argument('--legacy-rows', action='store_true', help='rows from versions before 2.4: a missing snr_clip only warns (no-snr-clip)')
+    55	     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
+    56	     a = ap.parse_args()
+    57	@@ -1156,7 +1167,9 @@ def main():
+    58	         cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
+    59	     if a.legacy_rows:
+    60	         cuts['legacy'] = 1
+    61	-    cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
+    62	+    if a.sec_mode != SEC_MODE:
+    63	+        cuts['sec_mode'] = a.sec_mode
+    64	+    cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join((f'{k}={v:g}' if isinstance(v, (int, float)) else f'{k}={v}') for k, v in cuts.items())
+    65	     print('vet_periodic', cfg, file=sys.stderr)
+    66	     known = {}
+    67	     if a.known:

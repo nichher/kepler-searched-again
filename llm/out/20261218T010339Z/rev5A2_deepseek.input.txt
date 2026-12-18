@@ -1,0 +1,1427 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+You are reviewing a batch of recent changes (unified diffs, one file per feature branch) to a Kepler DR25 transit-search rerun (Python vetter, analysis tools, bash runner scripts, GitHub Actions workflows that rent GPU machines).
+
+For each diff, report only REAL bugs: wrong results, crashes, silent data loss, wrong statistics, shell quoting/variable-export errors, misconfigured paid-machine selection, or tests that cannot fail. Ignore style, naming, docs and hypothetical future misuse.
+
+For each finding give: diff file name, file, line (diff context), severity (high/medium/low), a one-sentence failure scenario with concrete inputs, and a minimal fix. If a commit looks correct, say "<hash>: no bugs found". Be concise; do not restate the code.
+
+
+===== FILE: llm/facts/rev5/A_bigrun_paid.diff (1013 lines) =====
+     1	diff --git a/.github/workflows/bigrun-dry.yml b/.github/workflows/bigrun-dry.yml
+     2	new file mode 100644
+     3	index 00000000..c51b4dc2
+     4	--- /dev/null
+     5	+++ b/.github/workflows/bigrun-dry.yml
+     6	@@ -0,0 +1,70 @@
+     7	+name: Big run dry run (free runner, CPU fold, no spend)
+     8	+# push to branch bigrun that changes bigrun-dry.conf -> SHARDS jobs run the whole per-source bundle
+     9	+# (scripts/bigrun_star.sh: one download, normal/flip/scramble/inject passes, anomaly add-on) on LIST with the CPU build
+    10	+# of kr_search, then tools/bigrun/postprocess.sh on the results. Timings go to the job log (per pass, per add-on).
+    11	+on:
+    12	+  push:
+    13	+    branches: [bigrun]
+    14	+    paths: [bigrun-dry.conf]
+    15	+  workflow_dispatch:
+    16	+permissions:
+    17	+  contents: read
+    18	+jobs:
+    19	+  shard:
+    20	+    runs-on: ubuntu-24.04
+    21	+    timeout-minutes: 300
+    22	+    strategy:
+    23	+      fail-fast: false
+    24	+      max-parallel: 4
+    25	+      matrix:
+    26	+        shard: [0, 1, 2, 3]
+    27	+    steps:
+    28	+      - uses: actions/checkout@v4
+    29	+        with:
+    30	+          persist-credentials: false
+    31	+      - name: Toolchain
+    32	+        run: |
+    33	+          sudo apt-get update -qq
+    34	+          sudo apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal libfftw3-dev bc time
+    35	+          python3 -m pip install --quiet --break-system-packages numpy astropy scipy matplotlib pandas
+    36	+      - name: Cache NASA code
+    37	+        uses: actions/cache@v4
+    38	+        with:
+    39	+          path: third_party/kepler-pipeline
+    40	+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+    41	+      - name: Fetch NASA code and build (mex + CPU kr_search)
+    42	+        run: |
+    43	+          scripts/get_nasa_code.sh
+    44	+          make mex gapfill-mex prefold-shims build/whiten.o kbonus-mex
+    45	+          gcc -O3 -march=native -fopenmp -c src/kfold.c -o /tmp/kfold.o
+    46	+          gcc -O3 -c src/whiten.c -o /tmp/whiten.o
+    47	+          g++ -O3 -march=native -std=c++17 -fopenmp -DFOLD_CPU -x c++ tools/kr_search.cu -x none /tmp/kfold.o /tmp/whiten.o -o build/kr_search -lfftw3 -lm
+    48	+      - name: Bundle per source
+    49	+        run: |
+    50	+          set -u; source bigrun-dry.conf
+    51	+          export KB_LIST=$LIST KB_FLUX=flat KB_MIN_PSFFRAC=0.5 KB_MIN_QUARTERS=2 BR_CACHE=$RUNNER_TEMP/brcache WORK_ROOT=$RUNNER_TEMP/work
+    52	+          export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c SEARCH_TIMEOUT=3000 OMP_NUM_THREADS=$(nproc)
+    53	+          export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims KR_TABLE_BIN=1
+    54	+          export BR_PASSES BR_LONGDUR BR_ANOM BR_INJ_MOD BR_KEEP_CACHE=1
+    55	+          out=res; mkdir -p "$out"
+    56	+          grep -v '^#' "$PIDS" | awk -v n="$SHARDS" -v i="${{ matrix.shard }}" '(NR - 1) % n == i { print $1 }' > /tmp/shard.txt
+    57	+          echo "$(wc -l < /tmp/shard.txt) sources, $(nproc) CPUs"
+    58	+          while read -r p; do
+    59	+            /usr/bin/time -f "wall %e s" bash scripts/bigrun_star.sh "$p" "$out" 2>&1 | tail -1
+    60	+            echo "== $p"; cat "$out/stars/$p.txt" 2>/dev/null | cut -c1-220
+    61	+          done < /tmp/shard.txt
+    62	+      - name: Post-processing (vet all passes on the cached light curves, glitch veto, go/stop)
+    63	+        if: always()
+    64	+        run: |
+    65	+          source bigrun-dry.conf
+    66	+          python3 -m pip install --quiet --break-system-packages numpy astropy scipy matplotlib pandas
+    67	+          BR_CACHE=$RUNNER_TEMP/brcache VET_JOBS=$(nproc) bash tools/bigrun/postprocess.sh res "$LIST" data/known/all_known_signals.csv || echo "postprocess exit $?"
+    68	+          for d in res/post/*/; do echo "== $d"; tail -3 "$d/summary.txt" 2>/dev/null; tail -2 "$d/driver.log" 2>/dev/null; done
+    69	+          head -5 res/post/glitch_veto.csv 2>/dev/null
+    70	+          echo "== timing summary"
+    71	+          cat res/stars/*.txt | awk '$1 == "pass" { n[$2]++; for (i = 3; i < NF; i++) if ($i == "secs") s[$2] += $(i + 1) }
+    72	+            $1 == "addon" { for (i = 3; i < NF; i++) if ($i == "secs") { na[$2]++; sa[$2] += $(i + 1) } }
+    73	+            $1 == "timing" { nd++; dl += $3 }
+    74	+            END { for (k in n) printf "pass %-9s n %3d mean %.1f s\n", k, n[k], (n[k] ? s[k] / n[k] : 0);
+    75	+                  for (k in na) printf "addon %-8s n %3d mean %.1f s\n", k, na[k], sa[k] / na[k];
+    76	+                  printf "download+convert n %d mean %.1f s\n", nd, (nd ? dl / nd : 0) }'
+    77	diff --git a/.github/workflows/bigrun-vast.yml b/.github/workflows/bigrun-vast.yml
+    78	new file mode 100644
+    79	index 00000000..95fd7d9b
+    80	--- /dev/null
+    81	+++ b/.github/workflows/bigrun-vast.yml
+    82	@@ -0,0 +1,118 @@
+    83	+name: Big background-star run on Vast.ai (spends money in bench mode; docs/bigrun_plan.md)
+    84	+# KBonus stretch goal (docs/background_stars.md). push to branch kbonus-vast -> settings in kbonus-vast.conf.
+    85	+# Same machinery as vast.yml, but results stay in this run's artifact (nothing is pushed to pilot-results).
+    86	+# ACTION=offers lists the cheapest offers (no spend);
+    87	+# ACTION=bench rents one machine per GPU type (scripts/vast_bench.sh), runs part of LIST, copies the
+    88	+# results to branch pilot-results (results/$STAGE/) and destroys every machine it rented.
+    89	+on:
+    90	+  push:
+    91	+    branches: [bigrun-launch]
+    92	+    paths: [bigrun-vast.conf]
+    93	+permissions:
+    94	+  contents: write          # incremental pushes of verified results to branch pilot-results (rented machines never get the token)
+    95	+concurrency:                 # runs may overlap: each run labels its machines kr<run id>-... and cleans up only those
+    96	+  group: bigrun-vast-${{ github.run_id }}
+    97	+  cancel-in-progress: false
+    98	+jobs:
+    99	+  vast:
+   100	+    runs-on: ubuntu-24.04
+   101	+    timeout-minutes: 360
+   102	+    env:
+   103	+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+   104	+      GH_TOKEN: ${{ github.token }}
+   105	+      KLAB: br${{ github.run_id }}
+   106	+    steps:
+   107	+      - uses: actions/checkout@v4
+   108	+        with:
+   109	+          persist-credentials: false
+   110	+      - name: Vast CLI and SSH key
+   111	+        run: |
+   112	+          pip install -q vastai==1.14.0
+   113	+          vastai set api-key "$VAST_API_KEY" > /dev/null
+   114	+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+   115	+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-$GITHUB_RUN_ID"
+   116	+      - name: Offers
+   117	+        run: |
+   118	+          source bigrun-vast.conf
+   119	+          for g in $GPUS RTX_A4000 RTX_A5000 RTX_5090 L4 RTX_4070_Ti; do
+   120	+            echo "== $g"
+   121	+            vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=200 disk_space>=40 verified=true rentable=true" -o 'dph_total' --raw \
+   122	+              | jq -r '.[0:4][] | "  $\(.dph_total * 1000 | round / 1000)/h  \(.cpu_cores_effective | floor) CPUs \(.cpu_name)  \(.cpu_ram / 1024 | floor) GB  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
+   123	+          done
+   124	+      - name: GPU test (ACTION=gputest)
+   125	+        if: always()
+   126	+        run: |
+   127	+          set -u; source bigrun-vast.conf
+   128	+          [ "$ACTION" = gputest ] || { echo "ACTION=$ACTION"; exit 0; }
+   129	+          r=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>&1 || true); kid=$(echo "$r" | jq -r '.id // .key.id // empty' 2>/dev/null || true); echo "ssh key: ${kid:-not parsed: $(echo "$r" | head -c 200)}"; echo "$kid" > /tmp/ssh_key_id
+   130	+          export TEST_SCRIPT MAX_RATE MIN_CPU
+   131	+          declare -A rank; i=0
+   132	+          for g in $GPUS; do r=${rank[$g]:-0}; rank[$g]=$((r + 1)); bash scripts/vast_gpu_test.sh "$g" "$r" > /tmp/gt_$i.log 2>&1 & i=$((i + 1)); sleep 15; done; wait
+   133	+          for j in $(seq 0 $((i - 1))); do cat /tmp/gt_$j.log; done
+   134	+      - name: Bench
+   135	+        if: always()
+   136	+        run: |
+   137	+          set -u; source bigrun-vast.conf
+   138	+          [ "$ACTION" = bench ] || { echo "ACTION=$ACTION: nothing rented"; exit 0; }
+   139	+          kid=$(vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
+   140	+          echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
+   141	+          source scripts/res_git.sh
+   142	+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+   143	+          res_setup
+   144	+          # every PUSH_MIN minutes, and by each machine before it is destroyed: commit + push res/ (flock-serialised)
+   145	+          export RES_PUSH_HOOK="cd $PWD && flock /tmp/res_push.lock bash -c 'source scripts/res_git.sh; res_push \"bigrun $STAGE machine done\"'"
+   146	+          ( while sleep $(( ${PUSH_MIN:-15} * 60 )); do flock /tmp/res_push.lock bash -c "source scripts/res_git.sh; res_push 'bigrun $STAGE live $(date -u +%FT%TZ)'" >> /tmp/push.log 2>&1; done ) &
+   147	+          pusher=$!
+   148	+          [ -f res/ledger.csv ] || echo "utc,stage,pod,id,gpu,rate,hours,reserved,tag,commit" > res/ledger.csv
+   149	+          export STAGE MIN_CPU MAX_RATE RUN_MIN HOURS MODE PIPELINE POD_ENV BUDGET_TAG PULL_MIN NUM_GPUS EXTRA_Q SKIP_GEO; export MIN_INET="${MIN_INET:-200}" MIN_DISK="${MIN_DISK:-40}"
+   150	+          n=$(echo $GPUS | wc -w); i=0
+   151	+          declare -A rank
+   152	+          for g in $GPUS; do                      # a type listed k times gets its k cheapest offers
+   153	+            r=${rank[$g]:-0}; rank[$g]=$((r + 1))
+   154	+            awk -v n="$n" -v i="$i" '(NR - 1) % n == i' "$LIST" > /tmp/list_$i.txt
+   155	+            ( skipo=""; skip="${SKIP_IPS:-137.175.22.196 38.34.175.110}"   # a host that never answers SSH or a lost offer: rent another (kbprof, 2026-12-16)
+   156	+              for t in 1 2 3; do
+   157	+                rc=0; SKIP_IPS="$skip" SKIP_OFFERS="$skipo" bash scripts/kbonus_vast_machine.sh "$g" /tmp/list_$i.txt "$r" >> /tmp/bench_$i.log 2>&1 || rc=$?
+   158	+                [ $rc = 2 ] || [ $rc = 3 ] || break
+   159	+                ip=$(grep -oE 'ssh://root@[0-9.]+' /tmp/bench_$i.log | tail -1 | cut -d@ -f2); skip="$skip $ip"; o=$(grep -oE 'offer [0-9]+:' /tmp/bench_$i.log | tail -1 | tr -dc 0-9); skipo="$skipo $o"
+   160	+                echo "[machine $i] attempt $t ended with exit $rc; retrying with another offer (skip $ip)" >> /tmp/bench_$i.log; sleep 15
+   161	+              done ) &
+   162	+            i=$((i + 1)); sleep 20
+   163	+          done
+   164	+          wait
+   165	+          for j in $(seq 0 $((n - 1))); do echo "################ machine $j"; cat /tmp/bench_$j.log; done
+   166	+          # retry list: listed stars with no result file on any machine (live pulls or final batches)
+   167	+          mkdir -p /tmp/got; for b in res/results/$STAGE/*/batches/*.tgz; do [ -f "$b" ] && tar xzf "$b" -C /tmp/got 2>/dev/null; done
+   168	+          { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*stars/*.txt'; } | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/got.txt
+   169	+          mkdir -p res/results/$STAGE                     # exists even when no machine returned anything
+   170	+          grep -E '^[0-9]+$' "$LIST" | sort -u | comm -23 - /tmp/got.txt > res/results/$STAGE/retry.txt
+   171	+          # a source whose summary lists a pass without a result (timeout, stop-new) is retried too; finished passes are kept
+   172	+          # by scripts/search_star.sh's result check, so a retry redoes only the missing passes (no rework)
+   173	+          { find res/results/$STAGE -path '*/live/stars/*.txt'; find /tmp/got -path '*/stars/*.txt' -not -path '*/p_*'; } \
+   174	+            | xargs -r grep -l -E '^pass [a-z]+ (no-result|not-started)' 2>/dev/null | xargs -r -n1 basename | sed 's/\.txt$//' | sort -u > /tmp/partial.txt
+   175	+          sort -u res/results/$STAGE/retry.txt /tmp/partial.txt -o res/results/$STAGE/retry.txt
+   176	+          echo "results $(wc -l < /tmp/got.txt) of $(grep -cE '^[0-9]+$' "$LIST"); partial $(wc -l < /tmp/partial.txt); retry list $(wc -l < res/results/$STAGE/retry.txt) -> res/results/$STAGE/retry.txt"
+   177	+          kill $pusher 2>/dev/null || true
+   178	+          flock /tmp/res_push.lock bash -c "source scripts/res_git.sh; res_push 'bigrun $STAGE final'" || echo "final push failed: results stay in the artifact"
+   179	+      - name: Keep results as an artifact too (if the push failed, nothing is lost)
+   180	+        if: always()
+   181	+        uses: actions/upload-artifact@v4
+   182	+        with:
+   183	+          name: bigrun-vast-${{ github.run_id }}
+   184	+          path: |
+   185	+            res/results
+   186	+            res/ledger.csv
+   187	+            /tmp/bench_*.log
+   188	+            /tmp/push.log
+   189	+          retention-days: 30
+   190	+          if-no-files-found: warn
+   191	+      - name: Clean up (every rented machine destroyed, SSH key removed)
+   192	+        if: always()
+   193	+        run: |
+   194	+          for id in $(vastai show instances --raw | jq -r '.[] | select((.label // "") | startswith(env.KLAB + "-")) | .id'); do
+   195	+            echo "destroying leftover $id"; vastai destroy instance "$id" -y || vastai destroy instance "$id"
+   196	+          done
+   197	+          kid=$(cat /tmp/ssh_key_id 2>/dev/null || true); if [ -n "$kid" ]; then vastai delete ssh-key "$kid" -y 2>/dev/null || true; fi
+   198	+          echo "instances now: $(vastai show instances --raw | jq length)"
+   199	+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // "?"')"
+   200	+          true
+   201	diff --git a/scripts/analysis/known_signals_all.sh b/scripts/analysis/known_signals_all.sh
+   202	index 6109ec7f..62c0b7f4 100755
+   203	--- a/scripts/analysis/known_signals_all.sh
+   204	+++ b/scripts/analysis/known_signals_all.sh
+   205	@@ -19,6 +19,11 @@ def q(sql, name):
+   206	     get(tap + urllib.parse.urlencode({'query': sql, 'format': 'csv'}), name)
+   207	 q('select kepid,kepoi_name,kepler_name,koi_disposition,koi_pdisposition,koi_period,koi_time0bk,koi_duration,koi_depth,koi_prad '
+   208	   'from cumulative', 'cumulative_all.csv')
+   209	+# Confirmed planets that are not KOIs (single/double-transit and TTV-found planets such as KIC 10525077 b,
+   210	+# Kepler-150 f, Kepler-419 c): pscomppars has no kepid, so hosts are mapped by name with the KOI table's
+   211	+# kepler_name column, or parsed from 'KIC nnnn' host names (tools/analysis/single_transit/README.md).
+   212	+q("select pl_name,hostname,pl_orbper,pl_tranmid,pl_trandur,disc_year from pscomppars where disc_facility like '%Kepler%'",
+   213	+  'pscomppars_kepler.csv')
+   214	 for tab in ('q1_q16_tce', 'q1_q17_dr24_tce', 'q1_q17_dr25_tce'):
+   215	     q(f'select kepid,tce_plnt_num,tce_period,tce_time0bk,tce_duration,tce_depth,tce_max_mult_ev from {tab}', f'{tab}.csv')
+   216	 for host in ('https://vizier.cfa.harvard.edu', 'https://vizier.cds.unistra.fr'):
+   217	diff --git a/scripts/bigrun_cached.sh b/scripts/bigrun_cached.sh
+   218	new file mode 100644
+   219	index 00000000..1af69f84
+   220	--- /dev/null
+   221	+++ b/scripts/bigrun_cached.sh
+   222	@@ -0,0 +1,15 @@
+   223	+# download() for scripts/bigrun_star.sh passes (sourced by scripts/star_common.sh via KR_DOWNLOAD_HOOK): the KBonus
+   224	+# source was fetched and converted once into $BR_CACHE/<pid09>/ (same converter and gates as
+   225	+# scripts/kbonus_download.sh); every pass copies those quarter files instead of downloading again.
+   226	+# The period cap and pass count follow scripts/kbonus_download.sh exactly (KB_FULL_QUARTERS, KB_SHORT_PMAX,
+   227	+# KB_PASSES), so a pass here searches what kbonus_star.sh would.
+   228	+download() {
+   229	+  local c=${BR_CACHE:-/root/brcache}/$KICP gq
+   230	+  [ -s "$c/MANIFEST" ] || fail bigrun-cache-missing
+   231	+  cp "$c"/*_llc.fits "$W/fits/" || fail bigrun-cache-copy
+   232	+  gq=$(cat "$c/GOODQ" 2>/dev/null)
+   233	+  if [ -z "${KR_MAX_PERIOD:-}" ] && [ "${gq:-0}" -lt "${KB_FULL_QUARTERS:-99}" ]; then export KR_MAX_PERIOD=${KB_SHORT_PMAX:-30}; fi
+   234	+  [ -n "${KR_PASSES:-}" ] || export KR_PASSES=${KB_PASSES:-2}
+   235	+  KB_GOODQ=${gq:-0}
+   236	+  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=bigrun-cache
+   237	+}
+   238	diff --git a/scripts/bigrun_star.sh b/scripts/bigrun_star.sh
+   239	new file mode 100755
+   240	index 00000000..384f776f
+   241	--- /dev/null
+   242	+++ b/scripts/bigrun_star.sh
+   243	@@ -0,0 +1,103 @@
+   244	+#!/bin/bash
+   245	+# Big background-star run (docs/bigrun_plan.md): ONE download of a KBonus source, then every search pass on the
+   246	+# same converted light curve, then CPU add-ons, so a source is fetched once for the whole calibrated set.
+   247	+# Usage: scripts/bigrun_star.sh PID OUTDIR
+   248	+# Passes (BR_PASSES, default "normal flip scramble inject"), each the unchanged scripts/search_star.sh with the
+   249	+# cached light curve as its download step (scripts/bigrun_cached.sh):
+   250	+#   normal   -> OUTDIR/p_normal/stars/PID.txt
+   251	+#   flip     -> OUTDIR/p_flip/...      KR_INVERT=1 (DR25-style inverted false-alarm control)
+   252	+#   scramble -> OUTDIR/p_scramble/...  KR_SCRAMBLE=1 (season-preserving year scramble)
+   253	+#   inject   -> OUTDIR/p_inject/...    KR_INJECT_RANDOM=1, only for 1 source in BR_INJ_MOD (default 4 = 25 %),
+   254	+#                                      chosen by cksum(PID) so the selection is reproducible
+   255	+# Search grid: BR_LONGDUR=1 (default) adds 18, 21, 24, 30 h to DR25's 14 trial durations (KR_DURATIONS;
+   256	+#   docs/extensions_longdur.md on branch stretch-ext). P max, minimum transit count and threshold are untouched.
+   257	+# Add-ons (CPU, on the cached light curve, after the passes):
+   258	+#   BR_ANOM=1 (default)   anomaly / weirdness features -> OUTDIR/anom/PID.json (tools/bigrun/anom_addon.py)
+   259	+#   BR_SINGLE=0 (default) single/double-transit pass (tools/bigrun/single_addon.sh): OFF, its pilot did not validate
+   260	+# Summary: OUTDIR/stars/PID.txt, first line "status PID ok|fail ...", one "pass NAME STATUS..." line per pass,
+   261	+#   so the pod runner's retry and batching logic works unchanged. Cache: BR_CACHE/<pid09>/ is kept only when a pass
+   262	+#   has a detection at MES >= BR_KEEP_MES (default 7.1), for on-machine vetting; otherwise deleted.
+   263	+set -u -o pipefail
+   264	+PID=$1; OUT=$2
+   265	+case "$PID" in ''|*[!0-9]*) echo "bad PID '$PID'" >&2; exit 2;; esac
+   266	+PID=$((10#$PID)); P9=$(printf '%09d' "$PID")
+   267	+[ "${STOP_NEW:-0}" -gt 0 ] && [ "$(date +%s)" -ge "$STOP_NEW" ] && exit 99
+   268	+HERE=$(cd "$(dirname "$0")" && pwd)
+   269	+CACHE=${BR_CACHE:-/root/brcache}; C=$CACHE/$P9
+   270	+mkdir -p "$OUT/stars" "$OUT/tmp" "$OUT/fail" "$CACHE"
+   271	+if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$PID.txt" ]; then echo "$PID: summary exists" >&2; exit 0; fi
+   272	+now() { date +%s.%N; }
+   273	+summ() {   # summ STATUS [extra lines file]: write the summary whole
+   274	+  { echo "status $PID $1"; [ -n "${2:-}" ] && cat "$2"; true; } > "$OUT/tmp/$PID.bigrun" && mv -f "$OUT/tmp/$PID.bigrun" "$OUT/stars/$PID.txt"
+   275	+}
+   276	+PASSES=${BR_PASSES:-normal flip scramble inject}
+   277	+INJ_MOD=${BR_INJ_MOD:-4}
+   278	+inject_sel=0; [ $(( $(printf '%s' "$PID" | cksum | cut -d' ' -f1) % INJ_MOD )) = 0 ] && inject_sel=1
+   279	+
+   280	+# 1. one download + conversion into the cache (same steps and gates as scripts/kbonus_download.sh)
+   281	+t0=$(now)
+   282	+if [ ! -s "$C/MANIFEST" ]; then
+   283	+  rm -rf "$C"; mkdir -p "$C"
+   284	+  path=$(awk -v p="$PID" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
+   285	+  if [ -z "$path" ]; then rm -rf "$C"; summ "fail kb-not-in-list"; exit 1; fi
+   286	+  if ! { curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$C/kb.fits" \
+   287	+           "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
+   288	+         || curl -fsSL --retry 3 --retry-delay 5 --max-time 600 -o "$C/kb.fits" "https://archive.stsci.edu/hlsps/kbonus-bkg/$path"; }; then
+   289	+    rm -rf "$C"; summ "fail download"; exit 1
+   290	+  fi
+   291	+  crc=0
+   292	+  python3 tools/kbonus/kbonus_to_llc.py "$C/kb.fits" "$C" "$PID" --flux "${KB_FLUX:-flat}" \
+   293	+    --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" --min-quarters "${KB_MIN_QUARTERS:-2}" > "$C/convert.log" 2>&1 || crc=$?
+   294	+  rm -f "$C/kb.fits"
+   295	+  if [ "$crc" = 3 ]; then rm -rf "$C"; summ "fail kb-few-good-quarters"; exit 0; fi
+   296	+  if [ "$crc" != 0 ]; then cp "$C/convert.log" "$OUT/fail/$PID.convert.log" 2>/dev/null; rm -rf "$C"; summ "fail convert"; exit 1; fi
+   297	+  awk '/^good quarters/ { print $3 }' "$C/convert.log" > "$C/GOODQ"
+   298	+  echo "${KB_FLUX:-flat}" > "$C/KBFLUX"
+   299	+fi
+   300	+t1=$(now)
+   301	+
+   302	+# 2. passes, each on the cached light curve
+   303	+export KR_DOWNLOAD_HOOK=$HERE/bigrun_cached.sh BR_CACHE=$CACHE
+   304	+DR25_DURS="1.5,2,2.5,3,3.5,4.5,5,6,7.5,9,10.5,12,12.5,15"
+   305	+[ "${BR_LONGDUR:-1}" = 1 ] && export KR_DURATIONS="$DR25_DURS,18,21,24,30"
+   306	+lines=$(mktemp); keep=0
+   307	+for p in $PASSES; do
+   308	+  envs=()
+   309	+  case "$p" in
+   310	+    normal) ;;
+   311	+    flip) envs=(KR_INVERT=1) ;;
+   312	+    scramble) envs=(KR_SCRAMBLE=1) ;;
+   313	+    inject)
+   314	+      [ "$inject_sel" = 1 ] || { echo "pass inject not-selected" >> "$lines"; continue; }
+   315	+      envs=(KR_INJECT_RANDOM=1 "KR_INJ_PMIN=${BR_INJ_PMIN:-0.5}" "KR_INJ_PMAX=${BR_INJ_PMAX:-30}" "KR_INJ_MES=${BR_INJ_MES:-5.5,12}") ;;
+   316	+    *) echo "pass $p unknown" >> "$lines"; continue ;;
+   317	+  esac
+   318	+  [ "${STOP_NEW:-0}" -gt 0 ] && [ "$(date +%s)" -ge "$STOP_NEW" ] && { echo "pass $p not-started stop-new" >> "$lines"; continue; }
+   319	+  tp=$(now)
+   320	+  env "${envs[@]}" STOP_NEW=0 bash "$HERE/search_star.sh" "$PID" "$OUT/p_$p" > /dev/null 2>&1
+   321	+  r="$OUT/p_$p/stars/$PID.txt"
+   322	+  st=$(head -1 "$r" 2>/dev/null | cut -d' ' -f3- | cut -c1-160)
+   323	+  printf 'pass %s %s secs %.1f\n' "$p" "${st:-no-result}" "$(echo "$(now) - $tp" | bc)" >> "$lines"
+   324	+  # keep the cache for vetting when any detection the search acted on reaches BR_KEEP_MES
+   325	+  [ -f "$r" ] && awk -v m="${BR_KEEP_MES:-7.1}" '$1 == "tce" && $5 + 0 >= m { f = 1 } END { exit !f }' "$r" && keep=1
+   326	+done
+   327	+t2=$(now)
+   328	+
+   329	+# 3. CPU add-ons on the same light curve
+   330	+if [ "${BR_ANOM:-1}" = 1 ]; then
+   331	+  mkdir -p "$OUT/anom"
+   332	+  ta=$(now)
+   333	+  timeout 600 python3 tools/bigrun/anom_addon.py "$C" "$PID" "$OUT/anom/$PID.json" > /dev/null 2>"$OUT/tmp/$PID.anom.err" \
+   334	+    && echo "addon anom ok secs $(printf '%.1f' "$(echo "$(now) - $ta" | bc)")" >> "$lines" \
+   335	+    || { echo "addon anom fail" >> "$lines"; mv -f "$OUT/tmp/$PID.anom.err" "$OUT/fail/$PID.anom.err" 2>/dev/null; }
+   336	+  rm -f "$OUT/tmp/$PID.anom.err"
+   337	+fi
+   338	+if [ "${BR_SINGLE:-0}" = 1 ]; then
+   339	+  mkdir -p "$OUT/single"
+   340	+  timeout 600 bash tools/bigrun/single_addon.sh "$C" "$PID" "$OUT/single/$PID.txt" > /dev/null 2>&1 \
+   341	+    && echo "addon single ok" >> "$lines" || echo "addon single fail" >> "$lines"
+   342	+fi
+   343	+printf 'timing download %.1f passes %.1f addons %.1f\n' "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$(echo "$(now) - $t2" | bc)" >> "$lines"
+   344	+[ "$keep" = 1 ] || [ "${BR_KEEP_CACHE:-0}" = 1 ] || rm -rf "$C"
+   345	+summ "ok bigrun passes $(echo $PASSES | tr ' ' ,) inject_sel $inject_sel longdur ${BR_LONGDUR:-1}" "$lines"
+   346	+rm -f "$lines"
+   347	diff --git a/scripts/kbonus_vast_machine.sh b/scripts/kbonus_vast_machine.sh
+   348	index 8391cde2..3d385f61 100644
+   349	--- a/scripts/kbonus_vast_machine.sh
+   350	+++ b/scripts/kbonus_vast_machine.sh
+   351	@@ -18,11 +18,17 @@ set -u -o pipefail
+   352	 GPU=$1; LIST=$2; RANK=${3:-0}; LABEL="${KLAB:-kepler}-$STAGE-$(echo "$GPU" | tr 'A-Z_' 'a-z-')-$RANK"
+   353	 V() { vastai "$@"; }
+   354	 log() { echo "[$LABEL] $*"; }
+   355	-q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+   356	+q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true ${EXTRA_Q:-}"
+   357	 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+   358	 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+   359	-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+   360	-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+   361	+# offers that never booted before (space-separated offer ids; the wrapper adds each failed one) and countries whose
+   362	+# hosts could not reach MAST (kbfullA 2026-12-16: the Hong Kong machine got TLS errors from archive.stsci.edu and
+   363	+# mast.stsci.edu for its whole slice; override with SKIP_GEO="")
+   364	+SKIP_OFFERS=${SKIP_OFFERS:-}; SKIP_GEO=${SKIP_GEO-"China|Hong Kong"}
+   365	+offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --arg skipo "$SKIP_OFFERS" --arg geo "$SKIP_GEO" \
+   366	+  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
+   367	+        | select((.id | tostring) as $o | ($skipo | split(" ") | index($o)) | not)
+   368	+        | select($geo == "" or ((.geolocation // "") | test($geo) | not))] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+   369	 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+   370	 # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+   371	 # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+   372	@@ -86,7 +92,7 @@ t0=$(date +%s)
+   373	 d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
+   374	 lastpull=0; fails=0
+   375	 pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
+   376	-  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+   377	+  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) $(ls -d p_* anom post 2>/dev/null) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+   378	     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
+   379	     log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
+   380	   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
+   381	@@ -104,10 +110,18 @@ SSHT 1200 'bash /root/kepler/scripts/pod_batch.sh' > "$d/batches.txt" || log "ba
+   382	 SCPT 1800 "$S:/root/out/batches/*.tgz" "$d/batches/" 2>/dev/null || log "no batches copied"
+   383	 SCPT 300 "$S:/root/run.log" "$d/run.log" || true
+   384	 SCPT 300 "$S:/root/stars_canon.txt" "$d/expected.txt" || true
+   385	-while read -r b size sha n; do                                   # verify every copied batch
+   386	+bad=0
+   387	+while read -r b size sha n; do                                   # verify every copied batch; re-copy a bad one once
+   388	   [ -n "$b" ] || continue
+   389	-  [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || log "BATCH $b CHECKSUM MISMATCH"
+   390	+  if [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" != "$sha" ]; then
+   391	+    SCPT 900 "$S:/root/out/batches/$b.tgz" "$d/batches/" 2>/dev/null
+   392	+    [ "$(sha256sum < "$d/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || { log "BATCH $b CHECKSUM MISMATCH"; bad=$((bad + 1)); }
+   393	+  fi
+   394	 done < "$d/batches.txt"
+   395	+# big run (docs/bigrun_plan.md): push the verified results BEFORE the trap destroys the machine. RES_PUSH_HOOK is a
+   396	+# command run on the GitHub runner (never on the machine), serialised with flock by the workflow.
+   397	+if [ -n "${RES_PUSH_HOOK:-}" ]; then bash -c "$RES_PUSH_HOOK" || log "results push failed (kept on the runner; the workflow pushes again)"; fi
+   398	+[ "$bad" = 0 ] || log "$bad batch(es) failed verification; their sources are re-listed by the workflow's retry step"
+   399	 pst=$(SSHT 60 'cat /root/exit_status 2>/dev/null' || true)   # review 2026-12-16: a failed pod run used to look like success
+   400	 echo "${pst:-unknown}" > "$d/pod_exit.txt"
+   401	 log "done: $(ls "$d/batches" | wc -l) batches, run took $(( ($(date +%s) - t0) / 60 )) min, pod exit ${pst:-unknown}"
+   402	diff --git a/scripts/pilot_pod_run.sh b/scripts/pilot_pod_run.sh
+   403	index 500f8eb2..52ba2110 100755
+   404	--- a/scripts/pilot_pod_run.sh
+   405	+++ b/scripts/pilot_pod_run.sh
+   406	@@ -87,8 +87,10 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
+   407	 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
+   408	 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+   409	 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+   410	-if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+   411	+if [ "$PIPE" = kbonus ] || [ "$PIPE" = bigrun ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+   412	   STAR=scripts/kbonus_star.sh
+   413	+  # bigrun (docs/bigrun_plan.md): one download per source, every pass + CPU add-ons (scripts/bigrun_star.sh)
+   414	+  [ "$PIPE" = bigrun ] && { STAR=scripts/bigrun_star.sh; export BR_CACHE=${BR_CACHE:-/root/brcache}; mkdir -p "$BR_CACHE"; }
+   415	   # vet_periodic.py (KB_VET) needs scipy + matplotlib + pandas; kbs2 lost its on-machine vetting without them
+   416	   apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib python3-pandas >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
+   417	   python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
+   418	@@ -112,6 +114,12 @@ export -f one
+   419	 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+   420	 echo "xargs exit $?"
+   421	 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+   422	+if [ "$PIPE" = bigrun ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # all passes vetted here, on the cached light curves
+   423	+  echo "big-run post-processing start $(date -u)"
+   424	+  VET_JOBS=$NJOBS BR_CACHE=$BR_CACHE bash tools/bigrun/postprocess.sh "$OUT" "${KB_LIST:-data/lists/kbonus_pilot.txt}" \
+   425	+    "${BR_KNOWN:-data/known/all_known_signals.csv}" > "$OUT/post_driver.log" 2>&1 || { mkdir -p "$OUT/post"; echo failed > "$OUT/post/POST_FAILED"; }
+   426	+  echo "big-run post-processing end $(date -u)"; tail -25 "$OUT/post_driver.log"
+   427	+fi
+   428	 if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
+   429	   echo "vetting start $(date -u)"
+   430	   mkdir -p "$OUT/vetres"
+   431	diff --git a/scripts/pod_batch.sh b/scripts/pod_batch.sh
+   432	index 51b76157..314c607b 100755
+   433	--- a/scripts/pod_batch.sh
+   434	+++ b/scripts/pod_batch.sh
+   435	@@ -13,7 +13,10 @@ n=$(ls batches/*.lst 2>/dev/null | wc -l); b=$(printf 'b%04d' "$n")
+   436	 if [ -s /tmp/pb_new.lst ]; then
+   437	   { sed 's,^,stars/,' /tmp/pb_new.lst
+   438	     sed 's,\.txt$,,' /tmp/pb_new.lst | while read -r k; do
+   439	-      for f in fail/$k.log fail/$k.search.err; do [ -f "$f" ] && echo "$f"; done; done; } > /tmp/pb_files.lst
+   440	+      for f in fail/$k.log fail/$k.search.err fail/$k.convert.log fail/$k.anom.err anom/$k.json single/$k.txt; do [ -f "$f" ] && echo "$f"; done
+   441	+      # big run (scripts/bigrun_star.sh): every pass's result and failure logs (written before the summary in stars/)
+   442	+      for d in p_*; do [ -d "$d" ] || continue
+   443	+        for f in "$d/stars/$k.txt" "$d/fail/$k.log" "$d/fail/$k.search.err"; do [ -f "$f" ] && echo "$f"; done; done; done; } > /tmp/pb_files.lst
+   444	   tar czf "batches/$b.tgz.tmp" -T /tmp/pb_files.lst && mv -f "batches/$b.tgz.tmp" "batches/$b.tgz" \
+   445	     && cp /tmp/pb_new.lst "batches/$b.lst.tmp" && mv -f "batches/$b.lst.tmp" "batches/$b.lst" || exit 4
+   446	 fi
+   447	diff --git a/tools/bigrun/anom_addon.py b/tools/bigrun/anom_addon.py
+   448	new file mode 100755
+   449	index 00000000..250d24ac
+   450	--- /dev/null
+   451	+++ b/tools/bigrun/anom_addon.py
+   452	@@ -0,0 +1,54 @@
+   453	+#!/usr/bin/env python3
+   454	+"""Big-run CPU add-on: anomaly (weirdness) features of one KBonus background source, from the light curve the
+   455	+search passes already used (scripts/bigrun_star.sh cache: <pid09>/*_llc.fits from tools/kbonus/kbonus_to_llc.py).
+   456	+Builds the same npz layout tools/analysis/weird_fetch.py writes (time, pdc, sap, qual, quarter; sorted by time) and
+   457	+calls the unchanged tools/analysis/weird_features.features(), so background sources get the same features as the
+   458	+main-run stars and can be scored together by tools/analysis/weird_score.py.
+   459	+Note: PDCSAP_FLUX in the cache is KBonus flux (KB_FLUX, default flat = KBonus's 2-day-flattened PSF flux), not
+   460	+Kepler PDC: slow-variability features (slow_brt, amp, per_frac at P > 2 d) are therefore not comparable with the
+   461	+main-run stars; score background sources against each other (weird_score.py on the background features alone).
+   462	+Usage: anom_addon.py CACHE_DIR PID OUT.json"""
+   463	+import glob, json, os, sys, tempfile
+   464	+
+   465	+import numpy as np
+   466	+from astropy.io import fits
+   467	+
+   468	+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'analysis'))
+   469	+import weird_features  # noqa: E402
+   470	+
+   471	+
+   472	+def to_npz(cdir, pid, out):
+   473	+    parts = []
+   474	+    for p in sorted(glob.glob(os.path.join(cdir, '*_llc.fits'))):
+   475	+        with fits.open(p, memmap=False) as h:
+   476	+            if int(h[0].header.get('KEPLERID', -1)) != pid:
+   477	+                raise IOError(f'{os.path.basename(p)}: KEPLERID mismatch')
+   478	+            q = int(h[0].header.get('QUARTER', -1))
+   479	+            d = h[1].data
+   480	+            parts.append((np.asarray(d['TIME'], float), np.asarray(d['PDCSAP_FLUX'], float),
+   481	+                          np.asarray(d['SAP_FLUX'], float), np.asarray(d['SAP_QUALITY'], np.int64),
+   482	+                          np.full(len(d), q, np.int32)))
+   483	+    if not parts:
+   484	+        raise IOError('no cached quarters')
+   485	+    t, pdc, sap, qual, quarter = (np.concatenate(x) for x in zip(*parts))
+   486	+    o = np.argsort(t)
+   487	+    np.savez_compressed(out, time=t[o], pdc=pdc[o].astype(np.float32), sap=sap[o].astype(np.float32),
+   488	+                        qual=qual[o].astype(np.int32), quarter=quarter[o])
+   489	+
+   490	+
+   491	+def main():
+   492	+    cdir, pid, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+   493	+    with tempfile.TemporaryDirectory() as td:
+   494	+        npz = os.path.join(td, f'{pid}.npz')   # features() takes the id from the file name
+   495	+        to_npz(cdir, pid, npz)
+   496	+        row = weird_features.features(npz)
+   497	+    row['source'] = 'kbonus'
+   498	+    tmp = out + '.tmp'
+   499	+    with open(tmp, 'w') as fh:
+   500	+        json.dump(row, fh, default=lambda x: x.item() if hasattr(x, 'item') else str(x))
+   501	+    os.replace(tmp, out)
+   502	+    print(row.get('status'))
+   503	+
+   504	+
+   505	+if __name__ == '__main__':
+   506	+    main()
+   507	diff --git a/tools/bigrun/cache_variant.py b/tools/bigrun/cache_variant.py
+   508	new file mode 100644
+   509	index 00000000..da95dc41
+   510	--- /dev/null
+   511	+++ b/tools/bigrun/cache_variant.py
+   512	@@ -0,0 +1,75 @@
+   513	+#!/usr/bin/env python3
+   514	+"""Make the light curve a false-alarm pass searched, for vetting (docs/bigrun_plan.md).
+   515	+
+   516	+The big run downloads each KBonus source once (scripts/bigrun_star.sh) and its flipped / scrambled passes transform
+   517	+that light curve inside tools/export_tps.py. Vetting a flipped or scrambled detection on the REAL light curve is
+   518	+the bug found on 2026-12-16 (docs/background_stars.md 5c). This writes the transformed quarters into a vetter cache
+   519	+directory (layout of tools/analysis/vet_events.fetch: <pid09>/kplr<pid09>-qNN_llc.fits + MANIFEST), from the cached
+   520	+real quarters, with the same transformation as the search:
+   521	+  invert   PDCSAP_FLUX and SAP_FLUX reflected about each quarter's segment median
+   522	+           (tools/kbonus/kbonus_to_llc.reflect_quarter, identical to export_tps.py KR_INVERT)
+   523	+  scramble season-preserving year scramble (tools/season_scramble.dest_quarter): each observed quarter's slot
+   524	+           receives, cadence by cadence in order, the data of quarter dest_quarter(q) (truncated / NaN-padded),
+   525	+           NaN when that quarter was not observed; timestamps and quarter labels stay (export_tps.py KR_SCRAMBLE)
+   526	+  normal   copy
+   527	+Usage: cache_variant.py SRC_CACHE_DIR(<pid09>) DST_ROOT MODE"""
+   528	+import glob, os, re, shutil, sys
+   529	+
+   530	+import numpy as np
+   531	+from astropy.io import fits
+   532	+
+   533	+HERE = os.path.dirname(os.path.abspath(__file__))
+   534	+sys.path.insert(0, os.path.join(HERE, '..')); sys.path.insert(0, os.path.join(HERE, '..', 'kbonus'))
+   535	+from season_scramble import dest_quarter  # noqa: E402
+   536	+from kbonus_to_llc import reflect_quarter  # noqa: E402
+   537	+
+   538	+COLS = ('PDCSAP_FLUX', 'PDCSAP_FLUX_ERR', 'SAP_FLUX', 'SAP_FLUX_ERR', 'SAP_QUALITY', 'MOM_CENTR1', 'MOM_CENTR2')
+   539	+
+   540	+
+   541	+def main():
+   542	+    src, root, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+   543	+    if mode not in ('normal', 'invert', 'scramble'):
+   544	+        sys.exit(f'cache_variant: bad mode {mode}')
+   545	+    pid9 = os.path.basename(os.path.normpath(src))
+   546	+    dst = os.path.join(root, pid9)
+   547	+    os.makedirs(dst, exist_ok=True)
+   548	+    files = sorted(glob.glob(os.path.join(src, '*_llc.fits')))
+   549	+    if not files:
+   550	+        sys.exit('cache_variant: no cached quarters')
+   551	+    q_of = {f: int(re.search(r'-q(\d+)_llc', f).group(1)) for f in files}
+   552	+    data = {}
+   553	+    for f in files:
+   554	+        with fits.open(f, memmap=False) as h:
+   555	+            data[q_of[f]] = {c: np.array(h[1].data[c]) for c in COLS if c in h[1].columns.names}
+   556	+    names = []
+   557	+    for f in files:
+   558	+        q = q_of[f]
+   559	+        with fits.open(f, memmap=False) as h:
+   560	+            d = h[1].data
+   561	+            n = len(d)
+   562	+            for c in COLS:
+   563	+                if c not in d.columns.names:
+   564	+                    continue
+   565	+                if mode == 'invert' and c in ('PDCSAP_FLUX', 'SAP_FLUX'):
+   566	+                    v = np.asarray(d[c], float)
+   567	+                    v = np.where(np.isfinite(v) & (v > 0), v, np.nan)
+   568	+                    d[c][:] = reflect_quarter(v)
+   569	+                elif mode == 'scramble' and 1 <= q <= 16:
+   570	+                    qs = dest_quarter(q)
+   571	+                    new = np.zeros(n, d[c].dtype) if c == 'SAP_QUALITY' else np.full(n, np.nan, d[c].dtype)
+   572	+                    if qs in data and c in data[qs]:
+   573	+                        m = min(n, len(data[qs][c]))
+   574	+                        new[:m] = data[qs][c][:m]
+   575	+                    d[c][:] = new
+   576	+            name = os.path.basename(f)
+   577	+            h.writeto(os.path.join(dst, name + '.tmp'), overwrite=True)
+   578	+            os.replace(os.path.join(dst, name + '.tmp'), os.path.join(dst, name))
+   579	+            names.append(name)
+   580	+    with open(os.path.join(dst, 'MANIFEST'), 'w') as fh:
+   581	+        fh.write('\n'.join(names) + '\n')
+   582	+    with open(os.path.join(dst, 'KBMODE'), 'w') as fh:
+   583	+        fh.write(mode + '\n')
+   584	+
+   585	+
+   586	+if __name__ == '__main__':
+   587	+    main()
+   588	diff --git a/tools/bigrun/glitch_veto.py b/tools/bigrun/glitch_veto.py
+   589	new file mode 100644
+   590	index 00000000..3a3464aa
+   591	--- /dev/null
+   592	+++ b/tools/bigrun/glitch_veto.py
+   593	@@ -0,0 +1,97 @@
+   594	+#!/usr/bin/env python3
+   595	+"""Post-search shared-glitch veto for big-run detections (docs/bigrun_plan.md).
+   596	+
+   597	+The shared-glitch mask (data/glitch_mask/weird_full_intervals.csv, branch glitch-mask e8cdcfc3; reviewed epochs in
+   598	+data/glitch_mask/reviewed_epochs.csv: BKJD 996.3 and 1446.1 are real eclipses and stay unmasked) is applied AFTER
+   599	+the search, not as cadence masking inside it: masking would change the whitening input and break the
+   600	+NASA-equivalence of the search and its comparability with the earlier normal pass. A detection is flagged
+   601	+'glitch' when its transit epochs fall in mask intervals so often that the signal could be built from them:
+   602	+  frac = masked epochs / epochs inside the data span (centre within dur/2 of an interval), and
+   603	+  veto if frac >= --max-frac (0.5) or the unmasked epochs number < --min-left (3, the search's own minimum).
+   604	+The data span per source is the union of the quarters in the cache when available (--cache), else BKJD 120-1592.
+   605	+
+   606	+Usage: glitch_veto.py OUTDIR [--mask CSV] [--cache DIR] [--out veto.csv] [--min-mes 7.1]
+   607	+  OUTDIR holds p_<pass>/stars/<pid>.txt from scripts/bigrun_star.sh."""
+   608	+import argparse, csv, glob, math, os, re
+   609	+
+   610	+import numpy as np
+   611	+
+   612	+MJD_BKJD = 54832.5
+   613	+# Kepler quarter boundaries (BKJD, approximate, Q0-Q17), for the cached-quarter data span
+   614	+QB = {0: (120.5, 131.5), 1: (131.5, 164.0), 2: (169.7, 258.5), 3: (260.2, 349.5), 4: (352.4, 442.2), 5: (443.5, 538.2),
+   615	+      6: (539.4, 629.3), 7: (630.2, 719.6), 8: (735.4, 802.3), 9: (808.5, 905.9), 10: (906.8, 1000.3), 11: (1001.2, 1098.3),
+   616	+      12: (1099.4, 1182.0), 13: (1182.8, 1273.1), 14: (1274.1, 1371.3), 15: (1373.0, 1471.1), 16: (1472.1, 1558.0),
+   617	+      17: (1559.2, 1591.0)}
+   618	+
+   619	+
+   620	+def load_mask(path):
+   621	+    iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(path)))
+   622	+    merged = []
+   623	+    for s, e in iv:                     # merge overlaps so the binary search below is valid
+   624	+        if merged and s <= merged[-1][1]:
+   625	+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+   626	+        else:
+   627	+            merged.append((s, e))
+   628	+    return np.array([m[0] for m in merged]), np.array([m[1] for m in merged])
+   629	+
+   630	+
+   631	+def span(cache, pid):
+   632	+    if cache:
+   633	+        d = os.path.join(cache, f'{pid:09d}')
+   634	+        qs = set()
+   635	+        for p in glob.glob(os.path.join(d, '*_llc.fits')):
+   636	+            m = re.search(r'q(\d+)', os.path.basename(p).lower())
+   637	+            if m:
+   638	+                qs.add(int(m.group(1)))
+   639	+        if not qs and os.path.exists(os.path.join(d, 'MANIFEST')):
+   640	+            for line in open(os.path.join(d, 'MANIFEST')):
+   641	+                m = re.search(r'\bq(\d+)\b', line.lower())
+   642	+                if m:
+   643	+                    qs.add(int(m.group(1)))
+   644	+        if qs:
+   645	+            return [QB[q] for q in sorted(qs) if q in QB]
+   646	+    return [(120.5, 1591.0)]
+   647	+
+   648	+
+   649	+def main():
+   650	+    ap = argparse.ArgumentParser()
+   651	+    ap.add_argument('outdir'); ap.add_argument('--mask', default='data/glitch_mask/weird_full_intervals.csv')
+   652	+    ap.add_argument('--cache'); ap.add_argument('--out', default='glitch_veto.csv')
+   653	+    ap.add_argument('--min-mes', type=float, default=7.1); ap.add_argument('--max-frac', type=float, default=0.5)
+   654	+    ap.add_argument('--min-left', type=int, default=3)
+   655	+    a = ap.parse_args()
+   656	+    ms, me = load_mask(a.mask)
+   657	+
+   658	+    def masked(tc, half):
+   659	+        k = np.searchsorted(ms, tc + half, side='right') - 1
+   660	+        return k >= 0 and tc - half <= me[k]
+   661	+
+   662	+    rows = []
+   663	+    for f in sorted(glob.glob(os.path.join(a.outdir, 'p_*', 'stars', '*.txt'))):
+   664	+        ps = f.split(os.sep)[-3][2:]
+   665	+        pid = int(os.path.basename(f)[:-4])
+   666	+        sp = None
+   667	+        for line in open(f):
+   668	+            x = line.split()
+   669	+            if not x or x[0] != 'tce' or float(x[4]) < a.min_mes:
+   670	+                continue
+   671	+            sp = sp or span(a.cache, pid)
+   672	+            P, ep, dur = float(x[5]), float(x[6]) - MJD_BKJD, float(x[3]) / 24
+   673	+            n_in = n_m = 0
+   674	+            for lo, hi in sp:
+   675	+                for tc in ep + P * np.arange(math.ceil((lo - ep) / P), math.floor((hi - ep) / P) + 1):
+   676	+                    n_in += 1
+   677	+                    n_m += masked(tc, dur / 2)
+   678	+            frac = n_m / n_in if n_in else float('nan')
+   679	+            veto = n_in > 0 and (frac >= a.max_frac or n_in - n_m < a.min_left)
+   680	+            rows.append(dict(pid=pid, pass_=ps, search_pass=x[2], mes=x[4], period_d=x[5], epoch_mjd=x[6], duration_h=x[3],
+   681	+                             epochs_in_data=n_in, epochs_masked=n_m, masked_frac=round(frac, 3) if n_in else '',
+   682	+                             glitch_veto=int(veto)))
+   683	+    with open(a.out, 'w', newline='') as fh:
+   684	+        w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ['pid'])
+   685	+        w.writeheader(); w.writerows(rows)
+   686	+    print(f'{len(rows)} detections, {sum(r["glitch_veto"] for r in rows)} vetoed by the shared-glitch mask')
+   687	+
+   688	+
+   689	+if __name__ == '__main__':
+   690	+    main()
+   691	diff --git a/tools/bigrun/gostop.py b/tools/bigrun/gostop.py
+   692	new file mode 100644
+   693	index 00000000..1e48f879
+   694	--- /dev/null
+   695	+++ b/tools/bigrun/gostop.py
+   696	@@ -0,0 +1,100 @@
+   697	+#!/usr/bin/env python3
+   698	+"""Big-run go/stop: real vs flipped / scrambled vetted passes (docs/bigrun_plan.md).
+   699	+
+   700	+Reads POST/<pass>/vet/metrics.csv (vet_periodic.py rows, 'pass' column) and POST/<pass>/cands.csv (pilot_summary.py;
+   701	+MES per kic+period) for pass in normal, flip, scramble, drops detections vetoed by POST/glitch_veto.csv, and counts
+   702	+vetted passes per period bin (0.5-3, 3-10, 10-30 d) and MES bin (7.1-8, 8-10, 10-15, >= 15).
+   703	+The noise expectation in a bin is the larger of the flip and scramble counts (each pass searches the same sources),
+   704	+floored at 0.5. p = P(N >= real | Poisson(noise)). Optional --injmes: injection completeness (fraction of injections
+   705	+with expected MES >= 7.1 that the search measured at >= 7.1), from p_inject injmes lines.
+   706	+Gate for the full run (B03): GO only if some period bin has p < 1e-3 (real passes clearly above the controls) AND the
+   707	+measured completeness at expected MES 8-12 is >= 0.5; otherwise STOP (the background search adds nothing that the
+   708	+controls do not), as in the stage-1/2 stop rule of docs/background_stars.md.
+   709	+Usage: gostop.py POST [--injmes FILE]"""
+   710	+import argparse, csv, math, os
+   711	+from collections import Counter
+   712	+
+   713	+PB = [(0.5, 3), (3, 10), (10, 30)]
+   714	+MB = [(7.1, 8), (8, 10), (10, 15), (15, 1e9)]
+   715	+
+   716	+
+   717	+def pois_sf(n, mu):
+   718	+    if n <= 0:
+   719	+        return 1.0
+   720	+    return max(0.0, 1.0 - sum(math.exp(-mu) * mu ** k / math.factorial(k) for k in range(n)))
+   721	+
+   722	+
+   723	+def load(post, ps, veto):
+   724	+    m = os.path.join(post, ps, 'vet', 'metrics.csv'); c = os.path.join(post, ps, 'cands.csv')
+   725	+    if not (os.path.exists(m) and os.path.exists(c)):
+   726	+        return None
+   727	+    mes = {(r['kic'], round(float(r['period_d']), 4)): float(r['mes']) for r in csv.DictReader(open(c))}
+   728	+    out = []
+   729	+    for r in csv.DictReader(open(m)):
+   730	+        if str(r.get('pass')) != '1':
+   731	+            continue
+   732	+        P = float(r['period_d']); k = (r['kic'], round(P, 4))
+   733	+        if (ps, k) in veto:
+   734	+            continue
+   735	+        out.append((P, mes.get(k, float('nan'))))
+   736	+    return out
+   737	+
+   738	+
+   739	+def binof(x, bins):
+   740	+    for i, (lo, hi) in enumerate(bins):
+   741	+        if lo <= x < hi:
+   742	+            return i
+   743	+    return None
+   744	+
+   745	+
+   746	+def main():
+   747	+    ap = argparse.ArgumentParser(); ap.add_argument('post'); ap.add_argument('--injmes')
+   748	+    a = ap.parse_args()
+   749	+    veto = set()
+   750	+    gv = os.path.join(a.post, 'glitch_veto.csv')
+   751	+    if os.path.exists(gv):
+   752	+        for r in csv.DictReader(open(gv)):
+   753	+            if r.get('glitch_veto') == '1':
+   754	+                veto.add((r['pass_'], (str(r['pid']), round(float(r['period_d']), 4))))
+   755	+    res = {ps: load(a.post, ps, veto) for ps in ('normal', 'flip', 'scramble')}
+   756	+    print('vetted passes after the shared-glitch veto:', {k: (len(v) if v is not None else 'missing') for k, v in res.items()})
+   757	+    if res['normal'] is None or (res['flip'] is None and res['scramble'] is None):
+   758	+        print('VERDICT: INCOMPLETE (need the normal pass and at least one control)'); return
+   759	+    cnt = {ps: Counter() for ps in res}
+   760	+    for ps, rows in res.items():
+   761	+        for P, m in rows or []:
+   762	+            bp, bm = binof(P, PB), binof(m, MB) if math.isfinite(m) else None
+   763	+            if bp is not None:
+   764	+                cnt[ps][('P', bp)] += 1
+   765	+                if bm is not None:
+   766	+                    cnt[ps][('PM', bp, bm)] += 1
+   767	+    best = 1.0
+   768	+    print('period bin      real  flip  scr   noise  p')
+   769	+    for i, (lo, hi) in enumerate(PB):
+   770	+        r, f, s = cnt['normal'][('P', i)], cnt['flip'][('P', i)], cnt['scramble'][('P', i)]
+   771	+        mu = max(f, s, 0.5); p = pois_sf(r, mu); best = min(best, p)
+   772	+        print(f'{lo:5.1f}-{hi:<5.1f}     {r:5d} {f:5d} {s:5d}  {mu:5.1f}  {p:.2e}')
+   773	+        for j, (ml, mh) in enumerate(MB):
+   774	+            rr, ff, ss = (cnt[ps][('PM', i, j)] for ps in ('normal', 'flip', 'scramble'))
+   775	+            if rr or ff or ss:
+   776	+                print(f'   MES {ml:g}-{mh if mh < 1e8 else "inf"}: real {rr} flip {ff} scramble {ss}')
+   777	+    comp = None
+   778	+    if a.injmes and os.path.exists(a.injmes):
+   779	+        n = k = 0
+   780	+        for line in open(a.injmes):
+   781	+            x = line.split()   # injmes kic j P t0 dur_h exp E exp_dur d meas M meas_dur d
+   782	+            try:
+   783	+                E, M = float(x[x.index('exp') + 1]), float(x[x.index('meas') + 1])
+   784	+            except (ValueError, IndexError):
+   785	+                continue
+   786	+            if 8 <= E < 12:
+   787	+                n += 1; k += M >= 7.1
+   788	+        comp = k / n if n else None
+   789	+        print(f'injection completeness at expected MES 8-12: {k}/{n}' + (f' = {comp:.2f}' if n else ''))
+   790	+    go = best < 1e-3 and comp is not None and comp >= 0.5   # no injection pass: no GO
+   791	+    print(f'VERDICT: {"GO" if go else "STOP"} (best period-bin p = {best:.2e}'
+   792	+          + (f', completeness {comp:.2f}' if comp is not None else ', completeness not measured') + ')')
+   793	+
+   794	+
+   795	+if __name__ == '__main__':
+   796	+    main()
+   797	diff --git a/tools/bigrun/postprocess.sh b/tools/bigrun/postprocess.sh
+   798	new file mode 100644
+   799	index 00000000..61428bba
+   800	--- /dev/null
+   801	+++ b/tools/bigrun/postprocess.sh
+   802	@@ -0,0 +1,47 @@
+   803	+#!/bin/bash
+   804	+# Post-processing for a big-run output directory (scripts/bigrun_star.sh; docs/bigrun_plan.md). Runs on the GPU
+   805	+# machine once its stars are done (BR_VET=1 in scripts/pilot_pod_run.sh) or later on a CPU runner (free GitHub
+   806	+# runner / Oracle) from the collected results plus a fresh fetch. Per pass (normal, flip, scramble):
+   807	+#   1. tools/kbonus/pilot_summary.py --chance-coinc: classify detections (leak / target / systematic / new);
+   808	+#      known signals from KNOWN (scripts/analysis/known_signals_all.sh output, incl. the confirmed-planet table)
+   809	+#   2. vetter caches prepared from the big-run cache with the SAME transformation the pass searched
+   810	+#      (tools/bigrun/cache_variant.py: normal | invert | scramble), so nothing is downloaded again and a false-alarm
+   811	+#      pass is never vetted on the real light curve
+   812	+#   3. tools/kbonus/vet_pilot.sh (vet_periodic.py v2.4 --kbonus) on the 'new' detections
+   813	+# Then: tools/bigrun/glitch_veto.py on all passes; injection-recovery table from p_inject; tools/bigrun/gostop.py
+   814	+# (flipped / scrambled control vs real, by period and MES bin). Self-lensing filter (tools/bigrun/slb/) runs on the
+   815	+# vetted flip pass off-machine (needs Gaia stellar parameters; see docs/bigrun_plan.md).
+   816	+# Usage: postprocess.sh OUTDIR LIST [KNOWN.csv]   env: BR_CACHE (default /root/brcache), VET_JOBS
+   817	+set -uo pipefail
+   818	+OUT=$1; LIST=$2; KNOWN=${3:-data/known/all_known_signals.csv}
+   819	+CACHE=${BR_CACHE:-/root/brcache}; P=$OUT/post; mkdir -p "$P"
+   820	+rc=0
+   821	+for pass in normal flip scramble; do
+   822	+  R=$OUT/p_$pass; [ -d "$R/stars" ] || continue
+   823	+  D=$P/$pass; mkdir -p "$D/cache"
+   824	+  python3 tools/kbonus/pilot_summary.py "$LIST" "$R" --known "$KNOWN" --chance-coinc --out "$D/cands.csv" > "$D/summary.txt" 2>&1 \
+   825	+    || { echo "postprocess: summary failed for $pass" >&2; rc=1; continue; }
+   826	+  mode=normal; [ "$pass" = flip ] && mode=invert; [ "$pass" = scramble ] && mode=scramble
+   827	+  python3 - "$D/cands.csv" > "$D/vet_sources.txt" <<'PY'
+   828	+import csv, sys
+   829	+print('\n'.join(sorted({r['kic'] for r in csv.DictReader(open(sys.argv[1]))
+   830	+                        if r['class'] == 'new' and int(r['pass']) <= 3 and float(r['period_d']) < 30})))
+   831	+PY
+   832	+  while read -r pid; do
+   833	+    [ -n "$pid" ] || continue
+   834	+    src=$CACHE/$(printf %09d "$pid")
+   835	+    [ -s "$src/MANIFEST" ] && python3 tools/bigrun/cache_variant.py "$src" "$D/cache" "$mode" \
+   836	+      || echo "postprocess: no big-run cache for $pid ($pass); vet_pilot fetches it (normal/invert) or skips it (scramble)" >&2
+   837	+  done < "$D/vet_sources.txt"
+   838	+  KB_VET_MODE=$mode KB_LIST=$LIST bash tools/kbonus/vet_pilot.sh "$D/cands.csv" "$D" $([ "$pass" = flip ] && echo invert) \
+   839	+    > "$D/driver.log" 2>&1 || { echo "postprocess: vetting failed for $pass (see $D/driver.log)" >&2; rc=1; }
+   840	+done
+   841	+python3 tools/bigrun/glitch_veto.py "$OUT" --cache "$CACHE" --out "$P/glitch_veto.csv" || rc=1
+   842	+if [ -d "$OUT/p_inject/stars" ]; then
+   843	+  grep -h '^injmes' "$OUT"/p_inject/stars/*.txt > "$P/injmes.txt" 2>/dev/null || true
+   844	+  python3 tools/bigrun/gostop.py "$P" --injmes "$P/injmes.txt" > "$P/gostop.txt" || rc=1
+   845	+else
+   846	+  python3 tools/bigrun/gostop.py "$P" > "$P/gostop.txt" || rc=1
+   847	+fi
+   848	+cat "$P/gostop.txt"
+   849	+exit $rc
+   850	diff --git a/tools/bigrun/single_addon.sh b/tools/bigrun/single_addon.sh
+   851	new file mode 100755
+   852	index 00000000..2d84d18f
+   853	--- /dev/null
+   854	+++ b/tools/bigrun/single_addon.sh
+   855	@@ -0,0 +1,8 @@
+   856	+#!/bin/bash
+   857	+# Big-run CPU add-on hook: single/double-transit search on the cached light curve. DISABLED by default
+   858	+# (BR_SINGLE=0 in scripts/bigrun_star.sh): the plain box detector's pilot (branch single-transit 45f45695,
+   859	+# 2026-12-17) did not validate (flipped control equal to real, 1 of 4 published candidates recovered, ~32 % of
+   860	+# planted 500-1000 ppm transits found). Enable only after a validated detector lands; it must write OUT.
+   861	+# Usage: single_addon.sh CACHE_DIR PID OUT
+   862	+echo "single_addon: no validated single-transit detector on this branch" >&2
+   863	+exit 3
+   864	diff --git a/tools/bigrun/slb/slb_filter.py b/tools/bigrun/slb/slb_filter.py
+   865	new file mode 100644
+   866	index 00000000..476b6c4a
+   867	--- /dev/null
+   868	+++ b/tools/bigrun/slb/slb_filter.py
+   869	@@ -0,0 +1,121 @@
+   870	+#!/usr/bin/env python3
+   871	+"""Rank inverted-search detections (brightening pulses) as self-lensing-binary (SLB) candidates.
+   872	+
+   873	+Input: vetted detection CSVs from an inverted (flipped) light-curve search: in the flipped light curve a
+   874	+brightening pulse is a dip, so depth_ppm > 0 there is a brightening of that size in the real light curve.
+   875	+Physics (white dwarf of mass Mw orbiting a star of mass Ms, radius Rs, period P; Agol 2003, Kruse & Agol 2014):
+   876	+  a     = (G (Ms + Mw) P^2 / 4 pi^2)^(1/3)
+   877	+  R_E   = sqrt(4 G Mw a) / c                      (Einstein radius at the star, lens-source distance a)
+   878	+  pulse fractional brightening ~ 2 (R_E / Rs)^2  (R_E << Rs, uniform source; minus WD occultation, small)
+   879	+  duration ~ P Rs / (pi a) * sqrt(1 - b^2)        (crossing time of the stellar disc)
+   880	+A detection is consistent when its depth lies in the band given by Mw = 0.4-1.2 Msun (with a factor-2
+   881	+allowance for limb darkening / impact parameter / dilution) and its duration lies between 0.3x and 1.3x the
+   882	+central crossing time.
+   883	+Also drops: pulses whose individual events fall mostly in shared-glitch intervals, stars with known signals
+   884	+(KOIs, TCEs, Kirk EBs) unless they are known SLBs, and detections with fewer than 2 events.
+   885	+Outputs a ranked CSV (kic, P, ep, dur, nev + diagnostics) that slb_shape.py can read directly.
+   886	+Usage: slb_filter.py STELLAR.csv GLITCH.csv KNOWN.csv SLB_KNOWN.txt OUT.csv DET.csv [DET.csv ...]
+   887	+"""
+   888	+import csv, math, sys
+   889	+
+   890	+G, C, MSUN, RSUN, DAY = 6.674e-11, 2.998e8, 1.989e30, 6.957e8, 86400.0
+   891	+BKJD_TO_MJD = 54832.5
+   892	+
+   893	+
+   894	+def load_stellar(p):
+   895	+    out = {}
+   896	+    for r in csv.DictReader(open(p)):
+   897	+        try:
+   898	+            R, logg = float(r['radius']), float(r['logg'])
+   899	+        except (ValueError, KeyError):
+   900	+            continue
+   901	+        if not (R > 0 and math.isfinite(logg)):
+   902	+            continue
+   903	+        M = 10 ** logg / 100.0 * (R * RSUN) ** 2 / G / MSUN      # logg in cgs -> SI g = 10^logg / 100
+   904	+        out[r['kepid']] = (M, R, float(r.get('kepmag') or 'nan'))
+   905	+    return out
+   906	+
+   907	+
+   908	+def expected(P_d, Ms, Rs, Mw):
+   909	+    a = (G * (Ms + Mw) * MSUN * (P_d * DAY) ** 2 / (4 * math.pi ** 2)) ** (1 / 3)
+   910	+    RE = math.sqrt(4 * G * Mw * MSUN * a) / C
+   911	+    amp = 2 * (RE / (Rs * RSUN)) ** 2
+   912	+    dur_h = P_d * 24 * Rs * RSUN / (math.pi * a)
+   913	+    return amp * 1e6, dur_h, a / (Rs * RSUN)
+   914	+
+   915	+
+   916	+def main(argv):
+   917	+    stellar, glitch_p, known_p, slbk_p, out_p, dets = argv[1], argv[2], argv[3], argv[4], argv[5], argv[6:]
+   918	+    st = load_stellar(stellar)
+   919	+    gl = [(float(r['start_bkjd']) + BKJD_TO_MJD, float(r['end_bkjd']) + BKJD_TO_MJD)
+   920	+          for r in csv.DictReader(open(glitch_p))]
+   921	+    known = {r['kic'] for r in csv.DictReader(open(known_p))}
+   922	+    slbk = {l.strip() for l in open(slbk_p) if l.strip() and not l.startswith('#')}
+   923	+    rows, drop = [], {}
+   924	+
+   925	+    def d(k):
+   926	+        drop[k] = drop.get(k, 0) + 1
+   927	+
+   928	+    seen = set()
+   929	+    for f in dets:
+   930	+        for r in csv.DictReader(open(f)):
+   931	+            key = (r['kic'], r['period_d'], r['epoch_mjd'])
+   932	+            if key in seen:
+   933	+                continue
+   934	+            seen.add(key)
+   935	+            try:
+   936	+                P, ep, dur, dep = float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']), float(r['depth_ppm'])
+   937	+                ntr = int(float(r.get('n_tr') or 0)); snr = float(r.get('snr') or 'nan')
+   938	+            except ValueError:
+   939	+                d('unparseable'); continue
+   940	+            kic = str(int(float(r['kic'])))
+   941	+            if not (P > 0.05 and math.isfinite(P) and math.isfinite(ep)):
+   942	+                d('bad period/epoch'); continue
+   943	+            if not (dep > 0 and math.isfinite(snr) and snr > 0):
+   944	+                d('not a brightening'); continue
+   945	+            if ntr < 2:
+   946	+                d('fewer than 2 events'); continue
+   947	+            if kic in known and kic not in slbk:
+   948	+                d('known signal on star'); continue
+   949	+            if kic not in st:
+   950	+                d('no stellar params'); continue
+   951	+            Ms, Rs, kp = st[kic]
+   952	+            if not (0.1 < Ms < 3 and 0.1 < Rs < 4):
+   953	+                d('stellar params out of range'); continue
+   954	+            lo, dur0, aR = expected(P, Ms, Rs, 0.4)
+   955	+            hi, _, _ = expected(P, Ms, Rs, 1.2)
+   956	+            if not (lo / 2 <= dep <= hi * 2):
+   957	+                d('depth not lensing-like'); continue
+   958	+            if not (0.3 * dur0 <= dur <= 1.3 * dur0 + 0.5):
+   959	+                d('duration not crossing-time-like'); continue
+   960	+            # events in shared-glitch intervals (the span of the light curve is ~MJD 54964-56424)
+   961	+            n_ev = n_gl = 0
+   962	+            t = ep
+   963	+            while t > 54964:
+   964	+                t -= P
+   965	+            t += P
+   966	+            while t < 56424:
+   967	+                n_ev += 1
+   968	+                if any(s - dur / 48 <= t <= e + dur / 48 for s, e in gl):
+   969	+                    n_gl += 1
+   970	+                t += P
+   971	+            if n_ev == 0:
+   972	+                d('no events in span'); continue
+   973	+            if n_gl / n_ev > 0.5:
+   974	+                d('events mostly on shared-glitch dates'); continue
+   975	+            rows.append(dict(kic=kic, P=P, ep=ep, dur=dur, nev=ntr, depth_ppm=dep, snr=snr,
+   976	+                             exp_depth_lo=round(lo, 1), exp_depth_hi=round(hi, 1), exp_dur_h=round(dur0, 2),
+   977	+                             a_over_R=round(aR, 1), Mstar=round(Ms, 2), Rstar=round(Rs, 2), kepmag=kp,
+   978	+                             glitch_events=n_gl, known_slb=int(kic in slbk), vet_fails=r.get('fails', ''),
+   979	+                             vet_warn=r.get('warn', '')))
+   980	+    rows.sort(key=lambda x: -x['snr'])
+   981	+    with open(out_p, 'w', newline='') as fh:
+   982	+        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else ['kic'])
+   983	+        w.writeheader(); w.writerows(rows)
+   984	+    print(f'{len(seen)} detections, {len(rows)} lensing-consistent kept on {len({r["kic"] for r in rows})} stars')
+   985	+    for k, v in sorted(drop.items(), key=lambda kv: -kv[1]):
+   986	+        print(f'  dropped {v}: {k}')
+   987	+
+   988	+
+   989	+if __name__ == '__main__':
+   990	+    main(sys.argv)
+   991	diff --git a/tools/kbonus/vet_pilot.sh b/tools/kbonus/vet_pilot.sh
+   992	index 0359f9fb..662313bf 100755
+   993	--- a/tools/kbonus/vet_pilot.sh
+   994	+++ b/tools/kbonus/vet_pilot.sh
+   995	@@ -24,7 +24,9 @@ PY
+   996	 
+   997	 fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
+   998	   local p=$1 path d mode=${INV:+invert}; mode=${mode:-normal}; d=$O/cache/$(printf %09d "$p")
+   999	+  mode=${KB_VET_MODE:-$mode}   # big run (tools/bigrun/postprocess.sh): scramble caches are prepared, never downloaded
+  1000	   [ -s "$d/MANIFEST" ] && [ "$(cat "$d/KBMODE" 2>/dev/null)" = "$mode" ] && return 0   # never reuse the other mode
+  1001	+  [ "$mode" = scramble ] && { echo "fetch $p: no prepared scramble cache" >&2; return 1; }
+  1002	   rm -rf "$d"
+  1003	   path=$(awk -v p="$p" '$1 == p { print $3; exit }' "${KB_LIST:-data/lists/kbonus_pilot.txt}")
+  1004	   [ -n "$path" ] || { echo "fetch $p: not in list" >&2; return 1; }
+  1005	@@ -35,7 +37,7 @@ fetch() {   # pid -> converted quarters in the cache; nonzero on any failure
+  1006	   rm -f "$O/cache/$p.fits"
+  1007	   echo "$mode" > "$d/KBMODE"
+  1008	 }
+  1009	-export -f fetch; export O INV
+  1010	+export -f fetch; export O INV KB_VET_MODE
+  1011	 tail -n +2 "$O/tovet_all.csv" | cut -d, -f1 | sort -u > "$O/sources.txt"
+  1012	 xargs -P 6 -I{} bash -c 'fetch {}' < "$O/sources.txt"   # status checked per source below, not via xargs
+  1013	 : > "$O/fetch_failed.txt"
+
+
+===== FILE: llm/facts/rev5/A_kbonus_share_paid.diff (385 lines) =====
+     1	diff --git a/scripts/kbonus_download.sh b/scripts/kbonus_download.sh
+     2	index 54378c1f..74e8dca1 100644
+     3	--- a/scripts/kbonus_download.sh
+     4	+++ b/scripts/kbonus_download.sh
+     5	@@ -7,6 +7,21 @@
+     6	 # quarters kept per source for the vetter; KB_CACHE=none keeps nothing).
+     7	 download() {
+     8	   local list=${KB_LIST:-data/lists/kbonus_pilot.txt} path c
+     9	+  # KB_SHARE=dir (perf: several runs of one source on one machine, scripts/pilot_pod_run.sh KB_VARIANTS_FILE):
+    10	+  # the converted quarter files of a source are kept there by its first run and reused by the later ones
+    11	+  # (flipped, scrambled, injected: those transformations happen after this step, in tools/export_tps.py), so the
+    12	+  # KBonus file is downloaded and converted once per source instead of once per run. The key holds the
+    13	+  # conversion settings; the files reused are byte for byte the ones a fresh download would give. A source
+    14	+  # skipped for too few good quarters is remembered too (no second download).
+    15	+  local sh="" key
+    16	+  if [ -n "${KB_SHARE:-}" ]; then
+    17	+    key="${KB_FLUX:-psf}_${KB_MIN_PSFFRAC:-0.5}_${KB_MIN_QUARTERS:-2}"; sh="$KB_SHARE/$KICP.$key"
+    18	+  fi
+    19	+  if [ -n "$sh" ] && [ -f "$sh/SKIP" ]; then fail kb-few-good-quarters; fi
+    20	+  if [ -n "$sh" ] && [ -f "$sh/DONE" ]; then
+    21	+    cp "$sh"/*_llc.fits "$sh/MANIFEST" "$W/fits/" && cp "$sh/convert.log" "$W/convert.log" || fail share-copy
+    22	+    DLREUSED=1
+    23	+  else
+    24	   path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
+    25	   [ -n "$path" ] || fail kb-not-in-list
+    26	   curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$W/kb.fits" \
+    27	@@ -16,8 +31,18 @@ download() {
+    28	   local crc=0
+    29	   python3 tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-psf}" \
+    30	     --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" --min-quarters "${KB_MIN_QUARTERS:-2}" > "$W/convert.log" 2>&1 || crc=$?
+    31	-  [ "$crc" = 3 ] && { rm -f "$W/kb.fits"; fail kb-few-good-quarters; }   # nothing worth searching: skipped cheaply
+    32	+  if [ "$crc" = 3 ]; then                                                 # nothing worth searching: skipped cheaply
+    33	+    rm -f "$W/kb.fits"
+    34	+    [ -n "$sh" ] && mkdir -p "$sh" && touch "$sh/SKIP"
+    35	+    fail kb-few-good-quarters
+    36	+  fi
+    37	   [ "$crc" = 0 ] || { cat "$W/convert.log" >> "$W/export.log"; fail convert; }
+    38	+  if [ -n "$sh" ]; then   # whole directory renamed into place: a reader never sees half of it; a failure only costs the reuse
+    39	+    rm -rf "$sh.tmp.$$" && mkdir -p "$sh.tmp.$$" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$W/convert.log" "$sh.tmp.$$/" && touch "$sh.tmp.$$/DONE" \
+    40	+      && { [ -e "$sh" ] || mv "$sh.tmp.$$" "$sh"; }
+    41	+    rm -rf "$sh.tmp.$$"
+    42	+  fi
+    43	+  fi
+    44	   # Period cap by coverage: with < KB_FULL_QUARTERS good quarters a background source has about one season
+    45	   # per year (one quarter every ~372 d), so residuals at quarter edges repeat yearly and TPS reports them at
+    46	   # P > 100 d on almost every source (kbv2: 87 % of detections, 6 passes each). Cap at KB_SHORT_PMAX days
+    47	@@ -40,5 +65,5 @@ download() {
+    48	   c=${KB_CACHE:-/root/kbcache}
+    49	   if [ "$c" != none ]; then mkdir -p "$c/$KICP" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$c/$KICP/"; fi
+    50	   rm -f "$W/fits/MANIFEST"
+    51	-  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus
+    52	+  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus; [ "${DLREUSED:-0}" = 1 ] && DLSRC=kbonus-shared
+    53	 }
+    54	diff --git a/scripts/kbonus_vast_machine.sh b/scripts/kbonus_vast_machine.sh
+    55	index 8391cde2..8d0324de 100644
+    56	--- a/scripts/kbonus_vast_machine.sh
+    57	+++ b/scripts/kbonus_vast_machine.sh
+    58	@@ -21,13 +21,20 @@ log() { echo "[$LABEL] $*"; }
+    59	 q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+    60	 # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+    61	 SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+    62	-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+    63	-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+    64	+# KB_GB_PER_H (default 0 = rank by the hourly rate alone, as before): expected download volume of this machine in
+    65	+# GB per hour. Offers are then ranked by what the machine really costs per hour, rate + GB/h x the host's price
+    66	+# per downloaded GB (inet_down_cost): on the normal pass the hosts' download fees were half the bill (Part B:
+    67	+# GPU $9.70, downloads $10.04), because the cheapest hourly rates often came with $0.01-0.03 per GB.
+    68	+# A KBonus run downloads ~6-8 MB per listed source: ~2,500 listed sources/h on one RTX 3090 is ~18 GB/h.
+    69	+offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --argjson gbh "${KB_GB_PER_H:-0}" \
+    70	+  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)]
+    71	+   | (if $gbh > 0 then sort_by(.dph_total + ((.inet_down_cost // 0) * $gbh)) else . end) | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+    72	 # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+    73	 # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+    74	 # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+    75	 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
+    76	 oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
+    77	+log "download price \$$(echo "$offer" | jq -r '.inet_down_cost // "?"')/GB (ranking volume ${KB_GB_PER_H:-0} GB/h)"
+    78	 log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
+    79	 # The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
+    80	 # or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
+    81	@@ -86,9 +93,9 @@ t0=$(date +%s)
+    82	 d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
+    83	 lastpull=0; fails=0
+    84	 pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
+    85	-  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+    86	+  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) $(ls -d variants/*/stars 2>/dev/null) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+    87	     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
+    88	-    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
+    89	+    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(for v in "$d"/live/variants/*/stars; do [ -d "$v" ] && printf ' + %s %s' "$(basename "$(dirname "$v")")" "$(ls "$v" | wc -l)"; done)$(test -d "$d/live/vetres" && echo ' + vetting')"
+    90	   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
+    91	 }
+    92	 while ! SSHT 60 'test -f /root/done' 2>/dev/null; do
+    93	diff --git a/scripts/pilot_pod_run.sh b/scripts/pilot_pod_run.sh
+    94	index 500f8eb2..44759dbc 100755
+    95	--- a/scripts/pilot_pod_run.sh
+    96	+++ b/scripts/pilot_pod_run.sh
+    97	@@ -98,17 +98,45 @@ if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_sta
+    98	   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+    99	   echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+   100	   KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+   101	+  if [ -n "${KB_VARIANTS_FILE:-}" ]; then
+   102	+    [ -s "$KB_VARIANTS_FILE" ] || { echo "KB_VARIANTS_FILE=$KB_VARIANTS_FILE: missing or empty"; exit 1; }
+   103	+    export KB_VARIANTS_FILE KB_SHARE=${KB_SHARE:-/root/kbshare}; mkdir -p "$KB_SHARE"
+   104	+    echo "runs per source (one download each): $(grep -vE '^(#|$)' "$KB_VARIANTS_FILE" | awk '{ print $1 }' | tr '\n' ' ')"
+   105	+  fi
+   106	   if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
+   107	 fi
+   108	 [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
+   109	-one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
+   110	-  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
+   111	-  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
+   112	-  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
+   113	-                                  rm -rf "/root/work/$1"; }
+   114	+one1() {   # one star, one run, under an outer deadline; a star that ends without a result file gets a failure record
+   115	+  local o=${2:-$OUT}
+   116	+  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$o"; local rc=$?
+   117	+  [ "$rc" = 99 ] && return 99           # not started (past STOP_NEW): no file, so it is retried
+   118	+  [ -f "$o/stars/$1.txt" ] || { mkdir -p "$o/tmp" "$o/stars"; echo "status $1 fail exit-$rc" > "$o/tmp/$1.txt" && mv "$o/tmp/$1.txt" "$o/stars/$1.txt"
+   119	+                                rm -rf "${WORK_ROOT:-/root/work}/$1"; }
+   120	   return 0
+   121	 }
+   122	-export -f one
+   123	+# KB_VARIANTS_FILE (pipeline kbonus, perf): several runs of each source in one visit, sharing one download and one
+   124	+# conversion of its KBonus file (scripts/kbonus_download.sh KB_SHARE). One line per run:
+   125	+#   NAME [list=FILE] [K=V ...]
+   126	+# NAME "main" writes to $OUT as a plain run does; any other NAME writes to $OUT/variants/NAME (same layout:
+   127	+# stars/, fail/). K=V are that run's settings (e.g. KR_INVERT=1, KR_SCRAMBLE=1, KR_INJECT_RANDOM=1 ...; no spaces
+   128	+# inside a value); list=FILE runs it only for the ids in FILE (one per line), e.g. injections on a quarter of
+   129	+# the sources. Each run is exactly the command a separate machine run with those settings would execute; only
+   130	+# the download step's input is shared. Lines starting with # are ignored. Unset: one plain run per source.
+   131	+one() {
+   132	+  if [ -z "${KB_VARIANTS_FILE:-}" ]; then one1 "$1"; return 0; fi
+   133	+  local name rest kv o lst
+   134	+  while read -r name rest <&3; do
+   135	+    case "$name" in ''|'#'*) continue;; esac
+   136	+    lst=""; local -a envs=()
+   137	+    for kv in $rest; do case "$kv" in list=*) lst=${kv#list=};; *=*) envs+=("$kv");; esac; done
+   138	+    [ -n "$lst" ] && ! grep -qxF "$1" "$lst" && continue
+   139	+    o=$OUT; [ "$name" = main ] || o=$OUT/variants/$name
+   140	+    ( for kv in "${envs[@]}"; do export "$kv"; done; one1 "$1" "$o" ) || break    # past STOP_NEW: later runs wait for the retry too
+   141	+  done 3< "$KB_VARIANTS_FILE"
+   142	+  rm -rf "${KB_SHARE:?}/$(printf '%09d' "$((10#$1))")".*
+   143	+  return 0
+   144	+}
+   145	+export -f one one1
+   146	 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+   147	 echo "xargs exit $?"
+   148	 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+   149	diff --git a/tools/perf/compare_results.py b/tools/perf/compare_results.py
+   150	new file mode 100644
+   151	index 00000000..0928d2a8
+   152	--- /dev/null
+   153	+++ b/tools/perf/compare_results.py
+   154	@@ -0,0 +1,56 @@
+   155	+#!/usr/bin/env python3
+   156	+"""Compare two directories of per-star result files (scripts/star_common.sh format) ignoring timings only.
+   157	+Usage: compare_results.py DIR_A DIR_B [LABEL]. Exit 1 on any difference.
+   158	+Dropped before comparing: the status line's seconds and memory fields, the star line's whiten_s / fold_s /
+   159	+gpu_wait_s, and the last field of fold lines (GPU kernel milliseconds). Everything else must match as text:
+   160	+fold / peak / tce / best / injmes / inj / check lines, statuses, failure reasons. Also reports TCE counts and
+   161	+the largest MES difference (0 when the text matches)."""
+   162	+import os, re, sys
+   163	+
+   164	+
+   165	+def canon(path):
+   166	+    out = []
+   167	+    for ln in open(path, errors='replace').read().split('\n'):
+   168	+        f = ln.split()
+   169	+        if not f:
+   170	+            continue
+   171	+        if f[0] == 'status':
+   172	+            ln = re.sub(r'\b(download|stitch|search|cdpp1|total|tps) [0-9.]+', r'\1 T', ln)
+   173	+            ln = re.sub(r'rss_mb octave \S+( search \S+)?', 'rss_mb', ln)
+   174	+        elif f[0] == 'star':
+   175	+            ln = re.sub(r'\b(whiten_s|fold_s|gpu_wait_s|search_s) [0-9.]+', r'\1 T', ln)
+   176	+        elif f[0] == 'fold' and len(f) == 11:
+   177	+            ln = ' '.join(f[:10])
+   178	+        out.append(ln)
+   179	+    return out
+   180	+
+   181	+
+   182	+def mes(lines, key):
+   183	+    return [(l.split()[1:4], float(l.split()[4 if key == 'tce' else 3])) for l in lines if l.split()[0] == key and len(l.split()) > 4
+   184	+            and re.match(r'^-?[0-9.]+$', l.split()[4 if key == 'tce' else 3])]
+   185	+
+   186	+
+   187	+a, b = sys.argv[1], sys.argv[2]
+   188	+label = sys.argv[3] if len(sys.argv) > 3 else ''
+   189	+fa, fb = set(os.listdir(a)), set(os.listdir(b))
+   190	+both = sorted(fa & fb)
+   191	+diff = ok = searched = ntce = nfold = 0
+   192	+maxd = 0.0
+   193	+for n in both:
+   194	+    ca, cb = canon(os.path.join(a, n)), canon(os.path.join(b, n))
+   195	+    searched += bool(ca) and ca[0].split()[2:3] == ['ok']
+   196	+    ntce += sum(1 for l in ca if l.startswith('tce '))
+   197	+    nfold += sum(1 for l in ca if l.startswith('fold '))
+   198	+    if ca == cb:
+   199	+        ok += 1
+   200	+    else:
+   201	+        diff += 1
+   202	+        if diff <= 3:
+   203	+            bad = [(x, y) for x, y in zip(ca, cb) if x != y][:2]
+   204	+            print(f'  DIFF {n}: {len(ca)} vs {len(cb)} lines; first: {bad}')
+   205	+    for key in ('tce', 'fold'):
+   206	+        for (ka, va), (kb, vb) in zip(mes(ca, key), mes(cb, key)):
+   207	+            maxd = max(maxd, abs(va - vb))
+   208	+print(f'COMPARE {label}: {len(both)} files in both ({len(fa - fb)} only in A, {len(fb - fa)} only in B); status ok {searched}; '
+   209	+      f'identical {ok}, different {diff}; tce lines {ntce}, fold lines {nfold}, max |MES difference| {maxd:g}')
+   210	+sys.exit(1 if diff or fa != fb else 0)
+   211	diff --git a/tools/perf/fold_times.py b/tools/perf/fold_times.py
+   212	new file mode 100644
+   213	index 00000000..db6105d0
+   214	--- /dev/null
+   215	+++ b/tools/perf/fold_times.py
+   216	@@ -0,0 +1,20 @@
+   217	+#!/usr/bin/env python3
+   218	+"""GPU fold time of kr_search outputs. Usage: fold_times.py DIR ...  (fold_s of the star line; kernel ms = last
+   219	+field of the first pass's fold lines)."""
+   220	+import glob, os, sys
+   221	+ref = None
+   222	+for d in sys.argv[1:]:
+   223	+    fs = km = 0.0; n = 0; per = {}
+   224	+    for fn in glob.glob(d + '/*.txt'):
+   225	+        for ln in open(fn):
+   226	+            f = ln.split()
+   227	+            if f[:1] == ['star'] and 'fold_s' in f:
+   228	+                v = float(f[f.index('fold_s') + 1]); fs += v; n += 1; per[os.path.basename(fn)] = v
+   229	+            elif f[:1] == ['fold'] and len(f) == 11:
+   230	+                km += float(f[10])
+   231	+    if ref is None:
+   232	+        ref = (fs, per)
+   233	+    r = sorted(ref[1][k] / per[k] for k in per if k in ref[1] and per[k] > 0)
+   234	+    q = (lambda p: r[int(p * (len(r) - 1))]) if r else (lambda p: float('nan'))
+   235	+    print(f'FOLD {os.path.basename(os.path.dirname(d))}: {n} sources, fold_s sum {fs:.1f} (mean {fs / max(n, 1):.2f}), pass-1 screen+refine kernels {km / 1000:.1f} s; '
+   236	+          f'speed-up vs first set: total {ref[0] / fs if fs else float("nan"):.2f}x, per source p10 {q(0.1):.2f} median {q(0.5):.2f} p90 {q(0.9):.2f}')
+   237	diff --git a/tools/perf/pod_equiv_bench.sh b/tools/perf/pod_equiv_bench.sh
+   238	new file mode 100644
+   239	index 00000000..15d79fff
+   240	--- /dev/null
+   241	+++ b/tools/perf/pod_equiv_bench.sh
+   242	@@ -0,0 +1,96 @@
+   243	+#!/bin/bash
+   244	+# Equivalence and timing of branch perf-opt against the code it started from, on one GPU pod (run by hand for
+   245	+# the perf-opt review; not part of any production run). Same sources through:
+   246	+#   A  baseline code, plain run                     -> /root/eq/A
+   247	+#   B  baseline code, KR_INVERT=1 (own download)    -> /root/eq/B
+   248	+#   C  baseline code, KR_SCRAMBLE=1 (own download)  -> /root/eq/C
+   249	+#   D  this branch, scripts/pilot_pod_run.sh with KB_VARIANTS_FILE (main, flip, scr; one download per source)
+   250	+#      -> /root/out, /root/out/variants/{flip,scr}
+   251	+#   E  GPU fold only, on saved stitch dumps, one at a time: baseline binary, this branch with
+   252	+#      KR_SCREEN_GAPSKIP=0 and =1, and the same with four more trial durations (18, 21, 24, 30 h)
+   253	+# and compares every result line except timings (tools/perf/compare_results.py).
+   254	+# Usage: pod_equiv_bench.sh LIST BASE_REF   (LIST: KBonus ids, in the repo; this checkout = the new code)
+   255	+set -u -o pipefail
+   256	+LIST=$1; BASE=${2:-origin/nasa-gpu}; NEW=/root/kepler; OLD=/root/base; EQ=/root/eq
+   257	+cd $NEW || exit 1
+   258	+export KB_LIST=${KB_LIST:-data/lists/kbonus_full.txt}
+   259	+cat > /root/variants.txt <<V
+   260	+main
+   261	+flip KR_INVERT=1
+   262	+scr KR_SCRAMBLE=1
+   263	+V
+   264	+printf '%s\n' "KB_LIST=$KB_LIST" KR_GPU_SLOTS=2 KB_FLUX=flat KB_MIN_PSFFRAC=0.5 KB_MIN_QUARTERS=2 KB_CACHE=none KB_VET=0 \
+   265	+  KB_VARIANTS_FILE=/root/variants.txt > pod.env
+   266	+echo "== D: new code, pilot_pod_run.sh (setup + 3 runs per source, one download) $(date -u +%T)"
+   267	+t0=$(date +%s); bash scripts/pilot_pod_run.sh "$LIST" c kbonus 0 > /root/runD.log 2>&1; rcD=$?
+   268	+grep -E '^(CPU allowance|GPUs:|runs per source|result files|unit check exit|fold gpu check: screening)' /root/runD.log
+   269	+echo "D exit $rcD, whole script $(( $(date +%s) - t0 )) s"
+   270	+[ "$rcD" = 0 ] || { tail -30 /root/runD.log; exit 1; }
+   271	+# baseline tree: same NASA code, own build
+   272	+git worktree add -f $OLD "$BASE" > /dev/null 2>&1 || { echo "worktree failed"; exit 1; }
+   273	+ln -sfn $NEW/third_party $OLD/third_party
+   274	+( cd $OLD && make mex gapfill-mex prefold-shims kbonus-mex build/whiten.o > /root/buildB.log 2>&1 \
+   275	+  && gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o \
+   276	+  && nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 ) \
+   277	+  || { echo "baseline build failed"; tail -20 /root/buildB.log; exit 1; }
+   278	+NJ=$(grep -m1 '^CPU allowance' /root/runD.log | sed -E 's/.*-> ([0-9]+) parallel.*/\1/'); NJ=${NJ:-8}
+   279	+grep -E '^[0-9]+$' "$LIST" > /root/eq_list.txt
+   280	+common_env() {
+   281	+  export LC_ALL=C KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 KR_TABLE_BIN=1
+   282	+  export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=2 KB_FLUX=flat KB_MIN_PSFFRAC=0.5 KB_MIN_QUARTERS=2 KB_CACHE=none
+   283	+  export KR_NGPUS=1 STAR_TIMEOUT=3600
+   284	+}
+   285	+runold() {   # runold OUTDIR [K=V ...]: the baseline's star script, as pilot_pod_run.sh runs it
+   286	+  local o=$1; shift
+   287	+  ( cd $OLD; common_env; export KR_EXTRA_PATH=$OLD/build/mex_kbonus OCTAVE_PATH=$OLD/tests/octave/kbonus_shims KB_LIST=$NEW/$KB_LIST
+   288	+    for kv in "$@"; do export "$kv"; done; export O=$o; mkdir -p $o
+   289	+    t=$(date +%s); xargs -P "$NJ" -I{} bash -c 'timeout -k 60 3600 bash scripts/kbonus_star.sh "$1" "$O"' _ {} < /root/eq_list.txt
+   290	+    echo "$o: $(( $(date +%s) - t )) s wall, $(ls $o/stars | wc -l) results" )
+   291	+}
+   292	+echo "== A/B/C: baseline code, $NJ parallel $(date -u +%T)"
+   293	+runold $EQ/A
+   294	+runold $EQ/B KR_INVERT=1
+   295	+runold $EQ/C KR_SCRAMBLE=1
+   296	+echo "== D timing: wall of the star loop"; grep -E '^(start|end|vetting|xargs exit)' /root/runD.log | head -5
+   297	+python3 tools/perf/compare_results.py $EQ/A/stars /root/out/stars "plain (A vs D main)"
+   298	+python3 tools/perf/compare_results.py $EQ/B/stars /root/out/variants/flip/stars "flipped (B vs D flip)"
+   299	+python3 tools/perf/compare_results.py $EQ/C/stars /root/out/variants/scr/stars "scrambled (C vs D scr)"
+   300	+python3 tools/perf/stage_times.py A=$EQ/A/stars B=$EQ/B/stars C=$EQ/C/stars Dmain=/root/out/stars Dflip=/root/out/variants/flip/stars Dscr=/root/out/variants/scr/stars
+   301	+echo "== E: stitch dumps for the GPU-only timing $(date -u +%T)"
+   302	+mkdir -p /root/dumps
+   303	+dump1() {   # the front end of scripts/search_star.sh, keeping the dump
+   304	+  local P=$1 W=/root/dumpwork/$1
+   305	+  ( cd $NEW; common_env; export KR_EXTRA_PATH=$NEW/build/mex_kbonus OCTAVE_PATH=$NEW/tests/octave/kbonus_shims
+   306	+    export KIC=$P FORCE=1 OUT=/root/dumpout WORK_ROOT=/root/dumpwork KR_DOWNLOAD_HOOK=$NEW/scripts/kbonus_download.sh
+   307	+    source scripts/star_common.sh; download
+   308	+    python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$P" > /dev/null 2>&1 || exit 0
+   309	+    octave-cli -q --eval "addpath('$NEW/tests/octave/pilot'); stitch_dump('$W/table.txt', $P, '$W/dump');" > /dev/null 2>&1
+   310	+    [ -f "$W/dump/meta.txt" ] && mv "$W/dump" /root/dumps/$P; rm -rf "$W" ) > /dev/null 2>&1
+   311	+}
+   312	+export -f dump1 common_env; export NEW
+   313	+xargs -P "$NJ" -I{} bash -c 'dump1 "$1"' _ {} < /root/eq_list.txt
+   314	+echo "dumps: $(ls /root/dumps | wc -l)"
+   315	+EXT="1.5,2,2.5,3,3.5,4.5,5,6,7.5,9,10.5,12,12.5,15,18,21,24,30"
+   316	+fold_set() {   # fold_set NAME BINARY [K=V ...]: every dump, one at a time, GPU to itself
+   317	+  local name=$1 bin=$2; shift 2; mkdir -p $EQ/E/$name/stars
+   318	+  ( export KR_GPU_LOCK_DIR=none KR_MAX_PERIOD=30 KR_PASSES=2 OMP_NUM_THREADS=1; for kv in "$@"; do export "$kv"; done
+   319	+    t=$(date +%s.%N)
+   320	+    for d in /root/dumps/*; do $bin $d > $EQ/E/$name/stars/$(basename $d).txt 2> /dev/null; done
+   321	+    echo "$name: $(echo "$(date +%s.%N) - $t" | bc) s wall" )
+   322	+}
+   323	+fold_set base $OLD/build/kr_search
+   324	+fold_set new_gs0 $NEW/build/kr_search KR_SCREEN_GAPSKIP=0
+   325	+fold_set new_gs1 $NEW/build/kr_search KR_SCREEN_GAPSKIP=1
+   326	+fold_set base_ext $OLD/build/kr_search KR_DURATIONS=$EXT
+   327	+fold_set new_ext $NEW/build/kr_search KR_DURATIONS=$EXT
+   328	+fold_set new_gs1_rep $NEW/build/kr_search KR_SCREEN_GAPSKIP=1
+   329	+python3 tools/perf/compare_results.py $EQ/E/base/stars $EQ/E/new_gs1/stars "fold only, 14 durations (base vs gap skipping)"
+   330	+python3 tools/perf/compare_results.py $EQ/E/new_gs0/stars $EQ/E/new_gs1/stars "fold only (new, gap skipping off vs on)"
+   331	+python3 tools/perf/compare_results.py $EQ/E/base_ext/stars $EQ/E/new_ext/stars "fold only, 18 durations (base vs gap skipping)"
+   332	+python3 tools/perf/fold_times.py $EQ/E/base/stars $EQ/E/new_gs0/stars $EQ/E/new_gs1/stars $EQ/E/new_gs1_rep/stars $EQ/E/base_ext/stars $EQ/E/new_ext/stars
+   333	+# zero-weight share of the fold inputs (what gap skipping can use), per source
+   334	+( export KR_GPU_LOCK_DIR=none KR_NO_FOLD=1 KR_MAX_PERIOD=30; for d in /root/dumps/*; do KR_DUMP_FOLD=/root/fd/$(basename $d) $NEW/build/kr_search $d > /dev/null 2>&1; done )
+   335	+python3 tools/perf/zero_share.py /root/fd
+   336	+nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader
+   337	+tar czf /root/eq_results.tgz -C /root eq/A/stars eq/B/stars eq/C/stars eq/E out/stars out/variants runD.log 2>/dev/null; ls -la /root/eq_results.tgz
+   338	+echo "== bench done $(date -u +%T)"
+   339	diff --git a/tools/perf/stage_times.py b/tools/perf/stage_times.py
+   340	new file mode 100644
+   341	index 00000000..b2f30086
+   342	--- /dev/null
+   343	+++ b/tools/perf/stage_times.py
+   344	@@ -0,0 +1,19 @@
+   345	+#!/usr/bin/env python3
+   346	+"""Per-stage seconds from result files. Usage: stage_times.py NAME=DIR ..."""
+   347	+import glob, statistics as st, sys
+   348	+for arg in sys.argv[1:]:
+   349	+    name, d = arg.split('=', 1)
+   350	+    T = {k: [] for k in ('download', 'stitch', 'search', 'whiten_s', 'fold_s', 'gpu_wait_s')}
+   351	+    nf = 0
+   352	+    for fn in glob.glob(d + '/*.txt'):
+   353	+        L = open(fn).read().split('\n'); h = L[0].split()
+   354	+        if h[2:3] != ['ok']:
+   355	+            nf += 1; continue
+   356	+        for k in ('download', 'stitch', 'search'):
+   357	+            T[k].append(float(h[h.index(k) + 1]))
+   358	+        s = [x.split() for x in L if x.startswith('star ')]
+   359	+        if s:
+   360	+            for k in ('whiten_s', 'fold_s', 'gpu_wait_s'):
+   361	+                T[k].append(float(s[0][s[0].index(k) + 1]))
+   362	+    print(f'STAGES {name}: ok {len(T["download"])} other {nf} | ' + ' | '.join(
+   363	+        f'{k} mean {st.mean(v):.2f} med {st.median(v):.2f} sum {sum(v):.0f}' for k, v in T.items() if v))
+   364	diff --git a/tools/perf/zero_share.py b/tools/perf/zero_share.py
+   365	new file mode 100644
+   366	index 00000000..96be3d07
+   367	--- /dev/null
+   368	+++ b/tools/perf/zero_share.py
+   369	@@ -0,0 +1,16 @@
+   370	+#!/usr/bin/env python3
+   371	+"""Share of zero-weight samples in the fold inputs (KR_DUMP_FOLD dirs under ROOT). Usage: zero_share.py ROOT"""
+   372	+import glob, sys, numpy as np
+   373	+z = []; zl = []
+   374	+for d in sorted(glob.glob(sys.argv[1] + '/*')):
+   375	+    try:
+   376	+        c = np.fromfile(d + '/d01_corr.f32', '<f4'); n = np.fromfile(d + '/d01_norm.f32', '<f4')
+   377	+    except OSError:
+   378	+        continue
+   379	+    zero = (c == 0) & (n == 0); e = np.diff(np.r_[0, zero.astype(np.int8), 0])
+   380	+    L = np.flatnonzero(e == -1) - np.flatnonzero(e == 1)
+   381	+    z.append(zero.mean()); zl.append(np.sort(L)[::-1][:8][np.sort(L)[::-1][:8] >= 512].sum() / zero.size)
+   382	+z, zl = np.array(z), np.array(zl)
+   383	+if z.size:
+   384	+    print(f'ZERO SHARE: {z.size} sources; all zero-weight samples: median {np.median(z):.2f} p10 {np.quantile(z, .1):.2f} p90 {np.quantile(z, .9):.2f}; '
+   385	+          f'in the 8 longest runs (what the screen skips): median {np.median(zl):.2f} p10 {np.quantile(zl, .1):.2f} p90 {np.quantile(zl, .9):.2f}')
