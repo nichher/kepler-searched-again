@@ -1,0 +1,260 @@
+diff --git a/tools/roman/build_lc.py b/tools/roman/build_lc.py
+new file mode 100644
+index 00000000..0697a34e
+--- /dev/null
++++ b/tools/roman/build_lc.py
+@@ -0,0 +1,35 @@
++"""Cross-match per-exposure Roman L4 catalogs into light curves and measure precision."""
++import sys,numpy as np
++from datetime import datetime
++from scipy.spatial import cKDTree
++d=list(np.load(sys.argv[1],allow_pickle=True)); out=sys.argv[2]; FL=sys.argv[3] if len(sys.argv)>3 else 'psf_flux'
++t=np.array([datetime.fromisoformat(x['t0']).timestamp()/86400 for x in d]); o=np.argsort(t); d=[d[i] for i in o]; t=t[o]
++cen=np.array([(np.nanmedian(x['ra_psf']),np.nanmedian(x['dec_psf'])) for x in d])
++key=[(round(a*20)/20,round(b*20)/20) for a,b in cen]
++from collections import Counter
++top=Counter(key).most_common(1)[0][0]; sel=[i for i,k in enumerate(key) if k==top]
++d=[d[i] for i in sel]; t=t[sel]
++print('using largest pointing group',top,len(sel),'of',len(key))
++ref=d[len(d)//2]; good=np.isfinite(ref['ra_psf'])&np.isfinite(ref['dec_psf'])&np.isfinite(ref[FL])&(ref[FL]>0)&(ref['psf_flags']==0)
++rra,rdec=ref['ra_psf'][good],ref['dec_psf'][good]
++cosd=np.cos(np.radians(np.nanmedian(rdec)))
++tree=cKDTree(np.c_[rra*cosd,rdec])
++F=np.full((len(rra),len(d)),np.nan);E=F.copy()
++for j,x in enumerate(d):
++    ok=np.isfinite(x['ra_psf'])&np.isfinite(x['dec_psf'])&np.isfinite(x[FL])&(x['psf_flags']==0)
++    dist,idx=tree.query(np.c_[x['ra_psf'][ok]*cosd,x['dec_psf'][ok]],distance_upper_bound=0.08/3600)
++    m=np.isfinite(dist)
++    F[idx[m],j]=x[FL][ok][m];E[idx[m],j]=x[FL+'_err'][ok][m]
++# ensemble zero point per exposure from bright, well-covered stars
++cov=np.isfinite(F).mean(1); med=np.nanmedian(F,1)
++cand=np.where(cov>0.8)[0]
++if len(cand)<5: sys.exit('too few well-covered stars for a zero point')
++br=np.zeros(len(med),bool); br[cand[np.argsort(-med[cand])][:max(5,len(cand)*3//10)]]=True
++zp=np.nanmedian(F[br]/med[br,None],0)
++Fn=F/zp/med[:,None]
++rms=1.4826*np.nanmedian(np.abs(Fn-np.nanmedian(Fn,1)[:,None]),1)
++np.savez_compressed(out,t=t,ra=rra,dec=rdec,F=Fn.astype(np.float32),med=med,cov=cov,rms=rms,zp=zp)
++print('stars',len(rra),'epochs',len(d),'span_d',round(t[-1]-t[0],2),'zp_scatter',round(float(np.nanstd(zp)),4))
++for lo,hi in [(1e5,1e9),(3e4,1e5),(1e4,3e4),(3e3,1e4),(1e3,3e3)]:
++    s=(med>=lo)&(med<hi)&(cov>0.8)
++    if s.sum(): print(f'flux {lo:.0e}-{hi:.0e}: n={s.sum()} median rms per 66s exp = {1e6*np.nanmedian(rms[s]):.0f} ppm')
+diff --git a/tools/roman/fetch_cats.py b/tools/roman/fetch_cats.py
+new file mode 100644
+index 00000000..18ebe1b0
+--- /dev/null
++++ b/tools/roman/fetch_cats.py
+@@ -0,0 +1,24 @@
++"""Fetch Roman L4 per-exposure source catalogs (public S3) for one program/detector/filter and keep a reduced table."""
++import sys,io,json,urllib.request,concurrent.futures as cf
++import numpy as np,pyarrow.parquet as pq
++prog,det,filt,out=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
++r=json.load(open('inventory.json'))
++ns=sorted(n for n in r[prog]['L4']['names'] if f'_wfi{det}_{filt}_' in n and n.endswith('_cat.parquet'))
++cols=['ra_psf','dec_psf','psf_flux','psf_flux_err','aper04_flux','aper04_flux_err','psf_flags','image_flags','is_extended','sharpness']
++def get(n):
++    for a in range(3):
++        try:
++            b=urllib.request.urlopen(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L4/{n}',timeout=180).read();break
++        except Exception: b=None
++    if b is None: return None
++    f=pq.ParquetFile(io.BytesIO(b)); m=f.schema_arrow.metadata
++    t=f.read(columns=cols)
++    return dict(n=n,t0=m[b'roman.meta.exposure.start_time'].decode(),texp=float(m[b'roman.meta.exposure.exposure_time']),
++                **{c:np.asarray(t[c]) for c in cols})
++res=[]
++with cf.ThreadPoolExecutor(16) as ex:
++    for x in ex.map(get,ns):
++        if x: res.append(x)
++np.save(out,np.array(res,dtype=object),allow_pickle=True)
++print(len(ns),len(res)); missing=sorted(set(ns)-{x['n'] for x in res})
++if missing: print('FAILED downloads:',len(missing),missing[:5])
+diff --git a/tools/roman/footprints.py b/tools/roman/footprints.py
+new file mode 100644
+index 00000000..0d6189e1
+--- /dev/null
++++ b/tools/roman/footprints.py
+@@ -0,0 +1,20 @@
++"""Detector footprints (s_region) of public Roman L2 exposures, read from the first ~80 kB of each file."""
++import sys,json,re,urllib.request,concurrent.futures as cf
++prog=sys.argv[1]; filt=sys.argv[2] if len(sys.argv)>2 else None
++r=json.load(open('inventory.json'))
++ns=[n for n in r[prog]['L2']['names'] if (filt is None or f'_{filt}_' in n)]
++def get(n):
++    for a in range(3):
++        try:
++            req=urllib.request.Request(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{n}',headers={'Range':'bytes=60000-80000'})
++            t=urllib.request.urlopen(req,timeout=60).read().decode('latin1');break
++        except Exception: t=''
++    m=re.search(r's_region: POLYGON ICRS\s+([\d\.\-\s]+)',t); st=re.search(r'start_time:\s*!time/time-1.4.0 (\S+)',t)
++    if not m:
++        req=urllib.request.Request(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{n}',headers={'Range':'bytes=0-120000'})
++        t=urllib.request.urlopen(req,timeout=60).read().decode('latin1')
++        m=re.search(r's_region: POLYGON ICRS\s+([\d\.\-\s]+)',t); st=re.search(r'start_time:\s*!time/time-1.4.0 (\S+)',t)
++    v=[float(x) for x in m.group(1).split()] if m else []
++    return dict(n=n,poly=v[:8],t=st.group(1) if st else None)
++with cf.ThreadPoolExecutor(32) as ex: out=list(ex.map(get,ns))
++json.dump(out,open(f'fp_{prog}.json','w')); print(prog,len(out),sum(1 for x in out if len(x['poly'])==8))
+diff --git a/tools/roman/hdrs.py b/tools/roman/hdrs.py
+new file mode 100644
+index 00000000..ee2161e8
+--- /dev/null
++++ b/tools/roman/hdrs.py
+@@ -0,0 +1,12 @@
++import sys,json,re,urllib.request,concurrent.futures as cf
++prog,det,filt=sys.argv[1],sys.argv[2],sys.argv[3]
++r=json.load(open('inventory.json'))
++ns=[n for n in r[prog]['L2']['names'] if f'_wfi{det}_{filt}_' in n]
++def get(n):
++    req=urllib.request.Request(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{n}',headers={'Range':'bytes=0-60000'})
++    t=urllib.request.urlopen(req,timeout=60).read().decode('latin1')
++    g=lambda k:(re.search(k+r':\s*([^\n]+)',t) or [None,None])[1]
++    return dict(n=n,t=g('start_time'),ra=g('target_ra'),dec=g('target_dec'),exp=g('exposure_time'),ma=g('ma_table_name'))
++with cf.ThreadPoolExecutor(24) as ex: out=list(ex.map(get,ns))
++json.dump(out,open(f'hdr_{prog}_{det}_{filt}.json','w'))
++print(prog,len(out))
+diff --git a/tools/roman/inv.py b/tools/roman/inv.py
+new file mode 100644
+index 00000000..c9e6999d
+--- /dev/null
++++ b/tools/roman/inv.py
+@@ -0,0 +1,21 @@
++import sys,json,re,urllib.request,urllib.parse,concurrent.futures as cf
++from s3ls import ls
++progs=[p.split('/')[2] for p in ls('roman/public/')[0]]
++def walk(prog):
++    out={}
++    for lvl in ('L2','L3','L4'):
++        tok=None;n=0;b=0;names=[]
++        while True:
++            _,k,tok=ls(f'roman/public/{prog}/{lvl}/',None,1000,tok)
++            for key,s in k:
++                n+=1;b+=int(s)
++                if lvl=='L2' and key.endswith('_cal.asdf'): names.append(key.split('/')[-1])
++                if lvl=='L4' and key.endswith('.parquet'): names.append(key.split('/')[-1])
++            if not tok: break
++        out[lvl]=dict(n=n,bytes=b,names=names)
++    return prog,out
++res={}
++with cf.ThreadPoolExecutor(12) as ex:
++    for prog,o in ex.map(walk,progs):
++        res[prog]=o; print(prog,{l:(o[l]['n'],round(o[l]['bytes']/1e12,3)) for l in o},flush=True)
++json.dump(res,open('inventory.json','w'))
+diff --git a/tools/roman/lc_quality.py b/tools/roman/lc_quality.py
+new file mode 100644
+index 00000000..aecec253
+--- /dev/null
++++ b/tools/roman/lc_quality.py
+@@ -0,0 +1,27 @@
++"""Precision after a simple PCA (common-mode) detrend, binned precision, and a crude box search for eclipses."""
++import sys,numpy as np
++z=np.load(sys.argv[1]); t=z['t']; F=z['F'].astype(float); med=z['med']; cov=z['cov']
++use=(cov>0.9)&np.isfinite(med)
++X=F[use]-np.nanmedian(F[use],1)[:,None]; valid=np.isfinite(X); X=np.where(valid,X,0)  # zero-fill only for the SVD
++br=np.zeros(use.sum(),bool); br[np.argsort(-med[use])[:max(5,use.sum()//5)]]=True
++u,s,vt=np.linalg.svd(X[br]-X[br].mean(1,keepdims=True),full_matrices=False)
++V=vt[:4]; coef=X@V.T; R=X-coef@V; R[~valid]=np.nan; R=R-np.nanmedian(R,1)[:,None]
++def robust(a): return 1.4826*np.nanmedian(np.abs(a-np.nanmedian(a,1,keepdims=True)),1)
++r0=robust(X); r1=robust(R)
++nb=min(max(1,int(round((1/24)/np.median(np.diff(t))))),R.shape[1])  # ~1 h in exposures (block is contiguous)
++nbin=R.shape[1]//nb
++Rb=np.nanmean(R[:,:nbin*nb].reshape(R.shape[0],nbin,nb),2); rb=robust(Rb)
++m=med[use]
++for lo,hi in [(1e5,1e9),(3e4,1e5),(1e4,3e4),(3e3,1e4)]:
++    s_=(m>=lo)&(m<hi)
++    print(f'{lo:.0e}-{hi:.0e} n={s_.sum()} raw {1e6*np.median(r0[s_]):.0f} ppm, PCA {1e6*np.median(r1[s_]):.0f} ppm, 1-h bins {1e6*np.median(rb[s_]):.0f} ppm (white-noise expectation {1e6*np.median(r1[s_])/np.sqrt(nb):.0f})')
++# box search: running 1-h mean dips
++k=nb; Rz=np.where(np.isfinite(R),R,0); Vz=np.isfinite(R).astype(float)
++cs=np.cumsum(np.c_[np.zeros(len(R)),Rz],1); cv=np.cumsum(np.c_[np.zeros(len(R)),Vz],1)
++nv=cv[:,k:]-cv[:,:-k]; run=np.where(nv>=k//2,(cs[:,k:]-cs[:,:-k])/np.maximum(nv,1),0)
++sig=-run.min(1)/(r1/np.sqrt(k)); depth=-run.min(1)
++o=np.argsort(-sig)
++print('epochs',R.shape[1],'span_d',round(t[-1]-t[0],2),'bin size',nb)
++print('top dip candidates (index, flux, 1-h depth ppm, sigma):')
++for i in o[:10]: print(i, round(float(m[i])), round(1e6*depth[i]), round(float(sig[i]),1))
++print('n with >8 sigma 1-h dips:', int((sig>8).sum()), 'of', len(sig))
+diff --git a/tools/roman/neighbours.py b/tools/roman/neighbours.py
+new file mode 100644
+index 00000000..cf80f598
+--- /dev/null
++++ b/tools/roman/neighbours.py
+@@ -0,0 +1,28 @@
++"""List Roman L4 catalogue sources within R arcsec of each input star (all public exposures covering it)."""
++import sys,io,csv,json,urllib.request,numpy as np,pyarrow.parquet as pq
++from matplotlib.path import Path
++stars=list(csv.DictReader(open(sys.argv[1]))); R=float(sys.argv[2]); fps=sum((json.load(open(f)) for f in sys.argv[3:]),[])
++cache={}
++def cat(n):
++    prog=n[2:6]; c=n.replace('_cal.asdf','_cat.parquet')
++    if c not in cache:
++        b=urllib.request.urlopen(f'https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L4/{c}',timeout=180).read()
++        cache[c]=pq.read_table(io.BytesIO(b),columns=['ra_psf','dec_psf','psf_flux','aper02_flux','psf_flags','is_extended','sharpness']).to_pandas()
++    return cache[c]
++out=[]
++for s in stars:
++    ra,dec=float(s['ra']),float(s['dec'])
++    for fp in fps:
++        if len(fp['poly'])!=8: continue
++        p=np.array(fp['poly']).reshape(4,2)
++        if not Path(p).contains_point((ra,dec)): continue
++        df=cat(fp['n']); dra=(df.ra_psf-ra)*np.cos(np.radians(dec))*3600; ddec=(df.dec_psf-dec)*3600; sep=np.hypot(dra,ddec)
++        near=df[sep<R].assign(sep=sep[sep<R],dE=dra[sep<R],dN=ddec[sep<R]).sort_values('sep')
++        if not len(near): out.append(dict(kepid=s['kepid'],exp=fp['n'],note='no source within R')); continue
++        prim=near.iloc[0]
++        for _,x in near.iterrows():
++            out.append(dict(kepid=s['kepid'],exp=fp['n'],sep=round(x.sep,3),dE=round(x.dE,3),dN=round(x.dN,3),
++                 dmag=round(-2.5*np.log10(x.psf_flux/prim.psf_flux),2) if x.psf_flux>0 and prim.psf_flux>0 else None,
++                 flux=round(float(x.psf_flux),1),flags=int(x.psf_flags),ext=bool(x.is_extended)))
++w=csv.DictWriter(open(sys.argv[1].replace('.csv','_nbrs.csv'),'w'),fieldnames=['kepid','exp','sep','dE','dN','dmag','flux','flags','ext','note']);w.writeheader();w.writerows(out)
++print(len(out),'rows')
+diff --git a/tools/roman/overlap.py b/tools/roman/overlap.py
+new file mode 100644
+index 00000000..9465fdfe
+--- /dev/null
++++ b/tools/roman/overlap.py
+@@ -0,0 +1,22 @@
++"""Which catalogue stars fall inside public Roman detector footprints, and how many epochs/filters each gets."""
++import sys,json,csv,numpy as np
++from matplotlib.path import Path
++stars=list(csv.DictReader(open(sys.argv[1]))); fps=sum((json.load(open(f)) for f in sys.argv[2:]),[])
++ra=np.array([float(s['ra']) for s in stars]); dec=np.array([float(s['dec']) for s in stars])
++hits=[[] for _ in stars]
++for k,fp in enumerate(fps):
++    if len(fp['poly'])!=8: continue
++    p=np.array(fp['poly']).reshape(4,2)
++    lo,hi=p.min(0),p.max(0)
++    sel=np.where((ra>lo[0])&(ra<hi[0])&(dec>lo[1])&(dec<hi[1]))[0]
++    if not len(sel): continue
++    ins=Path(p).contains_points(np.c_[ra[sel],dec[sel]])
++    for i in sel[ins]: hits[i].append(k)
++out=[]
++for s,h in zip(stars,hits):
++    if h:
++        filts=sorted(set(fps[k]['n'].split('_')[3] for k in h)); ts=sorted(fps[k]['t'] for k in h if fps[k]['t'])
++        out.append(dict(s,n_exp=len(h),filters='/'.join(filts),first=ts[0] if ts else '',last=ts[-1] if ts else ''))
++print('stars in footprints:',len(out),'of',len(stars))
++if out:
++    w=csv.DictWriter(open(sys.argv[1].replace('.csv','_roman.csv'),'w'),fieldnames=list(out[0])); w.writeheader(); w.writerows(out)
+diff --git a/tools/roman/s3ls.py b/tools/roman/s3ls.py
+new file mode 100644
+index 00000000..72622e0b
+--- /dev/null
++++ b/tools/roman/s3ls.py
+@@ -0,0 +1,17 @@
++import sys,re,urllib.request,urllib.parse
++def ls(prefix,delim='/',maxk=1000,token=None):
++    q={'list-type':'2','prefix':prefix,'max-keys':str(maxk)}
++    if delim: q['delimiter']=delim
++    if token: q['continuation-token']=token
++    d=urllib.request.urlopen('https://stpubdata.s3.amazonaws.com/?'+urllib.parse.urlencode(q),timeout=60).read().decode()
++    import xml.etree.ElementTree as ET
++    root=ET.fromstring(d); ns={'s':root.tag.split('}')[0].strip('{')}
++    pre=[e.findtext('s:Prefix',namespaces=ns) for e in root.findall('s:CommonPrefixes',ns)]
++    keys=[(e.findtext('s:Key',namespaces=ns),e.findtext('s:Size',namespaces=ns)) for e in root.findall('s:Contents',ns)]
++    nt=root.findtext('s:NextContinuationToken',namespaces=ns)
++    return pre,keys,nt
++if __name__=='__main__':
++    p,k,t=ls(sys.argv[1], None if len(sys.argv)>2 else '/')
++    for x in p: print('D',x)
++    for x,s in k[:200]: print('F',s,x)
++    print('more' if t else 'end')

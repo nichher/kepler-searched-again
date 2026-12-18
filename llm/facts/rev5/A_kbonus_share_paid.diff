@@ -1,0 +1,385 @@
+diff --git a/scripts/kbonus_download.sh b/scripts/kbonus_download.sh
+index 54378c1f..74e8dca1 100644
+--- a/scripts/kbonus_download.sh
++++ b/scripts/kbonus_download.sh
+@@ -7,6 +7,21 @@
+ # quarters kept per source for the vetter; KB_CACHE=none keeps nothing).
+ download() {
+   local list=${KB_LIST:-data/lists/kbonus_pilot.txt} path c
++  # KB_SHARE=dir (perf: several runs of one source on one machine, scripts/pilot_pod_run.sh KB_VARIANTS_FILE):
++  # the converted quarter files of a source are kept there by its first run and reused by the later ones
++  # (flipped, scrambled, injected: those transformations happen after this step, in tools/export_tps.py), so the
++  # KBonus file is downloaded and converted once per source instead of once per run. The key holds the
++  # conversion settings; the files reused are byte for byte the ones a fresh download would give. A source
++  # skipped for too few good quarters is remembered too (no second download).
++  local sh="" key
++  if [ -n "${KB_SHARE:-}" ]; then
++    key="${KB_FLUX:-psf}_${KB_MIN_PSFFRAC:-0.5}_${KB_MIN_QUARTERS:-2}"; sh="$KB_SHARE/$KICP.$key"
++  fi
++  if [ -n "$sh" ] && [ -f "$sh/SKIP" ]; then fail kb-few-good-quarters; fi
++  if [ -n "$sh" ] && [ -f "$sh/DONE" ]; then
++    cp "$sh"/*_llc.fits "$sh/MANIFEST" "$W/fits/" && cp "$sh/convert.log" "$W/convert.log" || fail share-copy
++    DLREUSED=1
++  else
+   path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
+   [ -n "$path" ] || fail kb-not-in-list
+   curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$W/kb.fits" \
+@@ -16,8 +31,18 @@ download() {
+   local crc=0
+   python3 tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-psf}" \
+     --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" --min-quarters "${KB_MIN_QUARTERS:-2}" > "$W/convert.log" 2>&1 || crc=$?
+-  [ "$crc" = 3 ] && { rm -f "$W/kb.fits"; fail kb-few-good-quarters; }   # nothing worth searching: skipped cheaply
++  if [ "$crc" = 3 ]; then                                                 # nothing worth searching: skipped cheaply
++    rm -f "$W/kb.fits"
++    [ -n "$sh" ] && mkdir -p "$sh" && touch "$sh/SKIP"
++    fail kb-few-good-quarters
++  fi
+   [ "$crc" = 0 ] || { cat "$W/convert.log" >> "$W/export.log"; fail convert; }
++  if [ -n "$sh" ]; then   # whole directory renamed into place: a reader never sees half of it; a failure only costs the reuse
++    rm -rf "$sh.tmp.$$" && mkdir -p "$sh.tmp.$$" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$W/convert.log" "$sh.tmp.$$/" && touch "$sh.tmp.$$/DONE" \
++      && { [ -e "$sh" ] || mv "$sh.tmp.$$" "$sh"; }
++    rm -rf "$sh.tmp.$$"
++  fi
++  fi
+   # Period cap by coverage: with < KB_FULL_QUARTERS good quarters a background source has about one season
+   # per year (one quarter every ~372 d), so residuals at quarter edges repeat yearly and TPS reports them at
+   # P > 100 d on almost every source (kbv2: 87 % of detections, 6 passes each). Cap at KB_SHORT_PMAX days
+@@ -40,5 +65,5 @@ download() {
+   c=${KB_CACHE:-/root/kbcache}
+   if [ "$c" != none ]; then mkdir -p "$c/$KICP" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$c/$KICP/"; fi
+   rm -f "$W/fits/MANIFEST"
+-  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus
++  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus; [ "${DLREUSED:-0}" = 1 ] && DLSRC=kbonus-shared
+ }
+diff --git a/scripts/kbonus_vast_machine.sh b/scripts/kbonus_vast_machine.sh
+index 8391cde2..8d0324de 100644
+--- a/scripts/kbonus_vast_machine.sh
++++ b/scripts/kbonus_vast_machine.sh
+@@ -21,13 +21,20 @@ log() { echo "[$LABEL] $*"; }
+ q="num_gpus=${NUM_GPUS:-1} gpu_name=$GPU cpu_cores_effective>=${MIN_CPU:-16} cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=${MIN_DISK:-40} dph_total<=${MAX_RATE:-0.40} verified=true rentable=true"
+ # hosts that refused SSH or uploads before (space-separated IPs; override with SKIP_IPS)
+ SKIP_IPS=${SKIP_IPS:-"137.175.22.196 38.34.175.110"}
+-offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" \
+-  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)] | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
++# KB_GB_PER_H (default 0 = rank by the hourly rate alone, as before): expected download volume of this machine in
++# GB per hour. Offers are then ranked by what the machine really costs per hour, rate + GB/h x the host's price
++# per downloaded GB (inet_down_cost): on the normal pass the hosts' download fees were half the bill (Part B:
++# GPU $9.70, downloads $10.04), because the cheapest hourly rates often came with $0.01-0.03 per GB.
++# A KBonus run downloads ~6-8 MB per listed source: ~2,500 listed sources/h on one RTX 3090 is ~18 GB/h.
++offer=$(V search offers "$q" -o 'dph_total' --raw | jq -c --argjson r "$RANK" --arg skip "$SKIP_IPS" --argjson gbh "${KB_GB_PER_H:-0}" \
++  '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)]
++   | (if $gbh > 0 then sort_by(.dph_total + ((.inet_down_cost // 0) * $gbh)) else . end) | .[$r] // .[-1] // empty')   # RANK-th cheapest: several machines of one type
+ # Machines start 20 s apart, so offers rented by earlier machines of this run are usually gone from the list
+ # by now and the RANK-th offer may not exist (s20k, 2026-12-15: 3 of 10 RTX 3090s found none). Then take the
+ # most expensive remaining offer under MAX_RATE; if it is taken meanwhile, "create failed" below reports it.
+ [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
+ oid=$(echo "$offer" | jq -r .id); rate=$(echo "$offer" | jq -r '.dph_total | . * 1000 | round / 1000'); cpus=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
++log "download price \$$(echo "$offer" | jq -r '.inet_down_cost // "?"')/GB (ranking volume ${KB_GB_PER_H:-0} GB/h)"
+ log "offer $oid: \$$rate/h, $cpus CPUs ($(echo "$offer" | jq -r .cpu_name)), $(echo "$offer" | jq -r '.cpu_ram / 1024 | floor') GB RAM, $(echo "$offer" | jq -r .geolocation)"
+ # The self-destroy guard must outlast setup + RUN_MIN + the last star (STAR_TIMEOUT) + copying results back,
+ # or the machine deletes itself with the results on it (injB, 2026-12-14: HOURS=3 < 15+150+60+20 min).
+@@ -86,9 +93,9 @@ t0=$(date +%s)
+ d=res/results/$STAGE/$LABEL-$iid; mkdir -p "$d/live"
+ lastpull=0; fails=0
+ pull() {   # every result file so far (small text files) -> $d/live/stars; keep the previous copy if this fails
+-  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
++  if SSHT 600 'cd /root/out && tar czf - stars $(test -d vetres && echo vetres) $(ls -d variants/*/stars 2>/dev/null) 2>/dev/null' > "$d/live/new.tgz" 2>/dev/null && tar tzf "$d/live/new.tgz" >/dev/null 2>&1; then
+     tar xzf "$d/live/new.tgz" -C "$d/live" && rm -f "$d/live/new.tgz"; fails=0
+-    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(test -d "$d/live/vetres" && echo ' + vetting')"
++    log "pulled $(ls "$d/live/stars" 2>/dev/null | wc -l) results$(for v in "$d"/live/variants/*/stars; do [ -d "$v" ] && printf ' + %s %s' "$(basename "$(dirname "$v")")" "$(ls "$v" | wc -l)"; done)$(test -d "$d/live/vetres" && echo ' + vetting')"
+   else rm -f "$d/live/new.tgz"; fails=$((fails + 1)); log "pull failed ($fails in a row)"; fi
+ }
+ while ! SSHT 60 'test -f /root/done' 2>/dev/null; do
+diff --git a/scripts/pilot_pod_run.sh b/scripts/pilot_pod_run.sh
+index 500f8eb2..44759dbc 100755
+--- a/scripts/pilot_pod_run.sh
++++ b/scripts/pilot_pod_run.sh
+@@ -98,17 +98,45 @@ if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_sta
+   export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+   echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+   KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
++  if [ -n "${KB_VARIANTS_FILE:-}" ]; then
++    [ -s "$KB_VARIANTS_FILE" ] || { echo "KB_VARIANTS_FILE=$KB_VARIANTS_FILE: missing or empty"; exit 1; }
++    export KB_VARIANTS_FILE KB_SHARE=${KB_SHARE:-/root/kbshare}; mkdir -p "$KB_SHARE"
++    echo "runs per source (one download each): $(grep -vE '^(#|$)' "$KB_VARIANTS_FILE" | awk '{ print $1 }' | tr '\n' ' ')"
++  fi
+   if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
+ fi
+ [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
+-one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
+-  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
+-  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
+-  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
+-                                  rm -rf "/root/work/$1"; }
++one1() {   # one star, one run, under an outer deadline; a star that ends without a result file gets a failure record
++  local o=${2:-$OUT}
++  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$o"; local rc=$?
++  [ "$rc" = 99 ] && return 99           # not started (past STOP_NEW): no file, so it is retried
++  [ -f "$o/stars/$1.txt" ] || { mkdir -p "$o/tmp" "$o/stars"; echo "status $1 fail exit-$rc" > "$o/tmp/$1.txt" && mv "$o/tmp/$1.txt" "$o/stars/$1.txt"
++                                rm -rf "${WORK_ROOT:-/root/work}/$1"; }
+   return 0
+ }
+-export -f one
++# KB_VARIANTS_FILE (pipeline kbonus, perf): several runs of each source in one visit, sharing one download and one
++# conversion of its KBonus file (scripts/kbonus_download.sh KB_SHARE). One line per run:
++#   NAME [list=FILE] [K=V ...]
++# NAME "main" writes to $OUT as a plain run does; any other NAME writes to $OUT/variants/NAME (same layout:
++# stars/, fail/). K=V are that run's settings (e.g. KR_INVERT=1, KR_SCRAMBLE=1, KR_INJECT_RANDOM=1 ...; no spaces
++# inside a value); list=FILE runs it only for the ids in FILE (one per line), e.g. injections on a quarter of
++# the sources. Each run is exactly the command a separate machine run with those settings would execute; only
++# the download step's input is shared. Lines starting with # are ignored. Unset: one plain run per source.
++one() {
++  if [ -z "${KB_VARIANTS_FILE:-}" ]; then one1 "$1"; return 0; fi
++  local name rest kv o lst
++  while read -r name rest <&3; do
++    case "$name" in ''|'#'*) continue;; esac
++    lst=""; local -a envs=()
++    for kv in $rest; do case "$kv" in list=*) lst=${kv#list=};; *=*) envs+=("$kv");; esac; done
++    [ -n "$lst" ] && ! grep -qxF "$1" "$lst" && continue
++    o=$OUT; [ "$name" = main ] || o=$OUT/variants/$name
++    ( for kv in "${envs[@]}"; do export "$kv"; done; one1 "$1" "$o" ) || break    # past STOP_NEW: later runs wait for the retry too
++  done 3< "$KB_VARIANTS_FILE"
++  rm -rf "${KB_SHARE:?}/$(printf '%09d' "$((10#$1))")".*
++  return 0
++}
++export -f one one1
+ xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
+ echo "xargs exit $?"
+ echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+diff --git a/tools/perf/compare_results.py b/tools/perf/compare_results.py
+new file mode 100644
+index 00000000..0928d2a8
+--- /dev/null
++++ b/tools/perf/compare_results.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python3
++"""Compare two directories of per-star result files (scripts/star_common.sh format) ignoring timings only.
++Usage: compare_results.py DIR_A DIR_B [LABEL]. Exit 1 on any difference.
++Dropped before comparing: the status line's seconds and memory fields, the star line's whiten_s / fold_s /
++gpu_wait_s, and the last field of fold lines (GPU kernel milliseconds). Everything else must match as text:
++fold / peak / tce / best / injmes / inj / check lines, statuses, failure reasons. Also reports TCE counts and
++the largest MES difference (0 when the text matches)."""
++import os, re, sys
++
++
++def canon(path):
++    out = []
++    for ln in open(path, errors='replace').read().split('\n'):
++        f = ln.split()
++        if not f:
++            continue
++        if f[0] == 'status':
++            ln = re.sub(r'\b(download|stitch|search|cdpp1|total|tps) [0-9.]+', r'\1 T', ln)
++            ln = re.sub(r'rss_mb octave \S+( search \S+)?', 'rss_mb', ln)
++        elif f[0] == 'star':
++            ln = re.sub(r'\b(whiten_s|fold_s|gpu_wait_s|search_s) [0-9.]+', r'\1 T', ln)
++        elif f[0] == 'fold' and len(f) == 11:
++            ln = ' '.join(f[:10])
++        out.append(ln)
++    return out
++
++
++def mes(lines, key):
++    return [(l.split()[1:4], float(l.split()[4 if key == 'tce' else 3])) for l in lines if l.split()[0] == key and len(l.split()) > 4
++            and re.match(r'^-?[0-9.]+$', l.split()[4 if key == 'tce' else 3])]
++
++
++a, b = sys.argv[1], sys.argv[2]
++label = sys.argv[3] if len(sys.argv) > 3 else ''
++fa, fb = set(os.listdir(a)), set(os.listdir(b))
++both = sorted(fa & fb)
++diff = ok = searched = ntce = nfold = 0
++maxd = 0.0
++for n in both:
++    ca, cb = canon(os.path.join(a, n)), canon(os.path.join(b, n))
++    searched += bool(ca) and ca[0].split()[2:3] == ['ok']
++    ntce += sum(1 for l in ca if l.startswith('tce '))
++    nfold += sum(1 for l in ca if l.startswith('fold '))
++    if ca == cb:
++        ok += 1
++    else:
++        diff += 1
++        if diff <= 3:
++            bad = [(x, y) for x, y in zip(ca, cb) if x != y][:2]
++            print(f'  DIFF {n}: {len(ca)} vs {len(cb)} lines; first: {bad}')
++    for key in ('tce', 'fold'):
++        for (ka, va), (kb, vb) in zip(mes(ca, key), mes(cb, key)):
++            maxd = max(maxd, abs(va - vb))
++print(f'COMPARE {label}: {len(both)} files in both ({len(fa - fb)} only in A, {len(fb - fa)} only in B); status ok {searched}; '
++      f'identical {ok}, different {diff}; tce lines {ntce}, fold lines {nfold}, max |MES difference| {maxd:g}')
++sys.exit(1 if diff or fa != fb else 0)
+diff --git a/tools/perf/fold_times.py b/tools/perf/fold_times.py
+new file mode 100644
+index 00000000..db6105d0
+--- /dev/null
++++ b/tools/perf/fold_times.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++"""GPU fold time of kr_search outputs. Usage: fold_times.py DIR ...  (fold_s of the star line; kernel ms = last
++field of the first pass's fold lines)."""
++import glob, os, sys
++ref = None
++for d in sys.argv[1:]:
++    fs = km = 0.0; n = 0; per = {}
++    for fn in glob.glob(d + '/*.txt'):
++        for ln in open(fn):
++            f = ln.split()
++            if f[:1] == ['star'] and 'fold_s' in f:
++                v = float(f[f.index('fold_s') + 1]); fs += v; n += 1; per[os.path.basename(fn)] = v
++            elif f[:1] == ['fold'] and len(f) == 11:
++                km += float(f[10])
++    if ref is None:
++        ref = (fs, per)
++    r = sorted(ref[1][k] / per[k] for k in per if k in ref[1] and per[k] > 0)
++    q = (lambda p: r[int(p * (len(r) - 1))]) if r else (lambda p: float('nan'))
++    print(f'FOLD {os.path.basename(os.path.dirname(d))}: {n} sources, fold_s sum {fs:.1f} (mean {fs / max(n, 1):.2f}), pass-1 screen+refine kernels {km / 1000:.1f} s; '
++          f'speed-up vs first set: total {ref[0] / fs if fs else float("nan"):.2f}x, per source p10 {q(0.1):.2f} median {q(0.5):.2f} p90 {q(0.9):.2f}')
+diff --git a/tools/perf/pod_equiv_bench.sh b/tools/perf/pod_equiv_bench.sh
+new file mode 100644
+index 00000000..15d79fff
+--- /dev/null
++++ b/tools/perf/pod_equiv_bench.sh
+@@ -0,0 +1,96 @@
++#!/bin/bash
++# Equivalence and timing of branch perf-opt against the code it started from, on one GPU pod (run by hand for
++# the perf-opt review; not part of any production run). Same sources through:
++#   A  baseline code, plain run                     -> /root/eq/A
++#   B  baseline code, KR_INVERT=1 (own download)    -> /root/eq/B
++#   C  baseline code, KR_SCRAMBLE=1 (own download)  -> /root/eq/C
++#   D  this branch, scripts/pilot_pod_run.sh with KB_VARIANTS_FILE (main, flip, scr; one download per source)
++#      -> /root/out, /root/out/variants/{flip,scr}
++#   E  GPU fold only, on saved stitch dumps, one at a time: baseline binary, this branch with
++#      KR_SCREEN_GAPSKIP=0 and =1, and the same with four more trial durations (18, 21, 24, 30 h)
++# and compares every result line except timings (tools/perf/compare_results.py).
++# Usage: pod_equiv_bench.sh LIST BASE_REF   (LIST: KBonus ids, in the repo; this checkout = the new code)
++set -u -o pipefail
++LIST=$1; BASE=${2:-origin/nasa-gpu}; NEW=/root/kepler; OLD=/root/base; EQ=/root/eq
++cd $NEW || exit 1
++export KB_LIST=${KB_LIST:-data/lists/kbonus_full.txt}
++cat > /root/variants.txt <<V
++main
++flip KR_INVERT=1
++scr KR_SCRAMBLE=1
++V
++printf '%s\n' "KB_LIST=$KB_LIST" KR_GPU_SLOTS=2 KB_FLUX=flat KB_MIN_PSFFRAC=0.5 KB_MIN_QUARTERS=2 KB_CACHE=none KB_VET=0 \
++  KB_VARIANTS_FILE=/root/variants.txt > pod.env
++echo "== D: new code, pilot_pod_run.sh (setup + 3 runs per source, one download) $(date -u +%T)"
++t0=$(date +%s); bash scripts/pilot_pod_run.sh "$LIST" c kbonus 0 > /root/runD.log 2>&1; rcD=$?
++grep -E '^(CPU allowance|GPUs:|runs per source|result files|unit check exit|fold gpu check: screening)' /root/runD.log
++echo "D exit $rcD, whole script $(( $(date +%s) - t0 )) s"
++[ "$rcD" = 0 ] || { tail -30 /root/runD.log; exit 1; }
++# baseline tree: same NASA code, own build
++git worktree add -f $OLD "$BASE" > /dev/null 2>&1 || { echo "worktree failed"; exit 1; }
++ln -sfn $NEW/third_party $OLD/third_party
++( cd $OLD && make mex gapfill-mex prefold-shims kbonus-mex build/whiten.o > /root/buildB.log 2>&1 \
++  && gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o \
++  && nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 ) \
++  || { echo "baseline build failed"; tail -20 /root/buildB.log; exit 1; }
++NJ=$(grep -m1 '^CPU allowance' /root/runD.log | sed -E 's/.*-> ([0-9]+) parallel.*/\1/'); NJ=${NJ:-8}
++grep -E '^[0-9]+$' "$LIST" > /root/eq_list.txt
++common_env() {
++  export LC_ALL=C KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 KR_TABLE_BIN=1
++  export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=2 KB_FLUX=flat KB_MIN_PSFFRAC=0.5 KB_MIN_QUARTERS=2 KB_CACHE=none
++  export KR_NGPUS=1 STAR_TIMEOUT=3600
++}
++runold() {   # runold OUTDIR [K=V ...]: the baseline's star script, as pilot_pod_run.sh runs it
++  local o=$1; shift
++  ( cd $OLD; common_env; export KR_EXTRA_PATH=$OLD/build/mex_kbonus OCTAVE_PATH=$OLD/tests/octave/kbonus_shims KB_LIST=$NEW/$KB_LIST
++    for kv in "$@"; do export "$kv"; done; export O=$o; mkdir -p $o
++    t=$(date +%s); xargs -P "$NJ" -I{} bash -c 'timeout -k 60 3600 bash scripts/kbonus_star.sh "$1" "$O"' _ {} < /root/eq_list.txt
++    echo "$o: $(( $(date +%s) - t )) s wall, $(ls $o/stars | wc -l) results" )
++}
++echo "== A/B/C: baseline code, $NJ parallel $(date -u +%T)"
++runold $EQ/A
++runold $EQ/B KR_INVERT=1
++runold $EQ/C KR_SCRAMBLE=1
++echo "== D timing: wall of the star loop"; grep -E '^(start|end|vetting|xargs exit)' /root/runD.log | head -5
++python3 tools/perf/compare_results.py $EQ/A/stars /root/out/stars "plain (A vs D main)"
++python3 tools/perf/compare_results.py $EQ/B/stars /root/out/variants/flip/stars "flipped (B vs D flip)"
++python3 tools/perf/compare_results.py $EQ/C/stars /root/out/variants/scr/stars "scrambled (C vs D scr)"
++python3 tools/perf/stage_times.py A=$EQ/A/stars B=$EQ/B/stars C=$EQ/C/stars Dmain=/root/out/stars Dflip=/root/out/variants/flip/stars Dscr=/root/out/variants/scr/stars
++echo "== E: stitch dumps for the GPU-only timing $(date -u +%T)"
++mkdir -p /root/dumps
++dump1() {   # the front end of scripts/search_star.sh, keeping the dump
++  local P=$1 W=/root/dumpwork/$1
++  ( cd $NEW; common_env; export KR_EXTRA_PATH=$NEW/build/mex_kbonus OCTAVE_PATH=$NEW/tests/octave/kbonus_shims
++    export KIC=$P FORCE=1 OUT=/root/dumpout WORK_ROOT=/root/dumpwork KR_DOWNLOAD_HOOK=$NEW/scripts/kbonus_download.sh
++    source scripts/star_common.sh; download
++    python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$P" > /dev/null 2>&1 || exit 0
++    octave-cli -q --eval "addpath('$NEW/tests/octave/pilot'); stitch_dump('$W/table.txt', $P, '$W/dump');" > /dev/null 2>&1
++    [ -f "$W/dump/meta.txt" ] && mv "$W/dump" /root/dumps/$P; rm -rf "$W" ) > /dev/null 2>&1
++}
++export -f dump1 common_env; export NEW
++xargs -P "$NJ" -I{} bash -c 'dump1 "$1"' _ {} < /root/eq_list.txt
++echo "dumps: $(ls /root/dumps | wc -l)"
++EXT="1.5,2,2.5,3,3.5,4.5,5,6,7.5,9,10.5,12,12.5,15,18,21,24,30"
++fold_set() {   # fold_set NAME BINARY [K=V ...]: every dump, one at a time, GPU to itself
++  local name=$1 bin=$2; shift 2; mkdir -p $EQ/E/$name/stars
++  ( export KR_GPU_LOCK_DIR=none KR_MAX_PERIOD=30 KR_PASSES=2 OMP_NUM_THREADS=1; for kv in "$@"; do export "$kv"; done
++    t=$(date +%s.%N)
++    for d in /root/dumps/*; do $bin $d > $EQ/E/$name/stars/$(basename $d).txt 2> /dev/null; done
++    echo "$name: $(echo "$(date +%s.%N) - $t" | bc) s wall" )
++}
++fold_set base $OLD/build/kr_search
++fold_set new_gs0 $NEW/build/kr_search KR_SCREEN_GAPSKIP=0
++fold_set new_gs1 $NEW/build/kr_search KR_SCREEN_GAPSKIP=1
++fold_set base_ext $OLD/build/kr_search KR_DURATIONS=$EXT
++fold_set new_ext $NEW/build/kr_search KR_DURATIONS=$EXT
++fold_set new_gs1_rep $NEW/build/kr_search KR_SCREEN_GAPSKIP=1
++python3 tools/perf/compare_results.py $EQ/E/base/stars $EQ/E/new_gs1/stars "fold only, 14 durations (base vs gap skipping)"
++python3 tools/perf/compare_results.py $EQ/E/new_gs0/stars $EQ/E/new_gs1/stars "fold only (new, gap skipping off vs on)"
++python3 tools/perf/compare_results.py $EQ/E/base_ext/stars $EQ/E/new_ext/stars "fold only, 18 durations (base vs gap skipping)"
++python3 tools/perf/fold_times.py $EQ/E/base/stars $EQ/E/new_gs0/stars $EQ/E/new_gs1/stars $EQ/E/new_gs1_rep/stars $EQ/E/base_ext/stars $EQ/E/new_ext/stars
++# zero-weight share of the fold inputs (what gap skipping can use), per source
++( export KR_GPU_LOCK_DIR=none KR_NO_FOLD=1 KR_MAX_PERIOD=30; for d in /root/dumps/*; do KR_DUMP_FOLD=/root/fd/$(basename $d) $NEW/build/kr_search $d > /dev/null 2>&1; done )
++python3 tools/perf/zero_share.py /root/fd
++nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader
++tar czf /root/eq_results.tgz -C /root eq/A/stars eq/B/stars eq/C/stars eq/E out/stars out/variants runD.log 2>/dev/null; ls -la /root/eq_results.tgz
++echo "== bench done $(date -u +%T)"
+diff --git a/tools/perf/stage_times.py b/tools/perf/stage_times.py
+new file mode 100644
+index 00000000..b2f30086
+--- /dev/null
++++ b/tools/perf/stage_times.py
+@@ -0,0 +1,19 @@
++#!/usr/bin/env python3
++"""Per-stage seconds from result files. Usage: stage_times.py NAME=DIR ..."""
++import glob, statistics as st, sys
++for arg in sys.argv[1:]:
++    name, d = arg.split('=', 1)
++    T = {k: [] for k in ('download', 'stitch', 'search', 'whiten_s', 'fold_s', 'gpu_wait_s')}
++    nf = 0
++    for fn in glob.glob(d + '/*.txt'):
++        L = open(fn).read().split('\n'); h = L[0].split()
++        if h[2:3] != ['ok']:
++            nf += 1; continue
++        for k in ('download', 'stitch', 'search'):
++            T[k].append(float(h[h.index(k) + 1]))
++        s = [x.split() for x in L if x.startswith('star ')]
++        if s:
++            for k in ('whiten_s', 'fold_s', 'gpu_wait_s'):
++                T[k].append(float(s[0][s[0].index(k) + 1]))
++    print(f'STAGES {name}: ok {len(T["download"])} other {nf} | ' + ' | '.join(
++        f'{k} mean {st.mean(v):.2f} med {st.median(v):.2f} sum {sum(v):.0f}' for k, v in T.items() if v))
+diff --git a/tools/perf/zero_share.py b/tools/perf/zero_share.py
+new file mode 100644
+index 00000000..96be3d07
+--- /dev/null
++++ b/tools/perf/zero_share.py
+@@ -0,0 +1,16 @@
++#!/usr/bin/env python3
++"""Share of zero-weight samples in the fold inputs (KR_DUMP_FOLD dirs under ROOT). Usage: zero_share.py ROOT"""
++import glob, sys, numpy as np
++z = []; zl = []
++for d in sorted(glob.glob(sys.argv[1] + '/*')):
++    try:
++        c = np.fromfile(d + '/d01_corr.f32', '<f4'); n = np.fromfile(d + '/d01_norm.f32', '<f4')
++    except OSError:
++        continue
++    zero = (c == 0) & (n == 0); e = np.diff(np.r_[0, zero.astype(np.int8), 0])
++    L = np.flatnonzero(e == -1) - np.flatnonzero(e == 1)
++    z.append(zero.mean()); zl.append(np.sort(L)[::-1][:8][np.sort(L)[::-1][:8] >= 512].sum() / zero.size)
++z, zl = np.array(z), np.array(zl)
++if z.size:
++    print(f'ZERO SHARE: {z.size} sources; all zero-weight samples: median {np.median(z):.2f} p10 {np.quantile(z, .1):.2f} p90 {np.quantile(z, .9):.2f}; '
++          f'in the 8 longest runs (what the screen skips): median {np.median(zl):.2f} p10 {np.quantile(zl, .1):.2f} p90 {np.quantile(zl, .9):.2f}')

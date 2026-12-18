@@ -1,0 +1,936 @@
+diff --git a/.github/workflows/cbp-full.yml b/.github/workflows/cbp-full.yml
+new file mode 100644
+index 00000000..85b440a4
+--- /dev/null
++++ b/.github/workflows/cbp-full.yml
+@@ -0,0 +1,70 @@
++name: circumbinary-planet search, all Kepler EBs (free GitHub runners)
++# Push to branch cbp-pilot touching data/cbp/run.conf (or this file) runs tools/analysis/cbp/cbp_search.py on
++# every Villanova Kepler EB (data/cbp/villanova_all.csv), split over a 20-job matrix. Light curves come from
++# the public STScI S3 mirror. Per-star results are encrypted to tools/analysis/cbp/cbp_pub.pem and uploaded as
++# workflow artifacts; nothing is committed, and logs carry only counts. No secrets are used.
++on:
++  push:
++    branches: [cbp-pilot]
++    paths: [data/cbp/run.conf, .github/workflows/cbp-full.yml]
++permissions:
++  contents: read
++concurrency:
++  group: cbp-full
++  cancel-in-progress: false
++jobs:
++  shard:
++    if: github.event_name == 'push'
++    runs-on: ubuntu-24.04
++    timeout-minutes: 300
++    strategy:
++      fail-fast: false
++      matrix:
++        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          persist-credentials: false
++      - name: deps
++        run: python3 -m pip install --quiet numpy scipy astropy wotan
++      - name: search
++        run: |
++          set -o pipefail
++          source data/cbp/run.conf
++          mkdir -p /tmp/o /tmp/lc
++          python3 - "${{ matrix.part }}" <<'EOF'
++          import csv, sys
++          part = int(sys.argv[1])
++          rows = list(csv.DictReader(open('data/cbp/villanova_all.csv')))
++          sel = [r for i, r in enumerate(rows) if i % 20 == part]
++          with open('/tmp/o/shard.csv', 'w', newline='') as f:
++              w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(sel)
++          print('stars in shard:', len(sel))
++          EOF
++          python3 -I tools/analysis/cbp/cbp_fetch.py /tmp/o/shard.csv /tmp/lc 8 > /tmp/o/fetch.log 2>&1 || true
++          echo "fetched: $(grep -c ' ok ' /tmp/o/fetch.log) ok, $(grep -c ERR /tmp/o/fetch.log) errors"
++          timeout 260m python3 -I tools/analysis/cbp/cbp_search.py /tmp/o/shard.csv /tmp/lc data/cbp/glitch_intervals.csv /tmp/o/ev.csv 4 || echo "search exit $?"
++          if [ -n "${CBP_INJ_RUN:-}" ]; then
++            CBP_INJ=$CBP_INJ_RUN timeout 120m python3 -I tools/analysis/cbp/cbp_search.py /tmp/o/shard.csv /tmp/lc data/cbp/glitch_intervals.csv /tmp/o/ev_inj.csv 4 || echo "inj exit $?"
++          fi
++          echo "searched: $(wc -l < /tmp/o/ev_status.txt) stars"
++      - name: encrypt
++        if: always()
++        run: |
++          set -e
++          cd /tmp/o
++          tar czf data.tgz ev*.csv ev*_status.txt fetch.log 2>/dev/null || tar czf data.tgz --files-from /dev/null
++          openssl rand -hex 32 > k.bin
++          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.tgz.enc -pass file:k.bin
++          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/analysis/cbp/cbp_pub.pem" \
++            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in k.bin -out k.bin.enc
++          rm -f k.bin data.tgz ev*.csv ev*_status.txt fetch.log shard.csv
++          ls -l /tmp/o
++      - uses: actions/upload-artifact@v4
++        if: always()
++        with:
++          name: cbp-part-${{ matrix.part }}
++          path: |
++            /tmp/o/data.tgz.enc
++            /tmp/o/k.bin.enc
++          retention-days: 14
+diff --git a/tools/analysis/cbp/cbp_fetch.py b/tools/analysis/cbp/cbp_fetch.py
+new file mode 100644
+index 00000000..c329fca0
+--- /dev/null
++++ b/tools/analysis/cbp/cbp_fetch.py
+@@ -0,0 +1,60 @@
++"""Download every Kepler long-cadence quarter for a list of KICs from the public STScI S3 mirror.
++Usage: cbp_fetch.py LIST.csv OUTDIR [threads]. LIST.csv needs a 'kic' column. Writes OUTDIR/<kic>.npz
++(time, pdc, pdc_err, sap, qual, quarter). Read-only use of downloaded files; nothing is executed from them."""
++import csv, os, re, sys, tempfile, shutil, urllib.request, numpy as np
++from concurrent.futures import ThreadPoolExecutor
++S3 = 'https://stpubdata.s3.amazonaws.com'
++
++def get(u, tries=5):
++    for i in range(tries):
++        try:
++            return urllib.request.urlopen(u, timeout=90).read()
++        except Exception:
++            if i == tries - 1:
++                raise
++
++def one(kic, outdir):
++    from astropy.io import fits
++    out = os.path.join(outdir, f'{kic}.npz')
++    if os.path.exists(out):
++        return kic, 'cached'
++    kp = f'{kic:09d}'
++    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
++    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>',
++                                 get(f'{S3}/?list-type=2&prefix={pre}').decode())))
++    if not keys:
++        return kic, 'no-files'
++    d = tempfile.mkdtemp()
++    parts = []
++    try:
++        for k in keys:
++            p = os.path.join(d, 'f.fits')
++            with open(p, 'wb') as fo:
++                fo.write(get(f'{S3}/{k}'))
++            with fits.open(p, memmap=False) as h:
++                if int(h[0].header.get('KEPLERID', -1)) != kic:
++                    raise IOError('KEPLERID mismatch')
++                q = int(h[0].header['QUARTER'])
++                x = h[1].data
++                parts.append((np.asarray(x['TIME'], float), np.asarray(x['PDCSAP_FLUX'], float),
++                              np.asarray(x['PDCSAP_FLUX_ERR'], float), np.asarray(x['SAP_FLUX'], float),
++                              np.asarray(x['SAP_QUALITY'], np.int64), np.full(len(x), q, np.int32)))
++        c = [np.concatenate(v) for v in zip(*parts)]
++        np.savez_compressed(out, time=c[0], pdc=c[1], pdc_err=c[2], sap=c[3], qual=c[4], quarter=c[5])
++        return kic, f'ok {len(parts)}q'
++    finally:
++        shutil.rmtree(d, ignore_errors=True)
++
++if __name__ == '__main__':
++    kics = [int(r['kic']) for r in csv.DictReader(open(sys.argv[1]))]
++    os.makedirs(sys.argv[2], exist_ok=True)
++    nt = int(sys.argv[3]) if len(sys.argv) > 3 else 6
++
++    def f(k):
++        try:
++            return one(k, sys.argv[2])
++        except Exception as e:
++            return k, 'ERR ' + type(e).__name__
++    with ThreadPoolExecutor(nt) as ex:
++        for r in ex.map(f, kics):
++            print(*r, flush=True)
+diff --git a/tools/analysis/cbp/cbp_group.py b/tools/analysis/cbp/cbp_group.py
+new file mode 100644
+index 00000000..131d12df
+--- /dev/null
++++ b/tools/analysis/cbp/cbp_group.py
+@@ -0,0 +1,107 @@
++"""Rank circumbinary-transit candidates from cbp_search.py events.
++
++1. Clean events: drop those < 0.3 d from a data gap, deeper than 5 %, or with < 75 % of the box covered.
++2. Global threshold from the flipped control: the SNR above which flipped events occur at FA_RATE per star.
++3. Per star: dips above the threshold; 'consistent pairs' = pairs whose depths agree within x2 and
++   durations within x3 (CBP transits on one star change duration from one conjunction to the next).
++4. Flags: dips within 0.03 in phase of the star's eclipses (phase 0 and the strongest secondary phase are
++   not known here, so only phase 0 +- 0.03 is flagged) and dips within 0.25 d of another star's dip
++   (shared systematics).
++Usage: cbp_group.py EVENTS.csv KNOWN.txt OUT_PREFIX [FA_RATE] [all_known_signals.csv]
++Writes OUT_PREFIX_thresholds.txt and OUT_PREFIX_stars.csv; prints a summary."""
++import csv, sys, collections, numpy as np
++
++ev_f, known_f, outp = sys.argv[1:4]
++FA = float(sys.argv[4]) if len(sys.argv) > 4 else 0.02
++known = {l.split()[0]: l.split()[1] for l in open(known_f) if l.strip() and not l.startswith('#')}
++ev = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip')]
++nstar = len({e['kic'] for e in ev}) or 1
++def clean(e):
++    return float(e['gap_dist_d']) >= 0.3 and abs(float(e['depth_ppm'])) <= 5e4 and float(e['cover']) >= 0.75
++ev = [e for e in ev if clean(e)]
++# known ephemerides (KOIs, TCEs, Kirk 2016 EBs): a dip within max(duration, 0.3 d) of a predicted
++# transit of any known signal on the same star is labelled 'known' and kept out of the candidate list
++KS = collections.defaultdict(list)
++if len(sys.argv) > 5:
++    for r in csv.DictReader(open(sys.argv[5])):
++        try:
++            P, ep, du = float(r['period_d']), float(r['epoch_bkjd']), float(r['duration_h'] or 0)
++        except ValueError:
++            continue
++        if P > 0:
++            KS[r['kic']].append((P, ep, max(du / 24.0, 0.3), r['label']))
++def known_match(kic, t):
++    for P, ep, hw, lab in KS.get(kic, ()):
++        x = (t - ep) / P
++        if abs(x - round(x)) * P <= hw:
++            return lab
++    return ''
++# control stars only (known CBP hosts excluded) for the threshold
++fl = np.sort([float(e['snr']) for e in ev if e['kind'] == 'flip' and e['kic'] not in known])[::-1]
++dp = np.sort([float(e['snr']) for e in ev if e['kind'] == 'dip' and e['kic'] not in known])[::-1]
++import os
++_st = ev_f.replace('.csv', '_status.txt')
++if os.path.exists(_st):   # every searched star counts, including those with no events
++    nctl = sum(1 for l in open(_st) if l.split()[0] not in known and ' ok ' in l + ' ')
++else:
++    nctl = len({e['kic'] for e in ev if e['kic'] not in known}) or 1
++k = max(1, int(round(FA * nctl)))
++thr = float(fl[k - 1]) if fl.size >= k else 7.0
++thr = max(thr, 7.0)
++with open(f'{outp}_thresholds.txt', 'w') as fo:
++    for s in (6, 7, 8, 10, 12, 15, 20):
++        line = f'SNR>={s:>3}: dips {int((dp >= s).sum()):5d}  flipped {int((fl >= s).sum()):5d}  (control stars {nctl})'
++        print(line); fo.write(line + '\n')
++    fo.write(f'threshold (flipped rate {FA}/star): {thr:.2f}\n')
++print(f'threshold at flipped rate {FA}/star: SNR {thr:.2f}')
++# flares contaminate the flipped control at 2 h; for boxes >= 3 h a separate, lower threshold
++fl3 = np.sort([float(e['snr']) for e in ev if e['kind'] == 'flip' and e['kic'] not in known
++               and float(e['dur_h']) >= 2.5])[::-1]
++THR3 = max(float(fl3[k - 1]) if fl3.size >= k else 7.0, 7.0)
++print(f'threshold for boxes >= 3 h at flipped rate {FA}/star: SNR {THR3:.2f}')
++# shared-time flag across stars
++alld = np.sort([float(e['t']) for e in ev if e['kind'] == 'dip'])
++def shared(t):
++    return int(np.searchsorted(alld, t + 0.25) - np.searchsorted(alld, t - 0.25)) - 1
++by = collections.defaultdict(list)
++nknown = 0
++for e in ev:
++    if e['kind'] == 'dip' and (float(e['snr']) >= thr or (float(e['dur_h']) >= 2.5 and float(e['snr']) >= THR3)):
++        if known_match(e['kic'], float(e['t'])):
++            nknown += 1
++            continue
++        by[e['kic']].append(e)
++rows = []
++for kic, L in by.items():
++    L.sort(key=lambda e: float(e['t']))
++    pairs = 0
++    for i in range(len(L)):
++        for j in range(i + 1, len(L)):
++            a, b = L[i], L[j]
++            dr = float(a['depth_ppm']) / max(float(b['depth_ppm']), 1)
++            wr = float(a['dur_h']) / float(b['dur_h'])
++            if 0.5 <= dr <= 2 and 1 / 3 <= wr <= 3:
++                pairs += 1
++    # strictly periodic dips (every spacing an integer multiple n of one period, within 0.05 d x n so a
++    # small period error can accumulate) point to a
++    # second eclipsing binary blended in the aperture, not a circumbinary planet
++    periodic = ''
++    ts = [float(e['t']) for e in L]
++    if len(ts) >= 3:
++        sp = np.diff(ts)
++        p0 = sp.min()
++        if p0 > 0.5 and all(abs(x / p0 - round(x / p0)) * p0 < 0.05 * max(1, round(x / p0)) for x in sp):
++            periodic = f'{p0:.3f}'
++    nsh = sum(1 for e in L if shared(float(e['t'])) > 0)
++    nph0 = sum(1 for e in L if min(float(e['phase']), 1 - float(e['phase'])) < 0.03)
++    rows.append(dict(kic=kic, known=known.get(kic, ''), n_dips=len(L), periodic=periodic, consistent_pairs=pairs,
++                     max_snr=max(float(e['snr']) for e in L), n_shared=nsh, n_phase0=nph0,
++                     events=';'.join(f"{float(e['t']):.2f}:{float(e['depth_ppm']):.0f}:{float(e['dur_h']):.1f}:{float(e['snr']):.1f}:{float(e['phase']):.3f}"
++                                     for e in L)))
++rows.sort(key=lambda r: (-(r['consistent_pairs'] > 0), -r['max_snr']))
++with open(f'{outp}_stars.csv', 'w', newline='') as fo:
++    w = csv.DictWriter(fo, fieldnames=list(rows[0].keys()) if rows else ['kic'])
++    w.writeheader(); w.writerows(rows)
++print(f'stars with >=1 dip above threshold: {len(rows)} (known CBP hosts among them: {sum(1 for r in rows if r["known"])})')
++print(f'dips at known KOI/TCE/EB ephemerides removed: {nknown}')
++print(f'stars with >=1 consistent pair: {sum(1 for r in rows if r["consistent_pairs"] > 0)}')
+diff --git a/tools/analysis/cbp/cbp_known_check.py b/tools/analysis/cbp/cbp_known_check.py
+new file mode 100644
+index 00000000..ca8b8a65
+--- /dev/null
++++ b/tools/analysis/cbp/cbp_known_check.py
+@@ -0,0 +1,28 @@
++"""Recovery proxy for known circumbinary planets: dips above the star's own flipped-curve maximum, and
++whether their spacings sit near integer multiples of the published planet period (CBP transits are not
++strictly periodic, so +-12% per multiple is allowed). Usage: cbp_known_check.py EVENTS.csv KNOWN.txt"""
++import csv, sys, collections
++ev = list(csv.DictReader(open(sys.argv[1])))
++known = {}
++for line in open(sys.argv[2]):
++    if line.strip() and not line.startswith('#'):
++        k, name, pp = line.split()[:3]
++        known[k] = (name, float(pp))
++by = collections.defaultdict(lambda: collections.defaultdict(list))
++for e in ev:
++    if float(e['gap_dist_d']) < 0.3 or abs(float(e['depth_ppm'])) > 5e4:
++        continue
++    by[e['kic']][e['kind']].append(e)
++for k, (name, pp) in known.items():
++    fl = max([float(e['snr']) for e in by[k]['flip']] or [0])
++    thr = max(fl, 7.0)
++    d = sorted([e for e in by[k]['dip'] if float(e['snr']) > thr], key=lambda e: float(e['t']))
++    ts = [float(e['t']) for e in d]
++    good = 0
++    for i in range(len(ts)):
++        for j in range(i + 1, len(ts)):
++            n = round((ts[j] - ts[i]) / pp)
++            if n >= 1 and abs(ts[j] - ts[i] - n * pp) <= 0.12 * pp * max(1, n) ** 0.5:
++                good += 1
++    print(f"{name:8s} Pp={pp:7.1f} flipmax={fl:5.1f} dips>thr={len(d):2d} pairs_at_nPp={good:2d} ",
++          [(round(float(e['t']), 1), int(float(e['depth_ppm'])), float(e['dur_h']), float(e['snr'])) for e in d][:8])
+diff --git a/tools/analysis/cbp/cbp_pixcheck.py b/tools/analysis/cbp/cbp_pixcheck.py
+new file mode 100644
+index 00000000..15cc9c06
+--- /dev/null
++++ b/tools/analysis/cbp/cbp_pixcheck.py
+@@ -0,0 +1,177 @@
++"""Pixel-level check of a single transit-like event on a Kepler target.
++
++For the quarter holding the event it fetches the long-cadence light curve and the target pixel file from the
++public STScI S3 mirror, then reports:
++  * depth in PDCSAP and SAP, and quality flags within the event;
++  * flux-weighted centroid (MOM_CENTR) and pointing (POS_CORR) shifts in-event vs. the nearby baseline,
++    in pixels and in units of the baseline scatter of the mean;
++  * a per-pixel difference image (baseline minus in-event): its flux-weighted centroid vs. the out-of-event
++    image centroid (offset in pixels and arcsec, 3.98"/px), and the fraction of the dip carried by pixels
++    outside the pipeline aperture;
++  * same-channel neighbours (NNEIGH random long-cadence targets on the same CCD channel in that quarter,
++    from the MAST Kepler data-search API): PDCSAP depth at the same time, and how many show a >= 3 sigma dip.
++Downloaded files are only read as data (astropy.io.fits); nothing in them is executed.
++Usage: cbp_pixcheck.py KIC T_BKJD DUR_H [NNEIGH]   -> JSON on stdout
++"""
++import io, json, re, sys, gzip, urllib.request, urllib.parse, numpy as np
++from astropy.io import fits
++
++S3 = 'https://stpubdata.s3.amazonaws.com'
++QR = {1: (131.5, 165.0), 2: (169.5, 258.5), 3: (260.2, 349.5), 4: (352.4, 442.2), 5: (443.5, 538.2),
++      6: (539.4, 629.3), 7: (630.2, 719.6), 8: (735.4, 802.3), 9: (808.5, 905.9), 10: (906.8, 1000.3),
++      11: (1001.2, 1098.3), 12: (1099.4, 1182.0), 13: (1182.7, 1273.1), 14: (1274.1, 1371.3),
++      15: (1373.0, 1471.1), 16: (1472.1, 1558.0), 17: (1559.2, 1591.0)}
++
++
++def get(u, tries=4):
++    for i in range(tries):
++        try:
++            return urllib.request.urlopen(u, timeout=120).read()
++        except Exception:
++            if i == tries - 1:
++                raise
++
++
++def quarter_of(t):
++    for q, (a, b) in QR.items():
++        if a - 0.5 <= t <= b + 0.5:
++            return q
++    raise ValueError('time outside Kepler quarters')
++
++
++def search(params):
++    u = 'https://archive.stsci.edu/kepler/data_search/search.php?' + urllib.parse.urlencode(
++        dict(action='Search', outputformat='CSV', **params))
++    lines = get(u).decode().strip().splitlines()
++    if len(lines) < 3:
++        return []
++    hdr = lines[0].split(',')
++    return [dict(zip(hdr, l.split(','))) for l in lines[2:]]
++
++
++def fits_from(key):
++    raw = get(f'{S3}/{key}')
++    if key.endswith('.gz'):
++        raw = gzip.decompress(raw)
++    return fits.open(io.BytesIO(raw), memmap=False)
++
++
++def lc_key(kic, ts):
++    kp = f'{kic:09d}'
++    return f'kepler/public/lightcurves/{kp[:4]}/{kp}/kplr{kp}-{ts}_llc.fits'
++
++
++def tpf_key(kic, ts):
++    kp = f'{kic:09d}'
++    return f'kepler/public/target_pixel_files/{kp[:4]}/{kp}/kplr{kp}-{ts}_lpd-targ.fits.gz'
++
++
++def windows(t, T, dur_d):
++    inn = np.abs(t - T) <= dur_d / 2
++    out = (np.abs(t - T) > dur_d / 2 + 0.1) & (np.abs(t - T) < dur_d / 2 + 1.0)
++    return inn, out
++
++
++def shift(x, inn, out):
++    a, b = x[inn & np.isfinite(x)], x[out & np.isfinite(x)]
++    if a.size < 2 or b.size < 10:
++        return None
++    d = np.mean(a) - np.mean(b)
++    err = np.std(b) / np.sqrt(a.size)
++    return dict(shift=float(d), sigma=float(d / err) if err > 0 else None)
++
++
++def depth(f, inn, out):
++    a, b = f[inn & np.isfinite(f)], f[out & np.isfinite(f)]
++    if a.size < 2 or b.size < 10:
++        return None, None
++    m = np.median(b)
++    d = 1 - np.mean(a) / m
++    err = np.std(b) / m / np.sqrt(a.size)
++    return float(d * 1e6), float(d / err) if err > 0 else None
++
++
++def main():
++    kic, T, dur_h = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
++    nneigh = int(sys.argv[4]) if len(sys.argv) > 4 else 30
++    dur_d = dur_h / 24.0
++    q = quarter_of(T)
++    me = [r for r in search(dict(ktc_kepler_id=kic, max_records=60)) if r.get('Quarter') == str(q)
++          and r.get('Target Type') == 'LC']
++    if not me:
++        raise SystemExit('no LC dataset for that quarter')
++    ts = re.search(r'-(\d+)$', me[0]['Dataset Name']).group(1)
++    chan = me[0]['Channel']
++    out = dict(kic=kic, t=T, dur_h=dur_h, quarter=q, channel=int(chan))
++    with fits_from(lc_key(kic, ts)) as h:
++        x = h[1].data
++        t = np.asarray(x['TIME'], float)
++        qual = np.asarray(x['SAP_QUALITY'], int)
++        good = np.isfinite(t) & (qual == 0)
++        inn, oo = windows(t, T, dur_d)
++        out['qual_flags_in_event'] = sorted({int(v) for v in qual[np.abs(t - T) <= dur_d / 2 + 0.05] if v})
++        for nm in ('PDCSAP_FLUX', 'SAP_FLUX'):
++            out[nm.lower() + '_depth_ppm'], out[nm.lower() + '_depth_sigma'] = depth(
++                np.asarray(x[nm], float), inn & good, oo & good)
++        for nm in ('MOM_CENTR1', 'MOM_CENTR2', 'POS_CORR1', 'POS_CORR2'):
++            out[nm.lower()] = shift(np.asarray(x[nm], float), inn & good, oo & good)
++    with fits_from(tpf_key(kic, ts)) as h:
++        tt = np.asarray(h[1].data['TIME'], float)
++        fl = np.asarray(h[1].data['FLUX'], float)
++        qq = np.asarray(h[1].data['QUALITY'], int)
++        ap = np.asarray(h[2].data, int)
++        opt = (ap & 2) > 0
++        g = np.isfinite(tt) & (qq == 0)
++        inn, oo = windows(tt, T, dur_d)
++        A, B = fl[inn & g], fl[oo & g]
++        if A.shape[0] >= 2 and B.shape[0] >= 10:
++            img = np.nanmean(B, 0)
++            diff = img - np.nanmean(A, 0)
++            err = np.nanstd(B, 0) / np.sqrt(A.shape[0])
++            yy, xx = np.indices(img.shape)
++            w_img = np.where(np.isfinite(img) & (img > 0), img, 0)
++            pos = np.isfinite(diff) & (diff > 0)
++            w_dif = np.where(pos, diff, 0)
++            if w_dif.sum() > 0 and w_img.sum() > 0:
++                cy0, cx0 = (w_img * yy).sum() / w_img.sum(), (w_img * xx).sum() / w_img.sum()
++                cy1, cx1 = (w_dif * yy).sum() / w_dif.sum(), (w_dif * xx).sum() / w_dif.sum()
++                off = float(np.hypot(cy1 - cy0, cx1 - cx0))
++                peak = np.unravel_index(np.nanargmax(np.where(np.isfinite(diff / err), diff / err, -np.inf)),
++                                        diff.shape)
++                brightest = np.unravel_index(np.nanargmax(w_img), img.shape)
++                out['diff_image'] = dict(
++                    centroid_offset_px=round(off, 3), centroid_offset_arcsec=round(off * 3.98, 2),
++                    peak_snr_pixel=[int(peak[0]), int(peak[1])], brightest_pixel=[int(brightest[0]), int(brightest[1])],
++                    peak_pixel_snr=round(float((diff / err)[peak]), 2),
++                    frac_dip_outside_aperture=round(float(w_dif[~opt].sum() / w_dif.sum()), 3),
++                    total_dip_snr=round(float(np.nansum(diff[opt]) / np.sqrt(np.nansum(err[opt] ** 2))), 2))
++    # same-channel neighbours
++    rows = search(dict(sci_channel=chan, sci_data_quarter=q, ktc_target_type='LC', max_records=3000))
++    rng = np.random.default_rng(kic)
++    cand = [r for r in rows if r['Kepler ID'] != str(kic)]
++    rng.shuffle(cand)
++    nb = []
++    for r in cand[:nneigh * 2]:
++        if len(nb) >= nneigh:
++            break
++        try:
++            k2 = int(r['Kepler ID'])
++            ts2 = re.search(r'-(\d+)$', r['Dataset Name']).group(1)
++            with fits_from(lc_key(k2, ts2)) as h:
++                x = h[1].data
++                t2 = np.asarray(x['TIME'], float)
++                g2 = np.isfinite(t2) & (np.asarray(x['SAP_QUALITY'], int) == 0)
++                i2, o2 = windows(t2, T, dur_d)
++                d, s = depth(np.asarray(x['PDCSAP_FLUX'], float), i2 & g2, o2 & g2)
++                if d is not None:
++                    nb.append((k2, round(d, 1), round(s, 2) if s is not None else None))
++        except Exception:
++            continue
++    sig = [s for _, _, s in nb if s is not None]
++    out['neighbours'] = dict(n=len(nb), n_dip_3sigma=int(sum(1 for s in sig if s >= 3)),
++                             median_depth_ppm=float(np.median([d for _, d, _ in nb])) if nb else None)
++    print(json.dumps(out, indent=1))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/analysis/cbp/cbp_qats.py b/tools/analysis/cbp/cbp_qats.py
+new file mode 100644
+index 00000000..826e48a6
+--- /dev/null
++++ b/tools/analysis/cbp/cbp_qats.py
+@@ -0,0 +1,128 @@
++"""Group individually weak circumbinary-transit dips by expected timing (a simple QATS-like search).
++
++Input: cbp_search.py events (v2, with n_detrend), the sample CSV (binary periods) and optionally the
++all_known_signals.csv ephemerides. For every star and sign (dips, and the flipped control):
++  * keep clean events: >= 0.3 d from a gap, |depth| <= 5 %, box coverage >= 75 %, found by >= 2 of the
++    detrendings, not at a known KOI/TCE/EB ephemeris, and not in a binary-phase cluster (>= 3 events within
++    0.02 in phase: leftover eclipses);
++  * for trial planet periods Pp on a log grid from max(3 P_bin, 20 d) to 1500 d, and each event as anchor,
++    predict anchor + k Pp; at each prediction take the strongest event within the timing window
++    W = max(0.5 d, min(0.25 P_bin, 3 d)) whose depth is within x2.5 of the anchor's;
++  * score S = sqrt(sum SNR^2) over the picked events (>= 2 events), keep the best (Pp, anchor).
++The flipped control gives the S threshold (rate FA per star) and the single-event threshold.
++Usage: cbp_qats.py EVENTS.csv SAMPLE.csv KNOWN_CBP.txt OUT_PREFIX [FA] [all_known_signals.csv]
++Writes OUT_PREFIX_strings.csv (best string per star and sign) and OUT_PREFIX_summary.txt."""
++import csv, sys, os, collections, numpy as np
++
++ev_f, samp_f, known_f, outp = sys.argv[1:5]
++FA = float(sys.argv[5]) if len(sys.argv) > 5 else 0.02
++KSF = sys.argv[6] if len(sys.argv) > 6 else None
++Pbin = {r['kic']: float(r['period']) for r in csv.DictReader(open(samp_f))}
++known = {l.split()[0]: l.split()[1] for l in open(known_f) if l.strip() and not l.startswith('#')}
++KS = collections.defaultdict(list)
++if KSF:
++    for r in csv.DictReader(open(KSF)):
++        try:
++            P, ep, du = float(r['period_d']), float(r['epoch_bkjd']), float(r['duration_h'] or 0)
++        except ValueError:
++            continue
++        if P > 0:
++            KS[r['kic']].append((P, ep, max(du / 24.0, 0.3)))
++
++
++def at_known(kic, t):
++    if kic in known:      # published CBP hosts: keep their (KOI-listed) transits for the recovery check
++        return False
++    for P, ep, hw in KS.get(kic, ()):
++        x = (t - ep) / P
++        if abs(x - round(x)) * P <= hw:
++            return True
++    return False
++
++
++def clean(e):
++    return (float(e['gap_dist_d']) >= 0.3 and abs(float(e['depth_ppm'])) <= 5e4 and float(e['cover']) >= 0.75
++            and int(e['n_detrend'] or 0) >= 2)
++
++
++rows = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip') and clean(e)]
++by = collections.defaultdict(list)
++for e in rows:
++    if not at_known(e['kic'], float(e['t'])):
++        by[(e['kic'], e['kind'])].append(e)
++# phase clusters (leftover eclipses): drop events in any 0.04-wide phase bin holding >= 3 events
++for key, L in by.items():
++    ph = np.array([float(e['phase']) for e in L])
++    keep = []
++    for e, p in zip(L, ph):
++        d = np.abs(((ph - p) + 0.5) % 1.0 - 0.5)
++        if (d < 0.02).sum() < 3:
++            keep.append(e)
++    by[key] = keep
++
++
++def best_string(L, P):
++    if len(L) < 2:
++        return None
++    t = np.array([float(e['t']) for e in L]); s = np.array([float(e['snr']) for e in L])
++    d = np.array([float(e['depth_ppm']) for e in L])
++    o = np.argsort(t); t, s, d = t[o], s[o], d[o]
++    W = max(0.5, min(0.25 * P, 3.0))
++    pmin = max(3 * P, 20.0)
++    if pmin >= 1500:
++        return None
++    grid = np.exp(np.arange(np.log(pmin), np.log(1500.0), 0.004))
++    best = None
++    span0, span1 = t[0] - 1, t[-1] + 1
++    for Pp in grid:
++        for i in range(t.size):
++            ks = np.arange(np.ceil((span0 - t[i]) / Pp), np.floor((span1 - t[i]) / Pp) + 1)
++            pred = t[i] + ks * Pp
++            lo = np.searchsorted(t, pred - W); hi = np.searchsorted(t, pred + W)
++            tot, used = 0.0, []
++            for a, b in zip(lo, hi):
++                if b <= a:
++                    continue
++                cand = [j for j in range(a, b) if 0.4 <= d[j] / d[i] <= 2.5]
++                if not cand:
++                    continue
++                j = max(cand, key=lambda j: s[j])
++                tot += s[j] ** 2; used.append(j)
++            if len(used) >= 2:
++                S = float(np.sqrt(tot))
++                if best is None or S > best[0]:
++                    best = (S, float(Pp), [round(float(t[j]), 3) for j in used], [round(float(s[j]), 1) for j in used],
++                            [int(d[j]) for j in used])
++    return best
++
++
++out = []
++for (kic, kind), L in by.items():
++    b = best_string(L, Pbin.get(kic, 10.0))
++    smax = max(float(e['snr']) for e in L) if L else 0
++    out.append(dict(kic=kic, kind=kind, known=known.get(kic, ''), n_events=len(L), max_single=round(smax, 2),
++                    S=round(b[0], 2) if b else 0, Pp=round(b[1], 2) if b else '', n_used=len(b[2]) if b else 0,
++                    times=';'.join(map(str, b[2])) if b else '', snrs=';'.join(map(str, b[3])) if b else '',
++                    depths=';'.join(map(str, b[4])) if b else ''))
++st = ev_f.replace('.csv', '_status.txt')
++nctl = sum(1 for l in open(st) if ' ok ' in l + ' ' and l.split()[0] not in known) if os.path.exists(st) else \
++    len({r['kic'] for r in out if not r['known']})
++k = max(1, int(round(FA * nctl)))
++fS = sorted([r['S'] for r in out if r['kind'] == 'flip' and not r['known']], reverse=True)
++f1 = sorted([r['max_single'] for r in out if r['kind'] == 'flip' and not r['known']], reverse=True)
++thrS = max(fS[k - 1] if len(fS) >= k else 0, 10.0)
++thr1 = max(f1[k - 1] if len(f1) >= k else 0, 7.0)
++with open(f'{outp}_strings.csv', 'w', newline='') as fo:
++    w = csv.DictWriter(fo, fieldnames=list(out[0].keys())); w.writeheader()
++    w.writerows(sorted(out, key=lambda r: (r['kind'], -r['S'])))
++lines = [f'control stars {nctl}; FA {FA}/star -> k={k}',
++         f'single-event threshold (flipped): {thr1:.2f}', f'string threshold S (flipped): {thrS:.2f}']
++for x in (10, 12, 15, 20, 30):
++    lines.append(f'S>={x}: dip strings {sum(1 for r in out if r["kind"]=="dip" and not r["known"] and r["S"]>=x)}'
++                 f'  flipped {sum(1 for r in out if r["kind"]=="flip" and not r["known"] and r["S"]>=x)}')
++for r in sorted(out, key=lambda r: r['kic']):
++    if r['known'] and r['kind'] == 'dip':
++        lines.append(f"{r['known']}: S={r['S']} Pp={r['Pp']} n={r['n_used']} max_single={r['max_single']} "
++                     f"{'STRING' if r['S'] >= thrS else ''}{' SINGLE' if r['max_single'] >= thr1 else ''}")
++open(f'{outp}_summary.txt', 'w').write('\n'.join(lines) + '\n')
++print('\n'.join(lines))
+diff --git a/tools/analysis/cbp/cbp_search.py b/tools/analysis/cbp/cbp_search.py
+new file mode 100644
+index 00000000..b10ec1ee
+--- /dev/null
++++ b/tools/analysis/cbp/cbp_search.py
+@@ -0,0 +1,324 @@
++"""Circumbinary-planet (CBP) transit pilot: remove a Kepler eclipsing binary's eclipses, detrend the residuals
++and search them for individual transit-like dips with a box matched filter. Circumbinary transits are not
++strictly periodic, so each event is kept on its own; grouping into candidate planets is done afterwards
++(cbp_group.py).
++
++Per star:
++  1. PDCSAP, SAP_QUALITY == 0, each quarter divided by its median.
++  2. Binary model: the light curve folded on the catalogue period and median-binned (~30 min bins); the
++     flux is divided by it (removes ellipsoidal/reflection/eclipse shape).
++  3. Eclipse windows: bins where the folded model sits significantly below 1; each window is widened by
++     max(0.5 x its width, ETV_PAD_H hours) on both sides to absorb eclipse timing variations and masked.
++  4. Shared-glitch mask (data/glitch_mask) intervals removed.
++  5. Biweight detrend (wotan, 1.5 d window) of what is left.
++  6. Box filter on the regular long-cadence grid for several durations; each width's significance is
++     depth / (1.4826 x MAD of all box depths at that width), so red noise sets its own scale.
++  7. Local maxima above SNR_MIN, merged across widths (highest SNR within +-0.5 d kept).
++  The same is run on the flipped residuals (2 - f) as the false-alarm control.
++
++Usage: cbp_search.py SAMPLE.csv LCDIR GLITCH.csv OUT.csv [nproc]
++SAMPLE.csv columns: kic, period, bjd0 (BJD - 2400000), ... Output: one row per event (both signs).
++"""
++import csv, os, sys, numpy as np
++from concurrent.futures import ProcessPoolExecutor
++
++CAD = 0.0204336            # Kepler long cadence, days
++WIDTHS = [4, 6, 8, 12, 16, 24, 36]   # cadences: 2 h .. 18 h
++SNR_MIN = 5.0
++ETV_PAD_H = 3.0
++ECL_CORE_PAD_H = 0.5
++DETREND_WINS = (1.0, 1.5, 2.5)   # v2: an event must survive several detrendings
++DETREND_WIN = 1.5
++
++
++def load_mask(path):
++    iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(path)))
++    return np.array([a for a, b in iv]), np.array([b for a, b in iv])
++
++
++def in_intervals(t, st, en):
++    k = np.searchsorted(st, t, side='right') - 1
++    ok = k >= 0
++    out = np.zeros(t.size, bool)
++    out[ok] = t[ok] <= en[k[ok]]
++    return out
++
++
++def binary_model(t, f, P, t0):
++    nb = max(64, int(round(P * 48)))            # 30 min bins
++    ph = np.mod((t - t0) / P, 1.0)
++    b = np.minimum((ph * nb).astype(int), nb - 1)
++    order = np.argsort(b, kind='stable')
++    bs, fs = b[order], f[order]
++    edges = np.searchsorted(bs, np.arange(nb + 1))
++    med = np.full(nb, np.nan)
++    cnt = np.diff(edges)
++    for i in range(nb):
++        if cnt[i] >= 3:
++            med[i] = np.median(fs[edges[i]:edges[i + 1]])
++    good = np.isfinite(med)
++    if good.sum() < nb // 4:
++        return None
++    # fill empty bins circularly
++    idx = np.arange(nb)
++    med = np.interp(idx, idx[good], med[good], period=nb)
++    return med, nb, cnt, ph, b
++
++
++def eclipse_windows(med, nb, cnt, f_resid_sigma, P, k_sig=0.5):
++    """Bins significantly below the out-of-eclipse level -> list of (phase_start, phase_end) windows."""
++    base = np.median(med)
++    s = f_resid_sigma / np.sqrt(np.maximum(cnt, 1))
++    low = (base - med) > np.maximum(5 * s, k_sig * f_resid_sigma)
++    # contiguous runs, circular
++    if not low.any():
++        return []
++    if low.all():
++        return [(0.0, 1.0)]
++    d = np.diff(np.concatenate([[0], low.astype(int), [0]]))
++    starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
++    wins = [(a / nb, b / nb) for a, b in zip(starts, ends)]
++    if len(wins) > 1 and low[0] and low[-1]:           # run wraps through phase 0
++        a0, b0 = wins.pop(0)
++        a1, b1 = wins.pop(-1)
++        wins.append((a1, b0 + 1.0))
++    return wins
++
++
++def pad_windows(wins, P, frac=0.5, hours=ETV_PAD_H):
++    return [(a - max(frac * (b - a), hours / 24.0 / P), b + max(frac * (b - a), hours / 24.0 / P)) for a, b in wins]
++
++
++def template(med, nb):
++    def f(ph):
++        x = np.mod(ph, 1.0) * nb - 0.5
++        i0 = np.floor(x).astype(int)
++        w = x - i0
++        return med[i0 % nb] * (1 - w) + med[(i0 + 1) % nb] * w
++    return f
++
++
++def etv_divide(t, f, P, t0, wins, tm):
++    """v2 eclipse handling: each individual eclipse is aligned to the folded template by a time shift
++    (eclipse timing variations), the flux is divided by the shifted template, and only the eclipse core
++    plus ECL_CORE_PAD_H is masked. Returns divided flux, mask, and a list of fitted shifts (days)."""
++    r = f / tm((t - t0) / P)
++    m = np.zeros(t.size, bool)
++    shifts = []
++    for a, b in wins:
++        wd = (b - a) * P
++        S = max(0.5 * wd, ETV_PAD_H / 24.0)
++        n0 = int(np.floor((t[0] - t0) / P)) - 1
++        n1 = int(np.ceil((t[-1] - t0) / P)) + 1
++        for n in range(n0, n1 + 1):
++            lo, hi = t0 + (n + a) * P - S, t0 + (n + b) * P + S
++            i, j = np.searchsorted(t, lo), np.searchsorted(t, hi)
++            if j - i < 5:
++                # too few points to fit: mask the padded window as in v1
++                continue
++            tt, ff = t[i:j], f[i:j]
++            ds = np.arange(-S, S + 1e-9, 2.0 / 1440)
++            chi = ((ff[None, :] - tm((tt[None, :] - ds[:, None] - t0) / P)) ** 2).sum(1)
++            bd = float(ds[int(np.argmin(chi))])
++            r[i:j] = ff / tm((tt - bd - t0) / P)
++            pp = ECL_CORE_PAD_H / 24.0 / P
++            core = np.mod((tt - bd - t0) / P - (a - pp), 1.0) <= (b - a) + 2 * pp
++            m[i:j] |= core
++            shifts.append(round(float(bd), 5))
++    # epochs with too few points to fit keep the v1 padded mask
++    pw = pad_windows(wins, P)
++    ph_all = np.mod((t - t0) / P, 1.0)
++    m |= in_windows(ph_all, pw) & ~_fitted(t, t0, P, wins, ETV_PAD_H)
++    return r, m, shifts
++
++
++def _fitted(t, t0, P, wins, padh):
++    """cadences in an epoch window that had >= 5 points (so were handled by the per-eclipse fit)"""
++    out = np.zeros(t.size, bool)
++    for a, b in wins:
++        S = max(0.5 * (b - a) * P, padh / 24.0)
++        n0 = int(np.floor((t[0] - t0) / P)) - 1
++        n1 = int(np.ceil((t[-1] - t0) / P)) + 1
++        for n in range(n0, n1 + 1):
++            i = np.searchsorted(t, t0 + (n + a) * P - S); j = np.searchsorted(t, t0 + (n + b) * P + S)
++            if j - i >= 5:
++                out[i:j] = True
++    return out
++
++
++def in_windows(ph, wins):
++    m = np.zeros(ph.size, bool)
++    for a, b in wins:
++        for k in (-1, 0, 1):
++            m |= (ph >= a + k) & (ph < b + k)
++    return m
++
++
++def box_events(t, f, gaps_t, sign):
++    """f detrended (1 = baseline). sign=+1 searches dips, -1 searches the flipped curve."""
++    x = (1.0 - f) * sign                       # positive = dip in the searched sense
++    i = np.round((t - t[0]) / CAD).astype(int)
++    n = i[-1] + 1
++    g = np.zeros(n); v = np.zeros(n)
++    g[i] = x; v[i] = 1.0
++    cg = np.concatenate([[0], np.cumsum(g)]); cv = np.concatenate([[0], np.cumsum(v)])
++    tgrid = t[0] + np.arange(n) * CAD
++    found = []
++    for w in WIDTHS:
++        if n <= w:
++            continue
++        s = cg[w:] - cg[:-w]; c = cv[w:] - cv[:-w]
++        ok = c >= 0.75 * w
++        d = np.full(s.size, np.nan); d[ok] = s[ok] / c[ok]
++        if ok.sum() < 50:
++            continue
++        # local zero point and scale in ~30 d chunks so a noisy stretch does not dominate
++        snr = np.full(s.size, -np.inf)
++        CH = 1470
++        for a in range(0, s.size, CH):
++            sl = slice(max(0, a - CH // 2), min(s.size, a + CH + CH // 2))
++            dd = d[sl][ok[sl]]
++            if dd.size < 3 * w + 20:
++                continue
++            m0 = np.median(dd)
++            sc = 1.4826 * np.median(np.abs(dd - m0))
++            if not sc > 0:
++                continue
++            seg = slice(a, min(s.size, a + CH))
++            oo = ok[seg]
++            tmp = np.full(oo.size, -np.inf)
++            tmp[oo] = (d[seg][oo] - m0) / sc
++            snr[seg] = tmp
++        # local maxima above threshold, separated by >= w
++        cand = np.where(snr >= SNR_MIN)[0]
++        for k in cand:
++            lo, hi = max(0, k - w), min(snr.size, k + w + 1)
++            if snr[k] < np.max(snr[lo:hi]):
++                continue
++            tc = tgrid[k] + (w - 1) * CAD / 2
++            found.append((tc, w * CAD * 24, d[k], snr[k], c[k] / w))
++    # merge across widths: keep highest SNR within +-0.5 d
++    found.sort(key=lambda r: -r[3])
++    keep = []
++    for r in found:
++        if all(abs(r[0] - q[0]) > 0.5 for q in keep):
++            keep.append(r)
++    out = []
++    for tc, dur_h, depth, snr, frac in keep:
++        edge = np.min(np.abs(gaps_t - tc)) if gaps_t.size else 99.0
++        out.append(dict(t=round(tc, 4), dur_h=round(dur_h, 2), depth_ppm=round(depth * 1e6, 1),
++                        snr=round(float(snr), 2), cover=round(float(frac), 2), gap_dist_d=round(float(edge), 2)))
++    return out
++
++
++def run_star(args):
++    row, lcdir, mask = args
++    from wotan import flatten
++    kic = int(row['kic']); P = float(row['period']); t0 = float(row['bjd0']) - 54833.0
++    p = os.path.join(lcdir, f'{kic}.npz')
++    if not os.path.exists(p):
++        return kic, 'no-lc', []
++    z = np.load(p)
++    t, f, q, qu = z['time'], z['pdc'], z['qual'], z['quarter']
++    ok = np.isfinite(t) & np.isfinite(f) & (q == 0) & (qu > 0)      # Q0 (10 d commissioning) dropped
++    t, f, qu = t[ok], f[ok], qu[ok]
++    if t.size < 2000:
++        return kic, 'short', []
++    for qq in np.unique(qu):
++        m = qu == qq
++        f[m] = f[m] / np.median(f[m])
++    o = np.argsort(t); t, f, qu = t[o], f[o], qu[o]
++    inj = []
++    if os.environ.get('CBP_INJ'):
++        # injection test, CBP-like: one string of transits per star with planet period
++        # Pp = max(40 d, U(3, 10) x P_bin), each transit shifted by U(-0.2, 0.2) x P_bin (capped at 2 d),
++        # string depth log-uniform 300-3000 ppm (each transit x U(0.8, 1.2)), duration U(4, 12) h
++        # (each x U(0.7, 1.3)); seeded by KIC so runs are reproducible
++        rng = np.random.default_rng(kic + 1000 * int(os.environ['CBP_INJ']))
++        Pp = max(40.0, float(rng.uniform(3, 10)) * P)
++        dep0 = float(np.exp(rng.uniform(np.log(300e-6), np.log(3000e-6))))
++        dur0 = float(rng.uniform(4, 12))
++        jit = min(0.2 * P, 2.0)
++        tc = t[0] + float(rng.uniform(0, Pp))
++        while tc < t[-1]:
++            tci = tc + float(rng.uniform(-jit, jit))
++            dep = dep0 * float(rng.uniform(0.8, 1.2))
++            dur = dur0 * float(rng.uniform(0.7, 1.3)) / 24
++            f[np.abs(t - tci) < dur / 2] *= (1 - dep)
++            inj.append(dict(t=round(tci, 4), dur_h=round(dur * 24, 2), depth_ppm=round(dep * 1e6, 1), snr=0,
++                            cover=0, gap_dist_d=0, kind='inj', phase=round(float(np.mod((tci - t0) / P, 1.0)), 4),
++                            kic=kic, note=f'Pp={Pp:.2f}'))
++            tc += Pp
++    bm = binary_model(t, f, P, t0)
++    if bm is None:
++        return kic, 'fold-fail', []
++    med, nb, cnt, ph, b = bm
++    r = f / med[b]
++    sig = 1.4826 * np.median(np.abs(r - np.median(r)))
++    # raise the eclipse threshold for spotted/variable binaries until the windows stay reasonable
++    for k_sig in (0.5, 1.0, 2.0, 4.0):
++        wins = eclipse_windows(med, nb, cnt, sig, P, k_sig)
++        if in_windows(ph, pad_windows(wins, P)).mean() <= 0.25 and len(wins) <= 4:
++            break
++    gl = in_intervals(t, *mask)
++    if os.environ.get('CBP_V1'):
++        ecl = in_windows(ph, pad_windows(wins, P)); shifts = []
++    else:
++        r, ecl, shifts = etv_divide(t, f, P, t0, wins, template(med, nb))
++    keep = ~ecl & ~gl
++    ecl_frac = float(ecl.mean())
++    if keep.sum() < 2000 or ecl_frac > 0.5:
++        return kic, f'eclipse-mask {ecl_frac:.2f}', []
++    t1, r1 = t[keep], r[keep]
++    from scipy.ndimage import median_filter
++    fls = {}
++    for wl in DETREND_WINS:
++        fl = flatten(t1, r1, method='biweight', window_length=wl, edge_cutoff=0.0, break_tolerance=0.5)
++        # 3-point running median: removes single-cadence spikes of either sign (all boxes are >= 4 cadences)
++        fls[wl] = fl
++    good = np.ones(t1.size, bool)
++    for fl in fls.values():
++        good &= np.isfinite(fl)
++    t1 = t1[good]
++    fls = {k: median_filter(v[good], size=3, mode='nearest') for k, v in fls.items()}
++    fl = fls[DETREND_WIN]
++    dt = np.diff(t1)
++    gaps_t = np.concatenate([t1[:-1][dt > 0.5], t1[1:][dt > 0.5]])
++    ev = []
++    for sign, lab in ((1, 'dip'), (-1, 'flip')):
++        others = [box_events(t1, fls[wl], gaps_t, sign) for wl in DETREND_WINS if wl != DETREND_WIN]
++        for e in box_events(t1, fl, gaps_t, sign):
++            # n_detrend: how many detrendings (of len(DETREND_WINS)) find the event within 0.3 d with
++            # at least half the SNR (the main 1.5-d one always counts)
++            nd = 1 + sum(1 for L in others if any(abs(o['t'] - e['t']) <= 0.3 and o['snr'] >= 0.5 * e['snr']
++                                                  for o in L))
++            e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4), n_detrend=nd)
++            ev.append(e)
++    for e in inj:
++        e['masked'] = int(np.min(np.abs(t1 - e['t'])) > 0.1)   # injected into masked or absent data
++        e['cover'] = e.pop('masked')
++    ev += inj
++    noise = 1.4826 * np.median(np.abs(fl - np.median(fl)))
++    etv = float(np.std(shifts) * 1440) if len(shifts) > 3 else 0.0
++    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f} etv_rms_min={etv:.1f}', ev
++
++
++def main():
++    sample, lcdir, maskf, outf = sys.argv[1:5]
++    nproc = int(sys.argv[5]) if len(sys.argv) > 5 else 2
++    mask = load_mask(maskf)
++    rows = list(csv.DictReader(open(sample)))
++    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'note']
++    stat = open(outf.replace('.csv', '_status.txt'), 'w')
++    with open(outf, 'w', newline='') as fo, ProcessPoolExecutor(nproc) as ex:
++        w = csv.DictWriter(fo, fieldnames=fields)
++        w.writeheader()
++        for kic, st, ev in ex.map(run_star, [(r, lcdir, mask) for r in rows]):
++            print(kic, st, len(ev), file=stat, flush=True)
++            for e in ev:
++                w.writerow({k: e.get(k, '') for k in fields})
++            fo.flush()
++
++
++if __name__ == '__main__':
++    main()

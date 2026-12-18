@@ -1,0 +1,948 @@
+diff --git a/.github/workflows/st-catalogs.yml b/.github/workflows/st-catalogs.yml
+new file mode 100644
+index 00000000..5a0eeb3d
+--- /dev/null
++++ b/.github/workflows/st-catalogs.yml
+@@ -0,0 +1,26 @@
++name: single-transit reference catalogs (public VizieR tables; free runner)
++# Push to branch single-transit touching tools/analysis/single_transit/catalogs/** -> fetches public catalogues
++# (Holczer+2016 TTVs and published Kepler single-transit lists) from CDS and uploads them as an artifact.
++on:
++  push:
++    branches: [single-transit]
++    paths: [tools/analysis/single_transit/catalogs/**, .github/workflows/st-catalogs.yml]
++  workflow_dispatch:
++permissions:
++  contents: read
++jobs:
++  fetch:
++    runs-on: ubuntu-24.04
++    timeout-minutes: 30
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          persist-credentials: false
++      - name: fetch
++        run: bash tools/analysis/single_transit/catalogs/fetch.sh /tmp/cat
++      - uses: actions/upload-artifact@v4
++        if: always()
++        with:
++          name: st-catalogs
++          path: /tmp/cat
++          retention-days: 7
+diff --git a/.github/workflows/st-run.yml b/.github/workflows/st-run.yml
+new file mode 100644
+index 00000000..d8168202
+--- /dev/null
++++ b/.github/workflows/st-run.yml
+@@ -0,0 +1,107 @@
++name: single-transit detector run (free runners; outputs encrypted)
++# Push to branch single-transit changing tools/analysis/single_transit/run.conf. Each shard fetches public
++# Kepler light curves from the STScI S3 bucket, runs st_train.py (MODE=train) or st_scan.py (MODE=scan), and
++# uploads its output encrypted to tools/analysis/single_transit/st_pub.pem. Logs carry only counts.
++on:
++  push:
++    branches: [single-transit]
++    paths: [tools/analysis/single_transit/run.conf]
++permissions:
++  contents: read
++concurrency:
++  group: st-run
++  cancel-in-progress: false
++jobs:
++  setup:
++    runs-on: ubuntu-24.04
++    outputs:
++      shards: ${{ steps.c.outputs.shards }}
++      mode: ${{ steps.c.outputs.mode }}
++      tag: ${{ steps.c.outputs.tag }}
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          persist-credentials: false
++      - id: c
++        run: |
++          set -eu
++          source tools/analysis/single_transit/run.conf
++          case "$MODE" in train|scan) ;; *) echo "bad MODE"; exit 1;; esac
++          [[ "$NSHARDS" =~ ^[0-9]+$ ]] && [ "$NSHARDS" -ge 1 ] && [ "$NSHARDS" -le 256 ]
++          [[ "$RUN_TAG" =~ ^[A-Za-z0-9_-]+$ ]]
++          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($NSHARDS))))")" >> "$GITHUB_OUTPUT"
++          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
++          echo "tag=$RUN_TAG" >> "$GITHUB_OUTPUT"
++  run:
++    needs: setup
++    runs-on: ubuntu-24.04
++    timeout-minutes: 340
++    strategy:
++      fail-fast: false
++      max-parallel: 20
++      matrix:
++        shard: ${{ fromJSON(needs.setup.outputs.shards) }}
++    env:
++      SHARD: ${{ matrix.shard }}
++      MODE: ${{ needs.setup.outputs.mode }}
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          persist-credentials: false
++      - name: deps
++        run: python3 -m pip install --quiet numpy scipy astropy
++      - name: inputs
++        run: |
++          set -eu
++          D=tools/analysis/single_transit
++          mkdir -p /tmp/w /tmp/o
++          zcat $D/data/known.csv.gz > /tmp/w/known.csv
++          curl -fsSL --retry 5 https://archive.stsci.edu/missions/kepler/catalogs/kepler_stellar_17.csv.gz -o /tmp/w/s17.csv.gz
++          python3 -I - <<'PY'
++          import csv, gzip
++          rows = list(csv.DictReader(gzip.open('/tmp/w/s17.csv.gz', 'rt')))
++          with open('/tmp/w/stars.csv', 'w') as f:
++              w = csv.writer(f); w.writerow(['kic', 'rad', 'mass', 'dens', 'kepmag'])
++              for r in rows:
++                  w.writerow([r['kepid'], r['st_radius'], r['mass'], r['dens'], r['kepmag']])
++          open('/tmp/w/all_kic.txt', 'w').write('\n'.join(r['kepid'] for r in rows) + '\n')
++          print('stars', len(rows))
++          PY
++      - name: run
++        run: |
++          set -u
++          source tools/analysis/single_transit/run.conf
++          D=$GITHUB_WORKSPACE/tools/analysis/single_transit
++          cd /tmp
++          if [ "$MODE" = train ]; then
++            awk -v s=$SHARD -v n=$NSHARDS '(NR-1)%n==s' $D/data/train_kics.txt > /tmp/w/kics.txt
++            echo "stars in shard: $(wc -l < /tmp/w/kics.txt)"
++            timeout 320m python3 -I $D/fetch2.py /tmp/w/kics.txt /tmp/w/lc 8 | awk '{print $3}' | sort | uniq -c
++            timeout 300m python3 -I $D/st_train.py events /tmp/w/lc /tmp/w/known.csv $D/data/glitch.csv /tmp/w/stars.csv \
++              /tmp/w/kics.txt /tmp/o/events.jsonl "$NINJ" 4 2>/tmp/o/err.log | tail -2 || echo "exit $?"
++          else
++            timeout 330m python3 -I $D/st_scan.py /tmp/w/all_kic.txt "$SHARD" "$NSHARDS" /tmp/w/known.csv \
++              $D/data/glitch.csv /tmp/w/stars.csv /tmp/o/events.jsonl 6 2>/tmp/o/err.log | tail -3 || echo "exit $?"
++          fi
++          echo "rows: $(wc -l < /tmp/o/events.jsonl 2>/dev/null || echo 0), stderr lines: $(wc -l < /tmp/o/err.log)"
++      - name: encrypt
++        if: always()
++        run: |
++          set -e
++          cd /tmp/o
++          touch events.jsonl err.log
++          tar czf data.tgz events.jsonl events.jsonl.done err.log 2>/dev/null || tar czf data.tgz events.jsonl err.log
++          openssl rand -hex 32 > k.bin
++          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.tgz.enc -pass file:k.bin
++          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/analysis/single_transit/st_pub.pem" \
++            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in k.bin -out k.bin.enc
++          rm -f k.bin data.tgz events.jsonl events.jsonl.done err.log
++          ls -l
++      - uses: actions/upload-artifact@v4
++        if: always()
++        with:
++          name: st-${{ needs.setup.outputs.tag }}-${{ matrix.shard }}
++          path: |
++            /tmp/o/data.tgz.enc
++            /tmp/o/k.bin.enc
++          retention-days: 7
+diff --git a/tools/analysis/single_transit/catalogs/fetch.sh b/tools/analysis/single_transit/catalogs/fetch.sh
+new file mode 100755
+index 00000000..4b2e8975
+--- /dev/null
++++ b/tools/analysis/single_transit/catalogs/fetch.sh
+@@ -0,0 +1,23 @@
++#!/bin/bash
++# Fetch public VizieR catalogues through TAPVizieR (every table of each catalogue, CSV) into $1/. Logs names/sizes only.
++set -u
++OUT=${1:?outdir}; mkdir -p "$OUT"
++TAP=https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync
++q() { curl -sS --retry 3 -o "$2" -w "%{http_code}" --data-urlencode "REQUEST=doQuery" --data-urlencode "LANG=ADQL" \
++        --data-urlencode "FORMAT=csv" --data-urlencode "MAXREC=2000000" --data-urlencode "QUERY=$1" "$TAP"; }
++# Holczer+2016 Kepler TTVs; Wang+2015 Planet Hunters long-period; Foreman-Mackey+2016; Uehara+2016;
++# Kawahara & Masuda 2019; Herman+2019.
++for id in J/ApJS/225/9 J/ApJ/815/127 J/AJ/152/206 J/ApJ/822/2 J/AJ/157/218 J/AJ/157/248; do
++  st=$(q "SELECT table_name FROM TAP_SCHEMA.tables WHERE table_name LIKE '$id/%'" "$OUT/tables.tmp")
++  echo "$id: list HTTP $st"
++  tail -n +2 "$OUT/tables.tmp" | tr -d '"\r' | while read -r tn; do
++    [ -z "$tn" ] && continue
++    f="$OUT/${tn//\//_}.csv"
++    s=$(q "SELECT * FROM \"$tn\"" "$f"); echo "  $tn: HTTP $s, $(wc -l < "$f") lines"
++  done
++done
++rm -f "$OUT/tables.tmp"
++# fallback probes for diagnosis
++for u in "https://cdsarc.cds.unistra.fr/viz-bin/cat/J/ApJS/225/9" "https://vizier.cds.unistra.fr/viz-bin/VizieR?-source=J/ApJS/225/9"; do
++  echo "probe $u: $(curl -s -o /dev/null -w '%{http_code}' "$u")"
++done
+diff --git a/tools/analysis/single_transit/fetch2.py b/tools/analysis/single_transit/fetch2.py
+new file mode 100644
+index 00000000..f567134f
+--- /dev/null
++++ b/tools/analysis/single_transit/fetch2.py
+@@ -0,0 +1,84 @@
++"""Fetch Kepler long-cadence light curves with engineering/ancillary columns from the public STScI S3 bucket.
++
++Usage: python3 -I fetch2.py KICLIST OUTDIR [threads]
++Writes OUTDIR/<kic>.npz with, per cadence (float32 unless noted):
++  time (float64, BKJD), pdc, sap, bkg (SAP_BKG), c1/c2 (MOM_CENTR1/2), p1/p2 (POS_CORR1/2),
++  qual (int32 SAP_QUALITY), quarter (int16), chan (int16, CCD channel of that quarter).
++The fetch is the same as fetch_all.py (one S3 listing per star, every *_llc.fits); KEPLERID is checked.
++"""
++import os, re, sys, tempfile, shutil, urllib.request
++import numpy as np
++from concurrent.futures import ThreadPoolExecutor
++
++S3 = 'https://stpubdata.s3.amazonaws.com'
++COLS = (('pdc', 'PDCSAP_FLUX'), ('sap', 'SAP_FLUX'), ('bkg', 'SAP_BKG'), ('c1', 'MOM_CENTR1'),
++        ('c2', 'MOM_CENTR2'), ('p1', 'POS_CORR1'), ('p2', 'POS_CORR2'))
++
++
++def get(u, tries=5):
++    for i in range(tries):
++        try:
++            return urllib.request.urlopen(u, timeout=90).read()
++        except Exception:
++            if i == tries - 1:
++                raise
++
++
++def fetch_one(kic):
++    """Returns a dict of concatenated arrays (or None if the star has no long-cadence files)."""
++    from astropy.io import fits
++    kp = f'{kic:09d}'
++    pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
++    keys = sorted(set(re.findall(rf'<Key>({re.escape(pre)}kplr{kp}-\d+_llc\.fits)</Key>',
++                                 get(f'{S3}/?list-type=2&prefix={pre}').decode())))
++    if not keys:
++        return None
++    d = tempfile.mkdtemp()
++    parts = {k: [] for k in ('time', 'qual', 'quarter', 'chan') + tuple(c for c, _ in COLS)}
++    try:
++        for k in keys:
++            p = os.path.join(d, 'f.fits')
++            with open(p, 'wb') as fo:
++                fo.write(get(f'{S3}/{k}'))
++            with fits.open(p, memmap=False) as h:
++                if int(h[0].header.get('KEPLERID', -1)) != kic:
++                    raise IOError('KEPLERID mismatch')
++                q = int(h[0].header['QUARTER'])
++                ch = int(h[0].header.get('CHANNEL', -1))
++                x = h[1].data
++                n = len(x)
++                parts['time'].append(np.asarray(x['TIME'], np.float64))
++                parts['qual'].append(np.asarray(x['SAP_QUALITY'], np.int32))
++                parts['quarter'].append(np.full(n, q, np.int16))
++                parts['chan'].append(np.full(n, ch, np.int16))
++                for c, col in COLS:
++                    parts[c].append(np.asarray(x[col], np.float32))
++    finally:
++        shutil.rmtree(d, ignore_errors=True)
++    return {k: np.concatenate(v) for k, v in parts.items()}
++
++
++def one(kic, outdir):
++    out = os.path.join(outdir, f'{kic}.npz')
++    if os.path.exists(out):
++        return kic, 'cached'
++    try:
++        z = fetch_one(kic)
++        if z is None:
++            return kic, 'none'
++        tmp = out + '.part.npz'
++        np.savez(tmp, **z)
++        np.load(tmp)['time']
++        os.replace(tmp, out)
++        return kic, 'ok'
++    except Exception as e:
++        return kic, f'error {type(e).__name__}'
++
++
++if __name__ == '__main__':
++    kics = [int(x) for x in open(sys.argv[1]).read().split()]
++    os.makedirs(sys.argv[2], exist_ok=True)
++    n = int(sys.argv[3]) if len(sys.argv) > 3 else 8
++    with ThreadPoolExecutor(n) as ex:
++        for i, (k, s) in enumerate(ex.map(lambda k: one(k, sys.argv[2]), kics)):
++            print(i, k, s, flush=True)
+diff --git a/tools/analysis/single_transit/st_feat.py b/tools/analysis/single_transit/st_feat.py
+new file mode 100644
+index 00000000..9f60b7fb
+--- /dev/null
++++ b/tools/analysis/single_transit/st_feat.py
+@@ -0,0 +1,162 @@
++"""Per-event features for single/double-transit candidates: transit shape plus Kepler engineering channels.
++
++The events come from st_search.events() on the PDCSAP light curve. For each event this adds features that a
++real transit should not have and an instrumental dip often does (Hansen & Dittmann 2024 used the same kind of
++channels as CNN inputs):
++  shape:     pre/post level step, asymmetry of the two halves, U-vs-V, local noise ratio, rank vs the star's
++             other events
++  SAP vs PDC depth ratio
++  centroid:  MOM_CENTR1/2 in-event shift (z-score vs local out-of-event scatter)
++  pointing:  POS_CORR1/2 in-event excursion (z)
++  background: SAP_BKG in-event excursion (z)
++  flags:     quality flags within +-1 d / +-2 d (any; desaturation 32; attitude/safe/coarse/earth/manual/
++             discontinuity 1|2|4|8|128|256), distance to the nearest data gap (> 0.5 d), quarter phase
++  crowding:  number of other stars with an event within +-0.25 d (from a shared event-time table)
++Input npz files come from fetch2.py (time, pdc, sap, bkg, c1, c2, p1, p2, qual, quarter, chan).
++"""
++import math
++import os
++import sys
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import st_search as S  # noqa: E402
++
++FEATS = ('ses', 'depth_ppm', 'dur_h', 'ses_ratio2', 'n_close', 'step_z', 'asym_z', 'uv_ratio', 'noise_ratio',
++         'sap_pdc', 'cen_z', 'pos_z', 'bkg_z', 'flag1', 'flag2', 'desat2', 'bad2', 'gap_d', 'qphase',
++         'nshare', 'kepmag')
++
++DESAT = 32
++BAD = 1 | 2 | 4 | 8 | 128 | 256
++
++
++def raw_grid(npz):
++    """Engineering arrays on the same regular cadence grid S.prepare() uses (quality-0, finite cadences)."""
++    z = np.load(npz)
++    t = z['time'].astype(float)
++    f = z['pdc'].astype(float)
++    q = z['qual']
++    ok = np.isfinite(t) & np.isfinite(f) & (q == 0)
++    o = np.argsort(t[ok])
++    tt = t[ok][o]
++    i = np.round((tt - tt[0]) / S.CAD).astype(int)
++    n = i[-1] + 1
++    g = {}
++    for k in ('sap', 'bkg', 'c1', 'c2', 'p1', 'p2'):
++        a = np.full(n, np.nan)
++        a[i] = z[k][ok][o].astype(float)
++        g[k] = a
++    qq = z['quarter'][ok][o]
++    sapn = g['sap'].copy()
++    for qu in np.unique(qq):   # per-quarter normalisation, as for PDC
++        s = i[qq == qu]
++        sapn[s] = sapn[s] / np.nanmedian(sapn[s])
++    g['sapn'] = sapn
++    g['quarter'] = np.full(n, -1, int)
++    g['quarter'][i] = qq
++    # all cadences (any quality) for the flag features
++    allok = np.isfinite(t)
++    g['flag_t'] = t[allok]
++    g['flag_q'] = q[allok]
++    g['t0'] = tt[0]
++    return g
++
++
++def _z(a, ctr, h, win):
++    """In-event mean minus local out-of-event mean, over the out-of-event scatter of box means."""
++    lo, hi = max(0, ctr - win), min(a.size, ctr + win + 1)
++    x = a[lo:hi]
++    if np.sum(np.isfinite(x)) < 3 * (2 * h + 1):
++        return np.nan
++    # remove a local linear trend from out-of-event points
++    idx = np.arange(lo, hi)
++    inn = np.abs(idx - ctr) <= h
++    out = ~inn & np.isfinite(x)
++    if out.sum() < 10 or not np.isfinite(x[inn]).any():
++        return np.nan
++    c = np.polyfit(idx[out], x[out], 1)
++    r = x - np.polyval(c, idx)
++    m = np.nanmean(r[inn])
++    ro = r[out]
++    sc = 1.4826 * np.median(np.abs(ro - np.median(ro))) / math.sqrt(max(1, inn.sum()))
++    return float(m / sc) if sc > 0 else np.nan
++
++
++def event_features(e, evs, tg, r, g, shared_t=None, kepmag=np.nan, self_kic_times=None):
++    dd = e['dur_h'] / 24.0
++    ctr = int(round((e['t'] - tg[0]) / S.CAD))
++    h = max(1, int(round(dd / 2 / S.CAD)))
++    m = 2 * h + 1
++    win = max(5 * h, int(round(1.5 / S.CAD)))
++    f = dict(ses=e['ses'], depth_ppm=e['depth_ppm'], dur_h=e['dur_h'])
++    others = [x['ses'] for x in evs if abs(x['t'] - e['t']) > S.MERGE]
++    f['ses_ratio2'] = (max(others) / e['ses']) if others and e['ses'] > 0 else 0.0
++    f['n_close'] = float(sum(1 for s in others if s >= 0.75 * e['ses']))
++
++    def seg(a, b):
++        a, b = max(0, a), min(r.size, b)
++        x = r[a:b]
++        x = x[np.isfinite(x)]
++        return x
++
++    pre, post = seg(ctr - h - 2 * m, ctr - h - m // 2), seg(ctr + h + m // 2, ctr + h + 2 * m)
++    loc = seg(ctr - win, ctr + win)
++    sc = 1.4826 * np.median(np.abs(loc - np.median(loc))) if loc.size > 20 else np.nan
++    if pre.size > 3 and post.size > 3 and sc > 0:
++        f['step_z'] = abs(np.mean(pre) - np.mean(post)) / (sc / math.sqrt(min(pre.size, post.size)))
++    else:
++        f['step_z'] = np.nan
++    a1, a2 = seg(ctr - h, ctr), seg(ctr + 1, ctr + h + 1)
++    if a1.size > 1 and a2.size > 1 and sc > 0:
++        f['asym_z'] = abs(np.mean(a1) - np.mean(a2)) / (sc * math.sqrt(1 / a1.size + 1 / a2.size))
++    else:
++        f['asym_z'] = np.nan
++    core, wings = seg(ctr - h // 2, ctr + h // 2 + 1), np.r_[seg(ctr - h, ctr - h // 2), seg(ctr + h // 2 + 1, ctr + h + 1)]
++    f['uv_ratio'] = (np.mean(wings) / np.mean(core)) if core.size and wings.size and np.mean(core) < 0 else np.nan
++    fin = r[np.isfinite(r)]
++    gsc = 1.4826 * np.median(np.abs(fin - np.median(fin))) if fin.size > 100 else np.nan
++    f['noise_ratio'] = sc / gsc if gsc and gsc > 0 else np.nan
++    # SAP depth: same box on the per-quarter-normalised SAP flux, local linear baseline
++    sz = _z(g['sapn'], ctr, h, win)
++    pz = _z(np.where(np.isfinite(r), r, np.nan), ctr, h, win)
++    f['sap_pdc'] = (sz / pz) if np.isfinite(sz) and np.isfinite(pz) and pz != 0 else np.nan
++    c1, c2 = _z(g['c1'], ctr, h, win), _z(g['c2'], ctr, h, win)
++    f['cen_z'] = math.hypot(c1, c2) if np.isfinite(c1) and np.isfinite(c2) else np.nan
++    p1, p2 = _z(g['p1'], ctr, h, win), _z(g['p2'], ctr, h, win)
++    f['pos_z'] = math.hypot(p1, p2) if np.isfinite(p1) and np.isfinite(p2) else np.nan
++    f['bkg_z'] = abs(_z(g['bkg'], ctr, h, win))
++    ft, fq = g['flag_t'], g['flag_q']
++    w1 = np.abs(ft - e['t']) <= 1.0
++    w2 = np.abs(ft - e['t']) <= 2.0
++    f['flag1'] = float(np.sum(fq[w1] != 0))
++    f['flag2'] = float(np.sum(fq[w2] != 0))
++    f['desat2'] = float(np.sum((fq[w2] & DESAT) != 0))
++    f['bad2'] = float(np.sum((fq[w2] & BAD) != 0))
++    # distance to the nearest data gap > 0.5 d (thermal settling after safe modes / downlinks)
++    dts = np.diff(ft)
++    gi = np.flatnonzero(dts > 0.5)
++    edges = np.r_[ft[gi], ft[gi + 1], ft[0], ft[-1]]
++    f['gap_d'] = float(np.min(np.abs(edges - e['t']))) if edges.size else np.nan
++    qn = g['quarter']
++    qv = qn[min(max(ctr, 0), qn.size - 1)]
++    if qv >= 0:
++        tq = tg[qn == qv]
++        f['qphase'] = float((e['t'] - tq[0]) / max(tq[-1] - tq[0], 1e-3))
++    else:
++        f['qphase'] = np.nan
++    if shared_t is not None and shared_t.size:
++        k = int(np.searchsorted(shared_t, e['t'] + 0.25) - np.searchsorted(shared_t, e['t'] - 0.25))
++        if self_kic_times is not None:
++            k -= int(np.sum(np.abs(np.asarray(self_kic_times) - e['t']) <= 0.25))
++        f['nshare'] = float(max(k, 0))
++    else:
++        f['nshare'] = np.nan
++    f['kepmag'] = kepmag
++    return f
++
++
++def star_events(npz, signals, glitches, invert=False, inject=None, nmax=8):
++    tg, r, seg = S.prepare(npz, signals, glitches, invert, inject)
++    ev = S.events(tg, r, seg)
++    return tg, r, ev[:nmax]
+diff --git a/tools/analysis/single_transit/st_scan.py b/tools/analysis/single_transit/st_scan.py
+new file mode 100644
+index 00000000..1ee4be00
+--- /dev/null
++++ b/tools/analysis/single_transit/st_scan.py
+@@ -0,0 +1,98 @@
++"""Catalogue-wide single/double-transit scan for one shard (free GitHub runner).
++
++For each KIC: fetch the long-cadence light curve with engineering columns (fetch2.fetch_one, in memory),
++find the top events of the real and of the flipped light curve (known signals and shared-glitch intervals
++masked) and compute st_feat features for every event with SES >= 5 (real and flipped alike, so the control is built the same way). Nothing per star is
++printed; the output file is encrypted by the workflow. Scoring with the classifier and the cross-star
++'nshare' feature are computed offline on the decrypted, merged tables.
++Usage: st_scan.py KICLIST SHARD NSHARDS KNOWN.csv GLITCH.csv STARS.csv OUT.jsonl [workers]
++"""
++import csv
++import json
++import math
++import os
++import sys
++import tempfile
++from multiprocessing import Pool
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import st_search as S  # noqa: E402
++import st_feat as F  # noqa: E402
++import fetch2  # noqa: E402
++
++G = {}
++
++
++def _init(known, glitch, stars):
++    G['known'] = S.load_known(known)
++    G['gl'] = S.load_glitches(glitch)
++    G['kmag'] = {}
++    with open(stars) as f:
++        for r in csv.DictReader(f):
++            try:
++                G['kmag'][int(r['kic'])] = float(r['kepmag'])
++            except (ValueError, TypeError):
++                pass
++
++
++def job(kic):
++    try:
++        z = fetch2.fetch_one(kic)
++    except Exception:
++        return kic, 'fetch_error', []
++    if z is None:
++        return kic, 'none', []
++    fd, p = tempfile.mkstemp(suffix='.npz')
++    os.close(fd)
++    try:
++        np.savez(p, **z)
++        g = F.raw_grid(p)
++        sig = G['known'].get(kic, ())
++        out = []
++        for kind, inv in (('real', False), ('flip', True)):
++            tg, r, ev = F.star_events(p, sig, G['gl'], invert=inv)
++            rows = []
++            for e in ev:
++                if e['edge'] or e['ses'] < 5:
++                    continue
++                f = F.event_features(e, ev, tg, r, g, None, G['kmag'].get(kic, np.nan))
++                row = dict(kic=kic, kind=kind, t=e['t'])
++                row.update({k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in f.items()})
++                rows.append(row)
++            out += rows
++        return kic, 'ok', out
++    except Exception as e:
++        return kic, f'error {type(e).__name__}', []
++    finally:
++        os.remove(p)
++
++
++def main():
++    kicf, shard, nsh, known, glitch, stars, outp = sys.argv[1:8]
++    workers = int(sys.argv[8]) if len(sys.argv) > 8 else 4
++    shard, nsh = int(shard), int(nsh)
++    kics = [int(x) for x in open(kicf).read().split()]
++    kics = kics[shard::nsh]
++    done = set()
++    if os.path.exists(outp + '.done'):
++        done = {int(x) for x in open(outp + '.done').read().split()}
++    todo = [k for k in kics if k not in done]
++    stat = {}
++    with Pool(workers, _init, (known, glitch, stars)) as pool, open(outp, 'a') as fo, \
++            open(outp + '.done', 'a') as fd:
++        for i, (kic, st, rows) in enumerate(pool.imap_unordered(job, todo, chunksize=2)):
++            stat[st.split()[0]] = stat.get(st.split()[0], 0) + 1
++            for r in rows:
++                fo.write(json.dumps(r) + '\n')
++            fd.write(f'{kic}\n')
++            if i % 200 == 0:
++                fo.flush()
++                fd.flush()
++                print(i, len(todo), stat, flush=True)
++    print('final', stat, flush=True)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/analysis/single_transit/st_train.py b/tools/analysis/single_transit/st_train.py
+new file mode 100644
+index 00000000..a4cf6551
+--- /dev/null
++++ b/tools/analysis/single_transit/st_train.py
+@@ -0,0 +1,254 @@
++"""Build the event table for the engineering-data classifier, train it and measure it against injections and the
++flipped-curve control, holding out whole stars.
++
++Stage 'events' (per star, in parallel), writes JSONL rows {kic, kind, label, ev features...}:
++  real     top events of the light curve as observed                         (label -1, scored only)
++  flip     top events of the flipped light curve (brightenings)              (label 0)
++  glitch   events inside shared-glitch intervals on the real light curve      (label 0; mask not applied)
++  inj      events matching injected 1-2 trapezoid transits (100-2000 ppm, 4-20 h)  (label 1)
++Stage 'fit': star-level split (seeded) into train/test, HistGradientBoosting on FEATS, then on the test stars:
++  injection completeness by depth/duration, and candidate counts real vs flipped per score threshold.
++Usage:
++  st_train.py events LCDIR KNOWN GLITCH STARS.csv KICS OUT.jsonl [n_inj_per_star] [workers]
++  st_train.py fit EVENTS.jsonl OUTDIR
++"""
++import csv
++import json
++import math
++import os
++import sys
++from multiprocessing import Pool
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import st_search as S  # noqa: E402
++import st_feat as F  # noqa: E402
++from st_inject import trap  # noqa: E402
++
++G = {}
++
++
++def _init(lcdir, known, glitch, stars, nin, shared):
++    G.update(lcdir=lcdir, known=S.load_known(known), gl=S.load_glitches(glitch), nin=nin)
++    G['kmag'] = {}
++    with open(stars) as f:
++        for r in csv.DictReader(f):
++            try:
++                G['kmag'][int(r['kic'])] = float(r['kepmag'])
++            except (ValueError, TypeError):
++                pass
++    G['shared'] = np.load(shared) if shared and os.path.exists(shared) else None
++
++
++def _rows(kic, kind, label, tg, r, ev, g, extra=None, keep=None):
++    out = []
++    for e in ev:
++        if e['edge'] or (keep is not None and not keep(e)):
++            continue
++        f = F.event_features(e, ev, tg, r, g, G['shared'], G['kmag'].get(kic, np.nan),
++                             self_kic_times=[x['t'] for x in ev])
++        row = dict(kic=kic, kind=kind, label=label, t=e['t'])
++        row.update({k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in f.items()})
++        if extra:
++            row.update(extra)
++        out.append(row)
++    return out
++
++
++def star_job(kic):
++    p = os.path.join(G['lcdir'], f'{kic}.npz')
++    if not os.path.exists(p):
++        return []
++    sig = G['known'].get(kic, ())
++    gl = G['gl']
++    rng = np.random.default_rng(kic)
++    out = []
++    try:
++        g = F.raw_grid(p)
++        tg, r, ev = F.star_events(p, sig, gl)
++        out += _rows(kic, 'real', -1, tg, r, ev, g)
++        tg2, r2, ev2 = F.star_events(p, sig, gl, invert=True)
++        out += _rows(kic, 'flip', 0, tg2, r2, ev2, g)
++        tg3, r3, ev3 = F.star_events(p, sig, [])
++        ing = lambda e: any(a - 0.25 <= e['t'] <= b + 0.25 for a, b in gl)
++        out += _rows(kic, 'glitch', 0, tg3, r3, ev3, g, keep=ing)
++        z = np.load(p)
++        tt = z['time'][np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)]
++        if tt.size < 1000:
++            return out
++        for j in range(G['nin']):
++            ntr = int(rng.integers(1, 3))
++            depth = float(np.exp(rng.uniform(math.log(100), math.log(2000)))) * 1e-6
++            dur_h = float(rng.uniform(4, 20))
++            dd = dur_h / 24
++            ok = False
++            for _ in range(50):
++                ts = [float(rng.choice(tt))]
++                if ntr == 2:
++                    tb = ts[0] + float(rng.uniform(300, 900)) * (1 if rng.random() < 0.5 else -1)
++                    if not np.any(np.abs(tt - tb) < 0.02):
++                        continue
++                    ts = sorted(ts + [tb])
++                good = all(np.sum(np.abs(tt - c) <= dd / 2) >= 0.75 * dd / S.CAD for c in ts)
++                good &= not any(a - 0.25 - dd <= c <= b + 0.25 + dd for a, b in gl for c in ts)
++                good &= not any(S.mask_known(np.array(ts), sig, ttv=dd + S.EDGE))
++                if good:
++                    ok = True
++                    break
++            if not ok:
++                continue
++            inj = lambda t, ts=ts: np.prod([trap(t, c, dd, depth) for c in ts], axis=0)
++            tgi, ri, evi = F.star_events(p, sig, gl, inject=inj)
++            hit = lambda e: any(abs(e['t'] - c) < max(0.5, dd) for c in ts)
++            info = dict(inj_id=f'{kic}_{j}', ntr=ntr, inj_depth=round(depth * 1e6, 1), inj_dur=round(dur_h, 2))
++            rows = _rows(kic, 'inj', 1, tgi, ri, evi, g, extra=info, keep=hit)
++            if not rows:
++                out.append(dict(kic=kic, kind='inj_miss', label=1, **info))
++            out += rows
++    except Exception as e:  # one bad star must not stop the run
++        print(kic, 'error', type(e).__name__, e, file=sys.stderr)
++    return out
++
++
++def events_stage(lcdir, known, glitch, stars, kicf, out, nin=3, workers=2, shared=None):
++    kics = [int(x) for x in open(kicf).read().split()]
++    done = set()
++    if os.path.exists(out):
++        with open(out) as f:
++            for line in f:
++                try:
++                    done.add(json.loads(line)['kic'])
++                except Exception:
++                    pass
++    todo = [k for k in kics if k not in done]
++    with Pool(workers, _init, (lcdir, known, glitch, stars, nin, shared)) as pool, open(out, 'a') as fo:
++        for i, rows in enumerate(pool.imap_unordered(star_job, todo, chunksize=4)):
++            for row in rows:
++                fo.write(json.dumps(row) + '\n')
++            fo.flush()
++            if i % 50 == 0:
++                print(i, len(todo), flush=True)
++
++
++def load(path):
++    with open(path) as f:
++        return [json.loads(x) for x in f]
++
++
++def X(rows):
++    return np.array([[np.nan if r.get(k) is None else r[k] for k in F.FEATS] for r in rows], float)
++
++
++def star_candidates(rows, score, thr1, thr2, sec=0.75):
++    """Per star: single if its best event scores >= thr1 and the next event's SES < sec x the best's; double if
++    its two best events (by score) are both >= thr2, >= 2 d apart, depths and durations within a factor 2."""
++    by = {}
++    for r, s in zip(rows, score):
++        by.setdefault(r['kic'], []).append((s, r))
++    out = []
++    for kic, lst in by.items():
++        lst.sort(key=lambda x: -x[0])
++        s1, a = lst[0]
++        if len(lst) >= 2:
++            s2, b = lst[1]
++            if (s2 >= thr2 and abs(a['t'] - b['t']) >= 2.0
++                    and max(a['depth_ppm'], b['depth_ppm']) <= 2 * min(a['depth_ppm'], b['depth_ppm'])
++                    and max(a['dur_h'], b['dur_h']) <= 2 * min(a['dur_h'], b['dur_h'])):
++                out.append(dict(kic=kic, kind='double', t=[a['t'], b['t']], score=[s1, s2]))
++                continue
++        if s1 >= thr1:
++            out.append(dict(kic=kic, kind='single', t=[a['t']], score=[s1]))
++    return out
++
++
++def add_nshare(rows, w=0.25):
++    """nshare = number of other stars with an event within +-w d: flipped events against the flipped table,
++    everything else against the real-curve table (the same rule for the candidate list and its control)."""
++    tabs = {}
++    for kind in ('real', 'flip'):
++        lst = sorted((r['t'], r['kic']) for r in rows if r['kind'] == kind)
++        tabs[kind] = (np.array([x[0] for x in lst]), np.array([x[1] for x in lst]))
++    for r in rows:
++        if 't' not in r:
++            continue
++        tt, kk = tabs['flip' if r['kind'] == 'flip' else 'real']
++        lo, hi = np.searchsorted(tt, r['t'] - w), np.searchsorted(tt, r['t'] + w)
++        r['nshare'] = float(len(set(kk[lo:hi].tolist()) - {r['kic']}))
++
++
++def fit_stage(path, outdir, seed=1):
++    from sklearn.ensemble import HistGradientBoostingClassifier
++    os.makedirs(outdir, exist_ok=True)
++    rows = load(path)
++    add_nshare(rows)
++    ev = [r for r in rows if r['kind'] in ('real', 'flip', 'glitch', 'inj')]
++    kics = sorted({r['kic'] for r in rows})
++    rng = np.random.default_rng(seed)
++    test = set(rng.choice(kics, size=int(0.4 * len(kics)), replace=False).tolist())
++    tr = [r for r in ev if r['kic'] not in test and r['label'] in (0, 1)]
++    clf = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=15,
++                                         l2_regularization=1.0, random_state=seed)
++    y = np.array([r['label'] for r in tr])
++    w = np.where(y == 1, 1.0, (y == 1).sum() / max(1, (y == 0).sum()))   # balance the classes
++    clf.fit(X(tr), y, sample_weight=w)
++    te = [r for r in ev if r['kic'] in test]
++    sc = clf.predict_proba(X(te))[:, 1]
++    for r, s in zip(te, sc):
++        r['score'] = float(s)
++    # per-event AUC on held-out stars: injections vs flipped/glitch
++    from sklearn.metrics import roc_auc_score
++    lab = [(r['label'], r['score']) for r in te if r['label'] in (0, 1)]
++    auc = roc_auc_score([a for a, _ in lab], [b for _, b in lab]) if lab else float('nan')
++    rep = dict(n_train_events=len(tr), n_test_stars=len(test), auc_test=auc, thresholds=[])
++    real = [r for r in te if r['kind'] == 'real']
++    flip = [r for r in te if r['kind'] == 'flip']
++    inj = [r for r in te if r['kind'] == 'inj']
++    miss = [r for r in rows if r['kind'] == 'inj_miss' and r['kic'] in test]
++    for thr in (0.5, 0.7, 0.8, 0.9, 0.95, 0.98):
++        cr = star_candidates(real, [r['score'] for r in real], thr, thr)
++        cf = star_candidates(flip, [r['score'] for r in flip], thr, thr)
++        # injection completeness: an injection counts if every injected event is matched by a test event
++        # scoring >= thr (per-event; the per-star candidate rule is checked on the real/flipped counts)
++        hit = {}
++        for r in inj:
++            hit.setdefault(r['inj_id'], []).append(r['score'] >= thr)
++        info = {r['inj_id']: r for r in inj}
++        info.update({r['inj_id']: r for r in miss})
++        bins = {}
++        for iid, r in info.items():
++            ok = iid in hit and sum(hit[iid]) >= r['ntr']
++            d = r['inj_depth']
++            db = '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
++            bins.setdefault(db, []).append(ok)
++        rep['thresholds'].append(dict(
++            thr=thr, real_single=sum(c['kind'] == 'single' for c in cr), real_double=sum(c['kind'] == 'double' for c in cr),
++            flip_single=sum(c['kind'] == 'single' for c in cf), flip_double=sum(c['kind'] == 'double' for c in cf),
++            completeness={k: round(sum(v) / len(v), 3) for k, v in sorted(bins.items())}))
++    imp = None
++    try:
++        from sklearn.inspection import permutation_importance
++        lab_rows = [r for r in te if r['label'] in (0, 1)]
++        pi = permutation_importance(clf, X(lab_rows), np.array([r['label'] for r in lab_rows]), n_repeats=3,
++                                    random_state=seed, scoring='roc_auc')
++        imp = sorted(zip(F.FEATS, pi.importances_mean.round(4).tolist()), key=lambda x: -x[1])
++    except Exception as e:
++        imp = str(e)
++    rep['importance'] = imp
++    json.dump(rep, open(os.path.join(outdir, 'report.json'), 'w'), indent=1)
++    with open(os.path.join(outdir, 'test_scores.jsonl'), 'w') as fo:
++        for r in te:
++            fo.write(json.dumps(r) + '\n')
++    import pickle
++    pickle.dump(clf, open(os.path.join(outdir, 'model.pkl'), 'wb'))
++    print(json.dumps({k: v for k, v in rep.items() if k != 'importance'}, indent=1))
++    print('importance', imp)
++
++
++if __name__ == '__main__':
++    if sys.argv[1] == 'events':
++        a = sys.argv[2:]
++        events_stage(a[0], a[1], a[2], a[3], a[4], a[5], int(a[6]) if len(a) > 6 else 3,
++                     int(a[7]) if len(a) > 7 else 2, a[8] if len(a) > 8 else None)
++    elif sys.argv[1] == 'fit':
++        fit_stage(sys.argv[2], sys.argv[3])
+diff --git a/tools/analysis/single_transit/st_ttv.py b/tools/analysis/single_transit/st_ttv.py
+new file mode 100644
+index 00000000..c7a2e8ed
+--- /dev/null
++++ b/tools/analysis/single_transit/st_ttv.py
+@@ -0,0 +1,146 @@
++"""TTV link: is a single/double dip on a star with a TTV planet consistent with being that planet's perturber?
++
++For a KOI with a significant sinusoidal TTV (Holczer et al. 2016), a perturber near a first-order j:j-1
++resonance outside the planet (period P1) has P2 with 1/P_ttv = |j/P2 - (j-1)/P1|, so
++P2 = j / ((j-1)/P1 +- 1/P_ttv) for j = 2..6 (both signs, P2 > P1); a distant non-resonant perturber gives
++TTV periodicity near P2 itself, so P_ttv is added as a candidate too.
++For a dip of duration D on a star of density rho (g/cc), the period of a transit of that duration lies in
++P >= P_min = 365.25 d (D / 13 h)^3 (rho / 1.41) / ecc_fac^3 (b = 0 gives the shortest; eccentric orbits can
++shorten D by up to ecc_fac = 2). The photometry also limits P: a single event needs no other transit
++inside the data (P greater than the longest stretch of coverage on one side, allowing data gaps); a double at
++separation s allows P = s/n (n = 1, 2, ...) only if no other epoch n' falls on data.
++A dip is TTV-consistent when some candidate P2 (within +-10 %) satisfies both. Output: per event the best
++matching P2, j and the fractional mismatch.
++Usage: st_ttv.py EVENTS.jsonl(with score) HOLCZER.csv KOI_TABLE STARS.csv LCDIR OUT.jsonl
++"""
++import csv
++import json
++import math
++import os
++import sys
++
++import numpy as np
++
++CAD = 0.0204336
++
++
++def p_candidates(p1, pttv):
++    out = []
++    if not (p1 > 0 and pttv > 0):
++        return out
++    for j in range(2, 7):
++        for sgn in (1, -1):
++            den = (j - 1) / p1 + sgn / pttv
++            if den > 0:
++                p2 = j / den
++                if p2 > p1 * 1.05:
++                    out.append((p2, f'{j}:{j - 1}'))
++    if pttv > p1 * 1.05:
++        out.append((pttv, 'far'))
++    return out
++
++
++def coverage(times, t, p, half_w=0.25):
++    """True if a transit of period p through t would put another epoch on data (so p is excluded)."""
++    if p <= 0:
++        return True
++    n_lo = math.ceil((times[0] - t) / p)
++    n_hi = math.floor((times[-1] - t) / p)
++    for n in range(n_lo, n_hi + 1):
++        if n == 0:
++            continue
++        c = t + n * p
++        k = np.searchsorted(times, c)
++        near = 0
++        for kk in (k - 1, k):
++            if 0 <= kk < times.size and abs(times[kk] - c) <= half_w:
++                near += 1
++        if near:
++            return True
++    return False
++
++
++def double_allowed(p, t1, t2, times):
++    n = round(abs(t2 - t1) / p)
++    if n < 1 or abs(abs(t2 - t1) - n * p) > 0.3:
++        return False
++    t0 = min(t1, t2)
++    n_lo = math.ceil((times[0] - t0) / p)
++    n_hi = math.floor((times[-1] - t0) / p)
++    for m in range(n_lo, n_hi + 1):
++        if m in (0, n):
++            continue
++        c = t0 + m * p
++        k = np.searchsorted(times, c)
++        if any(0 <= kk < times.size and abs(times[kk] - c) <= 0.25 for kk in (k - 1, k)):
++            return False
++    return True
++
++
++def pmin_dur(dur_h, rho, ecc_fac=2.0):
++    if not (rho and rho > 0):
++        rho = 1.41
++    return 365.25 * (dur_h / 13.0) ** 3 * (rho / 1.41) / ecc_fac ** 3
++
++
++def link(ev_t, dur_h, rho, cands, times, tol=0.10):
++    pmin = pmin_dur(dur_h, rho)
++    best = None
++    for p2, tag in cands:
++        for p in (p2 * (1 - tol), p2, p2 * (1 + tol)):
++            if p < pmin:
++                continue
++            ok = (not coverage(times, ev_t[0], p)) if len(ev_t) == 1 else double_allowed(p, ev_t[0], ev_t[1], times)
++            if ok:
++                mis = abs(p / p2 - 1)
++                if best is None or mis < best[2]:
++                    best = (p2, tag, mis)
++                break
++    return best
++
++
++def main():
++    evp, holc, koit, starsf, lcdir, out = sys.argv[1:7]
++    ttv = {}
++    with open(holc) as f:
++        for r in csv.DictReader(f):
++            ttv.setdefault(int(r['kic']), []).append((float(r['p1']), float(r['pttv'])))
++    rho = {}
++    with open(starsf) as f:
++        for r in csv.DictReader(f):
++            try:
++                rho[int(r['kic'])] = float(r['dens'])
++            except (ValueError, TypeError):
++                pass
++    rows = [json.loads(x) for x in open(evp)]
++    by = {}
++    for r in rows:
++        if r.get('kind') in ('real', 'flip') and int(r['kic']) in ttv:
++            by.setdefault((r['kic'], r['kind']), []).append(r)
++    with open(out, 'w') as fo:
++        for (kic, kind), lst in by.items():
++            p = os.path.join(lcdir, f'{kic}.npz')
++            if not os.path.exists(p):
++                continue
++            z = np.load(p)
++            ok = np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)
++            times = np.sort(z['time'][ok])
++            cands = [c for p1, pt in ttv[kic] for c in p_candidates(p1, pt)]
++            lst.sort(key=lambda r: -r.get('score', r['ses']))
++            for r in lst[:5]:
++                b = link([r['t']], r['dur_h'], rho.get(kic), cands, times)
++                rec = dict(kic=kic, kind=kind, t=r['t'], dur_h=r['dur_h'], ses=r['ses'], score=r.get('score'),
++                           single_link=b)
++                for r2 in lst[:5]:
++                    if r2 is r or abs(r2['t'] - r['t']) < 2:
++                        continue
++                    if (max(r['depth_ppm'], r2['depth_ppm']) <= 2 * min(r['depth_ppm'], r2['depth_ppm'])
++                            and max(r['dur_h'], r2['dur_h']) <= 2 * min(r['dur_h'], r2['dur_h'])):
++                        b2 = link(sorted([r['t'], r2['t']]), (r['dur_h'] + r2['dur_h']) / 2, rho.get(kic), cands, times)
++                        if b2:
++                            rec.setdefault('double_links', []).append(dict(t2=r2['t'], link=b2))
++                fo.write(json.dumps(rec) + '\n')
++
++
++if __name__ == '__main__':
++    main()

@@ -1,0 +1,71 @@
+diff --git a/tools/analysis/single_event/stage1.py b/tools/analysis/single_event/stage1.py
+index 1c1972b8..2eae25f6 100644
+--- a/tools/analysis/single_event/stage1.py
++++ b/tools/analysis/single_event/stage1.py
+@@ -19,9 +19,11 @@ def toks(s):
+     return out
+ rows = [r for r in csv.DictReader(open(feat)) if r.get('status') == 'ok']
+ # all event times (both signs, all stars) for the same-time check
+-allt = np.sort(np.array([e[0] for r in rows for nm in ('dip', 'brt') for e in toks(r[f'{nm}_top'])]))
+-def nshared(t, w=0.25):
+-    return int(np.searchsorted(allt, t + w) - np.searchsorted(allt, t - w)) - 1
++_ev = sorted((e[0], int(r['kic'])) for r in rows for nm in ('dip', 'brt') for e in toks(r[f'{nm}_top']))
++allt = np.array([x[0] for x in _ev]); allk = np.array([x[1] for x in _ev])
++def nshared(t, kic, w=0.25):   # number of OTHER stars (unique KICs) with an event within +-w d
++    lo, hi = np.searchsorted(allt, t - w), np.searchsorted(allt, t + w)
++    return len(set(allk[lo:hi].tolist()) - {kic})
+ # local background: events per 0.5 d in +-15 d
+ def bkg(t):
+     return (np.searchsorted(allt, t + 15) - np.searchsorted(allt, t - 15)) / 60.0
+@@ -54,7 +56,7 @@ for nm in ('brt', 'dip'):
+         if e1[3] > 0.2:
+             continue
+         cnt['notrb'] += 1
+-        k = nshared(e1[0]); lam = max(bkg(e1[0]), 0.5)
++        k = nshared(e1[0], int(r['kic'])); lam = max(bkg(e1[0]), 0.5)
+         if poisson.sf(k - 1, lam) < 1e-3:
+             continue
+         cnt['notshared'] += 1
+diff --git a/tools/analysis/weird_score.py b/tools/analysis/weird_score.py
+index ae435da9..3ab9657a 100644
+--- a/tools/analysis/weird_score.py
++++ b/tools/analysis/weird_score.py
+@@ -70,6 +70,13 @@ def main():
+         for m in csv.DictReader(open(a.mask)):
+             ivals.append((float(m['start_bkjd']), float(m['end_bkjd'])))
+         ivals.sort()
++        merged = []                                   # merge overlapping or nested intervals so the binary search is valid
++        for lo_, hi_ in ivals:
++            if merged and lo_ <= merged[-1][1]:
++                merged[-1] = (merged[-1][0], max(merged[-1][1], hi_))
++            else:
++                merged.append((lo_, hi_))
++        ivals = merged
+     starts = np.array([v[0] for v in ivals]); ends = np.array([v[1] for v in ivals])
+ 
+     def in_mask(t):
+@@ -125,14 +132,16 @@ def main():
+     ng = np.array([float(r['n_good']) for r in rows])
+     edges = np.unique(np.quantile(ng[isref], np.linspace(0, 1, a.nbins + 1)))
+     b = np.clip(np.searchsorted(edges, ng, side='right') - 1, 0, len(edges) - 2)
+-    for k in range(len(edges) - 2, 0, -1):        # merge bins with too few reference stars into the bin below
+-        if np.sum((b == k) & isref) < a.minbin:
+-            b[b == k] = k - 1
+-    for k in range(len(edges) - 1):               # a too-small lowest bin merges upward
+-        if 0 < np.sum((b == k) & isref) < a.minbin:
+-            up = b[b > k]
+-            if len(up): b[b == k] = up.min()
+-        break
++    # merge every bin holding fewer than --minbin reference stars (empty ones included) into its neighbour,
++    # repeating until all bins are big enough (a bin with no reference stars would leave nothing to rank against)
++    while True:
++        ks = np.unique(b); cnt = {int(k): int(np.sum((b == k) & isref)) for k in ks}
++        small = [k for k in ks if cnt[int(k)] < a.minbin]
++        if not small or len(ks) == 1: break
++        k = int(small[0]); i = int(np.searchsorted(ks, k))
++        nbs = [int(ks[j]) for j in (i - 1, i + 1) if 0 <= j < len(ks)]
++        nb = min(nbs, key=lambda j: cnt[j])   # the smaller neighbour, so merges stay local instead of snowballing
++        b[b == k] = nb
+     Z = np.empty_like(X)
+     for k in np.unique(b):
+         m = b == k; mr = m & isref

@@ -1,0 +1,425 @@
+diff --git a/Makefile b/Makefile
+index 0ec28c3d..0d34588f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -10,7 +10,7 @@ PATCHED := compute_trial_transit_durations locate_strongest_statistics \
+            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
+ 
+ .PHONY: all test quick clean fixed mex mex-gpu check-nasa kbonus-mex
+-all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
++all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/test_gapskip $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
+ 
+ check-nasa:
+ 	@test -d $(NASA_MEX) || { echo "NASA code not found at $(KEPLER_PIPELINE). Run scripts/get_nasa_code.sh or set KEPLER_PIPELINE."; exit 1; }
+@@ -32,6 +32,10 @@ $(B)/test_kernel_equiv: tests/c/test_kernel_equiv.c tests/c/synth.h $(B)/kfold.o
+ $(B)/test_regression_phase_count: tests/c/test_regression_phase_count.c tests/c/synth.h $(B)/kfold.o
+ 	$(CC) $(CFLAGS) $< $(B)/kfold.o -o $@ -lm
+ 
++# gap skipping of the screening fold (src/kfold_gapskip.h): same accumulators bit for bit, CPU only
++$(B)/test_gapskip: tests/c/test_gapskip.c src/kfold_gapskip.h | $(B)
++	$(CC) -O2 -Wall -Wextra -ffp-contract=off $< -o $@ -lm
++
+ $(B)/test_api_edges: tests/c/test_api_edges.c src/kfold.c src/kfold.h | $(B)
+ 	$(CC) -g -O1 -fopenmp -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall $< src/kfold.c -o $@ -lm
+ 
+diff --git a/scripts/run_tests.sh b/scripts/run_tests.sh
+index 99545179..99c72916 100755
+--- a/scripts/run_tests.sh
++++ b/scripts/run_tests.sh
+@@ -24,6 +24,7 @@ start() {  # name, expected (pass|fail), command...  [MUST_MATCH=regex: a fail o
+ echo "Kepler TPS rewrite tests -- $(date -u +%Y-%m-%dT%H:%MZ), stride $STRIDE, $NCPU cores"
+ start octave_regressions      pass octave-cli -q tests/octave/run_all.m                     # longest single-threaded job first
+ start regression_phase_count  pass "$B/test_regression_phase_count"
++start gapskip                pass "$B/test_gapskip"
+ start api_edges               pass env ASAN_OPTIONS=detect_leaks=0 timeout 60 "$B/test_api_edges"
+ MUST_MATCH='heap-buffer-overflow.*' start asan_nasa_overflow_demo fail env ASAN_OPTIONS=detect_leaks=0 "$B/asan_overflow_demo"
+ start kernel_equivalence      pass env OMP_NUM_THREADS="${OMP_NUM_THREADS:-$NCPU}" "$B/test_kernel_equiv" "$STRIDE"
+@@ -40,6 +41,6 @@ for i in "${!NAMES[@]}"; do
+   printf '%-34s %-6s (expected %s) %-7s %5ss\n' "$name" "$got" "$expect" "$res" "$secs"
+   [ $res = OK ] || bad=$((bad+1))
+ done
+-echo; grep -h "API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
++echo; grep -h "GAPSKIP\|API EDGES\|KERNEL EQUIVALENCE\|kfold:\|original:\|OCTAVE REGRESSIONS\|ERROR: AddressSanitizer\|moving_circular_mad:\|reflection fill:\|trial pulses:\|cases, .* mismatches" "$LOG"/*.log | sed 's/^/  /'
+ echo; [ $bad -eq 0 ] && echo "ALL GATE 1-2 TESTS: OK" || echo "PROBLEMS: $bad (logs in $LOG)"
+ exit $bad
+diff --git a/src/kfold_cuda_screen.cu b/src/kfold_cuda_screen.cu
+index a49bf59f..0810323d 100644
+--- a/src/kfold_cuda_screen.cu
++++ b/src/kfold_cuda_screen.cu
+@@ -31,6 +31,10 @@
+ #include <new>
+ #include <vector>
+ 
++#define KGS_FN __device__ __host__ __forceinline__
++#define KGS_SHIFT KF_SHIFT
++#include "kfold_gapskip.h"
++
+ namespace certified_fold {
+ 
+ constexpr int MAX_EVENTS = 4096;
+@@ -259,7 +263,8 @@ void screen_kernel(
+     Q step,
+     int min_ses,
+     Candidates *__restrict__ lists,
+-    int2 *__restrict__ dense)
++    int2 *__restrict__ dense,
++    kgs_runs runs)
+ {
+     const int p = (int)blockIdx.x;
+     const int t = (int)threadIdx.x;
+@@ -293,7 +298,22 @@ void screen_kernel(
+     __shared__ int shared_count;
+     __shared__ int shared_ids[SPARSE_CAP];
+ 
++    // Gap skipping (src/kfold_gapskip.h): event ranges that are zero-weight samples for every phase of
++    // this period are not read. Same sums bit for bit; one thread works the segments out per period.
++    __shared__ int seg_begin[KGS_MAX_RUNS];
++    __shared__ int seg_end[KGS_MAX_RUNS];
++    __shared__ int seg_closed;
++    __shared__ int seg_open;
++
+     if (t == 0) {
++        int nc = 0, op = 0;
++        if (runs.count > 0) {
++            int kb[KGS_MAX_RUNS], ke[KGS_MAX_RUNS];
++            nc = kgs_segments(&runs, P, phase_position<UNIT>(plan.end - 1, step) + KF_HALF, kb, ke, &op);
++            for (int r = 0; r < nc; ++r) { seg_begin[r] = kb[r]; seg_end[r] = ke[r]; }
++        }
++        seg_closed = nc;
++        seg_open = op;
+         shared_hi = float_key(-CUDART_INF_F);
+         shared_neg_lo = float_key(-CUDART_INF_F);
+         shared_zero = (plan.signed_m < 0)
+@@ -309,6 +329,9 @@ void screen_kernel(
+ 
+     int first_zero = INT_MAX;
+ 
++    const int nclosed = seg_closed;
++    const int open_from = seg_open;
++
+     for (int i = t; i < plan.end; i += T) {
+         Acc a0, a1;
+         a0.init();
+@@ -316,7 +339,46 @@ void screen_kernel(
+         if constexpr (UNIT && U != 0) {
+             accumulate_unit<U, TABLE, POLICY>(packed, offsets, i, m - 1 + (int)(i <= last_full_phase), P, a0, a1);
+         } else {
+-        Q q = phase_position<UNIT>(i, step) + KF_HALF;
++        const Q q0 = phase_position<UNIT>(i, step) + KF_HALF;
++
++        // Closed segments: every event exists for every phase (no end-of-data test). Event j goes to
++        // a0 when j is even and to a1 when j is odd, as in the plain loop below.
++        for (int r = 0; r < nclosed; ++r) {
++            int j = seg_begin[r];
++            const int je = seg_end[r];
++            Q qs = q0 + (Q)j * P;
++
++            if ((j & 1) && j < je) {
++                a1.add(read_packed(packed, qs));
++                qs += P;
++                ++j;
++            }
++
++            for (; j + 2 <= je; j += 2) {
++                float2 x0 = read_packed(packed, qs);
++                qs += P;
++                float2 x1 = read_packed(packed, qs);
++                qs += P;
++                a0.add(x0);
++                a1.add(x1);
++            }
++
++            if (j < je) {
++                a0.add(read_packed(packed, qs));
++            }
++        }
++
++        // Open last segment, from event open_from to the end of the data (INT32_MAX: nothing left).
++        Q q = limit + 1;
++
++        if (open_from != INT_MAX) {
++            q = q0 + (Q)open_from * P;
++
++            if ((open_from & 1) && q <= limit) {
++                a1.add(read_packed(packed, q));
++                q += P;
++            }
++        }
+ 
+         // q is biased by KF_HALF throughout.
+         //
+@@ -758,7 +820,8 @@ static int launch_batch(
+     int min_ses,
+     Candidates *lists,
+     int2 *dense,
+-    Output *out)
++    Output *out,
++    const kgs_runs &runs)
+ {
+     if (step == KF_ONE) {
+         static int tu = -1, tt = 0, tp = 0;
+@@ -772,7 +835,7 @@ static int launch_batch(
+         const size_t sh = (size_t)MAX_EVENTS * sizeof(int);
+ #define KR_SV(U_, TB_, PO_) do { auto kf = screen_kernel<T, true, U_, TB_, PO_>; \
+             if (TB_) cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh); \
+-            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense); } while (0)
++            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense, runs); } while (0)
+         if (tu == 0) KR_SV(0, false, 0);
+         else if (tu == 4 && !tt && !tp) KR_SV(4, false, 0);
+         else if (tu == 4 && !tt && tp) KR_SV(4, false, 2);
+@@ -786,7 +849,7 @@ static int launch_batch(
+     } else {
+         screen_kernel<T, false><<<np, T>>>(
+             packed, plans, last, step,
+-            min_ses, lists, dense);
++            min_ses, lists, dense, runs);
+     }
+ 
+     CF_CUDA(cudaGetLastError());
+@@ -916,6 +979,23 @@ static int run(
+         hh[i] = __floats2half2_rn(x, y);
+     }
+ 
++    // Zero-weight runs of the packed data (both halves +-0): what the screen may skip (kfold_gapskip.h).
++    // KR_SCREEN_GAPSKIP=0 turns it off (timing comparisons; results are the same either way).
++    kgs_runs runs;
++    runs.count = 0;
++    for (int k = 0; k < KGS_MAX_RUNS; ++k) runs.start[k] = runs.end[k] = 0;
++    {
++        static int gapskip = getenv("KR_SCREEN_GAPSKIP") ? atoi(getenv("KR_SCREEN_GAPSKIP")) : 1;
++        if (gapskip) {
++            std::vector<unsigned char> zero((size_t)n);
++            for (int i = 0; i < n; ++i) {
++                float2 v = __half22float2(hh[i]);
++                zero[i] = (v.x == 0.0f && v.y == 0.0f);
++            }
++            kgs_find_runs(zero.data(), n, &runs);
++        }
++    }
++
+     std::vector<Output> results((size_t)n_periods);
+ 
+     static thread_local CachedBuffer<float2> df;
+@@ -968,12 +1048,12 @@ static int run(
+             status = launch_batch<128>(
+                 dh.p, df.p, dp.p + base, nb,
+                 last, step, min_ses,
+-                dc.p, dense.p, dout.p + base);
++                dc.p, dense.p, dout.p + base, runs);
+         } else {
+             status = launch_batch<256>(
+                 dh.p, df.p, dp.p + base, nb,
+                 last, step, min_ses,
+-                dc.p, dense.p, dout.p + base);
++                dc.p, dense.p, dout.p + base, runs);
+         }
+ 
+         if (status != 0)
+diff --git a/src/kfold_gapskip.h b/src/kfold_gapskip.h
+new file mode 100644
+index 00000000..74e43a50
+--- /dev/null
++++ b/src/kfold_gapskip.h
+@@ -0,0 +1,90 @@
++/* kfold_gapskip: event ranges of a fold that lie wholly inside a zero-weight run, for every phase.
++ *
++ * The screening fold (src/kfold_cuda_screen.cu) reads, for period P and phase i, the samples
++ * (q0(i) + j*P) >> KF_SHIFT for events j = 0, 1, ..., with q0(i) = i*step + KF_HALF, i < n_phases.
++ * A sample whose packed correlation and normalization are both zero adds exactly nothing to the FP32
++ * accumulators (x + 0 == x bit for bit; the valid-sample count only counts normalization > 0). Stars
++ * with long gaps (KBonus background sources: off-stamp quarters; any star: missing quarters) spend much
++ * of the fold reading such samples. For a zero run [s, e) of samples, every phase's event j is inside
++ * the run when
++ *     (KF_HALF + j*P) >> KF_SHIFT >= s          (smallest position: phase 0)
++ *     (qmax    + j*P) >> KF_SHIFT <= e - 1      (largest position: qmax = q0(n_phases - 1))
++ * so events ja..jb (inclusive) can be skipped for all phases of this period. Events keep their index:
++ * even events still go to accumulator 0 and odd ones to accumulator 1, in the original order, so the
++ * sums, the certified bounds and therefore the screen's candidates are unchanged bit for bit.
++ * No assumption on the duration list or period grid: the runs come from the data of each fold call.
++ *
++ * Shared by the CUDA kernel (KGS_FN = __device__ inline) and the CPU unit test tests/c/test_gapskip.c. */
++#ifndef KFOLD_GAPSKIP_H
++#define KFOLD_GAPSKIP_H
++#include <stdint.h>
++
++#ifndef KGS_FN
++#define KGS_FN static inline
++#endif
++#ifndef KGS_SHIFT
++#define KGS_SHIFT 40
++#endif
++
++#define KGS_MAX_RUNS 8        /* zero runs kept per fold call (the longest ones) */
++#define KGS_MIN_RUN 512       /* shorter runs are not worth a segment */
++
++typedef struct { int32_t start[KGS_MAX_RUNS], end[KGS_MAX_RUNS]; int32_t count; } kgs_runs;   /* [start, end) samples, ascending, disjoint */
++
++/* Skip range of one run for one period: events *ja..*jb (inclusive); returns 0 when there is none.
++ * P > 0; 0 <= s < e; qmax >= KF_HALF is the largest biased start position over the phases folded. */
++KGS_FN int kgs_skip_range(int64_t P, int64_t qmax, int32_t s, int32_t e, int32_t *ja, int32_t *jb)
++{
++    const int64_t half = (int64_t)1 << (KGS_SHIFT - 1);
++    /* j*P + half >= s << SHIFT   <=>   j >= ceil(((s << SHIFT) - half) / P), and j >= 0 */
++    int64_t lo = ((int64_t)s << KGS_SHIFT) - half;
++    int64_t a = lo <= 0 ? 0 : (lo + P - 1) / P;
++    /* j*P + qmax < e << SHIFT   <=>   j <= floor(((e << SHIFT) - 1 - qmax) / P) */
++    int64_t hi = ((int64_t)e << KGS_SHIFT) - 1 - qmax;
++    if (hi < 0) return 0;
++    int64_t b = hi / P;
++    if (b < a || a > INT32_MAX) return 0;
++    if (b > INT32_MAX) b = INT32_MAX;
++    *ja = (int32_t)a; *jb = (int32_t)b;
++    return 1;
++}
++
++/* Keep-segments of the event index for one period: closed segments [kb[r], ke[r]) for r < nclosed, then
++ * an open last segment starting at *open (its end is the fold's own end-of-data test). Every event of a
++ * closed segment exists for every phase (it precedes a sample of a run inside the data). Returns nclosed.
++ * Runs must be ascending and disjoint, which makes the skip ranges ascending and disjoint too. */
++KGS_FN int kgs_segments(const kgs_runs *runs, int64_t P, int64_t qmax, int32_t *kb, int32_t *ke, int32_t *open)
++{
++    int n = 0; int32_t next = 0;
++    for (int r = 0; r < runs->count; ++r) {
++        int32_t ja, jb;
++        if (!kgs_skip_range(P, qmax, runs->start[r], runs->end[r], &ja, &jb)) continue;
++        if (ja < next) ja = next;                 /* cannot happen for disjoint runs; keeps segments ordered */
++        if (jb < ja) continue;
++        kb[n] = next; ke[n] = ja; ++n;            /* may be empty (ja == next): harmless */
++        if (jb == INT32_MAX) { *open = INT32_MAX; return n; }
++        next = jb + 1;
++    }
++    *open = next;
++    return n;
++}
++
++/* Host side: the up to KGS_MAX_RUNS longest runs (>= KGS_MIN_RUN samples) of zero[i] != 0, ascending. */
++static inline void kgs_find_runs(const unsigned char *zero, int32_t n, kgs_runs *out)
++{
++    int32_t bs[KGS_MAX_RUNS], be[KGS_MAX_RUNS]; int cnt = 0;
++    for (int32_t i = 0; i < n;) {
++        if (!zero[i]) { ++i; continue; }
++        int32_t s = i; while (i < n && zero[i]) ++i;
++        int32_t len = i - s;
++        if (len < KGS_MIN_RUN) continue;
++        if (cnt < KGS_MAX_RUNS) { bs[cnt] = s; be[cnt] = i; ++cnt; }
++        else {                                   /* replace the shortest kept run if this one is longer */
++            int m = 0; for (int k = 1; k < cnt; ++k) if (be[k] - bs[k] < be[m] - bs[m]) m = k;
++            if (len > be[m] - bs[m]) { for (int k = m; k + 1 < cnt; ++k) { bs[k] = bs[k + 1]; be[k] = be[k + 1]; } bs[cnt - 1] = s; be[cnt - 1] = i; }
++        }
++    }
++    out->count = cnt;                             /* kept in scan order = ascending (removal keeps order) */
++    for (int k = 0; k < KGS_MAX_RUNS; ++k) { out->start[k] = k < cnt ? bs[k] : 0; out->end[k] = k < cnt ? be[k] : 0; }
++}
++#endif
+diff --git a/tests/c/test_gapskip.c b/tests/c/test_gapskip.c
+new file mode 100644
+index 00000000..2d2d62bb
+--- /dev/null
++++ b/tests/c/test_gapskip.c
+@@ -0,0 +1,106 @@
++/* CPU check of src/kfold_gapskip.h: the screening fold's phase loop with and without gap skipping must
++ * give the same accumulators bit for bit (sums, absolute sums, valid counts, per accumulator), for unit
++ * and fractional phase steps, runs at the start, middle and end of the data, and -0.0 samples.
++ * The loops below mirror screen_kernel in src/kfold_cuda_screen.cu (generic path). No GPU needed. */
++#include "../../src/kfold_gapskip.h"
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define SHIFT KGS_SHIFT
++#define HALF ((int64_t)1 << (SHIFT - 1))
++typedef struct { float n, d, a; int count; } acc;
++static void add(acc *A, float x, float y) { A->n += x; A->d += y; A->a += fabsf(x); A->count += (y > 0.0f); }
++static uint64_t st = 0x9E3779B97F4A7C15ull;
++static double urand(void) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (double)(st >> 11) / 9007199254740992.0; }
++
++static void plain(const float *x, const float *y, int64_t q0, int64_t P, int64_t limit, acc *a0, acc *a1) {
++  int64_t q = q0;
++  while (q <= limit - P) {
++    int k0 = (int)(q >> SHIFT); q += P; int k1 = (int)(q >> SHIFT); q += P;
++    add(a0, x[k0], y[k0]); add(a1, x[k1], y[k1]);
++  }
++  if (q <= limit) { int k = (int)(q >> SHIFT); add(a0, x[k], y[k]); }
++}
++static long reads_skip, reads_plain;
++static void skipping(const float *x, const float *y, int64_t q0, int64_t P, int64_t limit, int nclosed,
++                     const int32_t *kb, const int32_t *ke, int32_t open, acc *a0, acc *a1) {
++  for (int r = 0; r < nclosed; ++r) {
++    int j = kb[r]; const int je = ke[r]; int64_t qs = q0 + (int64_t)j * P;
++    if ((j & 1) && j < je) { int k = (int)(qs >> SHIFT); add(a1, x[k], y[k]); qs += P; ++j; reads_skip++; }
++    for (; j + 2 <= je; j += 2) {
++      int k0 = (int)(qs >> SHIFT); qs += P; int k1 = (int)(qs >> SHIFT); qs += P;
++      add(a0, x[k0], y[k0]); add(a1, x[k1], y[k1]); reads_skip += 2;
++    }
++    if (j < je) { int k = (int)(qs >> SHIFT); add(a0, x[k], y[k]); reads_skip++; }
++  }
++  int64_t q = limit + 1;
++  if (open != INT32_MAX) {
++    q = q0 + (int64_t)open * P;
++    if ((open & 1) && q <= limit) { int k = (int)(q >> SHIFT); add(a1, x[k], y[k]); q += P; reads_skip++; }
++  }
++  while (q <= limit - P) {
++    int k0 = (int)(q >> SHIFT); q += P; int k1 = (int)(q >> SHIFT); q += P;
++    add(a0, x[k0], y[k0]); add(a1, x[k1], y[k1]); reads_skip += 2;
++  }
++  if (q <= limit) { int k = (int)(q >> SHIFT); add(a0, x[k], y[k]); reads_skip++; }
++}
++
++int main(void) {
++  long bad = 0, cases = 0, skipped_ranges = 0;
++  for (int trial = 0; trial < 60; ++trial) {
++    int n = 3000 + (int)(urand() * 40000);
++    float *x = malloc(n * sizeof *x), *y = malloc(n * sizeof *y);
++    unsigned char *z = malloc(n);
++    for (int i = 0; i < n; ++i) { x[i] = (float)(urand() * 2 - 1); y[i] = (float)(urand() + 0.01); }
++    int nr = (int)(urand() * 12);
++    for (int r = 0; r < nr; ++r) {                 /* zero runs, some touching the ends, some short */
++      int len = urand() < 0.3 ? (int)(urand() * 400) : 500 + (int)(urand() * n / 3);
++      int s = (int)(urand() * n); if (urand() < 0.15) s = 0; if (urand() < 0.15) s = n - len;
++      if (s < 0) s = 0;
++      for (int i = s; i < s + len && i < n; ++i) { x[i] = urand() < 0.5 ? 0.0f : -0.0f; y[i] = 0.0f; }
++    }
++    for (int i = 0; i < n; ++i) z[i] = (x[i] == 0.0f && y[i] == 0.0f);
++    kgs_runs runs; kgs_find_runs(z, n, &runs);
++    for (int r = 0; r < runs.count; ++r) {         /* runs: inside the data, all zero, ascending, disjoint */
++      if (runs.start[r] < 0 || runs.end[r] > n || runs.end[r] - runs.start[r] < KGS_MIN_RUN) bad++;
++      if (r && runs.start[r] < runs.end[r - 1]) bad++;
++      for (int i = runs.start[r]; i < runs.end[r]; ++i) if (!z[i]) { bad++; break; }
++    }
++    int64_t last = (int64_t)(n - 1) << SHIFT, limit = last + HALF;
++    for (int pi = 0; pi < 300; ++pi) {
++      double Pd = pi < 20 ? 3.0 + urand() * 30 : (pi < 200 ? 30 + urand() * 600 : 600 + urand() * (n / 3.0));
++      int64_t P = (int64_t)llround(Pd * (double)((int64_t)1 << SHIFT));
++      double sd = (pi % 3 == 0) ? 1.0 : 0.05 + urand() * 0.95;
++      int64_t step = (pi % 3 == 0) ? ((int64_t)1 << SHIFT) : (int64_t)llround(sd * (double)((int64_t)1 << SHIFT));
++      int64_t nph = (P + step - 1) / step;
++      int end = (int)nph; if (urand() < 0.2) end = 1 + (int)(urand() * (double)(nph - 1));   /* partial plans (active < nph) */
++      int32_t kb[KGS_MAX_RUNS], ke[KGS_MAX_RUNS], open;
++      int nc = kgs_segments(&runs, P, (int64_t)(end - 1) * step + HALF, kb, ke, &open);
++      skipped_ranges += nc;
++      int stride = end > 400 ? end / 200 : 1;
++      for (int i = 0; i < end; i += stride) {
++        int64_t q0 = (int64_t)i * step + HALF;
++        acc p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, s0 = {0, 0, 0, 0}, s1 = {0, 0, 0, 0};
++        plain(x, y, q0, P, limit, &p0, &p1);
++        reads_plain += (limit - q0) / P + 1;
++        skipping(x, y, q0, P, limit, nc, kb, ke, open, &s0, &s1);
++        cases++;
++        if (memcmp(&p0, &s0, sizeof p0) || memcmp(&p1, &s1, sizeof p1)) {
++          if (bad < 5) fprintf(stderr, "mismatch trial %d P %.3f step %.3f phase %d\n", trial, Pd, sd, i);
++          bad++;
++        }
++      }
++      { int i = end - 1; int64_t q0 = (int64_t)i * step + HALF;        /* the last phase always */
++        acc p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, s0 = {0, 0, 0, 0}, s1 = {0, 0, 0, 0};
++        plain(x, y, q0, P, limit, &p0, &p1); skipping(x, y, q0, P, limit, nc, kb, ke, open, &s0, &s1); cases++;
++        reads_plain += (limit - q0) / P + 1;
++        if (memcmp(&p0, &s0, sizeof p0) || memcmp(&p1, &s1, sizeof p1)) bad++; }
++    }
++    free(x); free(y); free(z);
++  }
++  printf("GAPSKIP: %ld phase folds, %ld mismatches, %ld skip ranges used, reads %.1f%% of the plain loop\n",
++         cases, bad, skipped_ranges, 100.0 * reads_skip / (double)reads_plain);
++  return bad != 0 || skipped_ranges == 0;
++}
