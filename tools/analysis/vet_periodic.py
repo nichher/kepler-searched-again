@@ -922,6 +922,7 @@ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season
 KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
 
 
+SEC_MODE = 'scaled'      # v2.5 secondary significance mode (verdict cuts['sec_mode'] / --sec-mode): scaled | raw | tier
 SEC_SCAN_CUT = 4.0       # v2.5 secondary-local: significance of the secondary against its own phase scan
 
 
@@ -947,7 +948,15 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if g('odd_even_sig') >= 3: f.append('odd-even')
     # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
     # transit depth, eclipsing-binary secondaries usually far more
-    if g('sec_sig') / math.sqrt(scale) >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm'):
+    # secondary significance (v2.5 sec_mode, coordinator / Gemini review): 'scaled' (v2.4, sec_sig / sqrt(scale)),
+    # 'raw' (sec_sig as measured: noise_per_window already takes the larger of white and red noise, so dividing by the
+    # per-transit chi2 scale may count the red noise twice), 'tier' (raw, plus raw >= 3 when sec / depth >= 0.10)
+    mode = cu.get('sec_mode', SEC_MODE)
+    ss = g('sec_sig') if mode in ('raw', 'tier') else g('sec_sig') / math.sqrt(scale)
+    sec_hit = ss >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+    if mode == 'tier' and not sec_hit:
+        sec_hit = g('sec_sig') >= 3 and g('sec_depth_ppm') >= 0.10 * g('depth_ppm')
+    if sec_hit:
         # v2.5: a secondary at phase 0.5 (within half a duration, the scan's resolution) no deeper than a planet's
         # occultation can be (occ_max_frac, an upper bound from the period and duration: albedo 1 + no-redistribution
         # dayside, so no further error margin) is the planet's own occultation: a warning (Kepler-10 b). Only short
@@ -1144,6 +1153,8 @@ def main():
     ap.add_argument('--season-max-p', type=pos_float, default=V22_CUTS['season_p'], help='season chi2 p below this ... (1e-3)')
     ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
     ap.add_argument('--kbonus', action='store_true', help='KBonus background sources: no SAP/PDC test, snr on clipped events')
+    ap.add_argument('--sec-mode', default=SEC_MODE, choices=('scaled', 'raw', 'tier'),
+                    help='secondary significance: scaled (v2.4, / sqrt(null_chi2red)), raw, tier (raw + >= 3 sigma at >= 10 %% depth)')
     ap.add_argument('--legacy-rows', action='store_true', help='rows from versions before 2.4: a missing snr_clip only warns (no-snr-clip)')
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
@@ -1156,7 +1167,9 @@ def main():
         cuts.update({f'kb_{k}': v for k, v in KBONUS_CUTS.items()})
     if a.legacy_rows:
         cuts['legacy'] = 1
-    cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join(f'{k}={v:g}' for k, v in cuts.items())
+    if a.sec_mode != SEC_MODE:
+        cuts['sec_mode'] = a.sec_mode
+    cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join((f'{k}={v:g}' if isinstance(v, (int, float)) else f'{k}={v}') for k, v in cuts.items())
     print('vet_periodic', cfg, file=sys.stderr)
     known = {}
     if a.known:

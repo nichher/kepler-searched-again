@@ -184,3 +184,13 @@ def test_v25_no_secondary_local_false_alarms_in_red_noise():
 def test_v25_scan_one_window_no_crash():
     o = run(lc_with(13, 0.6, 5.5, 2000e-6), P=0.6, ep=EP, dur_h=5.5)      # dur / P ~ 0.38: at most a window or two
     assert not str(o['fails']).startswith('error'), o
+
+
+def test_v25_sec_modes():
+    k = dict(sec_sig=7.2, null_chi2red=13.8, sec_depth_ppm=55.0, depth_ppm=145.0, sec_phase=0.632, period_d=8.4,
+             duration_h=1.87, occ_max_frac=0.0005)
+    run_ = lambda m, **x: (lambda o: (vp.verdict(o, 3, cuts={'sec_mode': m}), o)[1])(dict(BASE, **dict(k, **x)))
+    assert 'secondary' not in run_('scaled')['fails'].split()
+    assert 'secondary' in run_('raw')['fails'].split()
+    assert 'secondary' in run_('tier', sec_sig=3.5)['fails'].split() and 'secondary' not in run_('raw', sec_sig=3.5)['fails'].split()
+    assert 'secondary' not in run_('tier', sec_sig=3.5, sec_depth_ppm=12.0)['fails'].split()   # 8 % < 10 %
