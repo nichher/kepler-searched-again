@@ -1,7 +1,11 @@
 name: TLS re-score of vetted candidates + inverted-curve control (free runners)
 # push to branch tls-rescore. Candidates (data/tls_rescore/candidates.csv): real + inverted light curves, TLS window
-# search (period +-2 %) and blind search (1-100 d). Controls (controls.csv, 1,000 quiet/random stars): inverted only,
-# window search at a randomly chosen candidate period + blind search, to set empirical SDE thresholds.
+# search (period +-2 %) and blind search (1-100 d), each detrended with the biweight window of its class
+# (tls_rescore.WINDOW_CLASSES). Controls (controls.csv, 1,000 stars): inverted only, window search at a randomly chosen
+# candidate period + blind search, run once per window class with exactly that class's window, so the 1-in-100 SDE
+# threshold of a class is measured on identically detrended curves (tools/analysis/tls_threshold.py). Catalogued signals
+# (data/known/all_known_signals.csv) are masked on candidates and controls alike. A failed TLS run fails the job (no
+# partial CSV is uploaded), and the report job refuses to report unless all 1,000 controls of all 4 classes are in.
 on:
   push:
     branches: [tls-rescore]
@@ -14,7 +18,9 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
+        part: [cand, w0.75, w1.0, w1.5, w1.875]
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@v4
@@ -25,17 +31,54 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          for f in candidates controls; do
-            { head -1 data/tls_rescore/$f.csv; tail -n +2 data/tls_rescore/$f.csv | awk -v n=20 -v i=${{ matrix.shard }} '(NR - 1) % n == i'; } > /tmp/$f.csv
-          done
-          WP=$(cat data/tls_rescore/window_periods.txt)
-          python3 tools/analysis/tls_rescore.py /tmp/candidates.csv out/cand${{ matrix.shard }}.csv --cache /tmp/lc_cache \
-            --variants real,inv --threads 4 --seed $((7000 + ${{ matrix.shard }})) 2>&1 | tail -n 3 || echo "candidates failed rc=$?"
-          python3 tools/analysis/tls_rescore.py /tmp/controls.csv out/ctrl${{ matrix.shard }}.csv --cache /tmp/lc_cache \
-            --variants inv --window-periods "$WP" --threads 4 --seed $((9000 + ${{ matrix.shard }})) 2>&1 | tail -n 3 || echo "controls failed rc=$?"
+          PART='${{ matrix.part }}'
+          SHARD=${{ matrix.shard }}
+          if [ "$PART" = cand ]; then F=candidates; else F=controls; fi
+          { head -1 data/tls_rescore/$F.csv; tail -n +2 data/tls_rescore/$F.csv | awk -v n=20 -v i=$SHARD '(NR - 1) % n == i'; } > /tmp/in.csv
+          if [ "$PART" = cand ]; then
+            python3 tools/analysis/tls_rescore.py /tmp/in.csv out/cand_$SHARD.csv --cache /tmp/lc_cache \
+              --known data/known/all_known_signals.csv --variants real,inv --threads 4 --seed $((7000 + SHARD))
+          else
+            W=${PART#w}
+            python3 tools/analysis/tls_rescore.py /tmp/in.csv out/ctrl_w${W}_$SHARD.csv --cache /tmp/lc_cache \
+              --known data/known/all_known_signals.csv --variants inv --detrend-window $W \
+              --window-periods "$(cat data/tls_rescore/window_periods.txt)" --threads 4 --seed $((9000 + SHARD))
+          fi
+          # no error rows, and every input star present
+          python3 - "$PART" "$SHARD" <<'PY'
+          import csv, glob, sys
+          rows = [r for p in glob.glob('out/*.csv') for r in csv.DictReader(open(p))]
+          assert rows and not any(r['error'] for r in rows), 'error rows in shard output'
+          assert {r['kic'] for r in rows} == {r['kic'] for r in csv.DictReader(open('/tmp/in.csv'))}, 'input star missing from output'
+          PY
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: tls${{ matrix.shard }}
+          name: tls-${{ matrix.part }}-${{ matrix.shard }}
           path: out/
           retention-days: 5
+  report:
+    needs: tls
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tls-*
+          path: out
+          merge-multiple: true
+      - run: pip install --quiet "numpy<2.5" scipy astropy matplotlib wotan "transitleastsquares==2.3.0"
+      - name: thresholds (refuses unless all 1,000 controls x 4 classes are complete)
+        run: |
+          set -euo pipefail
+          test "$(ls out/ctrl_w*.csv | wc -l)" = 80 && test "$(ls out/cand_*.csv | wc -l)" = 20
+          python3 tools/analysis/tls_threshold.py --controls 'out/ctrl_w*.csv' --candidates 'out/cand_*.csv' \
+            --controls-list data/tls_rescore/controls.csv --far 0.01 --expect 1000 --summary-out summary.json \
+            --private-out /tmp/per_star.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tls-summary
+          path: summary.json
+          retention-days: 30
