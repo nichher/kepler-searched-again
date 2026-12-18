@@ -1,0 +1,221 @@
+You are an independent senior reviewer (numerical analysis, MATLAB/Octave semantics, C/CUDA) for a
+scientific project. Find real problems; do not pad the list. Every finding needs: severity
+(critical / high / medium / low), file and line numbers (the listings below are numbered), what goes
+wrong and when (a concrete input or scenario), and the smallest fix. Say "verified correct" for the
+parts you checked and found right, briefly, so the authors know what was covered. If you are unsure
+whether something is a bug, say what would settle it (a test input) instead of guessing.
+
+## The project
+A validated rewrite of NASA's Kepler Transit Planet Search (TPS, DR25 configuration) to re-search
+~200,000 Kepler stars on rented GPUs. NASA's MATLAB code (kepler-pipeline commit f58b21d) runs
+unmodified under GNU Octave 8.4 with the statistics (1.6.3) and signal (1.4.5) packages; MATLAB
+functions missing in Octave are replaced by stand-ins (included where relevant). The slow parts are
+replaced by C ports that must reproduce what NASA's code computes under Octave: bit-identically for
+the gap-filling port (including random numbers drawn through Octave's rand/randn), and to ~1e-12 for
+the whitening port. Exactness claims rest on randomized unit tests and on whole stars (Kepler-7 and
+110 other stars) compared against NASA's code. The DR25 run itself used MATLAB, so any place where
+Octave's behaviour (or a stand-in) differs from MATLAB's is also worth flagging, separately.
+
+Review two new analysis scripts for a Kepler transit-search rerun.
+1. slb_filter.py: filters detections from an inverted-light-curve search (positive depth = brightening) for self-lensing binary candidates: stellar mass from logg and radius, expected white-dwarf lensing amplitude 2*(R_E/R*)^2 with R_E = sqrt(4 G M_wd a)/c and a from Kepler's third law, crossing duration P*R*/(pi*a), a glitch-date mask (BKJD intervals; detection epochs in MJD = BKJD + 54832.5), known-signal exclusion.
+2. pilot_longdur.py: injection/false-alarm pilot comparing two trial-duration grids with a CPU transit search on synthetic light curves.
+Report only REAL bugs: wrong physics or unit errors, wrong time-system conversions, wrong statistics, crashes, comparisons that cannot fail or silently drop data. Ignore style. For each: file, line, severity, one-sentence failure scenario, minimal fix. If a file looks correct say so.
+
+
+===== FILE: llm/facts/stretch/slb_filter.py (117 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Rank inverted-search detections (brightening pulses) as self-lensing-binary (SLB) candidates.
+     3	
+     4	Input: vetted detection CSVs from an inverted (flipped) light-curve search: in the flipped light curve a
+     5	brightening pulse is a dip, so depth_ppm > 0 there is a brightening of that size in the real light curve.
+     6	Physics (white dwarf of mass Mw orbiting a star of mass Ms, radius Rs, period P; Agol 2003, Kruse & Agol 2014):
+     7	  a     = (G (Ms + Mw) P^2 / 4 pi^2)^(1/3)
+     8	  R_E   = sqrt(4 G Mw a) / c                      (Einstein radius at the star, lens-source distance a)
+     9	  pulse fractional brightening ~ 2 (R_E / Rs)^2  (R_E << Rs, uniform source; minus WD occultation, small)
+    10	  duration ~ P Rs / (pi a) * sqrt(1 - b^2)        (crossing time of the stellar disc)
+    11	A detection is consistent when its depth lies in the band given by Mw = 0.4-1.2 Msun (with a factor-2
+    12	allowance for limb darkening / impact parameter / dilution) and its duration lies between 0.3x and 1.3x the
+    13	central crossing time.
+    14	Also drops: pulses whose individual events fall mostly in shared-glitch intervals, stars with known signals
+    15	(KOIs, TCEs, Kirk EBs) unless they are known SLBs, and detections with fewer than 2 events.
+    16	Outputs a ranked CSV (kic, P, ep, dur, nev + diagnostics) that slb_shape.py can read directly.
+    17	Usage: slb_filter.py STELLAR.csv GLITCH.csv KNOWN.csv SLB_KNOWN.txt OUT.csv DET.csv [DET.csv ...]
+    18	"""
+    19	import csv, math, sys
+    20	
+    21	G, C, MSUN, RSUN, DAY = 6.674e-11, 2.998e8, 1.989e30, 6.957e8, 86400.0
+    22	BKJD_TO_MJD = 54832.5
+    23	
+    24	
+    25	def load_stellar(p):
+    26	    out = {}
+    27	    for r in csv.DictReader(open(p)):
+    28	        try:
+    29	            R, logg = float(r['radius']), float(r['logg'])
+    30	        except (ValueError, KeyError):
+    31	            continue
+    32	        if not (R > 0 and math.isfinite(logg)):
+    33	            continue
+    34	        M = 10 ** logg / 100.0 * (R * RSUN) ** 2 / G / MSUN      # logg in cgs -> SI g = 10^logg / 100
+    35	        out[r['kepid']] = (M, R, float(r.get('kepmag') or 'nan'))
+    36	    return out
+    37	
+    38	
+    39	def expected(P_d, Ms, Rs, Mw):
+    40	    a = (G * (Ms + Mw) * MSUN * (P_d * DAY) ** 2 / (4 * math.pi ** 2)) ** (1 / 3)
+    41	    RE = math.sqrt(4 * G * Mw * MSUN * a) / C
+    42	    amp = 2 * (RE / (Rs * RSUN)) ** 2
+    43	    dur_h = P_d * 24 * Rs * RSUN / (math.pi * a)
+    44	    return amp * 1e6, dur_h, a / (Rs * RSUN)
+    45	
+    46	
+    47	def main(argv):
+    48	    stellar, glitch_p, known_p, slbk_p, out_p, dets = argv[1], argv[2], argv[3], argv[4], argv[5], argv[6:]
+    49	    st = load_stellar(stellar)
+    50	    gl = [(float(r['start_bkjd']) + BKJD_TO_MJD, float(r['end_bkjd']) + BKJD_TO_MJD)
+    51	          for r in csv.DictReader(open(glitch_p))]
+    52	    known = {r['kic'] for r in csv.DictReader(open(known_p))}
+    53	    slbk = {l.strip() for l in open(slbk_p) if l.strip() and not l.startswith('#')}
+    54	    rows, drop = [], {}
+    55	
+    56	    def d(k):
+    57	        drop[k] = drop.get(k, 0) + 1
+    58	
+    59	    seen = set()
+    60	    for f in dets:
+    61	        for r in csv.DictReader(open(f)):
+    62	            key = (r['kic'], r['period_d'], r['epoch_mjd'])
+    63	            if key in seen:
+    64	                continue
+    65	            seen.add(key)
+    66	            try:
+    67	                P, ep, dur, dep = float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']), float(r['depth_ppm'])
+    68	                ntr = int(float(r.get('n_tr') or 0)); snr = float(r.get('snr') or 'nan')
+    69	            except ValueError:
+    70	                d('unparseable'); continue
+    71	            kic = r['kic']
+    72	            if not (dep > 0 and math.isfinite(snr) and snr > 0):
+    73	                d('not a brightening'); continue
+    74	            if ntr < 2:
+    75	                d('fewer than 2 events'); continue
+    76	            if kic in known and kic not in slbk:
+    77	                d('known signal on star'); continue
+    78	            if kic not in st:
+    79	                d('no stellar params'); continue
+    80	            Ms, Rs, kp = st[kic]
+    81	            if not (0.1 < Ms < 3 and 0.1 < Rs < 4):
+    82	                d('stellar params out of range'); continue
+    83	            lo, dur0, aR = expected(P, Ms, Rs, 0.4)
+    84	            hi, _, _ = expected(P, Ms, Rs, 1.2)
+    85	            if not (lo / 2 <= dep <= hi * 2):
+    86	                d('depth not lensing-like'); continue
+    87	            if not (0.3 * dur0 <= dur <= 1.3 * dur0 + 0.5):
+    88	                d('duration not crossing-time-like'); continue
+    89	            # events in shared-glitch intervals (the span of the light curve is ~MJD 54964-56424)
+    90	            n_ev = n_gl = 0
+    91	            t = ep
+    92	            while t > 54964:
+    93	                t -= P
+    94	            t += P
+    95	            while t < 56424:
+    96	                n_ev += 1
+    97	                if any(s - dur / 48 <= t <= e + dur / 48 for s, e in gl):
+    98	                    n_gl += 1
+    99	                t += P
+   100	            if n_ev and n_gl / n_ev > 0.5:
+   101	                d('events mostly on shared-glitch dates'); continue
+   102	            rows.append(dict(kic=kic, P=P, ep=ep, dur=dur, nev=ntr, depth_ppm=dep, snr=snr,
+   103	                             exp_depth_lo=round(lo, 1), exp_depth_hi=round(hi, 1), exp_dur_h=round(dur0, 2),
+   104	                             a_over_R=round(aR, 1), Mstar=round(Ms, 2), Rstar=round(Rs, 2), kepmag=kp,
+   105	                             glitch_events=n_gl, known_slb=int(kic in slbk), vet_fails=r.get('fails', ''),
+   106	                             vet_warn=r.get('warn', '')))
+   107	    rows.sort(key=lambda x: -x['snr'])
+   108	    with open(out_p, 'w', newline='') as fh:
+   109	        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else ['kic'])
+   110	        w.writeheader(); w.writerows(rows)
+   111	    print(f'{len(seen)} detections, {len(rows)} lensing-consistent kept on {len({r["kic"] for r in rows})} stars')
+   112	    for k, v in sorted(drop.items(), key=lambda kv: -kv[1]):
+   113	        print(f'  dropped {v}: {k}')
+   114	
+   115	
+   116	if __name__ == '__main__':
+   117	    main(sys.argv)
+
+
+===== FILE: llm/facts/stretch/pilot_longdur.py (76 lines) =====
+     1	"""Long-duration (>15 h) trial-grid pilot, CPU, synthetic red-noise Kepler-like stars (stretch fork).
+     2	Grid A = DR25 14 durations (1.5-15 h); grid B = A + 18,21,24,30 h.
+     3	Part 1 (injection): per star one trapezoid transit, P 60-300 d, duration 6-36 h, depth 1000 ppm;
+     4	  search a +-2% period window with each grid; record the search's MES at the injected period/epoch.
+     5	Part 2 (false alarms / cost): no injection, KR_INVERT=1, period range 50 d..max (where long durations matter); record the top
+     6	  MES and the wall time for each grid.
+     7	Usage: python3 pilot_longdur.py WT_ROOT OUT.csv N_INJ N_FA"""
+     8	import os, sys, time, subprocess, tempfile, csv
+     9	import numpy as np
+    10	ROOT = os.path.abspath(sys.argv[1]); OUT = sys.argv[2]; NINJ = int(sys.argv[3]); NFA = int(sys.argv[4])
+    11	sys.path.insert(0, os.path.join(ROOT, 'tests', 'py')); sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    12	import test_inj_mes_e2e as E  # noqa: E402
+    13	E.NQ = 12                                  # ~3 yr baseline so 60-300 d periods get >= 3 transits
+    14	A = E.DR25_DURS
+    15	B = A + [18, 21, 24, 30]
+    16	BK = 2454833.0 - 2400000.5
+    17	
+    18	
+    19	def base_env():
+    20	    return {k: v for k, v in os.environ.items() if not k.startswith('KR_')}
+    21	
+    22	
+    23	def export(d, kic, seed, extra):
+    24	    end = E.make_fits(d, kic, seed, True)
+    25	    table = os.path.join(d, 'table.txt')
+    26	    env = base_env(); env.update(extra)
+    27	    r = subprocess.run([sys.executable, E.EXPORT, d, table, str(E.C0), str(end), str(kic)], env=env,
+    28	                       capture_output=True, text=True)
+    29	    assert r.returncode == 0, r.stderr
+    30	    dump = os.path.join(d, 'dump'); E.stand_in_stitch(table, dump, kic)
+    31	    return table, dump
+    32	
+    33	
+    34	def search(dump, durs, extra):
+    35	    env = base_env()
+    36	    env.update(KR_GPU_LOCK_DIR='none', KR_PASSES='1', OMP_NUM_THREADS='2',
+    37	               KR_DURATIONS=','.join(str(x) for x in durs), **extra)
+    38	    t = time.time()
+    39	    r = subprocess.run([E.KRS, dump, '1e-6'], env=env, capture_output=True, text=True, timeout=7200)
+    40	    assert r.returncode == 0, r.stderr[-1500:]
+    41	    tce = [l.split() for l in r.stdout.splitlines() if l.startswith('tce ')]
+    42	    return tce, time.time() - t
+    43	
+    44	
+    45	rows = []
+    46	rng = np.random.default_rng(42)
+    47	for i in range(NINJ):
+    48	    kic = 8100000 + i
+    49	    P = float(np.exp(rng.uniform(np.log(60), np.log(300)))); dh = float(rng.uniform(6, 36))
+    50	    with tempfile.TemporaryDirectory() as d:
+    51	        t0 = 130.0 + BK + float(rng.uniform(0, P))
+    52	        table, dump = export(d, kic, 500 + i, {'KR_INJECT': f'{P:.6f},{t0:.6f},1000,{dh:.3f}'})
+    53	        rec = dict(kind='inj', kic=kic, P=P, dur=dh)
+    54	        for lab, durs in (('A', A), ('B', B)):
+    55	            tce, dt = search(dump, durs, {'KR_MIN_PERIOD': f'{0.98 * P:.6f}', 'KR_MAX_PERIOD': f'{1.02 * P:.6f}'})
+    56	            mes = np.nan; tdur = np.nan
+    57	            if tce:
+    58	                t = tce[0]; ph = (float(t[6]) - t0) / P
+    59	                if abs(float(t[5]) / P - 1) < 0.005 and abs(ph - round(ph)) * P < max(dh / 48, 0.1):
+    60	                    mes = float(t[4])
+    61	            rec[f'mes{lab}'] = mes; rec[f'line{lab}'] = ' '.join(tce[0][:9]) if tce else ''
+    62	        rows.append(rec); print(rec, flush=True)
+    63	for i in range(NFA):
+    64	    kic = 8200000 + i
+    65	    with tempfile.TemporaryDirectory() as d:
+    66	        table, dump = export(d, kic, 900 + i, {'KR_INVERT': '1'})
+    67	        rec = dict(kind='fa', kic=kic)
+    68	        for lab, durs in (('A', A), ('B', B)):
+    69	            tce, dt = search(dump, durs, {'KR_MIN_PERIOD': '50'})
+    70	            rec[f'mes{lab}'] = max((float(t[4]) for t in tce), default=np.nan)
+    71	            rec[f'line{lab}'] = ' '.join(tce[0][:9]) if tce else ''
+    72	            rec[f'sec{lab}'] = round(dt, 1)
+    73	        rows.append(rec); print(rec, flush=True)
+    74	keys = sorted({k for r in rows for k in r})
+    75	with open(OUT, 'w', newline='') as f:
+    76	    w = csv.DictWriter(f, keys); w.writeheader(); w.writerows(rows)
