@@ -34,11 +34,18 @@ ap.add_argument('--known', default='data/known/all_known_signals.csv')
 ap.add_argument('--photocentre', choices=('neighbour', 'target'), default='neighbour')
 a = ap.parse_args()
 vers = []
+_mods = {}
 for item in a.versions.split(','):
-    name, path = item.split('=')
-    spec = importlib.util.spec_from_file_location('vp_' + name, path); m = importlib.util.module_from_spec(spec)
-    argv, sys.argv = sys.argv, ['x']; spec.loader.exec_module(m); sys.argv = argv
-    vers.append((name, m))
+    # name=path or name=path@key:value;key:value (verdict cuts, e.g. v25s=vet.py@sec_mode:tier). Versions sharing a path
+    # share one module and one vet() per injection; only the verdict is repeated with each version's cuts.
+    name, path = item.split('=', 1)
+    path, _, cs = path.partition('@')
+    cuts = dict(kv.split(':', 1) for kv in cs.split(';') if kv)
+    if path not in _mods:
+        spec = importlib.util.spec_from_file_location('vp_' + name, path); m = importlib.util.module_from_spec(spec)
+        argv, sys.argv = sys.argv, ['x']; spec.loader.exec_module(m); sys.argv = argv
+        _mods[path] = m
+    vers.append((name, _mods[path], cuts))
 vp0 = vers[-1][1]
 stars = [l.split()[0] for l in open(a.stars) if l.strip() and not l.startswith('#')]
 # a quiet star has no known signal: drop any KIC in the known-signal catalogue, compared as integers (the catalogue
@@ -63,7 +70,7 @@ def setup_error(kic, why):
     (review of the scorecard, point 5)"""
     for j in range(a.per_star):
         for kind in ('on', 'off'):
-            for name, _ in vers:
+            for name, _, _c in vers:
                 rows.append(dict(kic=kic, inj=j, kind=kind, version=name, outcome='setup-error', vet_fails=why))
 
 
@@ -176,9 +183,21 @@ for kic in stars:
                     dpix = np.linalg.solve(cd, (-(ap_dip[:, None] * s_rel)).T)        # 2 x n pixels
                     lc['cx'][sel] += dpix[0]; lc['cy'][sel] += dpix[1]
             c = dict(kic=kic, period_d=P, epoch_mjd=ep, duration_h=dur_h)
-            for name, m in vers:
+            _vet = {}
+            for name, m, cuts in vers:
                 try:
-                    o, _ = m.vet(c, files, (), _lc={k: v.copy() for k, v in lc.items()}); m.verdict(o, 3)
+                    if id(m) not in _vet:
+                        try:
+                            _vet[id(m)] = m.vet(c, files, (), _lc={k: v.copy() for k, v in lc.items()})[0]
+                        except Exception as ex:
+                            _vet[id(m)] = ex
+                    if isinstance(_vet[id(m)], Exception):
+                        raise _vet[id(m)]
+                    o = dict(_vet[id(m)])
+                    if cuts:
+                        m.verdict(o, 3, cuts=cuts)
+                    else:
+                        m.verdict(o, 3)
                     if hasattr(m, 'round_row'):
                         m.round_row(o)          # rounded after the verdict, as vet_periodic writes it
                 except Exception as ex:
