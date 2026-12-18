@@ -12,6 +12,7 @@ import evaluator as ev, llm
 
 START, END = '# v2.2 consistency cutoffs', 'def plot('
 VP = 'tools/analysis/vet_periodic.py'
+CLEAN_ENV = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'LANG', 'LC_ALL')}   # no API keys / tokens for candidate code
 FORBID = re.compile(r'\b(import|open|exec|eval|compile|__import__|subprocess|globals|locals|getattr|setattr|environ)\b|\bos\.|\bsys\.|\b\d{7,8}\b|\bkic\b', re.I)
 
 def conf(path):
@@ -44,8 +45,8 @@ def extract_diff(text):
     r = re.search(r'RATIONALE:\s*(.+)', text); return d if d.endswith('\n') else d + '\n', (r.group(1).strip()[:300] if r else '')
 
 def run_eval(cand, splits, lines, env_dir):
-    r = subprocess.run([sys.executable, '-I', f'{HERE}/eval_worker.py', cand, splits, '--lines', str(lines)], capture_output=True, text=True,
-                       env={'PATH': os.environ['PATH'], 'HOME': env_dir}, cwd=env_dir, timeout=300)
+    r = subprocess.run([sys.executable, f'{HERE}/eval_worker.py', cand, splits, '--lines', str(lines)], capture_output=True, text=True,
+                       env=CLEAN_ENV, cwd=env_dir, timeout=300)
     if r.returncode: raise RuntimeError('eval failed: ' + r.stderr[-300:])
     return json.loads(r.stdout)
 
@@ -54,8 +55,8 @@ def run_tests(repo, cand_text, base_text):
     open(path, 'w').write(cand_text)
     try:
         tests = sorted(f for f in os.listdir(f'{repo}/tests/py') if f.startswith('test_vet') and f.endswith('.py'))
-        ps = [(t, subprocess.Popen([sys.executable, '-I', f'tests/py/{t}'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                   env={'PATH': os.environ['PATH'], 'HOME': tempfile.gettempdir()})) for t in tests]
+        ps = [(t, subprocess.Popen([sys.executable, f'tests/py/{t}'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                   env=CLEAN_ENV)) for t in tests]
         bad = []
         for t, p in ps:
             o = p.communicate(timeout=900)[0]
