@@ -1,0 +1,49 @@
+name: Vast instance check (list, destroy only one run's leftovers; no spend)
+# push vast-check.conf to branch vast-check. Lists every instance on the account with a VALIDATED read (the vastai
+# call must succeed and return a JSON array: a failed read never counts as "none left"), destroys only instances
+# whose label starts with PREFIX (br<run id>- / kr<run id>-), then re-reads (validated) until none of them is left.
+on:
+  push:
+    branches: [vast-check]
+    paths: [vast-check.conf]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: List, destroy PREFIX's instances, confirm
+        run: |
+          set -u; source vast-check.conf
+          case "${PREFIX:-}" in [bk]r[0-9]*-) ;; *) echo "PREFIX must look like br<run id>- or kr<run id>-"; exit 1;; esac
+          pip install -q vastai==1.14.0
+          vastai set api-key "$VAST_API_KEY" > /dev/null
+          read_list() {   # validated read: prints the JSON array or fails
+            local out t
+            for t in 1 2 3 4 5; do
+              if out=$(vastai show instances --raw 2>/tmp/err) && echo "$out" | jq -e 'type == "array"' > /dev/null 2>&1; then
+                echo "$out"; return 0
+              fi
+              echo "read $t failed: $(head -c 200 /tmp/err)" >&2; sleep 10
+            done
+            return 1
+          }
+          L=$(read_list) || { echo "::error::could not read the instance list"; exit 1; }
+          echo "read ok: $(echo "$L" | jq length) instances on the account"
+          echo "$L" | jq -r '.[] | "  \(.id) \(.label // "-") \(.actual_status) intended \(.intended_status // "?") $\(.dph_total * 1000 | round / 1000)/h"'
+          for t in 1 2 3; do
+            ids=$(echo "$L" | jq -r --arg p "$PREFIX" '.[] | select((.label // "") | startswith($p)) | .id')
+            [ -z "$ids" ] && break
+            for id in $ids; do echo "destroying $id"; vastai destroy instance "$id" -y || vastai destroy instance "$id" || true; done
+            sleep 20; L=$(read_list) || { echo "::error::could not re-read the instance list"; exit 1; }
+          done
+          left=$(echo "$L" | jq -r --arg p "$PREFIX" '[.[] | select((.label // "") | startswith($p))] | length')
+          echo "validated read: instances with label $PREFIX*: $left; all instances on the account: $(echo "$L" | jq length)"
+          c=$(vastai show user --raw | jq -r '.credit // .balance // empty'); echo "credit: ${c:-read failed}"
+          [ "$left" = 0 ] || { echo "::error::$left instances still listed"; exit 1; }
