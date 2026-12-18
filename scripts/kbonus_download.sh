@@ -7,7 +7,27 @@
 # quarters kept per source for the vetter; KB_CACHE=none keeps nothing).
 download() {
   local list=${KB_LIST:-data/lists/kbonus_pilot.txt} path c
+  # KB_SHARE=dir (perf: several runs of one source on one machine, scripts/pilot_pod_run.sh KB_VARIANTS_FILE):
+  # the converted quarter files of a source are kept there by its first run and reused by the later ones
+  # (flipped, scrambled, injected: those transformations happen after this step, in tools/export_tps.py), so the
+  # KBonus file is downloaded and converted once per source instead of once per run. The key holds everything the
+  # converted files depend on: the conversion settings, the MAST path the source's row in KB_LIST names (a run
+  # with another KB_LIST may map the same id to another file) and the converter itself (tools/kbonus/kbonus_to_llc.py,
+  # by content hash, so an edited converter never reuses files an older one wrote). The files reused are byte for
+  # byte the ones a fresh download would give. A source skipped for too few good quarters is remembered too (no
+  # second download). Keys: $KICP.<flux>_<psffrac>_<minq>_<hash of path>_<hash of converter>, 12 hex digits each.
   path=$(awk -v p="$KIC" '$1 == p { print $3; exit }' "$list")
+  local sh="" key
+  if [ -n "${KB_SHARE:-}" ]; then
+    [ -n "$path" ] || fail kb-not-in-list
+    key="${KB_FLUX:-psf}_${KB_MIN_PSFFRAC:-0.5}_${KB_MIN_QUARTERS:-2}_$(printf '%s' "$path" | sha256sum | cut -c1-12)_$(sha256sum < tools/kbonus/kbonus_to_llc.py | cut -c1-12)"
+    sh="$KB_SHARE/$KICP.$key"
+  fi
+  if [ -n "$sh" ] && [ -f "$sh/SKIP" ]; then fail kb-few-good-quarters; fi
+  if [ -n "$sh" ] && [ -f "$sh/DONE" ]; then
+    cp "$sh"/*_llc.fits "$sh/MANIFEST" "$W/fits/" && cp "$sh/convert.log" "$W/convert.log" || fail share-copy
+    DLREUSED=1
+  else
   [ -n "$path" ] || fail kb-not-in-list
   curl -fsSL --retry 5 --retry-delay 5 --max-time 600 -o "$W/kb.fits" \
       "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/kbonus-bkg/$path" \
@@ -16,8 +36,18 @@ download() {
   local crc=0
   python3 tools/kbonus/kbonus_to_llc.py "$W/kb.fits" "$W/fits" "$KIC" --flux "${KB_FLUX:-psf}" \
     --min-psffrac "${KB_MIN_PSFFRAC:-0.5}" --min-quarters "${KB_MIN_QUARTERS:-2}" > "$W/convert.log" 2>&1 || crc=$?
-  [ "$crc" = 3 ] && { rm -f "$W/kb.fits"; fail kb-few-good-quarters; }   # nothing worth searching: skipped cheaply
+  if [ "$crc" = 3 ]; then                                                 # nothing worth searching: skipped cheaply
+    rm -f "$W/kb.fits"
+    [ -n "$sh" ] && mkdir -p "$sh" && touch "$sh/SKIP"
+    fail kb-few-good-quarters
+  fi
   [ "$crc" = 0 ] || { cat "$W/convert.log" >> "$W/export.log"; fail convert; }
+  if [ -n "$sh" ]; then   # whole directory renamed into place: a reader never sees half of it; a failure only costs the reuse
+    rm -rf "$sh.tmp.$$" && mkdir -p "$sh.tmp.$$" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$W/convert.log" "$sh.tmp.$$/" && touch "$sh.tmp.$$/DONE" \
+      && { [ -e "$sh" ] || mv "$sh.tmp.$$" "$sh"; }
+    rm -rf "$sh.tmp.$$"
+  fi
+  fi
   # Period cap by coverage: with < KB_FULL_QUARTERS good quarters a background source has about one season
   # per year (one quarter every ~372 d), so residuals at quarter edges repeat yearly and TPS reports them at
   # P > 100 d on almost every source (kbv2: 87 % of detections, 6 passes each). Cap at KB_SHORT_PMAX days
@@ -40,5 +70,5 @@ download() {
   c=${KB_CACHE:-/root/kbcache}
   if [ "$c" != none ]; then mkdir -p "$c/$KICP" && cp "$W"/fits/*_llc.fits "$W/fits/MANIFEST" "$c/$KICP/"; fi
   rm -f "$W/fits/MANIFEST"
-  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus
+  NFILES=$(ls "$W"/fits/*_llc.fits | wc -l); DLSRC=kbonus; [ "${DLREUSED:-0}" = 1 ] && DLSRC=kbonus-shared
 }
