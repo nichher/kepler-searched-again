@@ -8,6 +8,10 @@ def wilson(k, n, z=1.96):
 truth = {}
 for r in csv.DictReader(open('data/revet/heldout/heldout_all.csv')):
     truth[(int(r['kic']), round(float(r['period_d']), 6))] = (r['disposition'], r.get('koi', r.get('label', '')))
+ovr = {r['koi']: r['new_disposition'] for r in csv.DictReader(open('data/revet/heldout/label_overrides.csv'))}
+for k, (d, koi) in list(truth.items()):
+    if koi in ovr:
+        print(f'override {koi}: {d} -> {ovr[koi]}'); truth[k] = (ovr[koi], koi)
 res = {}
 for v in ('v24', 'v25'):
     rows = [r for f in sorted(glob.glob(f'{OUT}/ho_{v}/s*/metrics.csv')) for r in csv.DictReader(open(f))]
@@ -29,6 +33,34 @@ for disp in ('CONFIRMED', 'FALSE POSITIVE'):
             print(f'HO {disp} change {k[0]} {k[1]} {truth[k][1]}: v24 {a.get("pass")} [{a.get("fails")}] -> v25 {b.get("pass")} '
                   f'[{b.get("fails")}] warn={b.get("warn")} sec_phase={b.get("sec_phase")} occ={b.get("occ_max_frac")} '
                   f'ttv_p={b.get("chi2_p_ttv")} coh={b.get("ttv_coh_p")} rms={b.get("ttv_rms_min")}')
+# secondary-local threshold sweep (v25 rows): rows that pass apart from secondary-local, and would fail at each cut
+for disp in ('CONFIRMED', 'FALSE POSITIVE'):
+    keys = [k for k, d in truth.items() if d[0] == disp and k in res['v25']]
+    line = []
+    for cut in (3.0, 3.5, 4.0, 4.5, 5.0, 6.0):
+        n = 0
+        for k in keys:
+            r = res['v25'][k]; fl = set(str(r.get('fails', '') or '').split()) - {'secondary-local'}
+            try:
+                hit = (float(r['sec_depth_ppm']) > 0.2 * float(r['depth_ppm']) and float(r['sec_sig']) >= 3
+                       and float(r['sec_sig_scan']) >= cut and 'secondary-occultation' not in str(r.get('warn', '')))
+            except (KeyError, TypeError, ValueError):
+                hit = False
+            n += (not fl) and hit
+        line.append(f'{cut}:{n}')
+    print(f'SECLOCAL sweep {disp} (otherwise-passing rows that fail): ' + ' '.join(line))
+    for k in keys:
+        r = res['v25'][k]
+        if 'secondary-local' in str(r.get('fails', '')):
+            print(f'   secondary-local {disp} {k} {truth[k][1]}: fails={r.get("fails")} sec_sig={r.get("sec_sig")} scan={r.get("sec_sig_scan")} '
+                  f'sec_ppm={r.get("sec_depth_ppm")} depth={r.get("depth_ppm")} phase={r.get("sec_phase")}')
+for v in ('v24', 'v25'):
+    for f in glob.glob(f'{OUT}/tg_{v}/metrics.csv'):
+        for r in csv.DictReader(open(f)):
+            print(f'TG {v} {r["kic"]} {r["period_d"]}: pass={r.get("pass")} fails=[{r.get("fails")}] warn=[{r.get("warn")}] '
+                  f'sec_sig={r.get("sec_sig")} scan={r.get("sec_sig_scan")} sec_ppm={r.get("sec_depth_ppm")} phase={r.get("sec_phase")} '
+                  f'depth={r.get("depth_ppm")} scale={r.get("null_chi2red")} chi2_p_clip={r.get("chi2_p_clip")} ttv_p={r.get("chi2_p_ttv")} '
+                  f'coh={r.get("ttv_coh_p")} rms={r.get("ttv_rms_min")} occ={r.get("occ_max_frac")}')
 TARGETS = {11904151: 'Kepler-10', 5383248: 'Kepler-96', 11807274: 'Kepler-50', 7434875: 'Kepler-247', 8494142: 'Kepler-145',
            10937029: 'Kepler-553', 4735826: 'K03184', 6021193: 'K02148'}
 for k in sorted(res['v25']):

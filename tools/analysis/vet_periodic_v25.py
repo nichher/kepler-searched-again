@@ -14,6 +14,8 @@ transits; window max(1 d, 4 x duration)):
   occ_max_frac          v2.5: largest planetary occultation / transit depth for this P and duration (albedo 1 +
                         no-redistribution dayside thermal, capped at 0.1); a secondary at phase 0.5 no deeper than it
                         only warns (secondary-occultation)
+  sec_sig_scan          v2.5: the secondary's significance against the other phases of the scan (median, MAD); a
+                        secondary > 20 % of the depth at raw sec_sig >= 3 and sec_sig_scan >= 4 fails (secondary-local)
   chi2_p_ttv, ttv_coh_p, ttv_rms_min   v2.5, only where chi2_p_clip fails: the depth test with each transit at its
                         own smoothed time (TTVs), the lag-1 correlation p of the timing shifts and their rms
                         (minutes); both passing turns inconsistent-depths into a warning (inconsistent-depths-ttv)
@@ -637,7 +639,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     out['odd_even_sig'] = abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale) if np.isfinite(do + de) else np.nan
     # secondary eclipse: deepest box dip at phases 0.1-0.9
     phase = ((t - ep) / P) % 1.0
-    best = (0.0, np.nan, np.nan)
+    best = (0.0, np.nan, np.nan); scan = []
     for p0 in np.arange(0.1, 0.9, max(dur / P / 2, 0.002)):
         # v2.4: a window whose edge touches the primary's measures the primary (short periods: dur / P > 0.1)
         if min(p0, 1 - p0) * P < dur:
@@ -646,10 +648,25 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         dd, k = box(res, m)
         if k >= nin:
             es = sig1 * math.sqrt(nin / k) if k else np.nan
+            if np.isfinite(dd):
+                scan.append((p0, dd / es))
             if np.isfinite(dd) and dd / es > best[0]:
                 best = (dd / es, dd, p0)
     out['sec_sig'] = best[0]; out['sec_depth_ppm'] = best[1] * 1e6 if np.isfinite(best[1]) else np.nan
     out['sec_phase'] = float(best[2]) if np.isfinite(best[2]) else np.nan     # rounded in round_row (v2.5)
+    # v2.5 (vetter queue V05 d, Kepler-1541 b): the secondary's significance against the other phases of the same scan
+    # (median and MAD of their box significances, windows within one duration of the secondary left out): an empirical
+    # noise level for a fold of this light curve at this duration, in place of the per-transit chi2 scale, which on a
+    # red-noise star (scale 13.8) took a 7.2-sigma, 38 %-deep eccentric secondary down to 1.9 sigma. NaN with < 20 windows.
+    out['sec_sig_scan'] = np.nan
+    if np.isfinite(best[2]) and scan:
+        sp = np.array(scan)
+        dph = np.abs(((sp[:, 0] - best[2] + 0.5) % 1) - 0.5)
+        oth = sp[dph > dur / P, 1]
+        if oth.size >= 20:
+            mad = 1.4826 * np.median(np.abs(oth - np.median(oth)))
+            if mad > 0:
+                out['sec_sig_scan'] = float((best[0] - np.median(oth)) / mad)
     # v2.5 (vetter queue V05 b, Kepler-10 b): the largest occultation a planet can give, as a fraction of the transit
     # depth: reflected light with geometric albedo 1, (R*/a)^2, plus dayside thermal emission with no heat
     # redistribution, T_day = T* sqrt(R*/a) (2/3)^(1/4), Planck ratio at 650 nm for a 5,800 K star. R*/a = pi T / P
@@ -865,7 +882,7 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
                  sap_ratio=2, crowd_intr=3, wing_frac=3, wing_sig=2, cen_dx_mpix=3, cen_dy_mpix=3, cen_sig=2,
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
-                 ttv_rms_min=2, occ_max_frac=4, sec_phase=3)
+                 ttv_rms_min=2, occ_max_frac=4, sec_phase=3, sec_sig_scan=2)
 
 
 def round_row(o):
@@ -885,6 +902,9 @@ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season
 
 # --kbonus only: flipped-control false alarms on KBonus PSF light curves have weak seasons, secondaries and clipped snr
 KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
+
+
+SEC_SCAN_CUT = 4.0       # v2.5 secondary-local: significance of the secondary against its own phase scan
 
 
 def occultation_ok(o):
@@ -919,6 +939,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
             warn.append('secondary-occultation')
         else:
             f.append('secondary')
+    # v2.5 (Kepler-1541 b): a deep secondary (> 20 % of the transit, any phase, so eccentric orbits too) that stands out
+    # of its own phase scan (sec_sig_scan >= SEC_SCAN_CUT) at raw sec_sig >= 3 fails even where the red-noise scale hides
+    # it. No planetary occultation reaches 20 % (occ_max_frac <= 0.1). Rows without sec_sig_scan: not applied.
+    elif (g('sec_depth_ppm') > 0.2 * g('depth_ppm') and g('sec_sig') >= 3 and g('sec_sig_scan') >= SEC_SCAN_CUT
+          and not occultation_ok(o)):
+        f.append('secondary-local')
     if not g('chi2_p_clip') > 1e-3:
         # v2.5: depths consistent once each transit is measured at its own (smoothed) time, with the timing shifts
         # correlated from transit to transit (TTVs, not noise): a warning
