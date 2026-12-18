@@ -31,7 +31,31 @@ def n_lines_changed(base, new):
     import difflib
     return sum(1 for l in difflib.unified_diff(base.splitlines(), new.splitlines(), lineterm='', n=0) if l[:1] in '+-' and l[:3] not in ('+++', '---'))
 
+def normalize_diff(diff, section):
+    """LLM diffs often carry wrong @@ counts / numbers: rebuild every hunk header from its body (like git apply --recount)"""
+    sl = [l.rstrip() for l in section.splitlines()]
+    hunks, cur = [], None
+    for l in diff.splitlines():
+        if l.startswith('@@'): cur = []; hunks.append(cur); continue
+        if cur is None or l.startswith(('--- ', '+++ ')) and not cur: continue
+        cur.append(l)
+    out = ['--- section.py', '+++ section.py']
+    for body in hunks:
+        while body and body[-1].strip() == '' : body.pop()
+        norm = []
+        for l in body:
+            if l[:1] in ('+', '-', ' '): norm.append(l)
+            elif l == '': norm.append(' ')
+            else: norm.append(' ' + l)
+        old = [l[1:].rstrip() for l in norm if l[0] in ' -']; new_n = sum(l[0] in ' +' for l in norm)
+        start = 1
+        for i in range(len(sl) - len(old) + 1):
+            if sl[i:i + len(old)] == old: start = i + 1; break
+        out.append(f'@@ -{start},{len(old)} +{start},{new_n} @@'); out += norm
+    return '\n'.join(out) + '\n'
+
 def apply_patch(section, diff):
+    diff = normalize_diff(diff, section)
     d = tempfile.mkdtemp()
     open(f'{d}/section.py', 'w').write(section); open(f'{d}/p.diff', 'w').write(diff)
     r = subprocess.run(['patch', '--fuzz=3', '-N', '--no-backup-if-mismatch', '-r', '/dev/null', f'{d}/section.py', '-i', f'{d}/p.diff'], capture_output=True, text=True)
@@ -156,14 +180,15 @@ def main():
             else: text, info = prop(prompt); book(info)
             rec.update(provider=info['provider'], model=info['model'], cost_usd=info['cost_usd'], in_tokens=info['in_tokens'], out_tokens=info['out_tokens'])
             diff, why = extract_diff(text); rec['rationale'] = why
-            if not diff: raise ValueError('no-diff')
+            if not diff: rec['raw_head'] = text[:400]; raise ValueError('no-diff')
             rec['diff_sha'] = hashlib.sha1(diff.encode()).hexdigest()[:12]; open(f'{L}/diffs/{n:04d}.diff', 'w').write(diff)
+            if not any(l.startswith(('+', '-')) and not l.startswith(('+++', '---')) for l in diff.splitlines()): raise ValueError('no-diff')
             if rec['diff_sha'] in seen: raise ValueError('duplicate-diff')
             seen.add(rec['diff_sha'])
             bad = [l for l in diff.splitlines() if l.startswith('+') and not l.startswith('+++') and FORBID.search(l)]
             if bad: raise ValueError('forbidden-token: ' + bad[0][:80])
             new_sec, err = apply_patch(cur_sec, diff)
-            if new_sec is None: raise ValueError('patch-failed: ' + err.replace('\n', ' ')[:150])
+            if new_sec is None: rec['raw_head'] = text[:300]; raise ValueError('patch-failed: ' + err.replace('\n', ' ')[:150])
             if new_sec == cur_sec: raise ValueError('empty-change')
             if 'def verdict(' not in new_sec: raise ValueError('verdict-missing')
             lines = n_lines_changed(base_sec, new_sec); rec['lines_vs_base'] = lines
@@ -190,7 +215,7 @@ def main():
             rec['status'] = 'rejected:' + (str(e)[:200] or type(e).__name__)
             if isinstance(e, StopIteration): break
         attempts.append(rec); stats[rec['status'].split(':')[0].split(' ')[0]] += 1
-        open(af, 'a').write(json.dumps(rec) + '\n'); print(f"#{n} {rec['status']} {rec.get('provider', '')} dJdev={rec.get('dJ_dev', float('nan')):+.4f}")
+        open(af, 'a').write(json.dumps(rec) + '\n'); write_summary(L, R0, Rc, attempts, spend, today, lines_cur, stats); print(f"#{n} {rec['status']} {rec.get('provider', '')} dJdev={rec.get('dJ_dev', float('nan')):+.4f}")
         if rec['status'].startswith('llm-error'):
             time.sleep(60 if 'cap' not in rec['status'] else 0)
             if 'cap' in rec['status'] or sum(x['status'].startswith('llm-error') for x in attempts[-4:]) == 4: print('stopping: LLM unavailable / cap'); break

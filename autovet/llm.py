@@ -7,7 +7,7 @@ import json, os, re, time, urllib.error, urllib.request
 class LLMError(Exception):
     pass
 
-def _http(url, body=None, headers=None, timeout=300):
+def _http(url, body=None, headers=None, timeout=150):
     req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), headers=dict(headers or {}, **{'Content-Type': 'application/json'}))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
