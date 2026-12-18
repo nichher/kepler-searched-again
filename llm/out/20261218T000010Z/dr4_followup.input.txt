@@ -1,0 +1,203 @@
+Review these two scripts for real bugs.
+1) orbit_window_single.py: from a Gaia DR4 astrometric orbit (period, periastron time already converted to Kepler BKJD, eccentricity, argument of periastron with its 180-deg ambiguity) it predicts the two conjunction times inside the Kepler window (true anomaly 90-omega and 270-omega -> eccentric -> mean anomaly), propagates a crude 1-sigma, loads Kepler PDCSAP light curves (quality 0), detrends per quarter with a 3-day running median, runs a box search (4-48 h) with cumulative sums, picks the deepest separated dips, and compares with the same search on the flipped curve (2 - flux). It also estimates central-transit duration and a detectable depth.
+Check: the true->eccentric anomaly formula and quadrant handling, the cycle loop range (can a conjunction inside the window be missed?), sigma propagation, searchsorted/cumsum box indexing (off-by-one, window edges, gaps between quarters), the robust sigma and SNR, the minimum-coverage rule, duplicate-dip suppression, the duration formula (asin argument, eccentricity factor), median_filter size parity, and Python pitfalls.
+2) label_overrides.py: overrides truth-set dispositions by KIC + period (1e-4 fractional) or KOI name. Check matching edge cases and that inputs are not mutated.
+For each real bug: line, concrete failure, fix. If none, say NONE. Under 600 words.
+
+
+===== FILE: llm/facts/dr4fu/orbit_window_single.py (127 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Single-transit search inside windows predicted from an astrometric (Gaia NSS) orbit.
+     3	
+     4	For each star: the two conjunctions of the companion (true anomaly 90 deg - omega and 270 deg - omega;
+     5	astrometry alone leaves omega ambiguous by 180 deg, so either one can be the transit) are propagated
+     6	into the Kepler window, with a crude 1-sigma width from the periastron-time, period and omega errors.
+     7	The PDCSAP light curve (quality 0) is detrended per quarter with a running median (3 d window, so a
+     8	transit of up to ~1 d survives), then a box search over durations 4-48 h gives the deepest dips.
+     9	Each dip's depth/sigma is calibrated against the same search on the flipped light curve (2 - flux),
+    10	which has the same noise but no real dips. Output: one line per dip with the conjunction it falls
+    11	in (if any) and the flipped-curve false-alarm comparison.
+    12	
+    13	Usage: orbit_window_single.py ORBITS.csv --cache DIR [--top 5]
+    14	ORBITS.csv columns: kic,period,period_error,t_periastron_bkjd,t_periastron_error,eccentricity,
+    15	arg_periastron,arg_periastron_error,m1,m2,rstar
+    16	"""
+    17	import argparse, csv, math, os, sys
+    18	import numpy as np
+    19	from scipy.ndimage import median_filter
+    20	
+    21	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    22	from vet_events import fetch  # noqa: E402
+    23	from astropy.io import fits  # noqa: E402
+    24	
+    25	DURS_H = (4, 6, 9, 13, 18, 24, 32, 48)
+    26	CAD_D = 0.0204336
+    27	
+    28	
+    29	def conjunctions(o, t_lo=100.0, t_hi=1620.0):
+    30	    P, e, w = o['period'], o['eccentricity'], o['arg_periastron']
+    31	    out = []
+    32	    for lab, nu_deg in (('A', 90.0 - w), ('B', 270.0 - w)):
+    33	        nu = math.radians(nu_deg)
+    34	        E = 2 * math.atan2(math.sqrt(1 - e) * math.sin(nu / 2), math.sqrt(1 + e) * math.cos(nu / 2))
+    35	        M = E - e * math.sin(E)
+    36	        t0 = o['t_periastron_bkjd'] + M / (2 * math.pi) * P
+    37	        n0 = math.floor((t_lo - t0) / P) - 1
+    38	        for n in range(n0, n0 + 6):
+    39	            t = t0 + n * P
+    40	            if t_lo < t < t_hi:
+    41	                sig = math.sqrt(o['t_periastron_error'] ** 2 + (n * o['period_error']) ** 2
+    42	                                + (o['arg_periastron_error'] / 360.0 * P) ** 2)
+    43	                out.append((lab, t, sig))
+    44	    return out
+    45	
+    46	
+    47	def expected(o):
+    48	    """Transit duration (h, central) and depth for a 1 R_Jup body; a in AU from Kepler's law."""
+    49	    a_au = ((o['m1'] + o['m2']) * (o['period'] / 365.25) ** 2) ** (1 / 3)
+    50	    rs = o['rstar']
+    51	    dur_h = o['period'] * 24 / math.pi * math.asin(min(1.0, rs * 0.00465 / a_au)) * math.sqrt(1 - o['eccentricity'] ** 2)
+    52	    depth = (0.10045 / rs) ** 2
+    53	    return dur_h, depth, rs * 0.00465 / a_au
+    54	
+    55	
+    56	def load(files):
+    57	    t, f = [], []
+    58	    for fn in files:
+    59	        with fits.open(fn) as h:
+    60	            d = h[1].data
+    61	            m = np.isfinite(d['PDCSAP_FLUX']) & np.isfinite(d['TIME']) & (d['SAP_QUALITY'] == 0)
+    62	            tt = np.asarray(d['TIME'][m], float); ff = np.asarray(d['PDCSAP_FLUX'][m], float)
+    63	        if ff.size < 200:
+    64	            continue
+    65	        ff = ff / median_filter(ff, size=int(3.0 / CAD_D) | 1, mode='nearest')
+    66	        t.append(tt); f.append(ff)
+    67	    t = np.concatenate(t); f = np.concatenate(f); o = np.argsort(t)
+    68	    return t[o], f[o]
+    69	
+    70	
+    71	def box_search(t, f):
+    72	    """Deepest box dips: for each duration, the running mean on a fixed grid; depth/sigma with a robust sigma."""
+    73	    sig = 1.4826 * np.median(np.abs(f - np.median(f)))
+    74	    res = []
+    75	    for dh in DURS_H:
+    76	        w = dh / 24.0
+    77	        grid = np.arange(t[0], t[-1], w / 4)
+    78	        lo = np.searchsorted(t, grid - w / 2); hi = np.searchsorted(t, grid + w / 2)
+    79	        cs = np.concatenate([[0.0], np.cumsum(1 - f)])
+    80	        n = hi - lo
+    81	        ok = n >= 0.6 * w / CAD_D
+    82	        dep = np.where(ok, (cs[hi] - cs[lo]) / np.maximum(n, 1), np.nan)
+    83	        snr = dep / sig * np.sqrt(np.maximum(n, 1))
+    84	        for i in np.where(ok)[0]:
+    85	            res.append((snr[i], grid[i], dh, dep[i], n[i]))
+    86	    res.sort(key=lambda r: -r[0])
+    87	    picked = []
+    88	    for r in res:
+    89	        if all(abs(r[1] - p[1]) > 1.0 for p in picked):
+    90	            picked.append(r)
+    91	        if len(picked) >= 50:
+    92	            break
+    93	    return picked, sig
+    94	
+    95	
+    96	def main():
+    97	    ap = argparse.ArgumentParser()
+    98	    ap.add_argument('orbits'); ap.add_argument('--cache', default='lc_cache'); ap.add_argument('--top', type=int, default=5)
+    99	    a = ap.parse_args()
+   100	    for row in csv.DictReader(open(a.orbits)):
+   101	        o = {k: float(v) for k, v in row.items() if k != 'kic'}
+   102	        kic = int(row['kic'])
+   103	        files = fetch(kic, a.cache)
+   104	        if not files:
+   105	            print(f'{kic} no light curve'); continue
+   106	        t, f = load(files)
+   107	        dur_h, depth, ra = expected(o)
+   108	        conj = conjunctions(o)
+   109	        dips, sig = box_search(t, f)
+   110	        flip, _ = box_search(t, 2 - f)
+   111	        fa = flip[0][0] if flip else float('nan')
+   112	        cov = sum(1 for _ in t) * CAD_D
+   113	        print(f'{kic} N={t.size} span {t[0]:.0f}-{t[-1]:.0f} rms {sig*1e6:.0f} ppm; expected central transit {dur_h:.1f} h, '
+   114	              f'depth {depth*1e6:.0f} ppm for 1 RJ, geometric P(transit) {ra*100:.2f}%; best flipped-curve dip snr {fa:.1f}')
+   115	        for lab, tc, s in conj:
+   116	            inwin = (t > tc - s) & (t < tc + s)
+   117	            print(f'   conj{lab} {tc:.0f}+/-{s:.0f}: Kepler covers {inwin.sum()*CAD_D:.0f} of {2*s:.0f} d')
+   118	        for snr, tm, dh, dep, n in dips[:a.top]:
+   119	            inc = [f'conj{lab}' for lab, tc, s in conj if abs(tm - tc) < s]
+   120	            print(f'   dip t={tm:.2f} dur {dh} h depth {dep*1e6:.0f} ppm snr {snr:.1f} {"in "+",".join(inc) if inc else ""}')
+   121	        # sensitivity: the shallowest box at the expected duration that would beat the flipped maximum
+   122	        n_exp = max(1, dur_h / 24 / CAD_D)
+   123	        print(f'   detectable depth at {dur_h:.0f} h (beats flipped max): {fa*sig/math.sqrt(n_exp)*1e6:.0f} ppm')
+   124	
+   125	
+   126	if __name__ == '__main__':
+   127	    main()
+
+
+===== FILE: llm/facts/dr4fu/label_overrides.py (65 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""Disposition overrides for vetter regression / scorecard truth sets.
+     3	
+     4	data/known/label_overrides.csv lists KOIs whose archive disposition is known to be wrong from later published
+     5	work (for example a Gaia DR4 spectroscopic orbit at the transit period showing a stellar companion). Truth-set
+     6	readers call apply() so a 'confirmed planet' that is really an eclipsing binary is scored as a false positive.
+     7	Rows match on kic and period (fractional tolerance 1e-4) or on the KOI name.
+     8	
+     9	Usage as a script: label_overrides.py TRUTH.csv OUT.csv  (columns kic, period_d, disposition[, koi])
+    10	"""
+    11	import csv
+    12	import os
+    13	import sys
+    14	
+    15	DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'data', 'known', 'label_overrides.csv')
+    16	
+    17	
+    18	def load(path=DEFAULT):
+    19	    with open(path, newline='') as fh:
+    20	        return [r for r in csv.DictReader(fh) if r.get('kic', '').strip()]
+    21	
+    22	
+    23	def _match(row, ov):
+    24	    try:
+    25	        if int(float(row['kic'])) != int(ov['kic']):
+    26	            return False
+    27	    except (KeyError, ValueError):
+    28	        return False
+    29	    koi = (row.get('koi') or '').strip()
+    30	    if koi and ov.get('koi') and koi == ov['koi'].strip():
+    31	        return True
+    32	    try:
+    33	        p, q = float(row['period_d']), float(ov['period_d'])
+    34	    except (KeyError, ValueError):
+    35	        return False
+    36	    return q > 0 and abs(p / q - 1) < 1e-4
+    37	
+    38	
+    39	def apply(rows, overrides=None):
+    40	    """Return (rows with dispositions overridden, number changed). Input rows are not modified."""
+    41	    ovs = load() if overrides is None else overrides
+    42	    out, n = [], 0
+    43	    for r in rows:
+    44	        r = dict(r)
+    45	        for ov in ovs:
+    46	            if _match(r, ov) and r.get('disposition') != ov['new_disposition']:
+    47	                r['disposition'] = ov['new_disposition']; n += 1
+    48	                break
+    49	        out.append(r)
+    50	    return out, n
+    51	
+    52	
+    53	def main():
+    54	    if len(sys.argv) != 3:
+    55	        sys.exit(__doc__)
+    56	    with open(sys.argv[1], newline='') as fh:
+    57	        rd = csv.DictReader(fh); rows = list(rd); fields = rd.fieldnames
+    58	    rows, n = apply(rows)
+    59	    with open(sys.argv[2], 'w', newline='') as fh:
+    60	        w = csv.DictWriter(fh, fieldnames=fields); w.writeheader(); w.writerows(rows)
+    61	    print(f'{n} dispositions overridden', file=sys.stderr)
+    62	
+    63	
+    64	if __name__ == '__main__':
+    65	    main()
