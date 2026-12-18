@@ -7,6 +7,7 @@ sys.path.insert(0, AN); sys.path.insert(0, os.path.join(AN, 'single_event'))
 from mask_util import Mask, merge_intervals
 import weird_score as ws
 import stage1, stage2, inject
+from weird_features import features
 
 
 def test_mask_nested_and_overlapping():
@@ -43,15 +44,42 @@ def test_stage1_population_and_competition():
     assert stage1.star_select(many, 'brt', mk, pop)[1] == 'not-single'         # > 4 brightenings over the mission
 
 
-def test_injection_meets_full_mission_competition():
-    # the injected event (30 sigma in its quarter) joins a full-mission row that already has four brightenings
-    prod = _row(5, '300.00:9.0:0.20:0.00;400.00:9.0:0.20:0.00;800.00:9.0:0.20:0.00;900.00:9.0:0.20:0.00', 4)
-    m = inject.merged_row(prod, (1000.0, 30.0, 0.5, 0.0), 100.0)
-    pop = stage1.Population([prod])
-    assert stage1.star_select(m, 'brt', Mask(), pop)[1] == 'not-single'        # n_brt 5 > 4: production rejects it
-    quiet = _row(6, '', 0)
-    o, why = stage1.star_select(inject.merged_row(quiet, (1000.0, 30.0, 0.5, 0.0), 200.0), 'brt', Mask(), stage1.Population([quiet]))
-    assert why == 'ok' and abs(o['sig'] - 60.0) < 1e-6                           # strength rescaled to the full-mission noise
+def _full_mission_star(red_amp, seed=1):
+    rng = np.random.default_rng(seed)
+    n = 40000; t = 130 + np.arange(n) * 0.0204336
+    phi = np.exp(-0.0204336 / 0.3); e = rng.normal(0, 5e-4 * np.sqrt(1 - phi ** 2), n); red = np.zeros(n)
+    for i in range(1, n): red[i] = phi * red[i - 1] + e[i]
+    f = 1 + rng.normal(0, 1e-4, n) + red_amp * red
+    return t, f, np.minimum(((t - 130) // 90).astype(int) + 1, 17).astype(np.int32)
+
+
+def _measured_sig(red_amp, tmp_path):
+    """Significance production feature extraction gives an injected 30-sigma (white noise) event on a full-mission light curve."""
+    t, f, qtr = _full_mission_star(red_amp)
+    m = inject.paczynski(t, 500.0, 0.5, 0.3, 30, 1e-4)
+    p = str(tmp_path / '12345.npz')
+    np.savez(p, time=t, pdc=f * m, sap=f * m, qual=np.zeros(t.size, np.int64), quarter=qtr)
+    r = features(p)
+    return [e for e in stage1.toks(r['brt_top']) if abs(e[0] - 500.0) < 0.3][0][1], r
+
+
+def test_injection_uses_production_full_mission_significance(tmp_path):
+    # quiet star: the measured significance is the injected S/N; star with 5x red-noise scatter: production divides by the
+    # full-mission residual scatter, so the same injection is far less significant (the old noise_ppm rescaling kept ~30)
+    quiet, _ = _measured_sig(0.0, tmp_path)
+    noisy, row = _measured_sig(1.0, tmp_path)
+    assert quiet > 25 and noisy < 0.4 * 30, (quiet, noisy)
+    # and it is the row production would store, so star_select judges exactly it
+    assert not hasattr(inject, 'merged_row')
+    o, why = stage1.star_select(row, 'brt', Mask(), stage1.Population([row]))
+    assert o is None or abs(o['sig'] - noisy) < 1e-9
+
+
+def test_quarter_slice_matches_qfetch():
+    t = np.linspace(130, 1590, 3000); q = np.repeat(np.arange(0, 18), 3000 // 18 + 1)[:3000].astype(np.int32)
+    z = dict(time=t, pdc=t, sap=t, qual=np.zeros(3000, np.int64), quarter=q)
+    s = inject.quarter_slice(z, 540.0)
+    assert set(s['quarter'].tolist()) == {6} and set(s) == {'time', 'pdc', 'sap', 'qual', 'quarter'}
 
 
 def _lc(shape, seed=3):

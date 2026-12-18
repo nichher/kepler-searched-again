@@ -34,6 +34,24 @@ FEATS = ['amp_snr', 'skew', 'tail', 'vn', 'per_frac', 'fold_skew', 'res_amp', 'r
 LOGC = {'n_dip', 'n_brt', 'tail'}
 
 
+def normal_score(rv, x, eps):
+    """Normal score of values x against the sorted reference values rv: Z = norm.ppf of the mid-rank percentile,
+    capped at +-norm.ppf(1 - eps). With eps = 1/(M+1) the largest value of any reference of at least M stars (a
+    reference member, or a star beyond every member) gets the same Z whatever the reference size."""
+    from scipy.stats import norm
+    lo = np.searchsorted(rv, x, side='left'); hi = np.searchsorted(rv, x, side='right')
+    q = ((lo + hi) / 2 + 0.5) / (len(rv) + 1)
+    return norm.ppf(np.clip(q, eps, 1 - eps))
+
+
+def tail_excess(rv, x):
+    """Tie-breaker for stars at the cap: how far x lies above the largest reference value (log1p of the excess in units
+    of the reference's 1-99% spread; the same below the smallest value). Zero for stars inside the reference range.
+    Only used as the last sort key."""
+    sp = max(float(np.quantile(rv, 0.99) - np.quantile(rv, 0.01)), 1e-9)
+    return np.log1p(np.maximum(np.maximum(x - rv[-1], rv[0] - x), 0.0) / sp)
+
+
 def events_of(r, with_rb=False):
     out = []
     for nm in ('dip', 'brt'):
@@ -121,8 +139,8 @@ def main():
     # quarters vs 12% overall), and a mean/MAD re-centring is not enough: short-data stars have heavier tails
     # (slow_brt p99 1.64 at n_good 14-15.5k vs 1.38 at full length). So each feature is rank-normalized against
     # the reference stars holding a similar amount of data (n_good quantile bins, --nbins, each >= --minbin
-    # reference stars). The clip is the same for every bin (0.5/(minbin+1), v2.2), with ties beyond it broken by rank.
-    from scipy.stats import norm, rankdata
+    # reference stars). The cap is the same for every bin (1/(minbin+1), v2.3).
+    from scipy.stats import rankdata
     # v2.1: the reference ("normal") sample can leave out the stars an earlier pass labelled glitch?. The glitch labels
     # do not depend on the score, but they fire far more on full-length stars (67% vs 43% of the top 3000: the
     # strongest events in 17 quarters are mostly instrumental), so ranking against a reference that still holds them
@@ -148,22 +166,20 @@ def main():
     nref_min = min(int(np.sum((b == k) & isref)) for k in np.unique(b))
     if nref_min < a.minbin:   # only possible when the whole reference sample is smaller than --minbin
         print(f'WARNING: {nref_min} reference stars in the only bin, below --minbin {a.minbin}; clip set from {nref_min}', file=sys.stderr)
-    # v2.2: one clip for every bin, set by --minbin (or the sample size when smaller), so the largest normal score
-    # is the same for a 1,500-star and a 3,000-star bin: the same conditional percentile gives the same Z whatever
-    # the bin size. Beyond the clip quantile Z still grows with the percentile, by less than 0.5.
-    eps = 0.5 / (min(a.minbin, nref_min) + 1)
+    # v2.3: one cap for every bin, set by --minbin (or the sample size when smaller). A star at or beyond a bin's
+    # largest reference value gets exactly the same normal score, norm.ppf(1 - 1/(minbin+1)), whether its bin holds
+    # 1,500 or 3,000 reference stars (v2.2 added a percentile-dependent tail on top of the clip, which scored a unique
+    # maximum about 0.25 higher in a 3,000-star bin). Below the cap the score is the plain rank percentile. Stars
+    # that tie at the cap keep their order through tail_excess() below, used only as the last sort key.
+    eps = 1.0 / (min(a.minbin, nref_min) + 1)
     Z = np.empty_like(X)
+    tailx = np.zeros(n)
     for k in np.unique(b):
         m = b == k; mr = m & isref
         for j in range(X.shape[1]):
             rv = np.sort(X[mr, j])
-            lo = np.searchsorted(rv, X[m, j], side='left'); hi = np.searchsorted(rv, X[m, j], side='right')
-            q = ((lo + hi) / 2 + 0.5) / (len(rv) + 1)
-            zz = norm.ppf(np.clip(q, eps, 1 - eps))
-            # beyond the clip the score keeps growing with the star's own percentile, linearly and by < 0.5, so Z is
-            # one monotone function of the conditional percentile in every bin (no rank-in-bin term)
-            zz = zz + 0.5 * np.clip(1 - (1 - q) / eps, 0, 1) - 0.5 * np.clip(1 - q / eps, 0, 1)
-            Z[m, j] = zz
+            Z[m, j] = normal_score(rv, X[m, j], eps)
+            tailx[m] += tail_excess(rv, X[m, j])
     print(f'{len(np.unique(b))} data-quantity bins, smallest {min(int(np.sum((b == k) & isref)) for k in np.unique(b))} reference stars', file=sys.stderr)
     # v2: per_frac is one-sided: a low periodic fraction is not weird (3.7k stars have per_frac < 0 from noise in
     # the variance subtraction, and drove 'per_frac -6' at the top of the unexplained list)
@@ -235,7 +251,7 @@ def main():
     p_if, p_ex = pr(s_if), pr(s_ex)
     # v2: the percentiles saturate for stars beyond every reference star; break those ties with the raw scores
     tb = (rankdata(s_if) + rankdata(s_ex)) / (2.0 * n)
-    order = np.lexsort((-tb, -np.round(weird, 6)))
+    order = np.lexsort((-tailx, -tb, -np.round(weird, 6)))
     zt = [int(np.sum(Z[:, j] >= Z[:, j].max() - 1e-9)) for j in range(Z.shape[1])]   # ties at the high (weird) end
     print('top-Z ties: ' + ' '.join(f'{FEATS[j]}={zt[j]}' for j in range(len(zt)) if zt[j] > 1), file=sys.stderr)
     print(f'top-|Z| ties per feature: max {max(zt)}, median {int(np.median(zt))}', file=sys.stderr)

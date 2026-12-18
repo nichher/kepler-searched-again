@@ -42,16 +42,18 @@ No new download of the whole sample was needed. Stage 1 reuses the brightening e
 * **Stage 2** (`stage2.py`). Within ±3 d, the light curve is fitted with a Paczyński curve on a line, a flare (FRED) on a line and an asymmetric Gaussian. An event passes with Δχ² > 100 over a line, Paczyński at least as good as a flare, rise/decay between 0.5 and 2, a good fit (reduced χ² < 3, or < 3% of the event's χ² left unexplained), SAP/PDC between 0.5 and 2, and the event not at a data gap. 34 stars pass.
 * **Stage 3** (`stage3.py`). The peak must be more than 2× the star's own 5–95% range in the rest of the quarter, which removes rotational maxima of spotted stars. The time from half maximum to peak must be at least 0.1 d, which removes flares. Without that rise-time cut, 9 of the 12 events left after the contrast cut were flares by eye, and the cut removes exactly those 9. **3 events remain.**
 * **Flipped-curve control.** The identical pipeline was run on the dip lists with the light curve negated: 452 → 38 → 22 → **19**. These are mostly real single eclipses and transits, including 3 KOIs and 5 more TCE stars. So the pipeline does find symmetric events, and the control is an upper bound on the false-positive rate.
-* **Injection recovery** (`inject.py`). There were 906 Paczyński injections into one random quarter of 151 random stars, with tE 0.05–3 d (log-uniform), u0 0.05–1 and peak S/N 5–300 (log-uniform). Each injected light curve was run through `weird_features.features()` and all three stages. Of the injections, 11% fell inside the mask. Recovery outside the mask is shown below as end-to-end / stage 1 only:
+* **Injection recovery** (`inject.py`, v2.3: production feature extraction on full-mission light curves). There were 1,002 Paczyński injections into the complete 17-quarter light curves of 167 random stars (6 each, at cadences drawn from the star's good data), with tE 0.05-3 d (log-uniform), u0 0.05-1 and peak S/N 5-300 (log-uniform, relative to the star's full-mission white noise). Each injected full-mission light curve went through the real `weird_features.features()` (on an uninjected file it reproduces the production row exactly), then production `star_select()` against the production event population, then stages 2 and 3 on the quarter slice that `qfetch.py` would download. Nothing is rescaled or synthesised: the earlier version built the production row from a quarter-level detection by rescaling the event significance with `noise_ppm` and adding 1 to `n_brt`, but production divides by the full-mission residual scatter, so it did not measure the production search. Of the injections, 12.2% fell inside the mask and count as lost in the "all" figure. The raw table is `data/anom_v2/injection_fullmission.csv` (injection parameters and outcome, no candidate stars; the 167 are random stars) and its summary is `injection_fullmission_summary.txt`. Recovery outside the mask is shown below as end-to-end / stage 1 only:
 
-| tE (d) | S/N 5–20 | S/N 20–60 | S/N 60–300 |
+| tE (d) | S/N 5-20 | S/N 20-60 | S/N 60-300 |
 |---|---|---|---|
-| 0.05–0.15 | 0.01 / 0.28 | 0.08 / 0.56 | 0.04 / 0.79 |
-| 0.15–0.5 | 0.17 / 0.31 | 0.40 / 0.75 | 0.54 / 0.80 |
-| 0.5–1.5 | 0.21 / 0.33 | 0.50 / 0.60 | 0.49 / 0.53 |
-| 1.5–3 | 0.06 / 0.08 | 0.32 / 0.37 | 0.38 / 0.44 |
+| 0.05-0.15 | 0.05 / 0.27 | 0.03 / 0.67 | 0.14 / 0.93 |
+| 0.15-0.5 | 0.20 / 0.46 | 0.56 / 0.86 | 0.57 / 0.77 |
+| 0.5-1.5 | 0.26 / 0.42 | 0.71 / 0.84 | 0.80 / 0.85 |
+| 1.5-3 | 0.05 / 0.05 | 0.54 / 0.62 | 0.70 / 0.80 |
 
-The search is sensitive to events with tE 0.15–1.5 d and S/N > 20, recovering about 50% of them. It is blind to tE < 0.15 d, because at 30-minute cadence those events look like flares and the rise-time cut removes them. It is weak above tE ~ 1.5 d, because the 3-day running median inside the feature code flattens longer events.
+**Measured completeness** (the share of injected events that the whole production chain of stage 1, 2 and 3 keeps): **58.5% (226/386, 95% Wilson interval 54-63%) for tE 0.15-1.5 d and S/N > 20, counting events inside the mask as lost; 67.1% (226/337, 62-72%) outside the mask; 34% over the whole injected range.** This is conditional on the event being a single, isolated Paczyński-like brightening on a star the production run measured. It is a sampled estimate on 167 stars, not an exhaustive one. (The v2.2 "43% end-to-end" and the older "about 50%" came from the quarter-level approximation and should not be quoted.)
+
+The search is sensitive to events with tE 0.15-1.5 d and S/N > 20, recovering about 60% of them. It is blind to tE < 0.15 d, because at 30-minute cadence those events look like flares and the rise-time cut removes them. It is weak above tE ~ 1.5 d, because the 3-day running median inside the feature code flattens longer events.
 
 **Result: no credible microlensing event.** None of the 3 surviving brightenings has a Paczyński shape; they are flat-topped or boxy, and their fits sit at the low-magnification bound (u0 = 3). The brightening side yields 3 events against 19 in the dip control, so there is no excess of symmetric brightenings. The 3 events are kept in the private leads list for pixel-level checks. One of them looks like a single self-lensing pulse.
 
@@ -65,7 +67,7 @@ python3 tools/analysis/single_event/stage1.py features.csv weird_full_intervals.
 python3 tools/analysis/single_event/stage2.py q_brt.csv LCDIR 1 s2_brt.csv
 python3 tools/analysis/single_event/stage2.py q_dip.csv LCDIR_DIP -1 s2_dip.csv
 python3 tools/analysis/single_event/stage3.py s2_brt.csv LCDIR s2_dip.csv LCDIR_DIP
-python3 tools/analysis/single_event/inject.py INJ_LCDIR weird_full_intervals.csv 6 SEED inj.csv
+python3 tools/analysis/single_event/inject.py FULLDIR weird_full_intervals.csv 6 SEED inj.csv features.csv   # FULLDIR: <kic>.npz full-mission caches (weird_fetch.py)
 python3 tools/analysis/single_event/injsum.py inj.csv
 ```
 
@@ -76,3 +78,9 @@ python3 tools/analysis/single_event/injsum.py inj.csv
 * **BKJD 996.3 and 1446.1 are not spacecraft events.** The "shared" partners are on-ephemeris eclipses of known EBs and KOIs (see `data/glitch_mask/reviewed_epochs.csv` on branch glitch-mask), so the stars the review called instrumental because of them are unexplained again.
 * New top-20 unexplained stars checked by eye: mostly red-giant semi-regular variables and pulsators with seasonal noise. Two odd cases go to the private leads list.
 * Gemini review fixes (2026-12-17): stage1 `nshared` now counts unique other stars, so a star's own second event no longer counts as another star. This adds 2 stage-1 brightenings, and both fail stage 2. Mask intervals are now merged on load; the current mask has no overlapping intervals, so nothing changed. Bin merging now repeats until every bin holds at least `minbin` reference stars, empty bins included, which removes a possible IndexError. The rescore gives an identical top-300 unexplained list.
+
+## v2.3 review fixes (2026-12-18)
+
+* **Bin-size dependence of the cap.** v2.2 clipped at 0.5/(minbin+1) but then added a tail term that depends on the star's percentile in its own bin, so a unique maximum scored about 0.25 Z higher in a 3,000-star bin than in a 1,500-star bin. Now the cap is 1/(minbin+1) for every bin: a star at or beyond the largest reference value gets the identical Z (norm.ppf(1 - 1/(minbin+1)) = 3.2) in any bin of at least `minbin` reference stars, and below the cap Z is the plain rank percentile. Stars tied at the cap are ordered by their raw excess over the bin's reference range (`tail_excess`, the last sort key only; it does not enter any score). Regression test: `test_cap_is_independent_of_bin_size`. The top-|Z| tie counts per feature are now larger (median 195; they are the stars beyond the reference range, tied by construction).
+* **Injection completeness** is now measured with production full-mission feature extraction (section 2). `merged_row` and its test are gone; `test_injection_uses_production_full_mission_significance` checks that a 30-sigma injection measures ~29 sigma on a quiet star and under 12 on a star with 5x red-noise scatter.
+* **Re-ranking** (`--two-pass`): 295 of the top-300 unexplained stars are unchanged; the top-20 unexplained list changes by 3 stars (leaving 8357820, 6948783, 8916411; entering 7957374, 8427273, 11350954, all short or seasonal-noise stars, none a candidate lead). The private leads keep their places.

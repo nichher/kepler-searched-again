@@ -44,3 +44,23 @@ def test_v2():
     assert short < 0.25, short                                # 12.5% of the sample is short; old scoring put most at the top
     w = [x['weirdness'] for x in r[:50]]
     assert len(set(w)) > 40                                   # no saturated block of ties at the top
+
+
+def test_cap_is_independent_of_bin_size():
+    """A unique maximum scores the same in a 1,500-star and a 3,000-star bin (v2.2 scored it ~0.25 higher in the bigger one)."""
+    import numpy as np
+    sys.path.insert(0, os.path.dirname(SCORE))
+    from weird_score import normal_score, tail_excess
+    rng = np.random.default_rng(5)
+    M = 1500; eps = 1.0 / (M + 1)
+    small = np.sort(rng.normal(size=1500)); big = np.sort(rng.normal(size=3000))
+    for x in (np.array([50.0]), np.array([small[-1]])):          # a star beyond every reference value, and the reference maximum
+        zs = normal_score(small, x, eps)[0]
+        zb = normal_score(big, x if x[0] > 10 else np.array([big[-1]]), eps)[0]
+        assert abs(zs - zb) < 1e-12, (zs, zb)
+    zlow = normal_score(small, np.array([-50.0]), eps)[0]
+    assert abs(zlow + normal_score(big, np.array([50.0]), eps)[0]) < 1e-12   # symmetric
+    # below the cap Z is the plain rank percentile: the second-from-top of 3,000 is lower than the top
+    assert normal_score(big, np.array([big[-2]]), eps)[0] <= normal_score(big, np.array([big[-1]]), eps)[0]
+    # stars tied at the cap keep their order through the tie-breaker
+    assert tail_excess(big, np.array([60.0]))[0] > tail_excess(big, np.array([20.0]))[0] > 0 == tail_excess(big, np.array([0.0]))[0]
