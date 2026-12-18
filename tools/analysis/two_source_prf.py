@@ -618,10 +618,13 @@ def draw_positions(tp, draw, ids_all, tpf_radius, qi):
     return tp.positions(sky, pixoff)
 
 
-def verdict_from_draws(S, ids, target_id, cl=0.95, zmin=3.0, z_floor_err=None, small=None):
+def verdict_from_draws(S, ids, target_id, cl=0.95, zmin=3.0, z_floor_err=None, small=None, cap=None):
     """S: dict sid -> array (D,) of signed signal in each draw (position/PRF/noise ensemble).
     Winner of a draw = source with the largest signal. A host is called only if it wins >= cl of the draws AND
-    its mean signal is >= zmin x max(ensemble sigma, z_floor_err[sid]). Returns a dict."""
+    its mean signal is >= zmin x max(ensemble sigma, z_floor_err[sid]). cap[sid] = the most signal the source can
+    physically carry (its own flux: a dip cannot be deeper than 100 %); a draw in which a source's signal exceeds
+    its cap does not count that source as a candidate winner (this keeps an unconstrained faint source in a crowded
+    stamp, whose noise is +-thousands of e-/s, from 'winning' by chance). Returns a dict."""
     ids = [s for s in ids if s in S]
     fin = np.all([np.isfinite(S[s]) for s in ids], axis=0)           # one common mask: a NaN draw is dropped for everyone
     if small is not None:
@@ -630,9 +633,15 @@ def verdict_from_draws(S, ids, target_id, cl=0.95, zmin=3.0, z_floor_err=None, s
     M = np.array([S[s] for s in ids])
     if M.ndim < 2 or M.shape[1] == 0:
         return dict(frac_win={}, n_draws=0, verdict='INCONCLUSIVE', best=None, best_frac=0.0, z=0.0, cl=cl, zmin=zmin)
-    win = np.argmax(M, axis=0)
+    Me = M.copy()
+    if cap:
+        for j, sid in enumerate(ids):
+            if sid in cap:
+                Me[j, M[j] > max(cap[sid], 0.0)] = -np.inf
+    none = np.all(~np.isfinite(Me), axis=0)
+    win = np.where(none, -1, np.argmax(Me, axis=0))
     frac = {s: float(np.mean(win == j)) for j, s in enumerate(ids)}
-    res = dict(frac_win=frac, n_draws=int(M.shape[1]))
+    res = dict(frac_win=frac, n_draws=int(M.shape[1]), frac_no_eligible=float(np.mean(none)))
     if small is not None and small.any():
         res['frac_win_small_offsets'] = {s: float(np.mean(win[small] == j)) for j, s in enumerate(ids)}
         res['n_small'] = int(small.sum())
@@ -1010,8 +1019,9 @@ def analyze(a, sources, tpfs, cachedir):
     okd = np.all([np.isfinite(S_ens[c]) for c in cs], axis=0)
     mmax = np.array([max([math.hypot(*draws[d]['sky'][c]) for c in cs if c != tid] or [0.0]) for d in range(len(draws))])
     floors = {c: (max(comb[c].get('err_offphase') or 0.0, 0.0) if a.mode == 'transit' else 0.0) for c in cs}
-    ens = verdict_from_draws({c: S_ens[c][okd] for c in cs}, cs, label_id, a.cl, a.zmin, floors, (mmax <= 0.1)[okd])
-    noise_only = verdict_from_draws({c: S_noise[c] for c in cs}, cs, label_id, a.cl, a.zmin, floors)
+    caps = {c: float(comb[c]['med_flux']) for c in cs}
+    ens = verdict_from_draws({c: S_ens[c][okd] for c in cs}, cs, label_id, a.cl, a.zmin, floors, (mmax <= 0.1)[okd], caps)
+    noise_only = verdict_from_draws({c: S_noise[c] for c in cs}, cs, label_id, a.cl, a.zmin, floors, None, caps)
     ens['n_draws_ok'] = int(okd.sum())
     ens['noise_only'] = noise_only
     ens['signal_mean'] = {c: float(np.mean(S_ens[c][okd])) for c in cs}

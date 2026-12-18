@@ -241,6 +241,19 @@ def test_verdict_nan_draw_dropped_for_every_source():
     assert ts.verdict_from_draws({'t': np.full(5, np.nan), 'n': np.zeros(5)}, ['t', 'n'], 't')['verdict'] == 'INCONCLUSIVE'
 
 
+def test_unconstrained_faint_source_cannot_win_by_noise():
+    """Crowded stamp: a source with ~0 flux and +-1000 e-/s noise would 'win' ~half of the draws. The flux cap
+    (a dip cannot be deeper than the source's own flux) removes it."""
+    rng = np.random.default_rng(3)
+    D = 200
+    S = {'t': 80 + rng.normal(0, 10, D), 'junk': rng.normal(0, 1000, D), 'n': rng.normal(0, 10, D)}
+    no_cap = ts.verdict_from_draws(S, ['t', 'junk', 'n'], 't')
+    assert no_cap['frac_win']['junk'] > 0.3 and no_cap['verdict'] == 'INCONCLUSIVE'
+    v = ts.verdict_from_draws(S, ['t', 'junk', 'n'], 't', cap={'t': 20000., 'junk': 3.0, 'n': 5000.})
+    assert v['frac_win']['junk'] < 0.05
+    assert v['frac_win']['t'] > 0.9 and v['frac_no_eligible'] < 0.05
+
+
 # ---------------------------------------------------------------- 2. errors
 def test_block_bootstrap_error_exceeds_iid_for_red_noise():
     rng = np.random.default_rng(4)
