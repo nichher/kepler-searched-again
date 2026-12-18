@@ -31,6 +31,10 @@
 #include <new>
 #include <vector>
 
+#define KGS_FN __device__ __host__ __forceinline__
+#define KGS_SHIFT KF_SHIFT
+#include "kfold_gapskip.h"
+
 namespace certified_fold {
 
 constexpr int MAX_EVENTS = 4096;
@@ -259,7 +263,8 @@ void screen_kernel(
     Q step,
     int min_ses,
     Candidates *__restrict__ lists,
-    int2 *__restrict__ dense)
+    int2 *__restrict__ dense,
+    kgs_runs runs)
 {
     const int p = (int)blockIdx.x;
     const int t = (int)threadIdx.x;
@@ -293,7 +298,22 @@ void screen_kernel(
     __shared__ int shared_count;
     __shared__ int shared_ids[SPARSE_CAP];
 
+    // Gap skipping (src/kfold_gapskip.h): event ranges that are zero-weight samples for every phase of
+    // this period are not read. Same sums bit for bit; one thread works the segments out per period.
+    __shared__ int seg_begin[KGS_MAX_RUNS];
+    __shared__ int seg_end[KGS_MAX_RUNS];
+    __shared__ int seg_closed;
+    __shared__ int seg_open;
+
     if (t == 0) {
+        int nc = 0, op = 0;
+        if (runs.count > 0) {
+            int kb[KGS_MAX_RUNS], ke[KGS_MAX_RUNS];
+            nc = kgs_segments(&runs, P, phase_position<UNIT>(plan.end - 1, step) + KF_HALF, kb, ke, &op);
+            for (int r = 0; r < nc; ++r) { seg_begin[r] = kb[r]; seg_end[r] = ke[r]; }
+        }
+        seg_closed = nc;
+        seg_open = op;
         shared_hi = float_key(-CUDART_INF_F);
         shared_neg_lo = float_key(-CUDART_INF_F);
         shared_zero = (plan.signed_m < 0)
@@ -309,6 +329,9 @@ void screen_kernel(
 
     int first_zero = INT_MAX;
 
+    const int nclosed = seg_closed;
+    const int open_from = seg_open;
+
     for (int i = t; i < plan.end; i += T) {
         Acc a0, a1;
         a0.init();
@@ -316,7 +339,46 @@ void screen_kernel(
         if constexpr (UNIT && U != 0) {
             accumulate_unit<U, TABLE, POLICY>(packed, offsets, i, m - 1 + (int)(i <= last_full_phase), P, a0, a1);
         } else {
-        Q q = phase_position<UNIT>(i, step) + KF_HALF;
+        const Q q0 = phase_position<UNIT>(i, step) + KF_HALF;
+
+        // Closed segments: every event exists for every phase (no end-of-data test). Event j goes to
+        // a0 when j is even and to a1 when j is odd, as in the plain loop below.
+        for (int r = 0; r < nclosed; ++r) {
+            int j = seg_begin[r];
+            const int je = seg_end[r];
+            Q qs = q0 + (Q)j * P;
+
+            if ((j & 1) && j < je) {
+                a1.add(read_packed(packed, qs));
+                qs += P;
+                ++j;
+            }
+
+            for (; j + 2 <= je; j += 2) {
+                float2 x0 = read_packed(packed, qs);
+                qs += P;
+                float2 x1 = read_packed(packed, qs);
+                qs += P;
+                a0.add(x0);
+                a1.add(x1);
+            }
+
+            if (j < je) {
+                a0.add(read_packed(packed, qs));
+            }
+        }
+
+        // Open last segment, from event open_from to the end of the data (INT32_MAX: nothing left).
+        Q q = limit + 1;
+
+        if (open_from != INT_MAX) {
+            q = q0 + (Q)open_from * P;
+
+            if ((open_from & 1) && q <= limit) {
+                a1.add(read_packed(packed, q));
+                q += P;
+            }
+        }
 
         // q is biased by KF_HALF throughout.
         //
@@ -758,7 +820,8 @@ static int launch_batch(
     int min_ses,
     Candidates *lists,
     int2 *dense,
-    Output *out)
+    Output *out,
+    const kgs_runs &runs)
 {
     if (step == KF_ONE) {
         static int tu = -1, tt = 0, tp = 0;
@@ -772,7 +835,7 @@ static int launch_batch(
         const size_t sh = (size_t)MAX_EVENTS * sizeof(int);
 #define KR_SV(U_, TB_, PO_) do { auto kf = screen_kernel<T, true, U_, TB_, PO_>; \
             if (TB_) cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sh); \
-            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense); } while (0)
+            kf<<<np, T, TB_ ? sh : 0>>>(packed, plans, last, step, min_ses, lists, dense, runs); } while (0)
         if (tu == 0) KR_SV(0, false, 0);
         else if (tu == 4 && !tt && !tp) KR_SV(4, false, 0);
         else if (tu == 4 && !tt && tp) KR_SV(4, false, 2);
@@ -786,7 +849,7 @@ static int launch_batch(
     } else {
         screen_kernel<T, false><<<np, T>>>(
             packed, plans, last, step,
-            min_ses, lists, dense);
+            min_ses, lists, dense, runs);
     }
 
     CF_CUDA(cudaGetLastError());
@@ -916,6 +979,23 @@ static int run(
         hh[i] = __floats2half2_rn(x, y);
     }
 
+    // Zero-weight runs of the packed data (both halves +-0): what the screen may skip (kfold_gapskip.h).
+    // KR_SCREEN_GAPSKIP=0 turns it off (timing comparisons; results are the same either way).
+    kgs_runs runs;
+    runs.count = 0;
+    for (int k = 0; k < KGS_MAX_RUNS; ++k) runs.start[k] = runs.end[k] = 0;
+    {
+        static int gapskip = getenv("KR_SCREEN_GAPSKIP") ? atoi(getenv("KR_SCREEN_GAPSKIP")) : 1;
+        if (gapskip) {
+            std::vector<unsigned char> zero((size_t)n);
+            for (int i = 0; i < n; ++i) {
+                float2 v = __half22float2(hh[i]);
+                zero[i] = (v.x == 0.0f && v.y == 0.0f);
+            }
+            kgs_find_runs(zero.data(), n, &runs);
+        }
+    }
+
     std::vector<Output> results((size_t)n_periods);
 
     static thread_local CachedBuffer<float2> df;
@@ -968,12 +1048,12 @@ static int run(
             status = launch_batch<128>(
                 dh.p, df.p, dp.p + base, nb,
                 last, step, min_ses,
-                dc.p, dense.p, dout.p + base);
+                dc.p, dense.p, dout.p + base, runs);
         } else {
             status = launch_batch<256>(
                 dh.p, df.p, dp.p + base, nb,
                 last, step, min_ses,
-                dc.p, dense.p, dout.p + base);
+                dc.p, dense.p, dout.p + base, runs);
         }
 
         if (status != 0)
