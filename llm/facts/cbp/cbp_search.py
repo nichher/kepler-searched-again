@@ -1,0 +1,247 @@
+"""Circumbinary-planet (CBP) transit pilot: remove a Kepler eclipsing binary's eclipses, detrend the residuals
+and search them for individual transit-like dips with a box matched filter. Circumbinary transits are not
+strictly periodic, so each event is kept on its own; grouping into candidate planets is done afterwards
+(cbp_group.py).
+
+Per star:
+  1. PDCSAP, SAP_QUALITY == 0, each quarter divided by its median.
+  2. Binary model: the light curve folded on the catalogue period and median-binned (~30 min bins); the
+     flux is divided by it (removes ellipsoidal/reflection/eclipse shape).
+  3. Eclipse windows: bins where the folded model sits significantly below 1; each window is widened by
+     max(0.5 x its width, ETV_PAD_H hours) on both sides to absorb eclipse timing variations and masked.
+  4. Shared-glitch mask (data/glitch_mask) intervals removed.
+  5. Biweight detrend (wotan, 1.5 d window) of what is left.
+  6. Box filter on the regular long-cadence grid for several durations; each width's significance is
+     depth / (1.4826 x MAD of all box depths at that width), so red noise sets its own scale.
+  7. Local maxima above SNR_MIN, merged across widths (highest SNR within +-0.5 d kept).
+  The same is run on the flipped residuals (2 - f) as the false-alarm control.
+
+Usage: cbp_search.py SAMPLE.csv LCDIR GLITCH.csv OUT.csv [nproc]
+SAMPLE.csv columns: kic, period, bjd0 (BJD - 2400000), ... Output: one row per event (both signs).
+"""
+import csv, os, sys, numpy as np
+from concurrent.futures import ProcessPoolExecutor
+
+CAD = 0.0204336            # Kepler long cadence, days
+WIDTHS = [4, 6, 8, 12, 16, 24, 36]   # cadences: 2 h .. 18 h
+SNR_MIN = 5.0
+ETV_PAD_H = 3.0
+DETREND_WIN = 1.5
+
+
+def load_mask(path):
+    iv = sorted((float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(path)))
+    return np.array([a for a, b in iv]), np.array([b for a, b in iv])
+
+
+def in_intervals(t, st, en):
+    k = np.searchsorted(st, t, side='right') - 1
+    ok = k >= 0
+    out = np.zeros(t.size, bool)
+    out[ok] = t[ok] <= en[k[ok]]
+    return out
+
+
+def binary_model(t, f, P, t0):
+    nb = max(64, int(round(P * 48)))            # 30 min bins
+    ph = np.mod((t - t0) / P, 1.0)
+    b = np.minimum((ph * nb).astype(int), nb - 1)
+    order = np.argsort(b, kind='stable')
+    bs, fs = b[order], f[order]
+    edges = np.searchsorted(bs, np.arange(nb + 1))
+    med = np.full(nb, np.nan)
+    cnt = np.diff(edges)
+    for i in range(nb):
+        if cnt[i] >= 3:
+            med[i] = np.median(fs[edges[i]:edges[i + 1]])
+    good = np.isfinite(med)
+    if good.sum() < nb // 4:
+        return None
+    # fill empty bins circularly
+    idx = np.arange(nb)
+    med = np.interp(idx, idx[good], med[good], period=nb)
+    return med, nb, cnt, ph, b
+
+
+def eclipse_windows(med, nb, cnt, f_resid_sigma, P, k_sig=0.5):
+    """Bins significantly below the out-of-eclipse level -> list of (phase_start, phase_end) windows."""
+    base = np.median(med)
+    s = f_resid_sigma / np.sqrt(np.maximum(cnt, 1))
+    low = (base - med) > np.maximum(5 * s, k_sig * f_resid_sigma)
+    # contiguous runs, circular
+    if not low.any():
+        return []
+    if low.all():
+        return [(0.0, 1.0)]
+    d = np.diff(np.concatenate([[0], low.astype(int), [0]]))
+    starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
+    wins = [(a / nb, b / nb) for a, b in zip(starts, ends)]
+    if len(wins) > 1 and low[0] and low[-1]:           # run wraps through phase 0
+        a0, b0 = wins.pop(0)
+        a1, b1 = wins.pop(-1)
+        wins.append((a1, b0 + 1.0))
+    # pad: max(0.5 x width, ETV_PAD_H) on each side, in phase
+    out = []
+    for a, b in wins:
+        w = b - a
+        pad = max(0.5 * w, ETV_PAD_H / 24.0 / P)
+        out.append((a - pad, b + pad))
+    return out
+
+
+def in_windows(ph, wins):
+    m = np.zeros(ph.size, bool)
+    for a, b in wins:
+        for k in (-1, 0, 1):
+            m |= (ph >= a + k) & (ph < b + k)
+    return m
+
+
+def box_events(t, f, gaps_t, sign):
+    """f detrended (1 = baseline). sign=+1 searches dips, -1 searches the flipped curve."""
+    x = (1.0 - f) * sign                       # positive = dip in the searched sense
+    i = np.round((t - t[0]) / CAD).astype(int)
+    n = i[-1] + 1
+    g = np.zeros(n); v = np.zeros(n)
+    g[i] = x; v[i] = 1.0
+    cg = np.concatenate([[0], np.cumsum(g)]); cv = np.concatenate([[0], np.cumsum(v)])
+    tgrid = t[0] + np.arange(n) * CAD
+    found = []
+    for w in WIDTHS:
+        if n <= w:
+            continue
+        s = cg[w:] - cg[:-w]; c = cv[w:] - cv[:-w]
+        ok = c >= 0.75 * w
+        d = np.full(s.size, np.nan); d[ok] = s[ok] / c[ok]
+        if ok.sum() < 50:
+            continue
+        # local zero point and scale in ~30 d chunks so a noisy stretch does not dominate
+        snr = np.full(s.size, -np.inf)
+        CH = 1470
+        for a in range(0, s.size, CH):
+            sl = slice(max(0, a - CH // 2), min(s.size, a + CH + CH // 2))
+            dd = d[sl][ok[sl]]
+            if dd.size < 3 * w + 20:
+                continue
+            m0 = np.median(dd)
+            sc = 1.4826 * np.median(np.abs(dd - m0))
+            if not sc > 0:
+                continue
+            seg = slice(a, min(s.size, a + CH))
+            oo = ok[seg]
+            tmp = np.full(oo.size, -np.inf)
+            tmp[oo] = (d[seg][oo] - m0) / sc
+            snr[seg] = tmp
+        # local maxima above threshold, separated by >= w
+        cand = np.where(snr >= SNR_MIN)[0]
+        for k in cand:
+            lo, hi = max(0, k - w), min(snr.size, k + w + 1)
+            if snr[k] < np.max(snr[lo:hi]):
+                continue
+            tc = tgrid[k] + (w - 1) * CAD / 2
+            found.append((tc, w * CAD * 24, d[k], snr[k], c[k] / w))
+    # merge across widths: keep highest SNR within +-0.5 d
+    found.sort(key=lambda r: -r[3])
+    keep = []
+    for r in found:
+        if all(abs(r[0] - q[0]) > 0.5 for q in keep):
+            keep.append(r)
+    out = []
+    for tc, dur_h, depth, snr, frac in keep:
+        edge = np.min(np.abs(gaps_t - tc)) if gaps_t.size else 99.0
+        out.append(dict(t=round(tc, 4), dur_h=round(dur_h, 2), depth_ppm=round(depth * 1e6, 1),
+                        snr=round(float(snr), 2), cover=round(float(frac), 2), gap_dist_d=round(float(edge), 2)))
+    return out
+
+
+def run_star(args):
+    row, lcdir, mask = args
+    from wotan import flatten
+    kic = int(row['kic']); P = float(row['period']); t0 = float(row['bjd0']) - 54833.0
+    p = os.path.join(lcdir, f'{kic}.npz')
+    if not os.path.exists(p):
+        return kic, 'no-lc', []
+    z = np.load(p)
+    t, f, q, qu = z['time'], z['pdc'], z['qual'], z['quarter']
+    ok = np.isfinite(t) & np.isfinite(f) & (q == 0) & (qu > 0)      # Q0 (10 d commissioning) dropped
+    t, f, qu = t[ok], f[ok], qu[ok]
+    if t.size < 2000:
+        return kic, 'short', []
+    for qq in np.unique(qu):
+        m = qu == qq
+        f[m] = f[m] / np.median(f[m])
+    o = np.argsort(t); t, f, qu = t[o], f[o], qu[o]
+    inj = []
+    if os.environ.get('CBP_INJ'):
+        # injection test: 3 box transits per star at random times, depth log-uniform 200-5000 ppm,
+        # duration 3-15 h (seeded by KIC so runs are reproducible)
+        rng = np.random.default_rng(kic + 1000 * int(os.environ['CBP_INJ']))
+        for _ in range(3):
+            tc = rng.uniform(t[0] + 1, t[-1] - 1)
+            dep = float(np.exp(rng.uniform(np.log(200e-6), np.log(5000e-6))))
+            dur = float(rng.uniform(3, 15)) / 24
+            f[np.abs(t - tc) < dur / 2] *= (1 - dep)
+            inj.append(dict(t=round(tc, 4), dur_h=round(dur * 24, 2), depth_ppm=round(dep * 1e6, 1), snr=0,
+                            cover=0, gap_dist_d=0, kind='inj', phase=round(float(np.mod((tc - t0) / P, 1.0)), 4),
+                            kic=kic))
+    bm = binary_model(t, f, P, t0)
+    if bm is None:
+        return kic, 'fold-fail', []
+    med, nb, cnt, ph, b = bm
+    r = f / med[b]
+    sig = 1.4826 * np.median(np.abs(r - np.median(r)))
+    # raise the eclipse threshold for spotted/variable binaries until the windows stay reasonable
+    for k_sig in (0.5, 1.0, 2.0, 4.0):
+        wins = eclipse_windows(med, nb, cnt, sig, P, k_sig)
+        ecl = in_windows(ph, wins)
+        if ecl.mean() <= 0.25 and len(wins) <= 4:
+            break
+    gl = in_intervals(t, *mask)
+    keep = ~ecl & ~gl
+    ecl_frac = float(ecl.mean())
+    if keep.sum() < 2000 or ecl_frac > 0.5:
+        return kic, f'eclipse-mask {ecl_frac:.2f}', []
+    t1, r1 = t[keep], r[keep]
+    fl = flatten(t1, r1, method='biweight', window_length=DETREND_WIN, edge_cutoff=0.0, break_tolerance=0.5)
+    good = np.isfinite(fl)
+    t1, fl = t1[good], fl[good]
+    # 3-point running median: removes single-cadence spikes (cosmic rays, flares' peaks) of either sign;
+    # every box width searched is >= 4 cadences, so real transits survive
+    from scipy.ndimage import median_filter
+    fl = median_filter(fl, size=3, mode='nearest')
+    dt = np.diff(t1)
+    gaps_t = np.concatenate([t1[:-1][dt > 0.5], t1[1:][dt > 0.5]])
+    ev = []
+    for sign, lab in ((1, 'dip'), (-1, 'flip')):
+        for e in box_events(t1, fl, gaps_t, sign):
+            # phase relative to the binary and distance from the nearest masked eclipse window
+            e.update(kic=kic, kind=lab, phase=round(float(np.mod((e['t'] - t0) / P, 1.0)), 4))
+            ev.append(e)
+    for e in inj:
+        e['masked'] = int(in_windows(np.array([e['phase']]), wins)[0] or in_intervals(np.array([e['t']]), *mask)[0]
+                          or np.min(np.abs(t1 - e['t'])) > 0.1)
+        e['cover'] = e.pop('masked')
+    ev += inj
+    noise = 1.4826 * np.median(np.abs(fl - np.median(fl)))
+    return kic, f'ok n={t1.size} ecl={ecl_frac:.3f} nwin={len(wins)} rms={noise*1e6:.0f}', ev
+
+
+def main():
+    sample, lcdir, maskf, outf = sys.argv[1:5]
+    nproc = int(sys.argv[5]) if len(sys.argv) > 5 else 2
+    mask = load_mask(maskf)
+    rows = list(csv.DictReader(open(sample)))
+    fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d']
+    stat = open(outf.replace('.csv', '_status.txt'), 'w')
+    with open(outf, 'w', newline='') as fo, ProcessPoolExecutor(nproc) as ex:
+        w = csv.DictWriter(fo, fieldnames=fields)
+        w.writeheader()
+        for kic, st, ev in ex.map(run_star, [(r, lcdir, mask) for r in rows]):
+            print(kic, st, len(ev), file=stat, flush=True)
+            for e in ev:
+                w.writerow({k: e[k] for k in fields})
+            fo.flush()
+
+
+if __name__ == '__main__':
+    main()
