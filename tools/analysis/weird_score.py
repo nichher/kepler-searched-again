@@ -70,6 +70,13 @@ def main():
         for m in csv.DictReader(open(a.mask)):
             ivals.append((float(m['start_bkjd']), float(m['end_bkjd'])))
         ivals.sort()
+        merged = []                                   # merge overlapping or nested intervals so the binary search is valid
+        for lo_, hi_ in ivals:
+            if merged and lo_ <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi_))
+            else:
+                merged.append((lo_, hi_))
+        ivals = merged
     starts = np.array([v[0] for v in ivals]); ends = np.array([v[1] for v in ivals])
 
     def in_mask(t):
@@ -125,14 +132,15 @@ def main():
     ng = np.array([float(r['n_good']) for r in rows])
     edges = np.unique(np.quantile(ng[isref], np.linspace(0, 1, a.nbins + 1)))
     b = np.clip(np.searchsorted(edges, ng, side='right') - 1, 0, len(edges) - 2)
-    for k in range(len(edges) - 2, 0, -1):        # merge bins with too few reference stars into the bin below
-        if np.sum((b == k) & isref) < a.minbin:
-            b[b == k] = k - 1
-    for k in range(len(edges) - 1):               # a too-small lowest bin merges upward
-        if 0 < np.sum((b == k) & isref) < a.minbin:
-            up = b[b > k]
-            if len(up): b[b == k] = up.min()
-        break
+    # merge every bin holding fewer than --minbin reference stars (empty ones included) into its neighbour,
+    # repeating until all bins are big enough (a bin with no reference stars would leave nothing to rank against)
+    while True:
+        ks = np.unique(b); cnt = {int(k): int(np.sum((b == k) & isref)) for k in ks}
+        small = [k for k in ks if cnt[int(k)] < a.minbin]
+        if not small or len(ks) == 1: break
+        k = int(small[0]); i = int(np.searchsorted(ks, k))
+        nb = int(ks[i - 1]) if i > 0 else int(ks[i + 1])
+        b[b == k] = nb
     Z = np.empty_like(X)
     for k in np.unique(b):
         m = b == k; mr = m & isref

@@ -19,9 +19,11 @@ def toks(s):
     return out
 rows = [r for r in csv.DictReader(open(feat)) if r.get('status') == 'ok']
 # all event times (both signs, all stars) for the same-time check
-allt = np.sort(np.array([e[0] for r in rows for nm in ('dip', 'brt') for e in toks(r[f'{nm}_top'])]))
-def nshared(t, w=0.25):
-    return int(np.searchsorted(allt, t + w) - np.searchsorted(allt, t - w)) - 1
+_ev = sorted((e[0], int(r['kic'])) for r in rows for nm in ('dip', 'brt') for e in toks(r[f'{nm}_top']))
+allt = np.array([x[0] for x in _ev]); allk = np.array([x[1] for x in _ev])
+def nshared(t, kic, w=0.25):   # number of OTHER stars (unique KICs) with an event within +-w d
+    lo, hi = np.searchsorted(allt, t - w), np.searchsorted(allt, t + w)
+    return len(set(allk[lo:hi].tolist()) - {kic})
 # local background: events per 0.5 d in +-15 d
 def bkg(t):
     return (np.searchsorted(allt, t + 15) - np.searchsorted(allt, t - 15)) / 60.0
@@ -54,7 +56,7 @@ for nm in ('brt', 'dip'):
         if e1[3] > 0.2:
             continue
         cnt['notrb'] += 1
-        k = nshared(e1[0]); lam = max(bkg(e1[0]), 0.5)
+        k = nshared(e1[0], int(r['kic'])); lam = max(bkg(e1[0]), 0.5)
         if poisson.sf(k - 1, lam) < 1e-3:
             continue
         cnt['notshared'] += 1
