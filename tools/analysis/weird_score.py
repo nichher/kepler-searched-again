@@ -9,9 +9,10 @@ units). Two scores are combined:
 weirdness = mean of the two percentile ranks (100 = the strangest star in the sample).
 
 Glitch checks attached to each star (shown, and used to mark rows; nothing is dropped silently):
-  shared    fraction of the star's five strongest events that coincide (within 0.5 d) with events in at least
-            --shared-min other stars of the sample: the same moment in many stars is the spacecraft, not the
-            star. Weighted toward the strongest event.
+  shared    share of the star's three strongest events that coincide (within 0.25 d) with events on
+            significantly more other stars than the local background (Poisson p < 1e-3): the same moment in
+            many stars is the spacecraft, not the star. Weights 1, 1/2, 1/3 with a fixed denominator, so the
+            value does not depend on how many events (how much data) the star has.
   rb        rolling-band flag fraction of the strongest events' cadences
   season    variability ratio between the CCDs the star lands on (season), from weird_features.py
 
@@ -25,25 +26,46 @@ from collections import defaultdict
 
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mask_util import Mask
+
 FEATS = ['amp_snr', 'skew', 'tail', 'vn', 'per_frac', 'fold_skew', 'res_amp', 'res_skew', 'n_dip', 'dip_max',
          'dip_cv', 'dip_aper', 'dip_dur', 'n_brt', 'brt_max', 'brt_cv', 'brt_aper', 'brt_dur', 'slow_brt', 'slow_dip', 'nonstat']
 LOGC = {'n_dip', 'n_brt', 'tail'}
 
 
-def events_of(r):
+def events_of(r, with_rb=False):
     out = []
     for nm in ('dip', 'brt'):
         for tok in (r.get(f'{nm}_top') or '').split(';'):
             if tok:
                 t, d, dur, rb = (float(x) for x in tok.split(':'))
-                out.append((t, d, nm))
+                out.append((t, d, nm, rb) if with_rb else (t, d, nm))
     return out
+
+
+TOPK = 3                                    # glitch shares look at the three strongest events only
+TOPW = [1.0 / (k + 1) for k in range(TOPK)]
+
+
+def top_share(flags):
+    """Weighted share of a star's TOPK strongest events that carry a flag (flags ordered strongest first).
+    The denominator is fixed (missing events count as unflagged), so the share does not depend on how many
+    events, i.e. how much data, the star has: one flagged strongest event gives 0.545 on any star."""
+    return sum(w for w, f in zip(TOPW, flags[:TOPK]) if f) / sum(TOPW)
+
+
+def early_pvalue(k, n, n_good, cad_before=2100.0):
+    """Binomial tail probability of >= k of a star's n stored events falling before BKJD 165 (Q0/Q1) when
+    events are spread evenly over its good cadences (about 2,100 long cadences lie before BKJD 165)."""
+    from scipy.stats import binom
+    p = min(1.0, cad_before / max(float(n_good), 1.0))
+    return float(binom.sf(k - 1, n, p)) if k > 0 else 1.0
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('features'); ap.add_argument('--koi'); ap.add_argument('--tce'); ap.add_argument('--known')
-    ap.add_argument('--shared-min', type=int, default=0, help='0: chosen from the sample size')
     ap.add_argument('--seed', type=int, default=20261216)
     ap.add_argument('--mask', help='shared-glitch intervals CSV (start_bkjd,end_bkjd,...): events inside are removed before scoring')
     ap.add_argument('--nbins', type=int, default=60, help='data-quantity bins (n_good quantiles) for the feature correction')
@@ -65,25 +87,7 @@ def main():
     # top events and the event count is lowered by the number masked; the masked share of the strongest events is
     # kept for labelling. Only each star's five strongest events per kind are stored, so this is exact for the
     # *_max features and a lower bound for the counts; tail/amp-type features cannot be corrected without a rerun.
-    ivals = []
-    if a.mask:
-        for m in csv.DictReader(open(a.mask)):
-            ivals.append((float(m['start_bkjd']), float(m['end_bkjd'])))
-        ivals.sort()
-        merged = []                                   # merge overlapping or nested intervals so the binary search is valid
-        for lo_, hi_ in ivals:
-            if merged and lo_ <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], hi_))
-            else:
-                merged.append((lo_, hi_))
-        ivals = merged
-    starts = np.array([v[0] for v in ivals]); ends = np.array([v[1] for v in ivals])
-
-    def in_mask(t):
-        if not ivals:
-            return False
-        k = np.searchsorted(starts, t, side='right') - 1
-        return k >= 0 and t <= ends[k]
+    in_mask = Mask.load(a.mask)   # overlapping or nested intervals are merged on load (mask_util.py)
     for r in rows:
         wsum = wm = 0.0
         for nm in ('dip', 'brt'):
@@ -117,8 +121,7 @@ def main():
     # quarters vs 12% overall), and a mean/MAD re-centring is not enough: short-data stars have heavier tails
     # (slow_brt p99 1.64 at n_good 14-15.5k vs 1.38 at full length). So each feature is rank-normalized against
     # the reference stars holding a similar amount of data (n_good quantile bins, --nbins, each >= --minbin
-    # reference stars). The clip scales with each bin's size (0.5/(N+1); was a fixed 1e-4, which tied ~20 stars
-    # per feature at 197k), so the top star of every bin is distinct, and less data means a smaller maximum score.
+    # reference stars). The clip is the same for every bin (0.5/(minbin+1), v2.2), with ties beyond it broken by rank.
     from scipy.stats import norm, rankdata
     # v2.1: the reference ("normal") sample can leave out the stars an earlier pass labelled glitch?. The glitch labels
     # do not depend on the score, but they fire far more on full-length stars (67% vs 43% of the top 3000: the
@@ -142,19 +145,24 @@ def main():
         nbs = [int(ks[j]) for j in (i - 1, i + 1) if 0 <= j < len(ks)]
         nb = min(nbs, key=lambda j: cnt[j])   # the smaller neighbour, so merges stay local instead of snowballing
         b[b == k] = nb
+    nref_min = min(int(np.sum((b == k) & isref)) for k in np.unique(b))
+    if nref_min < a.minbin:   # only possible when the whole reference sample is smaller than --minbin
+        print(f'WARNING: {nref_min} reference stars in the only bin, below --minbin {a.minbin}; clip set from {nref_min}', file=sys.stderr)
+    # v2.2: one clip for every bin, set by --minbin (or the sample size when smaller), so the largest normal score
+    # is the same for a 1,500-star and a 3,000-star bin: the same conditional percentile gives the same Z whatever
+    # the bin size. Beyond the clip quantile Z still grows with the percentile, by less than 0.5.
+    eps = 0.5 / (min(a.minbin, nref_min) + 1)
     Z = np.empty_like(X)
     for k in np.unique(b):
         m = b == k; mr = m & isref
-        eps = 0.5 / (int(mr.sum()) + 1)
         for j in range(X.shape[1]):
             rv = np.sort(X[mr, j])
             lo = np.searchsorted(rv, X[m, j], side='left'); hi = np.searchsorted(rv, X[m, j], side='right')
-            zz = norm.ppf(np.clip(((lo + hi) / 2 + 0.5) / (len(rv) + 1), eps, 1 - eps))
-            # stars beyond every reference star (possible with --clean-ref) keep their order instead of tying at the clip
-            xv = X[m, j]
-            for side, sel in ((1, xv > rv[-1]), (-1, xv < rv[0])):
-                if sel.sum():
-                    zz[sel] += side * 0.5 * rankdata(side * xv[sel]) / (sel.sum() + 1)
+            q = ((lo + hi) / 2 + 0.5) / (len(rv) + 1)
+            zz = norm.ppf(np.clip(q, eps, 1 - eps))
+            # beyond the clip the score keeps growing with the star's own percentile, linearly and by < 0.5, so Z is
+            # one monotone function of the conditional percentile in every bin (no rank-in-bin term)
+            zz = zz + 0.5 * np.clip(1 - (1 - q) / eps, 0, 1) - 0.5 * np.clip(1 - q / eps, 0, 1)
             Z[m, j] = zz
     print(f'{len(np.unique(b))} data-quantity bins, smallest {min(int(np.sum((b == k) & isref)) for k in np.unique(b))} reference stars', file=sys.stderr)
     # v2: per_frac is one-sided: a low periodic fraction is not weird (3.7k stars have per_frac < 0 from noise in
@@ -198,7 +206,7 @@ def main():
         ev = sorted(events_of(r), key=lambda e: -e[1])
         if not ev:
             continue
-        wsum = wsh = 0.0
+        flags = []
         for k, (t, d, nm) in enumerate(ev):
             lo, hi = np.searchsorted(ts, t - 0.25), np.searchsorted(ts, t + 0.25)
             near = len(set(owner[lo:hi].tolist()) - {i})
@@ -207,12 +215,13 @@ def main():
             cnt = per_bin[idx] - np.array([1 if j in mine.get(i, ()) else 0 for j in idx], int)
             used = per_bin[idx] > 0
             lam = max(float(cnt[used].mean()) if used.any() else 0.0, 0.05)
-            sh = poisson.sf(near - 1, lam) < 1e-3 if near > 0 else False
-            w = 1.0 / (k + 1)
-            wsum += w
-            wsh += w * sh
+            sh = bool(poisson.sf(near - 1, lam) < 1e-3) if near > 0 else False
+            flags.append(sh)
             nshared[i] += int(sh)
-        shared[i] = wsh / wsum
+        # v2.2: fixed-denominator share of the three strongest events (was a 1/(rank+1)-weighted fraction over
+        # however many events the star had: a single shared event gave 1.0 on a short data set and 0.34 on a
+        # star with ten stored events)
+        shared[i] = top_share(flags)
 
     koi = defaultdict(list)
     if a.koi:
@@ -238,7 +247,10 @@ def main():
             r = rows[i]
             k = int(r['kic'])
             drv = ' '.join(f'{FEATS[j]}{Z[i, j]:+.1f}' for j in np.argsort(-np.abs(Z[i]))[:3])
-            rb = max(float(r.get('dip_rb') or 0), float(r.get('brt_rb') or 0))
+            evr = sorted(events_of(r, with_rb=True), key=lambda e: -e[1])
+            # v2.2: rollband share of the three strongest events (an event counts when > 20% of its cadences carry
+            # the rolling-band flag), fixed denominator; was max(dip_rb, brt_rb), a fraction over the stored events
+            rb = top_share([e[3] > 0.2 for e in evr])
             ramp = float(r.get('q_ramp') or 1) > 20 and float(r.get('q_ramp_snr') or 0) > 200
             # PDC-only: the strongest events (of the stronger kind, dips or brightenings) are not in the SAP flux
             strongest = 'dip' if float(r.get('dip_max') or 0) >= float(r.get('brt_max') or 0) else 'brt'
@@ -247,8 +259,10 @@ def main():
             pdc_only = pdc_only or (float(r.get('slow_brt') or 0) > 1.0 and float(r.get('slow_sap') or 1) < 0.3)
             # early-mission settling: most of the strongest events sit in Q0/Q1 (before BKJD 165), which are
             # known to carry thermal and pointing settling that the quality flags miss
+            # v2.2: tested against the share of the star's own data that lies before BKJD 165 (binomial, p < 0.01),
+            # so a star observed only in Q0/Q1 is not labelled for having its events there; was ">= half of >= 2"
             ev = events_of(r)
-            early = len(ev) >= 2 and sum(t < 165.0 for t, _, _ in ev) >= 0.5 * len(ev)
+            early = len(ev) >= 2 and early_pvalue(sum(t < 165.0 for t, _, _ in ev), len(ev), r['n_good']) < 0.01
             # gap-edge share is reported but not used to label: in testing it also fired on a real heartbeat star
             if k in known:
                 cat = 'answer_key'
