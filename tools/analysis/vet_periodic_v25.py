@@ -15,7 +15,10 @@ transits; window max(1 d, 4 x duration)):
                         no-redistribution dayside thermal, capped at 0.1); a secondary at phase 0.5 no deeper than it
                         only warns (secondary-occultation)
   sec_sig_scan          v2.5: the secondary's significance against the other phases of the scan (median, MAD); a
-                        secondary > 20 % of the depth at raw sec_sig >= 3 and sec_sig_scan >= 4 fails (secondary-local)
+                        secondary > 20 % of the depth at raw sec_sig >= 3, sec_sig_scan >= sec_scan_cut (>= 4, grows
+                        with the number of scan windows) and >= 1.5 sigma in both mission halves (sec_half_min) fails
+                        (secondary-local); a TTV rescue needs >= 9 consecutive covered transits; a slightly wrong period
+                        (linear timing drift) can also earn inconsistent-depths-ttv (the transit is real either way)
   chi2_p_ttv, ttv_coh_p, ttv_rms_min   v2.5, only where chi2_p_clip fails: the depth test with each transit at its
                         own smoothed time (TTVs), the lag-1 correlation p of the timing shifts and their rms
                         (minutes); both passing turns inconsistent-depths into a warning (inconsistent-depths-ttv)
@@ -60,7 +63,10 @@ transit quarter without WCS makes it unknown (centroid-orientation-unknown); a m
 CROWDSAP-scaled only for 0 < CROWDSAP < 1 (raw kept as cen_offset_pix_raw); the cen_sig >= 5 warning needs > 0.5 px.
 Verdict `pass` = snr >= 7, snr_clip >= 7 (v2.4), n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
 >= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio / crowd_intr < 2, not (cen_sig >= 3
-and cen_offset_pix > 3), 0 < depth < 50,000 ppm. Each failed test is named in `fails`; `warn` =
+and cen_offset_pix > 3), 0 < depth < 50,000 ppm. v2.5: a secondary at phase 0.5 within occ_max_frac only warns
+(secondary-occultation); a > 20 % secondary standing out of its own phase scan fails (secondary-local); inconsistent
+depths that become consistent at TTV-shifted times with coherent shifts only warn (inconsistent-depths-ttv).
+Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
 difference image); wide-dip when
 |wing_frac| > 0.3 and |wing_sig| > 3; annual-period for 330-400 d (Kepler's orbit, ~372 d, brings systematics).
@@ -254,11 +260,9 @@ def event_shifts(res, ph, epn, ns, dur, nin, smax):
 
 def loo_median(ns, x, h=3):
     """for each transit, the median of the finite x of the OTHER transits within +-h transit numbers (leave-one-out:
-    a transit is never measured at a time chosen from its own residuals); NaN where x is NaN or no neighbour has one"""
+    a transit is never measured at a time chosen from its own residuals); NaN where no neighbour has one"""
     y = np.full(len(x), np.nan)
     for i in range(len(x)):
-        if not np.isfinite(x[i]):
-            continue
         sel = (np.abs(ns - ns[i]) <= h) & (np.arange(len(x)) != i) & np.isfinite(x)
         if sel.any(): y[i] = np.median(x[sel])
     return y
@@ -585,12 +589,13 @@ def vet(c, files, others=(), _lc=None, _sub=False):
         sh = event_shifts(res, ph, epn, ns, dur, nin, smax)
         ok = np.isfinite(sh)
         cons = ok[:-1] & ok[1:] & (np.diff(ns) == 1)
-        edge = np.abs(sh[ok]) >= np.floor(smax / CAD + 1e-9) * CAD - 1e-9 if ok.any() else np.array([True])
         if cons.sum() >= 8:
             a1, a2 = sh[:-1][cons], sh[1:][cons]
             pc = stats.spearmanr(a1, a2, alternative='greater')[1] if np.ptp(a1) > 0 and np.ptp(a2) > 0 else 1.0
             out['ttv_coh_p'] = float(pc) if np.isfinite(pc) else 1.0       # constant shifts: no TTV
         sm = loo_median(ns, sh)
+        ue = ok & np.isfinite(sm)
+        edge = np.abs(sh[ue]) >= np.floor(smax / CAD + 1e-9) * CAD - 1e-9 if ue.any() else np.array([True])
         if np.isfinite(sm).sum() >= 2:
             out['ttv_rms_min'] = float(np.nanstd(sm) * 1440)
         dt, et = [], []
@@ -658,8 +663,12 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     # (median and MAD of their box significances, windows within one duration of the secondary left out): an empirical
     # noise level for a fold of this light curve at this duration, in place of the per-transit chi2 scale, which on a
     # red-noise star (scale 13.8) took a 7.2-sigma, 38 %-deep eccentric secondary down to 1.9 sigma. NaN with < 20 windows.
-    out['sec_sig_scan'] = np.nan
-    if np.isfinite(best[2]) and scan:
+    # The statistic is the maximum over the scan, so its cut grows with the number of independent windows (adjacent
+    # windows overlap by half): sec_scan_cut = max(SEC_SCAN_CUT, sqrt(2 ln N_eff) + 1.5). sec_half_min: the smaller of
+    # the secondary's significances in the two halves of the mission (a noise window or one glitch does not replicate)
+    # (re-review, DeepSeek + Code Router 2026-12-17). A smooth phase curve gives (max - median) / MAD ~ 1.
+    out['sec_sig_scan'] = np.nan; out['sec_scan_cut'] = np.nan; out['sec_half_min'] = np.nan
+    if np.isfinite(best[2]) and len(scan) >= 2:
         sp = np.array(scan)
         dph = np.abs(((sp[:, 0] - best[2] + 0.5) % 1) - 0.5)
         oth = sp[dph > dur / P, 1]
@@ -667,6 +676,14 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             mad = 1.4826 * np.median(np.abs(oth - np.median(oth)))
             if mad > 0:
                 out['sec_sig_scan'] = float((best[0] - np.median(oth)) / mad)
+                neff = max(2.0, len(scan) * min(1.0, max(dur / P / 2, 0.002) / (dur / P)))
+                out['sec_scan_cut'] = max(SEC_SCAN_CUT, math.sqrt(2 * math.log(neff)) + 1.5)
+        mb = np.abs(((phase - best[2] + 0.5) % 1) - 0.5) < 0.5 * dur / P
+        tm = np.median(t); hs = []
+        for hm in (t < tm, t >= tm):
+            dd, k = box(res, mb & hm)
+            hs.append(dd / (sig1 * math.sqrt(nin / k)) if k >= nin and np.isfinite(dd) else np.nan)
+        out['sec_half_min'] = float(min(hs)) if np.all(np.isfinite(hs)) else np.nan
     # v2.5 (vetter queue V05 b, Kepler-10 b): the largest occultation a planet can give, as a fraction of the transit
     # depth: reflected light with geometric albedo 1, (R*/a)^2, plus dayside thermal emission with no heat
     # redistribution, T_day = T* sqrt(R*/a) (2/3)^(1/4), Planck ratio at 650 nm for a 5,800 K star. R*/a = pi T / P
@@ -882,7 +899,8 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
                  sap_ratio=2, crowd_intr=3, wing_frac=3, wing_sig=2, cen_dx_mpix=3, cen_dy_mpix=3, cen_sig=2,
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
-                 ttv_rms_min=2, occ_max_frac=4, sec_phase=3, sec_sig_scan=2)
+                 ttv_rms_min=2, occ_max_frac=4, sec_phase=3, sec_sig_scan=2, sec_scan_cut=2,
+                 sec_half_min=2)
 
 
 def round_row(o):
@@ -942,8 +960,10 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # v2.5 (Kepler-1541 b): a deep secondary (> 20 % of the transit, any phase, so eccentric orbits too) that stands out
     # of its own phase scan (sec_sig_scan >= SEC_SCAN_CUT) at raw sec_sig >= 3 fails even where the red-noise scale hides
     # it. No planetary occultation reaches 20 % (occ_max_frac <= 0.1). Rows without sec_sig_scan: not applied.
-    elif (g('sec_depth_ppm') > 0.2 * g('depth_ppm') and g('sec_sig') >= 3 and g('sec_sig_scan') >= SEC_SCAN_CUT
-          and not occultation_ok(o)):
+    # Needs --known (as the production runs use): an unmasked sibling at a commensurate period folds to one phase too.
+    elif (g('depth_ppm') > 0 and g('sec_depth_ppm') > 0.2 * g('depth_ppm') and g('sec_sig') >= 3
+          and g('sec_sig_scan') >= g('sec_scan_cut') and g('sec_half_min') >= 1.5
+          and not occultation_ok(o)):                     # (occultation_ok cannot hold above 20 %: defensive)
         f.append('secondary-local')
     if not g('chi2_p_clip') > 1e-3:
         # v2.5: depths consistent once each transit is measured at its own (smoothed) time, with the timing shifts

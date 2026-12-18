@@ -43,7 +43,7 @@ for disp in ('CONFIRMED', 'FALSE POSITIVE'):
             r = res['v25'][k]; fl = set(str(r.get('fails', '') or '').split()) - {'secondary-local'}
             try:
                 hit = (float(r['sec_depth_ppm']) > 0.2 * float(r['depth_ppm']) and float(r['sec_sig']) >= 3
-                       and float(r['sec_sig_scan']) >= cut and 'secondary-occultation' not in str(r.get('warn', '')))
+                       and float(r['sec_sig_scan']) >= max(cut, float(r['sec_scan_cut'])) and float(r['sec_half_min']) >= 1.5 and 'secondary-occultation' not in str(r.get('warn', '')))
             except (KeyError, TypeError, ValueError):
                 hit = False
             n += (not fl) and hit
@@ -58,7 +58,7 @@ for v in ('v24', 'v25'):
     for f in glob.glob(f'{OUT}/tg_{v}/metrics.csv'):
         for r in csv.DictReader(open(f)):
             print(f'TG {v} {r["kic"]} {r["period_d"]}: pass={r.get("pass")} fails=[{r.get("fails")}] warn=[{r.get("warn")}] '
-                  f'sec_sig={r.get("sec_sig")} scan={r.get("sec_sig_scan")} sec_ppm={r.get("sec_depth_ppm")} phase={r.get("sec_phase")} '
+                  f'sec_sig={r.get("sec_sig")} scan={r.get("sec_sig_scan")} cut={r.get("sec_scan_cut")} half={r.get("sec_half_min")} sec_ppm={r.get("sec_depth_ppm")} phase={r.get("sec_phase")} '
                   f'depth={r.get("depth_ppm")} scale={r.get("null_chi2red")} chi2_p_clip={r.get("chi2_p_clip")} ttv_p={r.get("chi2_p_ttv")} '
                   f'coh={r.get("ttv_coh_p")} rms={r.get("ttv_rms_min")} occ={r.get("occ_max_frac")}')
 TARGETS = {11904151: 'Kepler-10', 5383248: 'Kepler-96', 11807274: 'Kepler-50', 7434875: 'Kepler-247', 8494142: 'Kepler-145',
