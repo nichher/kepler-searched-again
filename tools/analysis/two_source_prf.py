@@ -296,7 +296,10 @@ def setup_tpf(fn, sources, args, cachedir):
         col0, row0 = hd1['1CRV5P'], hd1['2CRV5P']
     n0, ny, nx = flux.shape
     fl2, fe2 = flux.reshape(n0, -1), ferr.reshape(n0, -1)
-    pix_ok = np.isfinite(fl2).mean(0) > 0.9
+    # a pixel is usable if it is finite in >90 % of the cadences that could be used at all (finite time, quality 0):
+    # Kepler Q16/Q17 TPFs have ~19 % fully NaN cadences, which made every pixel fail the old all-cadence test
+    usable = np.isfinite(t) & (q == 0) & np.any(np.isfinite(fl2), axis=1)
+    pix_ok = np.isfinite(fl2[usable]).mean(0) > 0.9 if usable.any() else np.zeros(fl2.shape[1], bool)
     good = np.isfinite(t) & (q == 0) & np.all(np.isfinite(fl2[:, pix_ok]), axis=1)
     if args.k2:
         good &= t > np.nanmin(t) + 0.5   # first half day of a campaign settles thermally

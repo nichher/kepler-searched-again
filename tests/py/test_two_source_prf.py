@@ -88,7 +88,7 @@ N = 11
 COL0 = ROW0 = 300
 
 
-def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233, harm=2, amp_n=0.0, fluxes=(6000., 2600.), noise=1.0, transit=None, jitter=0.0):
+def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233, harm=2, amp_n=0.0, fluxes=(6000., 2600.), noise=1.0, transit=None, jitter=0.0, nan_cad=0.0):
     """11x11 stamp with a target at its centre and a neighbour `sep` px away, plus one faint star. The median image
     of an 'ellipsoidal' signal amp_t (e-/s, P/harm cosine) is on the target and amp_n on the neighbour.
     Returns (tpf path, sources)."""
@@ -129,6 +129,11 @@ def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233
     flux += np.outer(1.0 + 0.5 * np.sin(2 * np.pi * t / 7.0), 0 * base)       # (no extra trend)
     sd = np.sqrt(np.maximum(base, 1.0))
     flux += noise * rng.normal(0, 1, flux.shape) * sd
+    qual = np.zeros(ncad, int)
+    if nan_cad:           # fully NaN, quality-flagged cadences (as in Kepler Q16/Q17 TPFs)
+        bad = rng.random(ncad) < nan_cad
+        flux[bad] = np.nan
+        qual[bad] = 1
     h0 = fits.PrimaryHDU()
     h0.header['MODULE'], h0.header['OUTPUT'] = 24, 1
     h0.header['RA_OBJ'], h0.header['DEC_OBJ'] = float(rd[0, 0]), float(rd[0, 1])
@@ -136,7 +141,7 @@ def make_world(tmp_path, seed, sep=(0.35, 0.0), ncad=1200, amp_t=0.0, P=0.657233
              fits.Column(name='FLUX', format='%dE' % (N * N), dim='(%d,%d)' % (N, N), array=flux.reshape(ncad, N, N)),
              fits.Column(name='FLUX_ERR', format='%dE' % (N * N), dim='(%d,%d)' % (N, N),
                          array=np.tile(sd, (ncad, 1)).reshape(ncad, N, N)),
-             fits.Column(name='QUALITY', format='J', array=np.zeros(ncad, int)),
+             fits.Column(name='QUALITY', format='J', array=qual),
              fits.Column(name='POS_CORR1', format='D', array=pc1),
              fits.Column(name='POS_CORR2', format='D', array=0.5 * pc1)]
     h1 = fits.BinTableHDU.from_columns(cols_)
@@ -378,3 +383,12 @@ def test_event_weights_not_dominated_by_one_noisy_variance_estimate():
         ds, ws = ts.event_depths(plan, f)
         shares.append(ws.max() / ws.sum())
     assert max(shares) < 0.2
+
+
+def test_fully_nan_cadences_do_not_drop_every_pixel(tmp_path, synprf):
+    fn, src = make_world(tmp_path, 51, sep=(1.0, 0.0), ncad=600, nan_cad=0.19)
+    a = args()
+    tp = ts.setup_tpf(fn, src, a, str(tmp_path))
+    assert tp.npx == N * N and 0.7 * 600 < len(tp.t) < 0.9 * 600
+    t, lc, info = ts.extract(tp, a)
+    assert np.all(np.isfinite(lc[src[0]['source_id']]))
