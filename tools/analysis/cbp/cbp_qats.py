@@ -44,7 +44,10 @@ def at_known(kic, t):
     return False
 
 
-rows = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip') and SEL.clean_event(e)]
+QATS_SNR_MIN = float(os.environ.get('CBP_QATS_SNR_MIN', 4.0))   # v3 string event floor (was 5; search floor 3.5:
+# at 3.5 the extra events raise the flipped string threshold and Kepler-38 / -1661 strings fall below it, full5)
+rows = [e for e in csv.DictReader(open(ev_f)) if e['kind'] in ('dip', 'flip') and SEL.clean_event(e)
+        and float(e['snr']) >= QATS_SNR_MIN]
 by = collections.defaultdict(list)
 for e in rows:
     if not at_known(e['kic'], float(e['t'])):

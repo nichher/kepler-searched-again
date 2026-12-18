@@ -10,9 +10,9 @@ Per star:
   3. Eclipse windows: bins where the folded model sits significantly below 1; each window is widened by
      max(0.5 x its width, ETV_PAD_H hours) on both sides to absorb eclipse timing variations and masked.
   4. Shared glitches: v2 removed every shared-glitch interval (data/cbp/glitch_intervals.csv, 15 % of the time,
-     13 of the 45 published transits of Kepler-47/-413/-1647). v3 removes only the 'active' cadences inside them,
-     where many stars dip together (data/cbp/glitch_profile.csv from cbp_glitch_profile.py; ~9 d in all); events
-     overlapping an interval are flagged in_glitch. SAP_QUALITY 16 (reaction-wheel zero crossing) is kept.
+     13 of the 45 published transits of Kepler-47/-413/-1647). v3 removes the strong intervals (n_stars / background
+     >= 3; 185 d) and, inside the weaker ones, the 'active' cadences where many stars dip together
+     (data/cbp/glitch_profile.csv from cbp_glitch_profile.py); events overlapping any interval are flagged in_glitch. SAP_QUALITY 16 (reaction-wheel zero crossing) is kept.
   5. Biweight detrend (wotan, 1.5 d window) of what is left.
   6. Box filter on the regular long-cadence grid for several durations; each width's significance is
      depth / (1.4826 x MAD of all box depths at that width), so red noise sets its own scale.
@@ -33,6 +33,9 @@ QUAL_OK = (0, 16)          # SAP_QUALITY values kept: 0, and 16 alone (reaction-
 GLITCH_MODE = os.environ.get('CBP_GLITCH', 'active')   # 'active' (v3), 'mask' (v2: drop every glitch interval), 'none'
 ACT_LO = 0.03              # 'active': >= 3 % of stars below -2.5 sigma at that cadence (median over cadences 1.9 %)
 ACT_PAD = 2                # cadences
+GLITCH_STRENGTH = 3.0      # 'active' also masks whole shared-glitch intervals with n_stars / background >= this: full5
+                           # (no interval masked) showed 5x the flipped false-alarm rate per day in those (185 d), 2-3x
+                           # in the weaker ones (22 d, kept; Kepler-413's transit at BKJD 1386.57 is in one)
 ETV_PAD_H = 3.0
 ECL_CORE_PAD_H = 0.5
 DETREND_WINS = (1.0, 1.5, 2.5, 3.0)   # v2: an event must survive several detrendings
@@ -506,6 +509,17 @@ def main():
     nproc = int(sys.argv[5]) if len(sys.argv) > 5 else 2
     mask = load_mask(maskf)
     prof = load_active(os.path.join(os.path.dirname(maskf), 'glitch_profile.csv'))
+    if GLITCH_MODE == 'active':      # plus the strong shared-glitch intervals (n_stars / background >= GLITCH_STRENGTH)
+        strong = [(float(r['start_bkjd']), float(r['end_bkjd'])) for r in csv.DictReader(open(maskf))
+                  if int(r['n_stars']) / float(r['background']) >= GLITCH_STRENGTH]
+        iv = sorted([(a, b) for a, b in zip(*prof)] + strong)
+        mg = []
+        for a, b in iv:
+            if mg and a <= mg[-1][1]:
+                mg[-1][1] = max(mg[-1][1], b)
+            else:
+                mg.append([a, b])
+        prof = (np.array([a for a, b in mg]), np.array([b for a, b in mg]))
     rows = list(csv.DictReader(open(sample)))
     fields = ['kic', 'kind', 't', 'phase', 'dur_h', 'depth_ppm', 'snr', 'cover', 'gap_dist_d', 'n_detrend', 'in_pad', 'in_glitch', 'note']
     stat = open(outf.replace('.csv', '_status.txt'), 'w')
