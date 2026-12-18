@@ -194,3 +194,35 @@ def test_v25_sec_modes():
     assert 'secondary' in run_('raw')['fails'].split()
     assert 'secondary' in run_('tier', sec_sig=3.5)['fails'].split() and 'secondary' not in run_('raw', sec_sig=3.5)['fails'].split()
     assert 'secondary' not in run_('tier', sec_sig=3.5, sec_depth_ppm=12.0)['fails'].split()   # 8 % < 10 %
+
+
+def test_v25_mai2_variant_switches():
+    """MAI-2 review variants are switches (cuts); the defaults keep the v2.4 conventions"""
+    v = lambda cuts=None, **kw: (lambda o: (vp.verdict(o, 3, cuts=cuts), o)[1])(dict(BASE, **kw))
+    k = dict(odd_even_sig=2.0, odd_even_sig_emp=4.0)
+    assert v(**k)['pass'] == 1 and 'odd-even' in v({'oe_mode': 'emp'}, **k)['fails'].split()
+    k = dict(snr=8.0, snr_clip=8.0, null_chi2red=16.0)
+    assert v(**k)['pass'] == 1 and 'snr-calibrated' in v({'snr_mode': 'cal'}, **k)['fails'].split()
+    k = dict(ph05_frac=0.6, ph05_snr=5.0, ph05_n=10, ph05_share=0.1, null_chi2red=9.0)
+    assert 'half-period' in v(**k)['fails'].split() and v({'ph05_mode': 'scaled'}, **k)['pass'] == 1
+    k = dict(cen_sig_det=4.0, cen_sig_det_cal=2.0, cen_offset_pix_det=5.0, cen_mirrored=0)
+    assert 'centroid-offset' in v(**k)['fails'] and 'centroid-offset' not in v({'cen_mode': 'cal'}, **k)['fails']
+    k = dict(sec_sig=8.0, sec_depth_ppm=2.0, sec_phase=0.3)
+    assert v(**k)['pass'] == 1 and 'secondary' in v({'sec_frac': 0.01}, **k)['fails'].split()
+    assert 'no-null-calibration' in v(null_chi2red=float('nan'))['warn']
+    assert 'v-shape' in v(shape=0.2)['warn'] and 'v-shape' not in v(shape=0.8)['warn']
+
+
+def test_v25_noise_windows_stay_inside_runs():
+    """a step between two runs (a quarter edge) must not enter an n-cadence mean (MAI-2 review 6)"""
+    rng = np.random.default_rng(0); n = 4000
+    res = 100e-6 * rng.standard_normal(n); res[1003::10] += 0.0      # white noise
+    seg = np.ones(n, int); seg[1003:] = 2; seg[2507:] = 3            # runs whose lengths are not multiples of 6
+    step = res.copy(); step[1003:2507] += 5e-3                       # run 2 offset by 50 sigma
+    oot = np.ones(n, bool)
+    a = vp.noise_per_window(res, oot, 6, seg); b = vp.noise_per_window(step, oot, 6, seg)
+    assert 0.8 < a / (100e-6 / math.sqrt(6)) < 1.25, a
+    # the offset run's windows are all inside it: the robust scatter of the means barely moves (no straddling window)
+    assert b < 3 * a, (a, b)
+    nan = res.copy(); nan[500:520] = np.nan
+    assert np.isfinite(vp.noise_per_window(nan, oot, 6, seg))

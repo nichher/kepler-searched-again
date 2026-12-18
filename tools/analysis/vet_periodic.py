@@ -193,12 +193,32 @@ def box(res, m):
     return (-np.mean(v), v.size) if v.size else (np.nan, 0)
 
 
-def noise_per_window(res, oot, n):
-    """error of the mean of n consecutive cadences: max(white/sqrt(n), scatter of n-cadence means)"""
-    v = res[oot & np.isfinite(res)]
+NOISE_CONTIG = os.environ.get('VET_NOISE_CONTIG', '1') != '0'   # v2.5: windows only within contiguous runs
+
+
+def noise_per_window(res, oot, n, seg=None):
+    """error of the mean of n consecutive cadences: max(white/sqrt(n), scatter of n-cadence means). v2.5: with seg
+    (a run id per cadence: a new run after a gap or a quarter edge) the n-cadence windows are formed inside runs of
+    contiguous usable cadences only, never across a gap (MAI-2 review 6)"""
+    sel = oot & np.isfinite(res)
+    v = res[sel]
     if v.size < 10 * max(n, 1):
         return np.nan
     white = 1.4826 * np.median(np.abs(v - np.median(v))) / math.sqrt(max(n, 1))
+    if seg is not None and NOISE_CONTIG and n > 1:
+        idx = np.flatnonzero(sel); sg = seg[idx]
+        # a run of usable cadences: same segment and consecutive indices (a masked cadence breaks the run)
+        brk = np.r_[True, (np.diff(idx) != 1) | (np.diff(sg) != 0)]
+        rid = np.cumsum(brk)
+        pos = np.arange(idx.size) - np.flatnonzero(brk)[rid - 1]          # position inside its run
+        full = (pos // n) * n + n <= np.bincount(rid)[rid]                # inside a complete window
+        key = rid * 1000000 + pos // n
+        _, inv = np.unique(key[full], return_inverse=True)
+        if inv.size < 10 * n:
+            return white
+        means = np.bincount(inv, v[full]) / np.bincount(inv)
+        red = 1.4826 * np.median(np.abs(means - np.median(means)))
+        return max(white, red)
     k = v.size // max(n, 1)
     means = v[:k * n].reshape(k, n).mean(1) if n > 1 else v
     red = 1.4826 * np.median(np.abs(means - np.median(means)))
@@ -511,7 +531,9 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     sres = lc['sap'] / detrend(t, lc['sap'], qt, mask, win) - 1
     oot = ~mask & np.isfinite(res)
     nin = max(1, int(round(dur / CAD)))
-    sig1 = noise_per_window(res, oot, nin)              # error of one transit's mean depth
+    # contiguous runs: a gap of more than 1.5 cadences or a new quarter starts a new run (v2.5)
+    seg = np.cumsum(np.r_[True, (np.diff(t) > 1.5 * CAD) | (np.diff(qt) != 0)])
+    sig1 = noise_per_window(res, oot, nin, seg)         # error of one transit's mean depth
     out = dict(kic=c['kic'], period_d=P, epoch_mjd=ep, duration_h=round(dur * 24, 2),
                n_other=n_other, n_masked_other=n_masked)
     cr = lc.get('crowd')
@@ -642,6 +664,15 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     (do, eo), (de, ee) = wm(odd), wm(~odd)
     # errors scaled by the empty-phase calibration, like the depth-consistency test
     out['odd_even_sig'] = abs(do - de) / math.hypot(eo, ee) / math.sqrt(scale) if np.isfinite(do + de) else np.nan
+    # v2.5 (MAI-2 review 2): the same contrast with each class's error from its own depth scatter (error x sqrt of the
+    # class's reduced chi2, never below the formal error), not the global empty-phase scale
+    def wm_emp(sel):
+        if sel.sum() < 2: return np.nan, np.nan
+        ww = w[sel]; m_ = np.sum(ww * d[sel]) / np.sum(ww)
+        r2 = np.sum(ww * (d[sel] - m_) ** 2) / (sel.sum() - 1)
+        return m_, math.sqrt(max(1.0, r2) / np.sum(ww))
+    (do2_, eo2), (de2, ee2) = wm_emp(odd), wm_emp(~odd)
+    out['odd_even_sig_emp'] = abs(do2_ - de2) / math.hypot(eo2, ee2) if np.isfinite(do2_ + de2 + eo2 + ee2) else np.nan
     # secondary eclipse: deepest box dip at phases 0.1-0.9
     phase = ((t - ep) / P) % 1.0
     best = (0.0, np.nan, np.nan); scan = []
@@ -727,7 +758,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             out[name] = np.nan; continue
         r = x - detrend(t, x, qt, mask, win)
         dshift, k = box(-r, intr)          # box() returns minus the mean
-        en = noise_per_window(r, oot & np.isfinite(r), nin)
+        en = noise_per_window(r, oot & np.isfinite(r), nin, seg)
         # en is the error of one transit-length mean; k in-transit cadences over all transits make
         # k / nin such means. (Dividing again by sqrt(n_tr) counted the transits twice.)
         ecen = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
@@ -756,6 +787,32 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     if np.isfinite(cwi) and 0 < cwi < 1 and np.isfinite(out['cen_offset_pix']):
         out['cen_offset_pix'] = out['cen_offset_pix'] / cwi
     out['cen_sig_det'] = out['cen_sig']; out['cen_offset_pix_det'] = out['cen_offset_pix']
+    # v2.5 (MAI-2 review 7): the pooled detector-frame shift significance calibrated like the sky one, at the centroid
+    # null epochs (same estimator, noise-only epochs; median chi2 with 2 dof -> variance scale, only scales >= 1)
+    out['cen_sig_det_cal'] = np.nan; out['cen_det_null_scale'] = np.nan
+    if np.isfinite(out['cen_sig_det']):
+        dn = []
+        for fz in CEN_NULL_PHASES:
+            if min(fz, 1 - fz) * P < 2 * dur:
+                continue
+            phk = (t - (ep + fz * P) + 0.5 * P) % P - 0.5 * P
+            intrk = np.abs(phk) < 0.5 * dur; mk = mask | (np.abs(phk) < 1.0 * dur)
+            sk = []
+            for key in ('cx', 'cy'):
+                x = lc[key]
+                if np.isfinite(x).sum() < 100:
+                    break
+                r = x - detrend(t, x, qt, mk, win)
+                ds, k = box(-r, intrk)
+                en = noise_per_window(r, ~mk & np.isfinite(r), nin, seg)
+                ec = en * math.sqrt(nin / max(k, 1)) if np.isfinite(en) else np.nan
+                if np.isfinite(ec) and ec > 0 and np.isfinite(ds):
+                    sk.append(ds / ec)
+            if len(sk) == 2:
+                dn.append(sk[0] ** 2 + sk[1] ** 2)
+        if len(dn) >= 3:
+            sc_d = math.sqrt(max(1.0, float(np.median(dn)) / (2 * math.log(2))))
+            out['cen_det_null_scale'] = sc_d; out['cen_sig_det_cal'] = out['cen_sig_det'] / sc_d
     sky = centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=depth)
     cen_scale = 1.0; cen_scale_shift = 1.0
     if sky is not None and not sky['indeterminate']:
@@ -899,7 +956,7 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
                  sap_ratio=2, crowd_intr=3, wing_frac=3, wing_sig=2, cen_dx_mpix=3, cen_dy_mpix=3, cen_sig=2,
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
-                 ttv_rms_min=2, occ_max_frac=4, sec_phase=3, sec_sig_scan=2, sec_scan_cut=2,
+                 ttv_rms_min=2, occ_max_frac=4, odd_even_sig_emp=2, cen_sig_det_cal=2, cen_det_null_scale=3, sec_phase=3, sec_sig_scan=2, sec_scan_cut=2,
                  sec_half_min=2)
 
 
@@ -922,6 +979,10 @@ V22_CUTS = dict(ph05_frac=0.4, ph05_sigma=4.0, half_z=4.0, season_p=1e-3, season
 KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
 
 
+CEN_MODE = 'raw'         # v2.5 pooled detector centroid significance: raw (v2.4) | cal (cen_sig_det_cal)
+OE_MODE = 'scaled'       # v2.5 odd/even: scaled (v2.4, / sqrt(scale)) | emp (per-class scatter, odd_even_sig_emp)
+SNR_MODE = 'raw'         # v2.5 snr_clip floor: raw (v2.4) | cal (also snr_clip / sqrt(scale) >= min_snr)
+PH05_MODE = 'raw'        # v2.5 phase-0.5 snr: raw (v2.4) | scaled (/ sqrt(scale))
 SEC_MODE = 'scaled'      # v2.5 secondary significance mode (verdict cuts['sec_mode'] / --sec-mode): scaled | raw | tier
 SEC_SCAN_CUT = 4.0       # v2.5 secondary-local: significance of the secondary against its own phase scan
 
@@ -943,9 +1004,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     f, warn = [], []
     g = lambda k: o.get(k, np.nan)
     s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
+    if not np.isfinite(g('null_chi2red')): warn.append('no-null-calibration')   # scale fell back to 1 (MAI-2 review 5)
     if not g('snr') >= min_snr: f.append('snr')
     if o['n_tr'] < min_events: f.append('few-transits')
-    if g('odd_even_sig') >= 3: f.append('odd-even')
+    oe = g('odd_even_sig_emp') if cu.get('oe_mode', OE_MODE) == 'emp' and 'odd_even_sig_emp' in o else g('odd_even_sig')
+    if oe >= 3: f.append('odd-even')
     # secondary significance on the same calibrated errors; hot-Jupiter occultations are ~1 % of the
     # transit depth, eclipsing-binary secondaries usually far more
     # secondary significance (v2.5 sec_mode, coordinator / Gemini review): 'scaled' (v2.4, sec_sig / sqrt(scale)),
@@ -953,7 +1016,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # per-transit chi2 scale may count the red noise twice), 'tier' (raw, plus raw >= 3 when sec / depth >= 0.10)
     mode = cu.get('sec_mode', SEC_MODE)
     ss = g('sec_sig') if mode in ('raw', 'tier') else g('sec_sig') / math.sqrt(scale)
-    sec_hit = ss >= 5 and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+    sec_hit = ss >= 5 and g('sec_depth_ppm') > cu.get('sec_frac', 0.03) * g('depth_ppm')
     if mode == 'tier' and not sec_hit:
         sec_hit = g('sec_sig') >= 3 and g('sec_depth_ppm') >= 0.10 * g('depth_ppm')
     if sec_hit:
@@ -990,6 +1053,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if not np.isfinite(sc):
         (warn if cu.get('legacy') else f).append('no-snr-clip')
     elif not sc >= min_snr: f.append('snr-clipped')
+    elif cu.get('snr_mode', SNR_MODE) == 'cal' and not sc / math.sqrt(scale) >= min_snr: f.append('snr-calibrated')
     if cu.get('kbonus'):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
         # tests the neighbour, not this source. The clipped-snr floor is applied above for every mode (v2.4).
@@ -1013,6 +1077,8 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
             warn.append('sap-pdc-indeterminate')
         elif not 0.5 < g('sap_ratio') / (cw if np.isfinite(cw) else 1.0) < 2:
             f.append('sap-pdc')
+        if not np.isfinite(cw):
+            warn.append('no-crowdsap')       # v2.5 (MAI-2): compared with 1, as before (the stricter choice), but named
     # The flux-weighted centroid gives the source's offset from the out-of-transit photocentre, not
     # from the target; 1-3 px shifts are common on confirmed planets (19 of 195 on s20k), so only a
     # shift past 3 px (12") fails and a smaller significant one asks for a difference image.
@@ -1042,10 +1108,12 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # a per-quarter offset fitted from ONE quarter is that quarter's shift over its depth (a quarter-local centroid
         # systematic): it never decides; the pooled rule does (Code Router reviews, S3 and the rule review)
         warn.append('centroid-one-quarter')
+    csd = (g('cen_sig_det_cal') if cu.get('cen_mode', CEN_MODE) == 'cal' and np.isfinite(g('cen_sig_det_cal'))
+           else g('cen_sig_det'))
     if not use_sky:
-        if g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 3.0:
+        if csd >= 3 and g('cen_offset_pix_det') > 3.0:
             f.append('centroid-offset-pooled' if pooled else 'centroid-offset')
-        elif g('cen_sig_det') >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
+        elif csd >= 3 and g('cen_offset_pix_det') > 1.0: warn.append('centroid-check')
         # also when only uncalibrated (< 3 null offsets): on a mirrored star the pooled shift can cancel a real sky
         # offset, so a fail-level sky offset must at least ask for a difference image (DeepSeek final check)
         sky_ok = o.get('cen_indeterminate') == 0 and o.get('cen_offset_indeterminate') != 1
@@ -1090,12 +1158,14 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3: warn.append('wide-dip')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
+    if g('shape') < 0.3: warn.append('v-shape')     # v2.5 (MAI-2): computed but unused before; a warning only
     # v2.2: set on held-out main01+02 (1 of 193 v2.1-passing confirmed planets lost, 11 of 53 false
     # positives removed) and checked on s20k (1 of 190 lost, 10 of 50 removed)
     # v2.3: phase 0.5 fails only on >= min_events windows there, not driven by one of them (largest share
     # < 0.5, as max_frac for the transit); otherwise the same signal is only a warning (ph05-sparse).
     # A test that could not be computed is named in warn (no-ph05, no-season, no-half): not a pass of it.
-    if abs(g('ph05_frac')) > cu['ph05_frac'] and abs(g('ph05_snr')) > cu['ph05_sigma']:
+    p05 = g('ph05_snr') / (math.sqrt(scale) if cu.get('ph05_mode', PH05_MODE) == 'scaled' else 1.0)
+    if abs(g('ph05_frac')) > cu['ph05_frac'] and abs(p05) > cu['ph05_sigma']:
         if g('ph05_n') >= max(3, min_events) and g('ph05_share') < 0.5:
             f.append('antiphase' if g('ph05_frac') < 0 else 'half-period')
         else:
