@@ -370,8 +370,9 @@ def transit_depth(t, f, P, t0, dur):
     d = float(np.sum(ds * ws) / ws.sum())
     err = float(1 / math.sqrt(ws.sum()))
     chi = float(np.sum((ds - d) ** 2 * ws) / max(1, len(ds) - 1))
-    return dict(depth_e=d, err_e=err * max(1.0, math.sqrt(chi)), n_ev=int(len(ds)), med_flux=float(np.median(f)),
-                depth_ppm=1e6 * d / float(np.median(f)))
+    mf = float(np.median(f))
+    return dict(depth_e=d, err_e=err * max(1.0, math.sqrt(chi)), n_ev=int(len(ds)), med_flux=mf,
+                depth_ppm=1e6 * d / mf if mf > 0 else None)
 
 
 def measure(t, f, P, hp):
@@ -466,8 +467,9 @@ def main():
                 fit, mf, tt, yy = m
                 hf = fit[a.harm - 1]
                 q['meas'][sid] = dict(amp_e=hf['amp'], err_e=hf['err'], a=hf['a'], b=hf['b'],
-                                      frac_ppm=1e6 * hf['amp'] / mf, med_flux=mf)
-                series.setdefault(sid, []).append((tt, yy / mf, mf, hf))
+                                      frac_ppm=1e6 * hf['amp'] / mf if mf > 0 else None, med_flux=mf)
+                if mf > 0 and np.isfinite(hf['err']) and hf['err'] > 0:
+                    series.setdefault(sid, []).append((tt, yy / mf, mf, hf))
         # injection into the target and each of the (up to) 3 next-nearest stamp sources, one at a time
         ids = info['sources_in_stamp'][:3] + [x for x in a.include if x in info['sources_in_stamp'][3:]]
         q['inject'] = {}
@@ -516,7 +518,7 @@ def main():
             d = float(np.sum([m['depth_e'] for m in lst] * w) / w.sum())
             mf = float(np.median([m['med_flux'] for m in lst]))
             comb[sid] = dict(depth_e=d, err_e=float(1 / math.sqrt(w.sum())), snr=d * math.sqrt(w.sum()),
-                             depth_ppm=1e6 * d / mf, med_flux=mf, n_tpf=len(lst))
+                             depth_ppm=1e6 * d / mf if mf > 0 else None, med_flux=mf, n_tpf=len(lst))
     else:
         for sid, lst in series.items():
             # (1) relative: the quarters' high-passed series, each divided by the source's own median flux,
