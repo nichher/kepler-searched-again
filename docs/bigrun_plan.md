@@ -4,7 +4,7 @@ This bundles everything that benefits from running next to the big KBonus backgr
 job, so each light curve is **downloaded once**: on the normal pass about half of the Vast bill was hosts' download
 fees (docs/background_stars_normal_pass.md: GPU $14.2, downloads $15.4, storage/upload $2.2).
 
-Status: **nothing paid has been launched from this branch.** B02a (below) fits the ≤ $20 Nick approved on 2026-12-17.
+Status: B02 approved on interruptible Vast (section below); stage 1 launched 2026-12-18. B02a (below) fits the ≤ $20 Nick approved on 2026-12-17.
 B03 is **not approved**.
 
 ## What one source does (`scripts/bigrun_star.sh`)
@@ -173,6 +173,49 @@ only result batches (`scripts/pod_batch.sh`: summaries, every pass, anomaly JSON
 sha256, pushes to `pilot-results`, and deletes a pod only after that push (or after its unfinished stars are written to
 `missing.txt`); pods have `stopAt` = HOURS and restarts NEVER. The launch workflow (`runpod-pilot.yml`) needs
 `contents: write` to push results, like `bigrun-vast.yml`.
+
+## B02 on Vast interruptible (approved by Nick 2026-12-17 18:44 PT: up to $50 total, start small)
+
+What: the calibration passes (flip + scramble + 25 % injections) on sources the normal pass already searched, so real
+detections get a false-alarm and completeness baseline. **No normal pass and no long durations**: the controls must use
+the same grid as the normal pass they calibrate (DR25's 14 durations); long durations would need a new normal pass.
+
+List: `data/lists/bigrun_cal_pids.txt`, 77,987 sources = the 131,784 `kbonus_full` list minus the 53,797 sources the
+normal pass found to have < 2 good quarters (deterministic from the file, so never downloaded again: saves ~41 % of
+the downloads). Shuffled (crc32) and cut into stages: `bigrun_cal_s1.txt` 2,000, `_s2.txt` 20,000, `_s3.txt` 55,987.
+The 20,512 sources of the earlier KBonus stages (pilot, stage10k, stage2_10k) bring the searched set to ~152k (the
+168,071 in docs/background_stars.md is the catalog count before list cuts); they are a possible stage 4 only if
+budget remains and their normal-pass settings match `kbonus_full`'s.
+
+Launcher changes (`scripts/kbonus_vast_machine.sh`, `.github/workflows/bigrun-vast.yml`):
+- `INTERRUPTIBLE=1`: bid offers (`--type=bid`), bid = max(min_bid × `BID_MULT` 1.3, min_bid + $0.01), never above
+  `BID_MAX` ($0.15/h); offers ranked by bid + disk storage + `KB_GB_PER_H` × inet_down_cost (perf-opt); the
+  `inet_down_cost<=0.003` filter and `SKIP_GEO` stay.
+- Preemption: every 2 min the provider status; not running twice in a row, or 3 failed pulls, = preempted: what was
+  pulled is kept, the machine is destroyed (trap), exit 6, and the shard wrapper rents a replacement for the shard's
+  sources that have no result (up to `MAX_ATTEMPTS` 3 machines per shard). `PREEMPT_TEST_MIN` stops machine 0 on
+  purpose (stage 1: at 30 min) to exercise this path.
+- Results: live pulls every `PULL_MIN` 10 min, each a tarball whose sha256 is computed on the machine and checked on the
+  runner; final batches sha256-verified before the destroy. `permissions: contents: read`: results stay on the runner
+  and go to the run's artifact (90 days); nothing is pushed. `scripts/stage_missing.sh` writes
+  `results/STAGE/missing_all.txt` (= `retry.txt`) for the next stage.
+- Gates before anything is rented: credit ≥ `MIN_CREDIT` (another agent's ≤ $18 Vast run shares the balance) and the
+  stage's worst case (machines × attempts × HOURS × BID_MAX + $1 downloads) ≤ `STAGE_CAP`. After the stage: every
+  instance with the run's label destroyed and confirmed (the step fails if one is still listed), credit printed.
+- `tools/bigrun/stage_cost.py`: per-machine rate × uptime + billed download (from the instance record written just
+  before the destroy), total and $ per 1,000 sources; the credit change is the cross-check.
+
+Stages (projection before each from the previous stage's actual $/1,000; stop if the running total would pass $50):
+
+| Stage | Sources | Machines | Projection | Actual |
+|---|---:|---:|---:|---|
+| s1 (with preemption test) | 2,000 | 3 | ~$0.5-1 (worst case gate $5) | pending |
+| s2 | 20,000 | ~10-15 | from s1 | — |
+| s3 | 55,987 | ~20 | from s1+s2 | — |
+
+Estimate before s1: GPU ~2.5 searches per searchable source (flip ran 1.24× a normal pass in the perf-opt bench),
+~1,400 searches/h per 3090, interruptible 3090s at ~$0.08-0.12/h → ~$0.2 per 1,000 sources GPU, + downloads ≤ $0.02
+per 1,000 (7 MB × ≤ $0.003/GB) + storage: **~$15-25 for all 77,987**, well under $50.
 
 ## Rebase onto perf-opt
 
