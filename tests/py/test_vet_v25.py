@@ -149,14 +149,17 @@ def test_v25_secondary_local_rule():
     """Kepler-1541 b (Gaia DR4 refutes it): raw 7.2 sigma, 38 %-deep secondary at phase 0.632, red-noise scale 13.8"""
     k = dict(sec_sig=7.2, null_chi2red=13.8, sec_depth_ppm=55.0, depth_ppm=145.0, sec_phase=0.632, period_d=8.407,
              duration_h=1.87, occ_max_frac=0.0005)
-    assert 'secondary' not in verdict(**k)['fails'].split()                   # the v2.4 rule: 7.2 / sqrt(13.8) = 1.9
+    assert 'secondary' in verdict(**k)['fails'].split()                       # v2.5 default: raw 7.2 sigma (vq6)
+    # the secondary-local rule backs up the v2.4 'scaled' convention (7.2 / sqrt(13.8) = 1.9), kept as a switch
+    vs = lambda **kw: (lambda o: (vp.verdict(o, 3, cuts={'sec_mode': 'scaled'}), o)[1])(dict(BASE, **kw))
+    assert 'secondary' not in vs(**k)['fails'].split()
     k = dict(k, sec_scan_cut=4.5, sec_half_min=3.0)
-    assert 'secondary-local' in verdict(sec_sig_scan=5.0, **k)['fails'].split()
-    assert verdict(sec_sig_scan=4.2, **k)['pass'] == 1                       # below the trials-scaled cut
-    assert verdict(sec_sig_scan=5.0, **dict(k, sec_half_min=0.5))['pass'] == 1   # not in both mission halves
-    assert verdict(sec_sig_scan=5.0, **dict(k, sec_depth_ppm=20.0))['pass'] == 1   # 14 %: below the depth ratio
-    assert verdict(sec_sig_scan=5.0, **dict(k, sec_sig=2.5))['pass'] == 1    # raw sigma < 3
-    assert verdict(**{x: v for x, v in k.items() if x not in ('sec_scan_cut', 'sec_half_min')})['pass'] == 1   # older rows
+    assert 'secondary-local' in vs(sec_sig_scan=5.0, **k)['fails'].split()
+    assert vs(sec_sig_scan=4.2, **k)['pass'] == 1                       # below the trials-scaled cut
+    assert vs(sec_sig_scan=5.0, **dict(k, sec_half_min=0.5))['pass'] == 1   # not in both mission halves
+    assert vs(sec_sig_scan=5.0, **dict(k, sec_depth_ppm=20.0))['pass'] == 1   # 14 %: below the depth ratio
+    assert vs(sec_sig_scan=5.0, **dict(k, sec_sig=2.5))['pass'] == 1    # raw sigma < 3
+    assert vs(**{x: v for x, v in k.items() if x not in ('sec_scan_cut', 'sec_half_min')})['pass'] == 1   # older rows
 
 
 def _red(lc, seed, amp, tau=1 / 24):
@@ -171,7 +174,9 @@ def _red(lc, seed, amp, tau=1 / 24):
 def test_v25_eccentric_secondary_in_red_noise():
     o = run(_red(lc_with(12, 8.4, 1.87, 400e-6, noise=100e-6, sec=(0.632, 150e-6)), 2, 150e-6), P=8.4, ep=EP, dur_h=1.87)
     assert abs(o['sec_phase'] - 0.632) < 0.01 and o['sec_sig_scan'] >= 4, o
-    assert 'secondary-local' in o['fails'].split(), o
+    assert 'secondary' in o['fails'].split(), o                   # v2.5 default: the raw secondary rule catches it
+    o2 = {x: v for x, v in o.items() if x not in ('pass', 'fails', 'warn')}; vp.verdict(o2, 3, cuts={'sec_mode': 'scaled'})
+    assert 'secondary-local' in o2['fails'].split(), o2             # and so does secondary-local under the v2.4 convention
 
 
 def test_v25_no_secondary_local_false_alarms_in_red_noise():
@@ -191,16 +196,18 @@ def test_v25_sec_modes():
              duration_h=1.87, occ_max_frac=0.0005)
     run_ = lambda m, **x: (lambda o: (vp.verdict(o, 3, cuts={'sec_mode': m}), o)[1])(dict(BASE, **dict(k, **x)))
     assert 'secondary' not in run_('scaled')['fails'].split()
+    assert 'secondary' in (lambda o: (vp.verdict(o, 3), o)[1])(dict(BASE, **k))['fails'].split()   # default raw (Kepler-1541 b)
     assert 'secondary' in run_('raw')['fails'].split()
     assert 'secondary' in run_('tier', sec_sig=3.5)['fails'].split() and 'secondary' not in run_('raw', sec_sig=3.5)['fails'].split()
     assert 'secondary' not in run_('tier', sec_sig=3.5, sec_depth_ppm=12.0)['fails'].split()   # 8 % < 10 %
 
 
 def test_v25_mai2_variant_switches():
-    """MAI-2 review variants are switches (cuts); the defaults keep the v2.4 conventions"""
+    """MAI-2 review variants are switches (cuts); defaults: odd/even emp and secondary raw (vq6), the rest as v2.4"""
     v = lambda cuts=None, **kw: (lambda o: (vp.verdict(o, 3, cuts=cuts), o)[1])(dict(BASE, **kw))
     k = dict(odd_even_sig=2.0, odd_even_sig_emp=4.0)
-    assert v(**k)['pass'] == 1 and 'odd-even' in v({'oe_mode': 'emp'}, **k)['fails'].split()
+    assert 'odd-even' in v(**k)['fails'].split() and v({'oe_mode': 'scaled'}, **k)['pass'] == 1
+    assert v(odd_even_sig=4.0)['fails'].split() == ['odd-even']        # rows without odd_even_sig_emp: the v2.4 value
     k = dict(snr=8.0, snr_clip=8.0, null_chi2red=16.0)
     assert v(**k)['pass'] == 1 and 'snr-calibrated' in v({'snr_mode': 'cal'}, **k)['fails'].split()
     k = dict(ph05_frac=0.6, ph05_snr=5.0, ph05_n=10, ph05_share=0.1, null_chi2red=9.0)

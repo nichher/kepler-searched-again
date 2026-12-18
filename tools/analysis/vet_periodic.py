@@ -61,8 +61,8 @@ Orientation is judged on the parity and rotation angle (spread > 10 degrees) of 
 transit quarter without WCS makes it unknown (centroid-orientation-unknown); a mirrored star's sky fit decides only with
 >= 2 fit quarters, and a pooled veto its sky fit does not confirm warns (centroid-pooled-offset); the pooled offset is
 CROWDSAP-scaled only for 0 < CROWDSAP < 1 (raw kept as cen_offset_pix_raw); the cen_sig >= 5 warning needs > 0.5 px.
-Verdict `pass` = snr >= 7, snr_clip >= 7 (v2.4), n_tr >= min_events, odd_even_sig < 3, not (sec_sig / sqrt(max(1, null_chi2red))
->= 5 and sec_depth > 0.03 depth), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio / crowd_intr < 2, not (cen_sig >= 3
+Verdict `pass` = snr >= 7, snr_clip >= 7 (v2.4), n_tr >= min_events, odd_even_sig < 3, not (sec_sig >= 5 and sec_depth > 0.03 depth)
+(v2.5: raw sec_sig; v2.4 divided it by sqrt(max(1, null_chi2red)); odd_even_sig_emp, the per-class scatter, v2.5), chi2_p_clip > 1e-3, max_frac < 0.5, 0.5 < sap_ratio / crowd_intr < 2, not (cen_sig >= 3
 and cen_offset_pix > 3), 0 < depth < 50,000 ppm. v2.5: a secondary at phase 0.5 within occ_max_frac only warns
 (secondary-occultation); a > 20 % secondary standing out of its own phase scan fails (secondary-local); inconsistent
 depths that become consistent at TTV-shifted times with coherent shifts only warn (inconsistent-depths-ttv).
@@ -980,10 +980,13 @@ KBONUS_CUTS = dict(snr_clip=10.0, season_minfrac=0.5, sec_sig=4.0)
 
 
 CEN_MODE = 'raw'         # v2.5 pooled detector centroid significance: raw (v2.4) | cal (cen_sig_det_cal)
-OE_MODE = 'scaled'       # v2.5 odd/even: scaled (v2.4, / sqrt(scale)) | emp (per-class scatter, odd_even_sig_emp)
+OE_MODE = 'emp'          # v2.5 odd/even: emp (default, per-class scatter, odd_even_sig_emp) | scaled (v2.4, / sqrt(scale))
 SNR_MODE = 'raw'         # v2.5 snr_clip floor: raw (v2.4) | cal (also snr_clip / sqrt(scale) >= min_snr)
 PH05_MODE = 'raw'        # v2.5 phase-0.5 snr: raw (v2.4) | scaled (/ sqrt(scale))
-SEC_MODE = 'scaled'      # v2.5 secondary significance mode (verdict cuts['sec_mode'] / --sec-mode): scaled | raw | tier
+SEC_MODE = 'raw'         # v2.5 secondary significance mode (verdict cuts['sec_mode'] / --sec-mode): raw (default) | scaled (v2.4) | tier
+# v2.5 defaults (vq6 Oracle evaluation, 2026-12-18): sec raw + odd/even emp is the one variant set that fails Kepler-1541 b
+# (Gaia DR4 SB1) without the snr-calibrated floor, which costs injected planets at snr 7-10; ph05 scaled and cen cal
+# let more false positives through and stay switches
 SEC_SCAN_CUT = 4.0       # v2.5 secondary-local: significance of the secondary against its own phase scan
 
 
@@ -1013,7 +1016,9 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # transit depth, eclipsing-binary secondaries usually far more
     # secondary significance (v2.5 sec_mode, coordinator / Gemini review): 'scaled' (v2.4, sec_sig / sqrt(scale)),
     # 'raw' (sec_sig as measured: noise_per_window already takes the larger of white and red noise, so dividing by the
-    # per-transit chi2 scale may count the red noise twice), 'tier' (raw, plus raw >= 3 when sec / depth >= 0.10)
+    # per-transit chi2 scale may count the red noise twice), 'tier' (raw, plus raw >= 3 when sec / depth >= 0.10).
+    # Default raw since the vq6 evaluation (MAI-2 review 1, Gemini review): null_chi2red is the transit-to-transit depth
+    # scatter, not the noise of a phase-coherent stacked secondary; dividing by it let Kepler-1541 b (an SB1) pass.
     mode = cu.get('sec_mode', SEC_MODE)
     ss = g('sec_sig') if mode in ('raw', 'tier') else g('sec_sig') / math.sqrt(scale)
     sec_hit = ss >= 5 and g('sec_depth_ppm') > cu.get('sec_frac', 0.03) * g('depth_ppm')
@@ -1224,7 +1229,9 @@ def main():
     ap.add_argument('--season-min-frac', type=pos_float, default=V22_CUTS['season_frac'], help='... and shallowest season / mean below this (0.3)')
     ap.add_argument('--kbonus', action='store_true', help='KBonus background sources: no SAP/PDC test, snr on clipped events')
     ap.add_argument('--sec-mode', default=SEC_MODE, choices=('scaled', 'raw', 'tier'),
-                    help='secondary significance: scaled (v2.4, / sqrt(null_chi2red)), raw, tier (raw + >= 3 sigma at >= 10 %% depth)')
+                    help='secondary significance: raw (default), scaled (v2.4, / sqrt(null_chi2red)), tier (raw + >= 3 sigma at >= 10 %% depth)')
+    ap.add_argument('--oe-mode', default=OE_MODE, choices=('emp', 'scaled'),
+                    help='odd/even significance: emp (default, per-class scatter), scaled (v2.4, / sqrt(null_chi2red))')
     ap.add_argument('--legacy-rows', action='store_true', help='rows from versions before 2.4: a missing snr_clip only warns (no-snr-clip)')
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
@@ -1239,6 +1246,8 @@ def main():
         cuts['legacy'] = 1
     if a.sec_mode != SEC_MODE:
         cuts['sec_mode'] = a.sec_mode
+    if a.oe_mode != OE_MODE:
+        cuts['oe_mode'] = a.oe_mode
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join((f'{k}={v:g}' if isinstance(v, (int, float)) else f'{k}={v}') for k, v in cuts.items())
     print('vet_periodic', cfg, file=sys.stderr)
     known = {}

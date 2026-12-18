@@ -61,5 +61,7 @@ assert fails({'season_minfrac': 0.4}) == ['kb-seasonal'] and fails({'season_minf
 assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}) == ['kb-secondary']
 assert fails({'sec_sig': 4.5, 'sec_depth_ppm': 100.0}, cuts=None) == []
 assert fails({'sec_sig': 6.0, 'sec_depth_ppm': 100.0}) == ['secondary']  # not reported twice
-assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0}) == ['kb-secondary']
+assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0},
+             cuts=dict(KB, sec_mode='scaled')) == ['kb-secondary']           # v2.4 secondary convention
+assert fails({'sec_sig': 4.5 * math.sqrt(2.0), 'sec_depth_ppm': 100.0, 'null_chi2red': 2.0}) == ['secondary']  # v2.5 raw
 print(f'vet_periodic: {n} saved main-run rows reproduce without --kbonus; KBonus v1 cuts act only with --kbonus: ok')
