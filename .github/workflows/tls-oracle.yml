@@ -1,0 +1,52 @@
+name: TLS re-score control shards on the Oracle VM (self-hosted; extra capacity for tls-rescore.yml)
+# push to branch tls-oracle: runs control shards of window classes 1.875 and 1.5 (highest shard first) as 5 parallel
+# processes x 4 threads, same command line as tls-rescore.yml, so the two runs can be merged by file name.
+on:
+  push:
+    branches: [tls-oracle]
+permissions:
+  contents: read
+jobs:
+  ctrl:
+    runs-on: [self-hosted, oracle]
+    timeout-minutes: 720
+    concurrency: {group: oracle, cancel-in-progress: false}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: deps (venv in the runner tool cache)
+        run: |
+          V=$RUNNER_TOOL_CACHE/kr-tls-venv
+          if "$V/bin/python" -c 'import numpy' 2>/dev/null || { rm -rf "$V"; python3 -m venv "$V" 2>/dev/null; }; then P=$V/bin/python; U=""
+          else P=python3; U="--user --break-system-packages"; fi
+          $P -m pip install --quiet ${U} "numpy<2.5" scipy astropy matplotlib wotan "transitleastsquares==2.3.0"
+          echo "$P" > /tmp/tls_python
+      - name: shards
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          P=$(cat /tmp/tls_python)
+          one() {
+            W=$1; SHARD=$2
+            { head -1 data/tls_rescore/controls.csv; tail -n +2 data/tls_rescore/controls.csv | awk -v n=20 -v i=$SHARD '(NR - 1) % n == i'; } > /tmp/in_${W}_$SHARD.csv
+            $P tools/analysis/tls_rescore.py /tmp/in_${W}_$SHARD.csv out/ctrl_w${W}_$SHARD.csv --cache /tmp/lc_cache_$W$SHARD \
+              --known data/known/all_known_signals.csv --variants inv --detrend-window $W \
+              --window-periods "$(cat data/tls_rescore/window_periods.txt)" --threads 4 --seed $((9000 + SHARD)) > /tmp/log_${W}_$SHARD.txt 2>&1
+            $P - out/ctrl_w${W}_$SHARD.csv /tmp/in_${W}_$SHARD.csv <<'PY'
+          import csv, sys
+          rows = list(csv.DictReader(open(sys.argv[1])))
+          assert rows and not any(r['error'] for r in rows), 'error rows'
+          assert {r['kic'] for r in rows} == {r['kic'] for r in csv.DictReader(open(sys.argv[2]))}, 'star missing'
+          PY
+            rm -rf /tmp/lc_cache_$W$SHARD
+          }
+          export -f one; export P
+          for W in 1.875 1.5; do for S in 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0; do echo "$W $S"; done; done \
+            | xargs -P 5 -L 1 bash -c 'one $0 $1' || true
+          ls out | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tls-oracle
+          path: out/
+          retention-days: 5
