@@ -53,7 +53,14 @@ with the 63,278 sources already searched. A veto on the output costs nothing and
 
 1. `pilot_summary.py --chance-coinc` per pass, known signals from `scripts/analysis/known_signals_all.sh`
    (single-transit branch: adds the confirmed-planet table, which the old list was missing 39 Kepler planets from).
-   The default `data/known/all_known_signals.csv` is used until that table is regenerated.
+   The default `data/known/all_known_signals.csv` is used until that table is regenerated. **Do not use the
+   single-transit script before its fix lands** (MAI-2 review 2026-12-17: `pl_tranmid` BJD not converted to BKJD,
+   `$OUT` unset under `set -u`, HTTP errors saved as data). Meanwhile the match is robust to a bad list
+   (`pilot_summary.py`): a full-BJD epoch is converted; a known signal whose epoch is missing or outside BKJD
+   100-1600 (236 Kirk EBs in the current file: 205 blank, 31 out of range, which could never match before) matches
+   on period or harmonic alone (`:epoch-unknown`); and any `new` row at a known period with a different epoch is
+   listed in `post/<pass>/new_at_known_period.csv` (EB secondaries are not in the list, and Kirk durations are blank)
+   for a look before anything is claimed. Tests: `tests/py/test_kbonus_known_epochs.py`.
 2. Vetter caches built from the big-run cache **with the same transformation the pass searched**
    (`tools/bigrun/cache_variant.py`: normal / invert / scramble), so nothing is downloaded again and a false-alarm
    pass is never vetted on the real light curve (the 2026-12-16 bug).

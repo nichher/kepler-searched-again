@@ -31,6 +31,15 @@ for pass in normal flip scramble; do
   D=$P/$pass; mkdir -p "$D/cache"
   python3 tools/kbonus/pilot_summary.py "$LIST" "$R" --known "$KNOWN" --chance-coinc --out "$D/cands.csv" > "$D/summary.txt" 2>&1 \
     || { echo "postprocess: summary failed for $pass" >&2; rc=1; continue; }
+  # 'new' rows at a known signal's period (any epoch): never claim these without a look (known-list epochs and
+  # durations are not all reliable, EB secondaries are not listed)
+  python3 - "$D/cands.csv" > "$D/new_at_known_period.csv" <<'PY'
+import csv, sys
+rows = [r for r in csv.DictReader(open(sys.argv[1])) if r['class'] == 'new' and r.get('known_period_only')]
+w = csv.writer(sys.stdout); w.writerow(['kic', 'pass', 'mes', 'period_d', 'epoch_mjd', 'known_period_only'])
+for r in rows: w.writerow([r[k] for k in ('kic', 'pass', 'mes', 'period_d', 'epoch_mjd', 'known_period_only')])
+print(f'{len(rows)} new rows at a known period', file=sys.stderr)
+PY
   mode=normal; [ "$pass" = flip ] && mode=invert; [ "$pass" = scramble ] && mode=scramble
   python3 - "$D/cands.csv" > "$D/vet_sources.txt" <<'PY'
 import csv, sys

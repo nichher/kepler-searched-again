@@ -15,7 +15,7 @@ For every detection the search acted on (det 1) with MES >= --min-mes:
   new      neither
 Inverted runs give the false-alarm count at the same threshold (the control).
 """
-import argparse, bisect, collections, csv, glob, gzip, math, os, re
+import sys, argparse, bisect, collections, csv, glob, gzip, math, os, re
 
 BKJD_TO_MJD = 54832.5
 HARM = (1, 2, 0.5, 3, 1 / 3, 4, 0.25)   # 4P and P/4 too (KOI-5513 found at P/4, KOI-2475 at 4P; 2026-12-16)
@@ -49,12 +49,20 @@ for fn in filter(None, a.targets.split(',')):
         if f and f[0].isdigit(): targets.add(int(f[0]))
 
 known = collections.defaultdict(list)
+n_bad_epoch = 0
 for r in csv.DictReader(open(a.known)):
     try:
-        known[int(r['kic'])].append((float(r['period_d']), float(r['epoch_bkjd']) + BKJD_TO_MJD,
+        e = float(r['epoch_bkjd'] or 'nan')
+        # epoch sanity (MAI-2 review 2026-12-17: the known list had EB epochs of -49345 to -81 "BKJD" and a table whose
+        # BJD mid-times were never converted): full BJD is converted; anything still outside BKJD 100-1600 cannot be
+        # trusted, so that signal's epoch is unknown (nan) and it matches on period alone (see leak_match)
+        if e > 2.4e6: e -= 2454833.0
+        if not 100.0 <= e <= 1600.0: e = float('nan'); n_bad_epoch += 1
+        known[int(r['kic'])].append((float(r['period_d']), e + BKJD_TO_MJD,
                                      float(r['duration_h'] or 'nan'), r['label'], r['source'], r['disposition']))
     except ValueError:
         pass
+if n_bad_epoch: print(f'known signals with an unusable epoch (matched on period alone): {n_bad_epoch}', file=sys.stderr)
 
 betka = collections.defaultdict(list)
 if a.betka:
@@ -73,6 +81,8 @@ def leak_match(d, kics):
     for k in kics:
         for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
             if not pmatch(d['P'], P): continue
+            if not math.isfinite(E):   # epoch unusable: period (or harmonic) match alone counts, tagged
+                return f'{lab}:{srcn}:{disp}:kic{k}:epoch-unknown' + (':self' if k == kics[0] and k else '')
             tol = max(2 * (d['dur'] if math.isfinite(d['dur']) else 0) / 24, 0.1)
             # epochs must agree modulo the SHORTER of the two periods: for an alias (2x, 0.5x, 3x, ...) every event of
             # the longer-period signal falls on an event of the shorter one (review 2026-12-16: harmonics used to be
@@ -82,6 +92,18 @@ def leak_match(d, kics):
             if min(ph, 1 - ph) * base < tol:
                 return f'{lab}:{srcn}:{disp}:kic{k}' + (':self' if k == kics[0] and k else '')
     return ''
+
+
+def period_only_match(d, kics):
+    """Known signals whose period (or 2x, 1/2, 3x, 1/3, 4x, 1/4) matches whatever the epoch says: an annotation for
+    rows that leak_match left unmatched, so a 'new' row at a known period is never claimed without a look (the known
+    list's epochs and durations are not all reliable; Kirk EB durations default to 8 h and secondaries are not listed,
+    so an EB secondary sits at the EB's period with a different epoch)."""
+    out = []
+    for k in kics:
+        for (P, E, dur, lab, srcn, disp) in known.get(k, ()):
+            if pmatch(d['P'], P): out.append(f'{lab}:{srcn}:{disp}:kic{k}')
+    return ';'.join(sorted(set(out)))
 
 
 def read(d):
@@ -120,7 +142,8 @@ for pid, ds in det.items():
         cls = 'leak' if lk else ('betka' if bk else ('target' if s['own'] in targets else 'new'))
         rows.append(dict(pid=pid, own=s['own'], gaia=s['gaia'], G=s['G'], role=s['role'], tpf=s['tpf'], nn=s['nn'], psffrac=s['psffrac'],
                          pass_=d['ps'], mes=d['mes'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], nev=d['nev'],
-                         cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk)))
+                         cls=cls, leak=lk, betka=';'.join(f'{x[2]}:{x[1]}' for x in bk),
+                         ponly='' if lk else period_only_match(d, [s['own']] + [s['tpf']] + ([s['nn']] if s['nn'] else []))))
         if cls == 'leak': leaks_by_pid[pid].append(rows[-1])
 # systematics: the same period (0.5 %) and epoch (0.5 d) on >= 2 other sources (a planet is on one star)
 def _same(a, b):
@@ -179,11 +202,12 @@ with open(a.out, 'w', newline='') as fh:
     w = csv.writer(fh)
     w.writerow(['kic', 'gaia', 'G', 'role', 'tpf_target', 'nn_koi', 'psffrac', 'pass', 'mes', 'period_d', 'epoch_mjd', 'duration_h',
                 'n_events', 'class', 'leak_match', 'betka_match', 'coincident_sources', 'own_kic', 'dr25_target']
-               + (['coincident_expected', 'period_pileup'] if a.chance_coinc else []))
+               + (['coincident_expected', 'period_pileup'] if a.chance_coinc else []) + ['known_period_only'])
     for r in rows:
         w.writerow([r['pid'], r['gaia'], r['G'], r['role'], r['tpf'], r['nn'], r['psffrac'], r['pass_'], r['mes'], r['period_d'],
                     r['epoch_mjd'], r['duration_h'], r['nev'], r['cls'], r['leak'], r['betka'], r['coinc'],
-                    r['own'] or '', int(r['own'] in targets)] + ([r['coinc_exp'], r['pileup']] if a.chance_coinc else []))
+                    r['own'] or '', int(r['own'] in targets)] + ([r['coinc_exp'], r['pileup']] if a.chance_coinc else [])
+                   + [r.get('ponly', '')])
 
 ok = collections.Counter(v for v in st.values())
 print(f'status: {dict(ok)}  (of {len(src)} listed)')
