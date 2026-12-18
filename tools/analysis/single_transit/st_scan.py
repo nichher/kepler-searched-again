@@ -52,7 +52,7 @@ def job(kic):
         sig = G['known'].get(kic, ())
         out = []
         for kind, inv in (('real', False), ('flip', True)):
-            tg, r, ev = F.star_events(p, sig, G['gl'], invert=inv)
+            tg, r, ev = F.star_events(p, sig, G['gl'], invert=inv, nmax=None)
             rows = []
             for e in ev:
                 if e['edge'] or e['ses'] < 5:
@@ -62,6 +62,10 @@ def job(kic):
                 row.update({k: (None if (isinstance(v, float) and not math.isfinite(v)) else v) for k, v in f.items()})
                 rows.append(row)
             out += rows
+        if out:   # data segments for the TTV-link period test (st_ttv.py)
+            import st_ttv
+            ok = np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)
+            out.append(dict(kic=kic, kind='cov', seg=st_ttv.segments(z['time'][ok])))
         return kic, 'ok', out
     except Exception as e:
         return kic, f'error {type(e).__name__}', []

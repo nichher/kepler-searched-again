@@ -57,36 +57,39 @@ def raw_grid(npz):
     g['quarter'][i] = qq
     # all cadences (any quality) for the flag features
     allok = np.isfinite(t)
-    g['flag_t'] = t[allok]
-    g['flag_q'] = q[allok]
+    oa = np.argsort(t[allok])
+    g['flag_t'] = t[allok][oa]
+    g['flag_q'] = q[allok][oa]
     g['t0'] = tt[0]
     return g
 
 
 def _z(a, ctr, h, win):
-    """In-event mean minus local out-of-event mean, over the out-of-event scatter of box means."""
+    """(z, m): in-event mean m minus the local out-of-event linear baseline, and m over the out-of-event
+    scatter of a box mean (z)."""
     lo, hi = max(0, ctr - win), min(a.size, ctr + win + 1)
     x = a[lo:hi]
     if np.sum(np.isfinite(x)) < 3 * (2 * h + 1):
-        return np.nan
+        return np.nan, np.nan
     # remove a local linear trend from out-of-event points
     idx = np.arange(lo, hi)
     inn = np.abs(idx - ctr) <= h
     out = ~inn & np.isfinite(x)
     if out.sum() < 10 or not np.isfinite(x[inn]).any():
-        return np.nan
+        return np.nan, np.nan
     c = np.polyfit(idx[out], x[out], 1)
     r = x - np.polyval(c, idx)
     m = np.nanmean(r[inn])
     ro = r[out]
     sc = 1.4826 * np.median(np.abs(ro - np.median(ro))) / math.sqrt(max(1, inn.sum()))
-    return float(m / sc) if sc > 0 else np.nan
+    return (float(m / sc) if sc > 0 else np.nan), float(m)
 
 
 def event_features(e, evs, tg, r, g, shared_t=None, kepmag=np.nan, self_kic_times=None):
     dd = e['dur_h'] / 24.0
     ctr = int(round((e['t'] - tg[0]) / S.CAD))
-    h = max(1, int(round(dd / 2 / S.CAD)))
+    mbox = max(2, int(round(dd / S.CAD)))   # the box length st_search used for this duration
+    h = mbox // 2
     m = 2 * h + 1
     win = max(5 * h, int(round(1.5 / S.CAD)))
     f = dict(ses=e['ses'], depth_ppm=e['depth_ppm'], dur_h=e['dur_h'])
@@ -118,14 +121,14 @@ def event_features(e, evs, tg, r, g, shared_t=None, kepmag=np.nan, self_kic_time
     gsc = 1.4826 * np.median(np.abs(fin - np.median(fin))) if fin.size > 100 else np.nan
     f['noise_ratio'] = sc / gsc if gsc and gsc > 0 else np.nan
     # SAP depth: same box on the per-quarter-normalised SAP flux, local linear baseline
-    sz = _z(g['sapn'], ctr, h, win)
-    pz = _z(np.where(np.isfinite(r), r, np.nan), ctr, h, win)
-    f['sap_pdc'] = (sz / pz) if np.isfinite(sz) and np.isfinite(pz) and pz != 0 else np.nan
-    c1, c2 = _z(g['c1'], ctr, h, win), _z(g['c2'], ctr, h, win)
+    sm = _z(g['sapn'], ctr, h, win)[1]
+    pm = _z(np.where(np.isfinite(r), r, np.nan), ctr, h, win)[1]
+    f['sap_pdc'] = (sm / pm) if np.isfinite(sm) and np.isfinite(pm) and pm != 0 else np.nan   # depth ratio
+    c1, c2 = _z(g['c1'], ctr, h, win)[0], _z(g['c2'], ctr, h, win)[0]
     f['cen_z'] = math.hypot(c1, c2) if np.isfinite(c1) and np.isfinite(c2) else np.nan
-    p1, p2 = _z(g['p1'], ctr, h, win), _z(g['p2'], ctr, h, win)
+    p1, p2 = _z(g['p1'], ctr, h, win)[0], _z(g['p2'], ctr, h, win)[0]
     f['pos_z'] = math.hypot(p1, p2) if np.isfinite(p1) and np.isfinite(p2) else np.nan
-    f['bkg_z'] = abs(_z(g['bkg'], ctr, h, win))
+    f['bkg_z'] = abs(_z(g['bkg'], ctr, h, win)[0])
     ft, fq = g['flag_t'], g['flag_q']
     w1 = np.abs(ft - e['t']) <= 1.0
     w2 = np.abs(ft - e['t']) <= 2.0
@@ -159,4 +162,13 @@ def event_features(e, evs, tg, r, g, shared_t=None, kepmag=np.nan, self_kic_time
 def star_events(npz, signals, glitches, invert=False, inject=None, nmax=8):
     tg, r, seg = S.prepare(npz, signals, glitches, invert, inject)
     ev = S.events(tg, r, seg)
-    return tg, r, ev[:nmax]
+    return tg, r, (ev if nmax is None else ev[:nmax])
+
+
+def inject_grid(g, inject):
+    """Copy of a raw_grid with an injected signal applied to the flux-like channel (normalised SAP) too; the
+    centroid, pointing and background channels are left alone, as a real transit on the target would."""
+    h = dict(g)
+    tgrid = g['t0'] + np.arange(g['sapn'].size) * S.CAD
+    h['sapn'] = g['sapn'] * inject(tgrid)
+    return h

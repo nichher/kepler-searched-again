@@ -59,26 +59,27 @@ def on_data(seg, c, pad=0.1):
     return any(a - pad <= c <= b + pad for a, b in seg)
 
 
-def coverage(seg, t, p):
-    """True if a transit of period p through t would put another epoch on data (so p is excluded)."""
+def coverage(seg, t, p, pad=0.1):
+    """True if a transit of period p through t would put another epoch on data (so p is excluded); pad is the
+    transit half-duration, so an epoch whose transit overlaps a data edge counts as on data."""
     if p <= 0 or not seg:
         return True
     lo, hi = seg[0][0], seg[-1][1]
-    for n in range(math.ceil((lo - t) / p), math.floor((hi - t) / p) + 1):
-        if n != 0 and on_data(seg, t + n * p):
+    for n in range(math.ceil((lo - pad - t) / p), math.floor((hi + pad - t) / p) + 1):
+        if n != 0 and on_data(seg, t + n * p, pad):
             return True
     return False
 
 
-def double_allowed(p, t1, t2, seg):
+def double_allowed(p, t1, t2, seg, pad=0.1):
     """Period p fits two events at t1, t2 (separation = n p within 0.3 d) and puts no other epoch on data."""
     n = round(abs(t2 - t1) / p)
     if n < 1 or abs(abs(t2 - t1) - n * p) > 0.3:
         return False
     t0 = min(t1, t2)
     lo, hi = seg[0][0], seg[-1][1]
-    for m in range(math.ceil((lo - t0) / p), math.floor((hi - t0) / p) + 1):
-        if m not in (0, n) and on_data(seg, t0 + m * p):
+    for m in range(math.ceil((lo - pad - t0) / p), math.floor((hi + pad - t0) / p) + 1):
+        if m not in (0, n) and on_data(seg, t0 + m * p, pad):
             return False
     return True
 
@@ -89,10 +90,10 @@ def pmin_dur(dur_h, rho, ecc_fac=2.0):
     return 365.25 * (dur_h / 13.0) ** 3 * (rho / 1.41) / ecc_fac ** 3
 
 
-def double_periods(t1, t2, seg, pmin, nmax=20):
+def double_periods(t1, t2, seg, pmin, nmax=20, pad=0.1):
     """All periods s/n (n = 1..nmax) allowed for a double at t1, t2."""
     s = abs(t2 - t1)
-    return [s / n for n in range(1, nmax + 1) if s / n >= pmin and double_allowed(s / n, t1, t2, seg)]
+    return [s / n for n in range(1, nmax + 1) if s / n >= pmin and double_allowed(s / n, t1, t2, seg, pad)]
 
 
 def link(ev_t, dur_h, rho, cands, seg, tol=0.10):
@@ -100,14 +101,15 @@ def link(ev_t, dur_h, rho, cands, seg, tol=0.10):
     Single: any period within +-tol of P2 (21 samples), >= P_min from the duration, with no other epoch on data.
     Double: one of the allowed periods s/n within +-tol of P2."""
     pmin = pmin_dur(dur_h, rho)
+    pad = max(0.1, dur_h / 48.0)
     best = None
     if len(ev_t) == 2:
-        allowed = double_periods(ev_t[0], ev_t[1], seg, pmin)
+        allowed = double_periods(ev_t[0], ev_t[1], seg, pmin, pad=pad)
     for p2, tag in cands:
         if tag == 'range':
             if len(ev_t) == 1:
                 grid = np.geomspace(max(p2, pmin), 5000.0, 40) if max(p2, pmin) < 5000 else []
-                ps = [p for p in grid if not coverage(seg, ev_t[0], p)]
+                ps = [p for p in grid if not coverage(seg, ev_t[0], p, pad)]
             else:
                 ps = [p for p in allowed if p >= p2]
             if ps:
@@ -116,13 +118,13 @@ def link(ev_t, dur_h, rho, cands, seg, tol=0.10):
                     best = b
             continue
         if len(ev_t) == 1:
-            ps = [p for p in np.linspace(p2 * (1 - tol), p2 * (1 + tol), 21) if p >= pmin and not coverage(seg, ev_t[0], p)]
+            ps = [p for p in np.linspace(p2 * (1 - tol), p2 * (1 + tol), 21) if p >= pmin and not coverage(seg, ev_t[0], p, pad)]
         else:
             ps = [p for p in allowed if abs(p / p2 - 1) <= tol]
         if ps:
             mis = min(abs(p / p2 - 1) for p in ps)
             if best is None or mis < best[2] or best[1] == 'range':
-                best = (round(p2, 2), tag, round(mis, 4))
+                best = (round(float(p2), 2), tag, round(float(mis), 4))
     return best
 
 

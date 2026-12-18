@@ -75,6 +75,8 @@ def star_job(kic):
         out += _rows(kic, 'glitch', 0, tg3, r3, ev3, g, keep=ing)
         z = np.load(p)
         tt = z['time'][np.isfinite(z['time']) & np.isfinite(z['pdc']) & (z['qual'] == 0)]
+        import st_ttv
+        out.append(dict(kic=kic, kind='cov', seg=st_ttv.segments(tt)))
         if tt.size < 1000:
             return out
         for j in range(G['nin']):
@@ -99,10 +101,13 @@ def star_job(kic):
             if not ok:
                 continue
             inj = lambda t, ts=ts: np.prod([trap(t, c, dd, depth) for c in ts], axis=0)
-            tgi, ri, evi = F.star_events(p, sig, gl, inject=inj)
+            tgi, ri, evi = F.star_events(p, sig, gl, inject=inj, nmax=None)
             hit = lambda e: any(abs(e['t'] - c) < max(0.5, dd) for c in ts)
-            info = dict(inj_id=f'{kic}_{j}', ntr=ntr, inj_depth=round(depth * 1e6, 1), inj_dur=round(dur_h, 2))
-            rows = _rows(kic, 'inj', 1, tgi, ri, evi, g, extra=info, keep=hit)
+            info = dict(inj_id=f'{kic}_{j}', ntr=ntr, inj_depth=round(depth * 1e6, 1), inj_dur=round(dur_h, 2),
+                        inj_t=[round(c, 4) for c in ts])
+            rows = _rows(kic, 'inj', 1, tgi, ri, evi, F.inject_grid(g, inj), extra=info, keep=hit)
+            for r_ in rows:   # which injected transit this event matched
+                r_['match'] = int(np.argmin([abs(r_['t'] - c) for c in ts]))
             if not rows:
                 out.append(dict(kic=kic, kind='inj_miss', label=1, **info))
             out += rows
@@ -141,8 +146,10 @@ def X(rows):
 
 
 def star_candidates(rows, score, thr1, thr2, sec=0.75):
-    """Per star: single if its best event scores >= thr1 and the next event's SES < sec x the best's; double if
-    its two best events (by score) are both >= thr2, >= 2 d apart, depths and durations within a factor 2."""
+    """Per star, events ranked by classifier score:
+    double: the two best both score >= thr2, are >= 2 d apart, depths and durations within a factor 2, and every
+            other event of the star has SES < sec x the weaker one's SES;
+    single: otherwise, the best scores >= thr1 and every other event has SES < sec x its SES (as st_search)."""
     by = {}
     for r, s in zip(rows, score):
         by.setdefault(r['kic'], []).append((s, r))
@@ -152,12 +159,15 @@ def star_candidates(rows, score, thr1, thr2, sec=0.75):
         s1, a = lst[0]
         if len(lst) >= 2:
             s2, b = lst[1]
+            rest = [r['ses'] for _, r in lst[2:]]
             if (s2 >= thr2 and abs(a['t'] - b['t']) >= 2.0
                     and max(a['depth_ppm'], b['depth_ppm']) <= 2 * min(a['depth_ppm'], b['depth_ppm'])
-                    and max(a['dur_h'], b['dur_h']) <= 2 * min(a['dur_h'], b['dur_h'])):
+                    and max(a['dur_h'], b['dur_h']) <= 2 * min(a['dur_h'], b['dur_h'])
+                    and all(x < sec * min(a['ses'], b['ses']) for x in rest)):
                 out.append(dict(kic=kic, kind='double', t=[a['t'], b['t']], score=[s1, s2]))
                 continue
-        if s1 >= thr1:
+        others = [r['ses'] for _, r in lst[1:]]
+        if s1 >= thr1 and all(x < sec * a['ses'] for x in others):
             out.append(dict(kic=kic, kind='single', t=[a['t']], score=[s1]))
     return out
 
@@ -212,12 +222,13 @@ def fit_stage(path, outdir, seed=1):
         # scoring >= thr (per-event; the per-star candidate rule is checked on the real/flipped counts)
         hit = {}
         for r in inj:
-            hit.setdefault(r['inj_id'], []).append(r['score'] >= thr)
+            if r['score'] >= thr:
+                hit.setdefault(r['inj_id'], set()).add(r['match'])
         info = {r['inj_id']: r for r in inj}
         info.update({r['inj_id']: r for r in miss})
         bins = {}
         for iid, r in info.items():
-            ok = iid in hit and sum(hit[iid]) >= r['ntr']
+            ok = len(hit.get(iid, ())) >= r['ntr']   # every injected transit matched by its own event
             d = r['inj_depth']
             db = '100-250' if d < 250 else '250-500' if d < 500 else '500-1000' if d < 1000 else '1000-2000'
             bins.setdefault(db, []).append(ok)
