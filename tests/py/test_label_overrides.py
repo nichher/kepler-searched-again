@@ -25,3 +25,8 @@ def test_other_star_or_period_untouched():
 
 def test_shipped_file_loads():
     assert any(r['koi'] == 'K04024.01' for r in lo.load())
+
+
+def test_different_koi_names_do_not_fall_back_to_period():
+    rows, n = lo.apply([{'kic': '10714072', 'period_d': '8.40693068', 'koi': 'K04024.02', 'disposition': 'CONFIRMED'}], OV)
+    assert n == 0

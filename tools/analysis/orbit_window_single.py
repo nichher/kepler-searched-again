@@ -34,13 +34,16 @@ def conjunctions(o, t_lo=100.0, t_hi=1620.0):
         E = 2 * math.atan2(math.sqrt(1 - e) * math.sin(nu / 2), math.sqrt(1 + e) * math.cos(nu / 2))
         M = E - e * math.sin(E)
         t0 = o['t_periastron_bkjd'] + M / (2 * math.pi) * P
-        n0 = math.floor((t_lo - t0) / P) - 1
-        for n in range(n0, n0 + 6):
+        n = math.floor((t_lo - t0) / P)    # first cycle at or before t_lo; walk forward to t_hi (any period)
+        while True:
             t = t0 + n * P
-            if t_lo < t < t_hi:
+            if t >= t_hi:
+                break
+            if t > t_lo:
                 sig = math.sqrt(o['t_periastron_error'] ** 2 + (n * o['period_error']) ** 2
                                 + (o['arg_periastron_error'] / 360.0 * P) ** 2)
                 out.append((lab, t, sig))
+            n += 1
     return out
 
 

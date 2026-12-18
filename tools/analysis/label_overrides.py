@@ -27,8 +27,9 @@ def _match(row, ov):
     except (KeyError, ValueError):
         return False
     koi = (row.get('koi') or '').strip()
-    if koi and ov.get('koi') and koi == ov['koi'].strip():
-        return True
+    okoi = (ov.get('koi') or '').strip()
+    if koi and okoi:                      # both named: the names decide, never the period
+        return koi == okoi
     try:
         p, q = float(row['period_d']), float(ov['period_d'])
     except (KeyError, ValueError):
