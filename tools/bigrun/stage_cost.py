@@ -3,7 +3,7 @@
 Usage: stage_cost.py res/results/STAGE [--ledger res/ledger.csv]
 Per machine dir (<label>-<iid>/): instance.json (written just before the destroy: rate, bid, start_date, billed
 traffic), destroy.log (destroy time), live/stars (sources), PREEMPTED marker. GPU+storage = hourly rate x (destroy -
-start); downloads = inet_down_billed GB x inet_down_cost, else ~7 MB per source x inet_down_cost (estimate, flagged).
+start); downloads = inet_down_billed (Vast reports KB: b02s1 had 7,245,660 for 667 sources = 7.2 GB) / 1e6 GB x inet_down_cost, else ~7 MB per source x inet_down_cost (estimate, flagged).
 The authoritative number is Vast's invoice / the credit change; this is the per-stage estimate used for projections."""
 import argparse, csv, glob, json, os, sys
 from datetime import datetime, timezone
@@ -41,7 +41,7 @@ for d in sorted(glob.glob(os.path.join(a.stage_dir, '*/'))):
             if ' ok' in fh.readline(): searched += 1
     billed = j.get('inet_down_billed')
     cost_gb = j.get('inet_down_cost') or 0.0
-    if billed is not None: dl = float(billed) * cost_gb
+    if billed is not None: dl = float(billed) / 1e6 * cost_gb   # KB -> GB
     else: dl = srcs * 0.007 * cost_gb; est_dl = True
     pre = os.path.exists(os.path.join(d, 'PREEMPTED'))
     gpu = rate * hours
