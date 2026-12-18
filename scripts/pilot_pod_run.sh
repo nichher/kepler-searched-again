@@ -19,7 +19,7 @@ touch /root/started
 cd /root/kepler || exit 1
 LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; VCPU=${5:-0}; OUT=/root/out
 # pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
-[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
+[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env sets: $(cut -d= -f1 pod.env | tr '\n' ' ')"; }
 mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
 echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
@@ -62,6 +62,7 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
+touch /root/searching   # launcher (scripts/launch.sh): setup, CUDA and the bit-exact gate passed on this pod
 # one star per CPU the pod may really use: the cgroup quota (v2 cpu.max, else v1 cfs quota), else RunPod's
 # RUNPOD_CPU_COUNT, else the pod's vCPU count, else nproc. RunPod pods are cgroup v1 and launch.sh passed VCPU=0,
 # so a 32-vCPU pod fell through to nproc = the host's 256 and ran 256 stars at once (load 64; main06, 2026-12-16).
@@ -112,7 +113,7 @@ one() {   # one star under an outer deadline; a star that ends without a result 
 }
 export -f one
 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
-echo "xargs exit $?"
+xrc=$?; echo "xargs exit $xrc"
 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
 if [ "$PIPE" = bigrun ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # all passes vetted here, on the cached light curves
   echo "big-run post-processing start $(date -u)"
@@ -134,4 +135,7 @@ if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the 
   else echo "pilot_summary failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED (summary) $(date -u)"; tail -20 "$OUT/vetres/summary.txt"; fi
 fi
 echo "end $(date -u)"
+# a runner failure (xargs could not run the stars) is not a success; stars without a result file go to the
+# collector's retry list either way
+[ "$xrc" = 0 ] || exit 5
 exit 0

@@ -7,16 +7,17 @@ rp_del() {
   echo "deleted $1: HTTP $c"; case "$c" in 2*) return 0;; *) return 1;; esac
 }
 # rp_pods -> one line per pod: ID NAME COST_PER_HR STATUS
+# (fails, status != 0, when the list cannot be read: an API error must never look like "no pods")
 rp_pods() {
-  curl -s -m 60 -H "Authorization: Bearer $KEY" "$API/pods" | jq -r '(if type == "array" then .[] else (.pods // [])[] end)
+  local r; r=$(curl -sf -m 60 -H "Authorization: Bearer $KEY" "$API/pods") || return 1
+  echo "$r" | jq -er 'if type == "array" then . elif (.pods | type) == "array" then .pods else error("no pod list") end' >/dev/null 2>&1 || return 1
+  echo "$r" | jq -r '(if type == "array" then .[] else .pods[] end)
     | "\(.id) \(.name) \(.costPerHr // .cost // "?") \(.desiredStatus // "?")"'
 }
 # rp_balance -> "balance $X spend/hr $Y" (GraphQL; empty when unavailable)
 rp_balance() {
   local q='{"query":"query { myself { clientBalance currentSpendPerHr } }"}' r
   r=$(curl -s -m 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $KEY" -d "$q" https://api.runpod.io/graphql)
-  echo "$r" | jq -e '.data.myself' >/dev/null 2>&1 \
-    || r=$(curl -s -m 30 -H 'Content-Type: application/json' -d "$q" "https://api.runpod.io/graphql?api_key=$KEY")
   echo "$r" | jq -r '.data.myself // empty | "balance $\(.clientBalance) spend/hr $\(.currentSpendPerHr)"' 2>/dev/null
 }
 # rp_get ID REMOTE LOCAL -> 0 when LOCAL is a verified copy of REMOTE (base64 chunks of 60 kB through
