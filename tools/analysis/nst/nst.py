@@ -156,6 +156,62 @@ def plan(star, cfg):
     return out, tot_all, tot_win
 
 
+def plan_strata(star, cfg):
+    """K windows (+-W) at log-spaced periods over the whole search, every trial duration; for stratum k the
+    ratio R_k = templates(all durations, periods in the stratum's log-range) / templates(window k)"""
+    K = cfg.get('strata', 0); W = cfg.get('window', 0.01)
+    lo, hi = math.log(cfg.get('strata_pmin', 0.5)), math.log(cfg.get('strata_pmax', 730.0))
+    edges = np.linspace(lo, hi, K + 1); cen = np.exp(0.5 * (edges[1:] + edges[:-1]))
+    sampd = star.cpd * 3
+    out, Tall, Twin = [], np.zeros(K), np.zeros(K)
+    for k, dk in enumerate(star.durs):
+        if star.c[k] is None: out.append(None); continue
+        per, step = grid(dk, star.cph, star.cpd, star.n, star.nsr, star.rho_grid, maxp_d=star.maxp_d)
+        if len(per) == 0: out.append(None); continue
+        nph = np.ceil(per / step); lp = np.log(per / sampd)
+        sk = np.clip(np.searchsorted(edges, lp) - 1, 0, K - 1)
+        Tall += np.bincount(sk, weights=nph, minlength=K)
+        wins = []
+        for i in range(K):
+            P0 = cen[i] * sampd
+            w = np.flatnonzero((per >= P0 * (1 - W)) & (per <= P0 * (1 + W)))
+            Twin[i] += nph[w].sum(); wins.append(w)
+        out.append(dict(per=per, step=step, wins=wins))
+    return out, cen, Tall, Twin
+
+
+def run_strata(cfg, fold, star, cs, ns, a, b, rho):
+    K, Ns, ch = cfg.get('strata', 0), cfg.get('strata_nst', 200), cfg.get('chunk', 25)
+    if K <= 0 or Ns <= 0: return
+    outd = cfg['out']
+    pl, cen, Tall, Twin = plan_strata(star, cfg)
+    sampd = star.cpd * 3
+    json.dump(dict(centers_d=cen.tolist(), T_all=Tall.tolist(), T_win=Twin.tolist()),
+              open(os.path.join(outd, 'strata.json'), 'w'), indent=1)
+    pmin = min(p['per'][np.concatenate(p['wins'])].min() for p in pl if p is not None and len(np.concatenate(p['wins'])))
+    maxj = int(star.nsr / pmin) + 4
+    for ci in range((Ns + ch - 1) // ch):
+        fn = os.path.join(outd, f'strata_{ci:04d}.npz')
+        if os.path.exists(fn): continue
+        t1 = time.time(); nt = min(ch, Ns - ci * ch)
+        u = np.random.default_rng([cfg.get('seed', 1), 99991, ci]).uniform(0, 1, size=(nt, maxj))
+        smax = np.full((nt, K), -np.inf)
+        for k, p in enumerate(pl):
+            if p is None: continue
+            idx = np.unique(np.concatenate(p['wins'])).astype(np.int64)
+            if len(idx) == 0: continue
+            per = p['per'][idx]; tk = tauk_days(per / sampd, rho) * sampd
+            mx = np.zeros(nt * len(idx), np.float32)
+            rc = fold(cs[k], ns[k], star.nsr, to_q(per), len(per), to_q(p['step']), star.minses,
+                      np.ascontiguousarray(tk), u.ctypes.data, nt, maxj, a, b, 0, None, None, mx.ctypes.data, None)
+            assert rc == 0, 'nst_fold failed (strata)'
+            mx = mx.reshape(nt, len(idx))
+            for i, w in enumerate(p['wins']):
+                if len(w): smax[:, i] = np.maximum(smax[:, i], mx[:, np.searchsorted(idx, w)].max(1))
+        np.savez(fn + '.tmp.npz', smax=smax); os.replace(fn + '.tmp.npz', fn)
+        print(f'strata chunk {ci + 1}/{(Ns + ch - 1) // ch} {nt} NSTs x {K} windows {time.time() - t1:.1f} s', flush=True)
+
+
 def run(cfg):
     fold = lib()
     star = Star(cfg)
@@ -224,6 +280,7 @@ def run(cfg):
         np.savez(fn + '.tmp.npz', wmax=wmax, wdur=wdur, wper=wper)
         os.replace(fn + '.tmp.npz', fn)
         print(f'chunk {ci + 1}/{nch} {nt} NSTs {time.time() - t1:.1f} s  window max med {np.median(wmax):.2f}', flush=True)
+    run_strata(cfg, fold, star, cs, ns, a, b, rho)
 
 
 def gev_fit(data):
@@ -251,6 +308,29 @@ def faps(mes, w, R, ns, par):
                 fap_survey=(1 - (1 - star) ** ns) if star > 1e-12 else star * ns)
 
 
+def strata_global(cfg):
+    """whole-search NST maximum from the strata: F(x) = prod_k F_k(x)^R_k, F_k a GEV fitted to stratum k's maxima"""
+    outd = cfg['out']
+    fs = sorted(glob.glob(os.path.join(outd, 'strata_*.npz')))
+    if not fs or not os.path.exists(os.path.join(outd, 'strata.json')): return None
+    meta = json.load(open(os.path.join(outd, 'strata.json')))
+    sm = np.concatenate([np.load(f)['smax'] for f in fs])
+    Tall, Twin = np.array(meta['T_all']), np.array(meta['T_win'])
+    from scipy.stats import genextreme
+    comps = []
+    for i in range(sm.shape[1]):
+        v = sm[:, i]; v = v[np.isfinite(v)]
+        if Twin[i] <= 0 or Tall[i] <= 0 or len(v) < 20: continue
+        comps.append((genextreme.fit(v), Tall[i] / Twin[i], float(np.median(v)), meta['centers_d'][i]))
+    def S(x):
+        lf = sum(R * genextreme.logcdf(x, *p) for p, R, _, _ in comps)
+        return float(-np.expm1(lf))
+    grid_x = np.linspace(3, 15, 1201); sv = np.array([S(x) for x in grid_x])
+    med = float(grid_x[np.argmin(np.abs(sv - 0.5))])
+    info = dict(n=int(sm.shape[0]), median=med, strata=[dict(P_d=c, R=float(R), median=m) for _, R, m, c in comps])
+    return S, info
+
+
 def summary(cfg, quiet=False):
     outd = cfg['out']
     per = json.load(open(os.path.join(outd, 'periodic.json')))
@@ -264,6 +344,14 @@ def summary(cfg, quiet=False):
                nst_window_quantiles={str(q): float(np.quantile(w, q)) for q in (0.5, 0.9, 0.99)},
                gev=dict(c=float(par[0]), loc=float(par[1]), scale=float(par[2])))
     out.update(faps(mes, w, R, ns, par))
+    sg = strata_global(cfg)
+    if sg:
+        S, info = sg
+        xs = math.sqrt(max(mes ** 2 - 2 * math.log(ns), 0.0))
+        fs = S(mes)
+        out.update(strata=info, fap_star_strata=fs, fap_survey_paper_strata=S(xs),
+                   fap_survey_strata=(1 - (1 - fs) ** ns) if fs > 1e-12 else fs * ns,
+                   full_nst_median_strata=info['median'])
     # bootstrap spread of the GEV-extrapolated numbers
     rng = np.random.default_rng(7); bs = []
     for _ in range(cfg.get('n_boot', 100)):

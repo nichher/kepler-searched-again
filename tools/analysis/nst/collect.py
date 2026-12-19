@@ -27,7 +27,8 @@ def main():
         print(f"{r['label']}: MES {r['mes']:.2f} (P {r['periodic']['P']:.3f} d, {r['periodic']['dur']} h); window NST median "
               f"{r['nst_window_quantiles']['0.5']:.2f}, 99% {r['nst_window_quantiles']['0.99']:.2f}; R {r['R']:.0f}; FAP local "
               f"{fmt(r['fap_local'])} (gev {fmt(r['fap_local_gev'])}), star {fmt(r['fap_star'])} {r['fap_star_p16_p84']}, "
-              f"survey(paper) {fmt(r['fap_survey_paper'])} {r['fap_survey_paper_p16_p84']}")
+              f"survey(paper) {fmt(r['fap_survey_paper'])} {r['fap_survey_paper_p16_p84']}; strata: star {fmt(r.get('fap_star_strata'))}, "
+              f"survey(paper) {fmt(r.get('fap_survey_paper_strata'))}, whole-search NST median {r.get('full_nst_median_strata')}")
     for kind, title in (('flip', 'flipped detections (pass 1, robust)'), ('inj', 'injections (target MES 7-10)'),
                         ('noise', 'noise: window (local) and own strongest detection (global)')):
         R = by(kind)
@@ -44,7 +45,8 @@ def main():
                                                    ('global', [r for r in R if r['job'].endswith('_glob')])]
         for g, RR in groups:
             if not RR: continue
-            for key in ('fap_local', 'fap_star', 'fap_survey_paper', 'fap_survey'):
+            for key in ('fap_local', 'fap_star', 'fap_star_strata', 'fap_survey_paper', 'fap_survey_paper_strata', 'fap_survey'):
+                if not all(key in r for r in RR): continue
                 v = np.array([r[key] for r in RR], float)
                 ks, n = ks_uniform(v)
                 print(f'  {g:7s}{key:18s} n {n:3d}  median {np.median(v):.3g}  <1% {np.mean(v < .01):.2f}  <5% {np.mean(v < .05):.2f}'
