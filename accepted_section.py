@@ -232,7 +232,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3:
         warn.append('wide-dip')
         # v2.6.2: a very strong wing excess (positive or negative) indicates an inverted or variable dip
-        if (g('wing_frac') > 0.4 and g('wing_sig') > 7) or (g('wing_frac') < -0.4 and g('wing_sig') < -7):
+        if (g('wing_frac') > 0.4 and g('wing_sig') > 7) or (g('wing_frac') < -0.4 and g('wing_sig') < -5):
             f.append('wide-dip-strong')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
