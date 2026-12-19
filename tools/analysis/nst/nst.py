@@ -283,6 +283,38 @@ def run(cfg):
     run_strata(cfg, fold, star, cs, ns, a, b, rho)
 
 
+CPH, CPD, NCAD = 2.0391251008976989, 48.939002421544778, 71427     # Kepler Q1-Q17 (every KIC star's dump)
+DURS = (1.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 6.0, 7.5, 9.0, 10.5, 12.0, 12.5, 15.0)
+
+
+def trial_counts(P, dur, window, dur_factor, centers=None, maxp_d=0.0, ncad=NCAD, cph=CPH, cpd=CPD, durs=DURS):
+    """independent-trial weights of the search: a (period, lag) template counts step / pulse width (the lag grid
+    oversamples the duration by pulse width / step; the period grid oversamples equally for every duration).
+    Returns R_eff = trials(all) / trials(window) and, for strata centres, the per-stratum R_eff_k (all durations)."""
+    nsr = 3 * ncad; sampd = cpd * 3
+    tot = 0.0; win = 0.0
+    K = len(centers) if centers is not None else 0
+    if K:
+        lc = np.log(np.asarray(centers)); half = 0.5 * (lc[1] - lc[0]) if K > 1 else 1.0
+        edges = np.concatenate([lc - half, [lc[-1] + half]])
+        Tk, Wk = np.zeros(K), np.zeros(K)
+    for d in durs:
+        per, step = grid(d, cph, cpd, ncad, nsr, maxp_d=maxp_d)
+        if len(per) == 0: continue
+        wt = np.ceil(per / step) * step / (d * cph * 3)
+        tot += wt.sum()
+        if dur_factor <= 0 or dur / dur_factor <= d <= dur * dur_factor:
+            m = (per >= P * sampd * (1 - window)) & (per <= P * sampd * (1 + window)); win += wt[m].sum()
+        if K:
+            lp = np.log(per / sampd); sk = np.clip(np.searchsorted(edges, lp) - 1, 0, K - 1)
+            Tk += np.bincount(sk, weights=wt, minlength=K)
+            for i in range(K):
+                m = (per >= centers[i] * sampd * (1 - window)) & (per <= centers[i] * sampd * (1 + window)); Wk[i] += wt[m].sum()
+    out = dict(R_eff=tot / win if win > 0 else float('nan'))
+    if K: out['R_eff_k'] = (Tk / np.maximum(Wk, 1e-300)).tolist()
+    return out
+
+
 def gev_fit(data):
     from scipy.stats import genextreme
     c, loc, sc = genextreme.fit(data)
@@ -308,7 +340,7 @@ def faps(mes, w, R, ns, par):
                 fap_survey=(1 - (1 - star) ** ns) if star > 1e-12 else star * ns)
 
 
-def strata_global(cfg):
+def strata_global(cfg, shape0=False):
     """whole-search NST maximum from the strata: F(x) = prod_k F_k(x)^R_k, F_k a GEV fitted to stratum k's maxima"""
     outd = cfg['out']
     fs = sorted(glob.glob(os.path.join(outd, 'strata_*.npz')))
@@ -316,12 +348,14 @@ def strata_global(cfg):
     meta = json.load(open(os.path.join(outd, 'strata.json')))
     sm = np.concatenate([np.load(f)['smax'] for f in fs])
     Tall, Twin = np.array(meta['T_all']), np.array(meta['T_win'])
+    Reff = trial_counts(1.0, 1.0, cfg.get('window', 0.01), 0, centers=meta['centers_d'], maxp_d=cfg.get('_maxp', 0.0))['R_eff_k']
     from scipy.stats import genextreme
     comps = []
     for i in range(sm.shape[1]):
         v = sm[:, i]; v = v[np.isfinite(v)]
         if Twin[i] <= 0 or Tall[i] <= 0 or len(v) < 20: continue
-        comps.append((genextreme.fit(v), Tall[i] / Twin[i], float(np.median(v)), meta['centers_d'][i]))
+        p = genextreme.fit(v, f0=0) if shape0 else genextreme.fit(v)
+        comps.append((p, Reff[i], float(np.median(v)), meta['centers_d'][i]))
     def S(x):
         lf = sum(R * genextreme.logcdf(x, *p) for p, R, _, _ in comps)
         return float(-np.expm1(lf))
@@ -335,16 +369,39 @@ def summary(cfg, quiet=False):
     outd = cfg['out']
     per = json.load(open(os.path.join(outd, 'periodic.json')))
     ch = sorted(glob.glob(os.path.join(outd, 'chunk_*.npz')))
-    w = np.concatenate([np.load(f)['wmax'] for f in ch])
+    w = np.concatenate([np.load(f)['wmax'] for f in ch]).astype(np.float64)
+    w = w[np.isfinite(w)]
     mes = cfg.get('mes_override') or per['best']['mes']
-    R = per['R']; ns = cfg.get('n_stars', 200038)
+    ns = cfg.get('n_stars', 200038)
+    maxp = 0.0
+    ev = os.path.join(cfg['dump'], 'nst_env.txt') if cfg.get('dump') else ''
+    if ev and os.path.exists(ev):
+        maxp = float(open(ev).read().split()[1])
+    tc = trial_counts(cfg['P'], cfg['dur'] if not cfg.get('find_epoch') else cfg['dur'], per.get('window', 0.01),
+                      per.get('dur_factor', 0) or 0, maxp_d=maxp)
+    R = tc['R_eff']
     par = gev_fit(w)
     out = dict(kic=cfg.get('kic'), label=cfg.get('label'), n_nst=len(w), mes=mes, periodic=per['best'], R=R,
+               R_templates=per['R'],
                window=per.get('window'), dur_factor=per.get('dur_factor'), survey_n_stars=ns,
                nst_window_quantiles={str(q): float(np.quantile(w, q)) for q in (0.5, 0.9, 0.99)},
                gev=dict(c=float(par[0]), loc=float(par[1]), scale=float(par[2])))
     out.update(faps(mes, w, R, ns, par))
     s71 = gev_sf(7.1, par); out['S_R_7p1'] = 1 - (1 - s71) ** R if s71 > 1e-12 else s71 * R
+    # Gumbel tail (GEV shape fixed at 0, the limit for maxima of Gaussian-like noise; steadier than a free shape)
+    from scipy.stats import gumbel_r
+    gp = gumbel_r.fit(w); gpar = (0.0, gp[0], gp[1])
+    fg = faps(mes, w, R, ns, gpar)
+    out.update(gumbel=dict(loc=float(gp[0]), scale=float(gp[1])), fap_local_gumbel=fg['fap_local_gev'],
+               fap_star_gumbel=fg['fap_star'], fap_survey_paper_gumbel=fg['fap_survey_paper'], fap_survey_gumbel=fg['fap_survey'])
+    s71g = gev_sf(7.1, gpar); out['S_R_7p1_gumbel'] = 1 - (1 - s71g) ** R if s71g > 1e-12 else s71g * R
+    cfg = dict(cfg, _maxp=maxp)
+    sgg = strata_global(cfg, shape0=True)
+    if sgg:
+        Sg, infog = sgg
+        xs = math.sqrt(max(mes ** 2 - 2 * math.log(ns), 0.0))
+        out.update(fap_star_strata_gumbel=Sg(mes), fap_survey_paper_strata_gumbel=Sg(xs), S_strata_7p1_gumbel=Sg(7.1),
+                   full_nst_median_strata_gumbel=infog['median'])
     sg = strata_global(cfg)
     if sg:
         S, info = sg
@@ -358,6 +415,7 @@ def summary(cfg, quiet=False):
     for _ in range(cfg.get('n_boot', 100)):
         ww = rng.choice(w, len(w)); bs.append(faps(mes, ww, R, ns, gev_fit(ww)))
     for key in ('fap_local_gev', 'fap_star', 'fap_survey_paper', 'fap_survey'):
+        if not bs: break
         v = np.array([b[key] for b in bs], float)
         out[key + '_p16_p84'] = [float(np.quantile(v, 0.16)), float(np.quantile(v, 0.84))]
     json.dump(out, open(os.path.join(outd, 'summary.json'), 'w'), indent=1)
