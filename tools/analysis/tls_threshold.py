@@ -33,6 +33,9 @@ from tls_rescore import WINDOW_CLASSES  # noqa: E402
 SEARCHES = ('window', 'blind')
 
 
+ALLOW_UNTESTABLE_WINDOW = False
+
+
 class Incomplete(Exception):
     pass
 
@@ -65,6 +68,9 @@ def control_stats(rows, expected_kics, expect_n, expected_classes=None):
         key = (float(r['detrend_window_d']), str(int(r['kic'])), r['search'])
         if key in by:
             raise Incomplete(f'duplicate control row {key}')
+        if (not r.get('sde')) and ALLOW_UNTESTABLE_WINDOW and r['search'] == 'window' \
+                and str(r.get('note', '')).startswith('untestable'):
+            continue    # window search cannot run on this star: it cannot detect, S = blind search only
         if not r.get('sde') or not math.isfinite(float(r['sde'])):
             raise Incomplete(f'control row {key} has no finite SDE')
         by[key] = float(r['sde'])
@@ -80,6 +86,8 @@ def control_stats(rows, expected_kics, expect_n, expected_classes=None):
         for kic in exp:
             vals = []
             for s in SEARCHES:
+                if (w, kic, s) not in by and s == 'window' and ALLOW_UNTESTABLE_WINDOW:
+                    continue
                 if (w, kic, s) not in by:
                     raise Incomplete(f'class {w}: star {kic} lacks the {s} search')
                 vals.append(by[(w, kic, s)])
@@ -167,7 +175,10 @@ def main():
     ap.add_argument('--pmax', type=float, default=100.0)
     ap.add_argument('--summary-out', default='')
     ap.add_argument('--private-out', default='')
+    ap.add_argument('--allow-untestable-window', action='store_true',
+                    help='control stars whose window search is untestable (empty period grid) use the blind search only')
     a = ap.parse_args()
+    globals()["ALLOW_UNTESTABLE_WINDOW"] = a.allow_untestable_window
     exp = [r['kic'] for r in csv.DictReader(open(a.controls_list))]
     try:
         stats = control_stats(read_rows(a.controls), exp, a.expect, WINDOW_CLASSES)
