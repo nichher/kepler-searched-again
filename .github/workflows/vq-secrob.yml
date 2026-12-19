@@ -1,0 +1,77 @@
+name: vetter v2.6.4 gate (event-robust secondary) on free runners
+# push to branch vq-secrob-run: vet_periodic v2.6.4 rows on held-out DR25 (438 confirmed, 590 false positives), the 2,235
+# inverted false alarms, the 715 robust flipped detections (VET_TRANSFORM=invert), target planets and paired injections
+# (vet_scorecard, quiet600 x 8). Every row is re-scored with --sec-robust on (v2.6.4) and off (= v2.6.3) by
+# scripts/analysis/secrob_summary.py: the raw columns are those of v2.6.3, so one vet() per row gives both verdicts.
+on:
+  push:
+    branches: [vq-secrob-run]
+permissions:
+  contents: read
+jobs:
+  shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        g: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps
+        run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - name: Evaluate this shard
+        run: |
+          G=${{ matrix.g }} N=40 P=4 OUT=$PWD/out CACHE=/tmp/lc_cache PY=python3
+          export OUT CACHE PY
+          mkdir -p $OUT $CACHE; f=tools/analysis/vet_periodic.py; K=data/known/dr25_koi_ephem.csv
+          $PY -c "import sys; sys.path.insert(0, 'tools/analysis'); import stellar_density as s; s.fetch_dr25_stellar('$CACHE/dr25_stellar.csv')" || echo "no DR25 stellar table: density check off"
+          ls -la $CACHE/dr25_stellar.csv || true
+          IN=data/revet/heldout/heldout_all.csv; C=data/lists/scorecard_fainv10k_cands.csv; FL=data/lists/flipped715_rows.csv
+          grep -v '^#' data/lists/scorecard_quiet600.txt | grep -v '^\s*$' > /tmp/sco_all.txt
+          for j in $(seq 0 $((P - 1))); do i=$((G * P + j))
+            head -1 $IN > /tmp/ho$j.csv; tail -n +2 $IN | awk -F, -v n=$N -v i=$i '$1 % n == i' >> /tmp/ho$j.csv
+            head -1 $C > /tmp/fa$j.csv; tail -n +2 $C | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/fa$j.csv
+            head -1 $FL > /tmp/fl$j.csv; tail -n +2 $FL | awk -v n=$N -v i=$i '(NR - 1) % n == i' >> /tmp/fl$j.csv
+            awk -v n=$N -v i=$i '(NR - 1) % n == i' /tmp/sco_all.txt > /tmp/sco$j.txt; done
+          if [ "$G" = 0 ]; then $PY $f data/revet/heldout/vq_targets.csv --outdir $OUT/tg --cache $CACHE --min-events 3 --known $K > /tmp/tg.txt 2>&1; tail -1 /tmp/tg.txt; fi
+          seq 0 $((P - 1)) | xargs -P $P -I{} bash -c "\$PY $f /tmp/ho{}.csv --outdir \$OUT/ho/s$G-{} --cache \$CACHE --min-events 3 --known $K > /tmp/hol{}.txt 2>&1; tail -1 /tmp/hol{}.txt"
+          seq 0 $((P - 1)) | VET_TRANSFORM=invert xargs -P $P -I{} bash -c "\$PY $f /tmp/fa{}.csv --outdir \$OUT/fa/s$G-{} --cache \$CACHE --min-events 3 --known $K > /tmp/fal{}.txt 2>&1; tail -1 /tmp/fal{}.txt"
+          seq 0 $((P - 1)) | VET_TRANSFORM=invert xargs -P $P -I{} bash -c "\$PY $f /tmp/fl{}.csv --outdir \$OUT/fl/s$G-{} --cache \$CACHE --min-events 3 --known $K > /tmp/fll{}.txt 2>&1; tail -1 /tmp/fll{}.txt"
+          find $OUT -name '*.png' -delete
+          VERS="v264=$f,v263=$f@sec_robust:0"
+          seq 0 $((P - 1)) | VERS="$VERS" xargs -P $P -I{} bash -c \
+            "\$PY tools/analysis/vet_scorecard.py /tmp/sco{}.txt \$OUT/inj$G-{}.csv --seed 20330000 --per-star 8 --cache \$CACHE --versions \"\$VERS\" > /tmp/scol{}.txt 2>&1; tail -1 /tmp/scol{}.txt"
+          ls -R $OUT | head -40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sr-shard${{ matrix.g }}
+          path: out
+          retention-days: 30
+  merge:
+    needs: shard
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python deps
+        run: pip install --quiet numpy scipy pandas astropy matplotlib
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sr-shard*
+          path: out
+          merge-multiple: true
+      - name: Summary
+        run: python3 scripts/analysis/secrob_summary.py out 2>&1 | tee out/secrob_summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sr-merged
+          path: out
+          retention-days: 30
