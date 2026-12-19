@@ -164,68 +164,75 @@ def run_target(r):
     nref = int(round((tmid - T0) / P))
     sprop = np.sqrt(sT0 ** 2 + (nref * sP) ** 2)
     out['nref'] = nref; out['sprop_d'] = sprop
-    scan = min(max(6 * sprop, 0.75 * dur, 0.05), 0.3 * P)
+    scan = min(max(6 * sprop, 2.0 * dur, 0.25), 0.25 * P, 1.2)
     halfw = min(0.5 * dur + scan + max(1.0 * dur, 0.1), 0.48 * P)
-    W = windows(lcs, T0, P, dur, halfw, nref)
-    if len(W) == 0:
-        out['nwin'] = 0
-        return out
+    out['scan_d'] = scan
+    T0e, Pe, acc, scn = T0, P, [0.0, 0.0], scan
     model = Model(rp, a, b, u, P)
-    out['nwin'] = len(W)
-    tt = np.concatenate([w['t'] for w in W]); ff = np.concatenate([w['f'] for w in W]); ee = np.concatenate([w['e'] for w in W])
-    nn = np.concatenate([np.full(len(w['t']), w['n']) for w in W])
-    exps = np.concatenate([np.full(len(w['t']), w['exptime'] / 86400.) for w in W])
-    ex_groups = np.unique(exps)
+    for it in range(2):
+        W = windows(lcs, T0e, Pe, dur, halfw, nref)
+        if len(W) == 0:
+            out['nwin'] = 0
+            return out
+        model = Model(rp, a, b, u, P)
+        out['nwin'] = len(W)
+        tt = np.concatenate([w['t'] for w in W]); ff = np.concatenate([w['f'] for w in W]); ee = np.concatenate([w['e'] for w in W])
+        nn = np.concatenate([np.full(len(w['t']), w['n']) for w in W])
+        exps = np.concatenate([np.full(len(w['t']), w['exptime'] / 86400.) for w in W])
+        ex_groups = np.unique(exps)
 
-    def mod(dt, dP, k, s, sel=None):
-        tc = T0 + nn * P + dt + (nn - nref) * dP
-        m = np.ones_like(tt)
-        for ex in ex_groups:
-            g = exps == ex
-            if sel is not None:
-                g &= sel
-            if g.any():
-                m[g] = model.flux(tt[g] - tc[g], 0.0, k, s, ex)
-        return m
+        def mod(dt, dP, k, s, sel=None):
+            tc = T0e + nn * Pe + dt + (nn - nref) * dP
+            m = np.ones_like(tt)
+            for ex in ex_groups:
+                g = exps == ex
+                if sel is not None:
+                    g &= sel
+                if g.any():
+                    m[g] = model.flux(tt[g] - tc[g], 0.0, k, s, ex)
+            return m
 
-    chi0 = float(np.sum(((ff - 1) / ee) ** 2))
-    # coarse scan of dt with fixed shape
-    grid = np.linspace(-scan, scan, max(61, int(2 * scan / (dur / 15)) + 1))
-    chis = np.array([np.sum(((ff - mod(g, 0, 1, 1)) / ee) ** 2) for g in grid])
-    g0 = grid[np.argmin(chis)]
-    out['scan_dchi2'] = chi0 - float(chis.min())
+        chi0 = float(np.sum(((ff - 1) / ee) ** 2))
+        # coarse scan of dt with fixed shape
+        grid = np.linspace(-scn, scn, max(61, int(2 * scn / (dur / 15)) + 1))
+        chis = np.array([np.sum(((ff - mod(g, 0, 1, 1)) / ee) ** 2) for g in grid])
+        g0 = grid[np.argmin(chis)]
+        out['scan_dchi2'] = chi0 - float(chis.min())
 
-    def resid(p):
-        return (ff - mod(p[0], p[1], p[2], p[3])) / ee
-    nspan = nn.max() - nn.min()
-    p0 = [g0, 0.0, 1.0, 1.0]
-    try:
-        if nspan < 2:
-            fit = least_squares(lambda p: resid([p[0], 0.0, p[1], p[2]]), [g0, 1.0, 1.0],
-                                bounds=([-scan * 1.5, 0.05, 0.3], [scan * 1.5, 5, 3]), x_scale=[dur / 20, 0.1, 0.1])
-            x = [fit.x[0], 0.0, fit.x[1], fit.x[2]]; J = fit.jac; idx = [0, None, 1, 2]
-        else:
-            fit = least_squares(resid, p0, bounds=([-scan * 1.5, -0.01 * P, 0.05, 0.3], [scan * 1.5, 0.01 * P, 5, 3]),
-                                x_scale=[dur / 20, dur / 20 / max(nspan, 1), 0.1, 0.1])
-            x = list(fit.x); J = fit.jac; idx = [0, 1, 2, 3]
-        chi = float(np.sum(fit.fun ** 2)); dof = max(len(ff) - J.shape[1], 1)
-        red = chi / dof
-        cov = np.linalg.pinv(J.T @ J) * max(red, 1.0)
-        errs = [np.sqrt(cov[i, i]) if i is not None else 0.0 for i in idx]
-        out['glob'] = dict(dt=x[0], dP=x[1], k=x[2], s=x[3], e_dt=errs[0], e_dP=errs[1], e_k=errs[2], e_s=errs[3],
-                           chi2=chi, dchi2=chi0 - chi, redchi=red, npts=len(ff))
-    except Exception as ex:
-        out['glob_err'] = repr(ex)
-        return out
+        def resid(p):
+            return (ff - mod(p[0], p[1], p[2], p[3])) / ee
+        nspan = nn.max() - nn.min()
+        p0 = [g0, 0.0, 1.0, 1.0]
+        try:
+            if nspan < 2:
+                fit = least_squares(lambda p: resid([p[0], 0.0, p[1], p[2]]), [g0, 1.0, 1.0],
+                                    bounds=([-scn * 1.5, 0.05, 0.3], [scn * 1.5, 5, 3]), x_scale=[dur / 20, 0.1, 0.1])
+                x = [fit.x[0], 0.0, fit.x[1], fit.x[2]]; J = fit.jac; idx = [0, None, 1, 2]
+            else:
+                fit = least_squares(resid, p0, bounds=([-scn * 1.5, -0.01 * P, 0.05, 0.3], [scn * 1.5, 0.01 * P, 5, 3]),
+                                    x_scale=[dur / 20, dur / 20 / max(nspan, 1), 0.1, 0.1])
+                x = list(fit.x); J = fit.jac; idx = [0, 1, 2, 3]
+            chi = float(np.sum(fit.fun ** 2)); dof = max(len(ff) - J.shape[1], 1)
+            red = chi / dof
+            cov = np.linalg.pinv(J.T @ J) * max(red, 1.0)
+            errs = [np.sqrt(cov[i, i]) if i is not None else 0.0 for i in idx]
+            out['glob'] = dict(dt=x[0] + acc[0], dP=x[1] + acc[1], k=x[2], s=x[3], e_dt=errs[0], e_dP=errs[1], e_k=errs[2], e_s=errs[3],
+                               chi2=chi, dchi2=chi0 - chi, redchi=red, npts=len(ff))
+        except Exception as ex:
+            out['glob_err'] = repr(ex)
+            return out
+        if it == 0:
+            acc = [x[0], x[1]]
+            T0e = T0 + x[0] - nref * x[1]; Pe = P + x[1]; scn = max(0.75 * dur, 0.05)
     k, s = x[2], x[3]
     # null test at phase 0.5 (shape fixed, dt only)
     try:
-        Wn = windows(lcs, T0 + 0.5 * P, P, dur, halfw, nref)
+        Wn = windows(lcs, T0e + 0.5 * Pe, Pe, dur, halfw, nref)
         if Wn:
             t2 = np.concatenate([w['t'] for w in Wn]); f2 = np.concatenate([w['f'] for w in Wn]); e2 = np.concatenate([w['e'] for w in Wn])
             n2 = np.concatenate([np.full(len(w['t']), w['n']) for w in Wn])
             def m2(dt):
-                return model.flux(t2 - (T0 + 0.5 * P + n2 * P + dt), 0.0, k, s, None)
+                return model.flux(t2 - (T0e + 0.5 * Pe + n2 * Pe + dt), 0.0, k, s, None)
             c0 = np.sum(((f2 - 1) / e2) ** 2)
             cs = [np.sum(((f2 - m2(g)) / e2) ** 2) for g in grid]
             out['null_dchi2'] = float(c0 - min(cs))
@@ -233,9 +240,9 @@ def run_target(r):
         pass
     # residual-based beta (red noise) on out-of-transit binned at duration scale
     # per-sector and per-transit fits with shape fixed
-    def fit_subset(sel, guess):
+    def fit_subset(sel, guess, wide=0.0):
         def rr(p):
-            tc = T0 + nn[sel] * P + p[0] + (nn[sel] - nref) * x[1]
+            tc = T0e + nn[sel] * Pe + p[0] + (nn[sel] - nref) * x[1]
             m = np.ones(sel.sum())
             for ex in ex_groups:
                 g = exps[sel] == ex
@@ -243,7 +250,7 @@ def run_target(r):
                     m[g] = model.flux(tt[sel][g] - tc[g], 0.0, k, s, ex)
             return (ff[sel] - m) / ee[sel]
         c0 = float(np.sum(((ff[sel] - 1) / ee[sel]) ** 2))
-        lg = np.linspace(guess - 0.6 * dur, guess + 0.6 * dur, 41)
+        lg = np.arange(guess - wide, guess + wide + 1e-9, dur / 15) if wide else np.linspace(guess - 0.6 * dur, guess + 0.6 * dur, 41)
         cs = [np.sum(rr([g]) ** 2) for g in lg]
         g1 = lg[int(np.argmin(cs))]
         ft = least_squares(rr, [g1], x_scale=[dur / 30])
@@ -256,10 +263,10 @@ def run_target(r):
     for sc in np.unique(secs):
         sel = secs == sc
         try:
-            d, e, dc, rc = fit_subset(sel, x[0] + 0.0)
+            d, e, dc, rc = fit_subset(sel, x[0] + 0.0, wide=scan)
             nmid = float(np.median(nn[sel]))
             out['per_sector'].append(dict(sector=int(sc), n_mid=nmid, ntr=int(len(np.unique(nn[sel]))), dt=d, e=e,
-                                          dchi2=dc, redchi=rc, tc_bkjd=T0 + nmid * P + d + (nmid - nref) * x[1]))
+                                          dchi2=dc, redchi=rc, tc_bkjd=T0e + nmid * Pe + d + (nmid - nref) * x[1]))
         except Exception:
             pass
     out['per_transit'] = []
@@ -267,10 +274,12 @@ def run_target(r):
         for n in np.unique(nn):
             sel = nn == n
             try:
-                d, e, dc, rc = fit_subset(sel, x[0] + (n - nref) * x[1])
+                sc_ = secs[sel][0]
+                gs = [p['dt'] for p in out['per_sector'] if p['sector'] == sc_]
+                d, e, dc, rc = fit_subset(sel, gs[0] if gs else x[0])
                 if dc > 16:
                     out['per_transit'].append(dict(n=int(n), dt_lin=d, e=e, dchi2=dc, redchi=rc,
-                                                   tc_bkjd=T0 + n * P + d + (n - nref) * x[1]))
+                                                   tc_bkjd=T0e + n * Pe + d + (n - nref) * x[1]))
             except Exception:
                 pass
     return out
