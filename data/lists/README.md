@@ -28,3 +28,11 @@ st_delivname = q1_q17_dr25_stellar; branch `data`, data/dr25_stellar_kepid.csv) 
   logg >= 4.1, 4,800 <= Teff <= 6,500 K, Kp <= 14.5, CROWDSAP >= 0.95 and CDPP6_0 <= 62.36 ppm (the median of the
   dwarfs so selected among the first 2,000 IDs). First 2,000 IDs: a random 187 of 187 (seed 20261215, all kept);
   IDs 2,001-3,500: all 153. Sorted within each block.
+- `cmb500.txt` (2026-12-19): combined-pass price test (docs/combined_pass.md). 500 KIC IDs drawn from the DR25 stellar
+  table stratified by Kepler magnitude (bins <10, 10-11, ..., 15-16, >=16; allocation proportional to the bin sizes;
+  `random.Random(20261219).sample` per bin, sorted), then 8 fixed stars: the correctness-gate stars of `cmb_equiv.txt`
+  and 3 stars with flipped detections in fainv10k (10001116, 10001440, 10005361; their flipped pass must reproduce it).
+- `cmb_equiv.txt`: 5 known-planet / self-lensing hosts (KOI-3278 = 3342467, KIC 3835482, Kepler-10 = 11904151,
+  Kepler-90 = 11442793, Kepler-22 = 10593626) on which the rented machines also run the unchanged scripts/search_star.sh
+  four times (real, inverted, each with 14 and 18 durations) and keep KR_DUMP records: the combined pass must match
+  them byte for byte (tools/combined/equiv_check.py).

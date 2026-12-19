@@ -8,7 +8,7 @@
 #   ssh root@192.168.4.34 "RUNNER_TOKEN=<token> bash -s" < rockpro64_runner.sh
 set -euo pipefail
 umask 022                      # Batocera's SSH sessions default to 077: files would be root-only
-REPO_URL=https://github.com/nichher/kepler-searched-again
+REPO_URL=https://github.com/nichher/kepler-tps-rewrite
 ROOT=/userdata/ubuntu
 say() { printf '\n== %s\n' "$*"; }
 [ -n "${RUNNER_TOKEN:-}" ] || { echo "RUNNER_TOKEN not set"; exit 1; }

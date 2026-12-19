@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sets up this Ubuntu machine (WSL on the laptop, or a cloud VM) as a self-hosted GitHub Actions runner
-# for nichher/kepler-searched-again, running as a systemd service so it survives restarts.
+# for nichher/kepler-tps-rewrite, running as a systemd service so it survives restarts.
 # Laptop:      bash setup_laptop_runner.sh                     (labels laptop,wsl,cpu)
 # Oracle VM:   RUNNER_LABELS=oracle,cpu bash setup_laptop_runner.sh
 # It will ask for the registration token: copy it from
@@ -8,7 +8,7 @@
 # (the long string after --token). Paste it only into this terminal, never into chat.
 set -euo pipefail
 RUNNER_LABELS=${RUNNER_LABELS:-laptop,wsl,cpu}
-REPO_URL=https://github.com/nichher/kepler-searched-again
+REPO_URL=https://github.com/nichher/kepler-tps-rewrite
 DIR="$HOME/actions-runner"
 
 echo "== 1/5 systemd check"

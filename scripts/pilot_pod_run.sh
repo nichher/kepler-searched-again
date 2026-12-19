@@ -6,6 +6,7 @@
 # Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
+#   combined: scripts/combined_star.sh (one download; real + inverted search, 14 + 18 durations; docs/combined_pass.md)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
 #   can be collected before the pod's stopAt. Stars not started get no result file: the collector
 #   lists them as missing (the retry list).
@@ -19,7 +20,7 @@ touch /root/started
 cd /root/kepler || exit 1
 LIST=$1; MODE=${2:-c}; PIPE=${3:-v1}; STOP_NEW=${4:-0}; VCPU=${5:-0}; OUT=/root/out
 # pod.env (from POD_ENV in pilot.conf, added by scripts/launch.sh): extra settings, e.g. KR_PASSES
-[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env: $(tr '\n' ' ' < pod.env)"; }
+[ -f pod.env ] && { set -a; source pod.env; set +a; echo "pod.env sets: $(cut -d= -f1 pod.env | tr '\n' ' ')"; }
 mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
 echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
@@ -62,6 +63,7 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
+touch /root/searching   # launcher (scripts/launch.sh): setup, CUDA and the bit-exact gate passed on this pod
 # one star per CPU the pod may really use: the cgroup quota (v2 cpu.max, else v1 cfs quota), else RunPod's
 # RUNPOD_CPU_COUNT, else the pod's vCPU count, else nproc. RunPod pods are cgroup v1 and launch.sh passed VCPU=0,
 # so a 32-vCPU pod fell through to nproc = the host's 256 and ran 256 stars at once (load 64; main06, 2026-12-16).
@@ -87,8 +89,17 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
-if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+if [ "$PIPE" = combined ]; then   # combined pass (docs/combined_pass.md): one download, real + inverted, 14 + 18 durations
+  STAR=scripts/combined_star.sh
+  # speed shims for the stitch (no-op pause, C piecewise_robustfit): same numbers (docs/combined_pass.md, background_stars.md 5b)
+  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}
+  echo "combined pass: passes ${CMB_PASSES:-real flip}, extra durations ${CMB_EXTRA_DURATIONS-18,21,24,30}, GPUs $KR_NGPUS"
+fi
+if [ "$PIPE" = kbonus ] || [ "$PIPE" = bigrun ]; then   # KBonus background sources (docs/background_stars.md); list = pids
   STAR=scripts/kbonus_star.sh
+  # bigrun (docs/bigrun_plan.md): one download per source, every pass + CPU add-ons (scripts/bigrun_star.sh)
+  [ "$PIPE" = bigrun ] && { STAR=scripts/bigrun_star.sh; export BR_CACHE=${BR_CACHE:-/root/brcache}; mkdir -p "$BR_CACHE"; }
   # vet_periodic.py (KB_VET) needs scipy + matplotlib + pandas; kbs2 lost its on-machine vetting without them
   apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib python3-pandas >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
   python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
@@ -138,8 +149,14 @@ one() {
 }
 export -f one one1
 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
-echo "xargs exit $?"
+xrc=$?; echo "xargs exit $xrc"
 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+if [ "$PIPE" = bigrun ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # all passes vetted here, on the cached light curves
+  echo "big-run post-processing start $(date -u)"
+  VET_JOBS=$NJOBS BR_CACHE=$BR_CACHE bash tools/bigrun/postprocess.sh "$OUT" "${KB_LIST:-data/lists/kbonus_pilot.txt}" \
+    "${BR_KNOWN:-data/known/all_known_signals.csv}" > "$OUT/post_driver.log" 2>&1 || { mkdir -p "$OUT/post"; echo failed > "$OUT/post/POST_FAILED"; }
+  echo "big-run post-processing end $(date -u)"; tail -25 "$OUT/post_driver.log"
+fi
 if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
   echo "vetting start $(date -u)"
   mkdir -p "$OUT/vetres"
@@ -154,4 +171,7 @@ if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the 
   else echo "pilot_summary failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED (summary) $(date -u)"; tail -20 "$OUT/vetres/summary.txt"; fi
 fi
 echo "end $(date -u)"
+# a runner failure (xargs could not run the stars) is not a success; stars without a result file go to the
+# collector's retry list either way
+[ "$xrc" = 0 ] || exit 5
 exit 0
