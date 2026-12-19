@@ -18,7 +18,7 @@ sys.path.insert(0, HERE)
 import nst  # noqa: E402
 
 COMMON = dict(window=0.01, dur_factor=2.0, chunk=50, n_stars=200038)
-STRATA = dict(strata=12, strata_nst=200)        # whole-search estimate (known, flip, noise-global)
+STRATA = dict(strata=12, strata_nst=100)        # whole-search estimate (known, noise-global)
 
 
 def dump(kic, out, env):
@@ -54,11 +54,11 @@ def main():
             d = os.path.join(sd, str(kic))
             base = dict(COMMON, kic=kic, dump=d, rho=j['rho'], n_nst=N, seed=1000 + kic % 100000)
             if kind == 'known':
-                cfg = dict(base, **STRATA, label=j['label'], P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=j.get('masks', []),
+                cfg = dict(base, strata=12, strata_nst=200, n_nst=max(N, 1000), label=j['label'], P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=j.get('masks', []),
                            out=os.path.join(outd, tag))
                 res.append(dict(job=tag, **go(cfg)))
             elif kind == 'flip':
-                cfg = dict(base, **STRATA, label='flip', P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=[],
+                cfg = dict(base, label='flip', P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=[],
                            out=os.path.join(outd, tag))
                 s = go(cfg); s['search_mes'] = j['mes']; res.append(dict(job=tag, **s))
             elif kind == 'inj':
