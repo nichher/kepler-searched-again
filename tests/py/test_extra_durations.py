@@ -55,9 +55,10 @@ def sections(stdout):
     return a, b
 
 
-def check_star(d, dump, inj_file=None, expect_switch=None):
+def check_star(d, dump, inj_file=None, expect_switch=None, **win):
     """-> (folds reused by the split run, 14-duration run, 18-duration run)."""
     extra_env = {'KR_INJ_FILE': inj_file} if inj_file else {}
+    extra_env.update(win)
     r14 = run(dump, dict(KR_DUMP=f'{d}/p14.dump', **extra_env))
     r18 = run(dump, dict(KR_DUMP=f'{d}/p18.dump', KR_DURATIONS=f'{DR25},{EXTRA}', **extra_env))
     assert r14.returncode == 0 and r18.returncode == 0, r14.stderr + r18.stderr
@@ -100,8 +101,9 @@ def test_sections_equal_separate_runs():
 
 def test_extra_duration_wins_a_pass():
     with tempfile.TemporaryDirectory() as d:
-        dump, _ = make_dump(d, 7200002, inject='4.6,54963.5,3000,28')   # a deep 28-h transit: a long duration wins
-        reused, _, _ = check_star(d, dump, expect_switch=True)
+        dump, _ = make_dump(d, 7200002, inject='8.5,54963.5,3000,28')   # a deep 28-h transit: a long duration wins
+        # 8-9 d: durations up to 0.16 x P = 32 h have trial periods
+        reused, _, _ = check_star(d, dump, expect_switch=True, KR_MIN_PERIOD='8', KR_MAX_PERIOD='9')
         assert reused < 3 * 14, reused         # section 2 diverged at pass 1: its later passes folded everything
 
 
