@@ -89,7 +89,7 @@ trap cleanup EXIT
 trap 'exit 6' TERM INT
 log "instance $iid; waiting for SSH"
 S=""
-for i in $(seq 60); do
+for i in $(seq 44); do
   [ "$(left_s)" -gt 1800 ] || { log "job deadline near while booting"; break; }
   st=$(V show instance "$iid" --raw 2>/dev/null | jq -r '.actual_status // empty')
   if [ "$st" = running ]; then
