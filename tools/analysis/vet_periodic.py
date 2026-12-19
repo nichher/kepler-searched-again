@@ -95,8 +95,8 @@ v2.6.4 (event-robust secondary; a KBonus background-source candidate): the secon
 sec_drop_k(n) = min(3, max(1, n // 15)) events of strongest dip dropped from each phase window (never fewer than 2 events left);
 the robust significances are put on the raw scale by the shift of the two scans' medians. New columns sec_sig_rob,
 sec_depth_rob_ppm, sec_phase_rob, sec_sig_scan_rob, sec_half_min_rob, sec_kdrop (robust scan's own best phase). A
-secondary-family fail (secondary, secondary-local, kb-secondary) stands only if the same tests on the robust columns fail
-too; otherwise it warns 'secondary-event-driven'. The robust view never adds a fail; rows without the columns and
+secondary-family fail (secondary, secondary-local, kb-secondary) is released (warn 'secondary-event-driven') only if the
+drop removes most of it (sec_sig_rob <= 0.6 x sec_sig) and the same tests on the robust columns pass; otherwise it stands. The robust view never adds a fail; rows without the columns and
 --sec-robust off are judged as v2.6.3.
 Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
@@ -1291,6 +1291,7 @@ def _secondary_checks(o, cu, scale):
 
 ROB_KEYS = dict(sec_sig='sec_sig_rob', sec_depth_ppm='sec_depth_rob_ppm', sec_phase='sec_phase_rob',
                 sec_sig_scan='sec_sig_scan_rob', sec_half_min='sec_half_min_rob')
+SEC_ROB_FRAC = 0.6       # v2.6.4: event-driven only if the robust significance is <= this fraction of the raw one
 SEC_ROBUST = True        # v2.6.4: a secondary fails only if the event-robust view fails too (cuts['sec_robust'] / --sec-robust)
 
 
@@ -1342,7 +1343,9 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     sf, sw, ss = _secondary_checks(o, cu, scale)
     rob_on = cu.get('sec_robust', SEC_ROBUST)
     if isinstance(rob_on, str): rob_on = rob_on.strip().lower() not in ('0', 'off', 'false', 'no', '')   # name@key:value cuts
-    if sf and rob_on and np.isfinite(g('sec_sig_rob')):
+    # only a secondary the drop really removes counts as event-driven (robust <= SEC_ROB_FRAC x raw): a secondary that
+    # merely slides under a threshold (the 20 % depth line, the 4-sigma kb cut) after losing k / n of its events is not
+    if sf and rob_on and np.isfinite(g('sec_sig_rob')) and g('sec_sig_rob') <= SEC_ROB_FRAC * g('sec_sig'):
         rv = dict(o); rv.update({k: o.get(r_, np.nan) for k, r_ in ROB_KEYS.items()})
         rf, _, _ = _secondary_checks(rv, cu, scale)
         if not rf:
