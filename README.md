@@ -255,8 +255,12 @@ the whitening for all 14 durations, the pixel-dropout check, the de-emphasis wei
 the GPU fold. NASA's `fold_periods` mex squares the normalization time series before folding
 (TPS stores it unsquared); the fold inputs are written the same way. DR25's
 `pixelSensitivityDropoutThreshold` is 1e6, so the pixel-dropout and flare detections cannot
-trigger on normal data; `kr_search` computes the statistics and flags any star where one
-exceeds 1e6 (status "dropout-check") instead of porting the rest of that routine.
+trigger on normal data. When one does exceed 1e6, `kr_search` runs the rest of NASA's routine
+(`src/spsd.h`: detection, transit veto, widening, false-detection removal) and de-emphasises the
+flagged cadences before the fold; every other star's output is unchanged. Checked against NASA's own
+subfunctions under Octave (`tests/octave/spsd/`, 2,500 random cases, no difference) and on the 259 K2
+star-campaigns that used to stop at "dropout-check" (`.github/workflows/k2-spsd.yml`): all now finish,
+43 get SPSD cadences, the C port and NASA's code flag the same cadences on all 259.
 
 Star lists: `.github/workflows/dr25-lists.yml` downloads from the NASA Exoplanet Archive
 (TAP) to branch `data`: 200,038 DR25 stellar targets, 34,032 DR25 TCEs, 8,054 DR25 KOIs.
