@@ -118,6 +118,14 @@ def test_v264_verdict_rules():
         old = {k: v for k, v in BASE.items() if not k.endswith('_rob') and k != 'sec_depth_rob_ppm'}
         o = dict(old); vp.verdict(o, 3, cuts=cu)
         assert 'secondary' in o['fails'].split(), o
+    # a secondary the drop hardly changes (robust > 0.6 x raw) is not event-driven, even if the robust view slides under
+    # a threshold (here the 20 % depth line of the unconfirmable rule, and the 4-sigma kb cut)
+    o = verdict(sec_sig=7.5, sec_depth_ppm=105.0, sec_sig_scan=np.nan, sec_half_min=np.nan, sec_sig_rob=7.2,
+                sec_depth_rob_ppm=95.0, sec_sig_scan_rob=np.nan, sec_half_min_rob=np.nan)
+    assert 'secondary' in o['fails'].split() and 'secondary-event-driven' not in o['warn'], o
+    o = verdict({'kbonus': 1}, sec_sig=4.0, sec_depth_ppm=105.0, sec_sig_scan=np.nan, sec_half_min=np.nan, sec_sig_rob=3.7,
+                sec_sig_scan_rob=np.nan, sec_half_min_rob=np.nan, sec_depth_rob_ppm=95.0)
+    assert 'kb-secondary' in o['fails'].split(), o
     # the robust view never adds a fail
     o = verdict(sec_sig=1.0, sec_sig_scan=1.0, sec_sig_rob=9.0, sec_sig_scan_rob=9.0, sec_half_min_rob=9.0)
     assert o['pass'] == 1 and 'secondary-event-driven' not in o['warn'], o
