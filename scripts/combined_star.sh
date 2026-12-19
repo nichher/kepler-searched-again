@@ -85,6 +85,10 @@ for p in $PASSES; do
   names+=("$p")
 done
 rm -rf "$W/fits"
+# data span (flags only): quarters with data and the baseline in days, from the plain (or inverted) table's quarter
+# and mid-time columns over cadences with data (target-gap flag column 7 = 0)
+tb=${TBL[real]:-${TBL[flip]}}
+dspan=$(awk '$9 >= 0 && $7 == 0 { q[$9] = 1; if (!n++) a = $3; b = $3 } END { printf "quarters %d baseline_d %.1f", length(q), (n ? b - a : 0) }' "$tb")
 t2=$(now)
 # 3. both stitches in one Octave session (each in its own try: one failing does not stop the other)
 ev="addpath('$PWD/tests/octave/pilot');"
@@ -161,7 +165,19 @@ for p in "${names[@]}"; do
     [ -s "$OUT/p_$nm/stars/$KIC.txt" ] || { echo "pass $nm no-result-file" >> "$lines"; bad="$bad $nm"; }
   done
   grep -h '^x split ' "$W/fold_$p.txt" | sed "s/^x split /reuse $p /" >> "$lines"
+  # Flags for detections (no effect on the search; KIC 7059987: MES 17 from two correlated red-giant dips): per detected
+  # TCE of each result, f1 = largest single event / (MES x sqrt(events)) (its share of the MES sum), few = 1-2 events,
+  # dom1 = MES without the largest event below threshold. Not written for redacted real passes.
+  if [ "$src" = 0 ] && ! { [ "${CMB_REDACT_REAL:-0}" = 1 ] && [ "$p" = real ] && [ "$EQ" != 1 ]; }; then
+    for nm in $sec_names; do
+      awk -v nm="$nm" -v thr="${KR_THRESH:-7.1}" '$1 == "tce" && $12 == 1 {
+        mes = $5; nev = $8; smax = $9; wo = $10; f1 = (mes > 0 && nev > 0) ? smax / (mes * sqrt(nev)) : 1
+        printf "flag %s pass %d dur %s period %s mes %s events %d f1 %.3f few %d dom1 %d carried12 %d\n", nm, $3, $4, $6, mes, nev, f1,
+          (nev <= 2), (wo < thr), (nev <= 2 || wo < thr || f1 >= 0.5) }' "$OUT/p_$nm/stars/$KIC.txt" >> "$lines"
+    done
+  fi
 done
+echo "data $dspan" >> "$lines"
 printf 'timing download %s export %s stitch %s search %s total %s files %s octave_rss_mb %s\n' "$(dt "$t0" "$t1")" "$(dt "$t1" "$t2")" \
   "$(dt "$t2" "$t3")" "$(printf '%.1f' "$tsearch")" "$(dt "$t0" "$(now)")" "$NFILES" "$(rss_mb "$W/octave.rss")" >> "$lines"
 grep '^==CMB-STITCH-END' "$W/octave.log" | sed 's/^==CMB-STITCH-END /stitch /' >> "$lines"

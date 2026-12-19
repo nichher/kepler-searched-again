@@ -12,6 +12,13 @@ Branch `combined-pass` (off nasa-gpu). One GPU pass over Kepler targets that, pe
 Summary `stars/KIC.txt`: `status KIC ok combined ...`, one `pass NAME STATUS tce_det N fold_s .. whiten_s .. gpu_wait_s ..`
 line per result, `reuse real|flip ... reused_folds N`, `timing download .. export .. stitch .. search .. total ..`.
 
+## Detection flags (no effect on the search)
+The summary carries `data quarters N baseline_d X` and, per detected TCE of every result, `flag RESULT pass P dur D
+period P mes M events N f1 F few 0|1 dom1 0|1 carried12 0|1` (f1 = largest single event / (MES x sqrt(events)); carried12
+= 1-2 events, MES without the largest event below threshold, or f1 >= 0.5). `tools/combined/flags.py` adds the star flag
+giant_short (DR25 logg < 3.5 and baseline < 2 quarters). Reason: KIC 7059987 (K giant, Q0-Q1 only) gave a false MES 17
+from two correlated dips. Not written for redacted real passes.
+
 ## The flip
 Exactly the earlier flipped runs (fainv10k, fainv29k; `tools/export_tps.py KR_INVERT=1`): the PDC flux is reflected
 about each quarter's median **before** NASA's stitching. Inverting after the stitch would not be equivalent (TPS's
