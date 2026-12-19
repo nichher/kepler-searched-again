@@ -1,6 +1,6 @@
 # autovet summary
 
-updated 2026-12-19 16:15:46Z; attempts 76, accepted 6, lines changed vs v2.6.1: 11; paid OpenRouter spend today (2026-12-19): $0.0115
+updated 2026-12-19 21:19:38Z; attempts 97, accepted 6, lines changed vs v2.6.1: 11; paid OpenRouter spend today (2026-12-19): $0.0115
 
 | version | dev kept | dev FP pass | dev FA | dev J | val kept | val FP pass | val FA | val J (no penalty) |
 |---|---|---|---|---|---|---|---|---|
@@ -9,7 +9,7 @@ updated 2026-12-19 16:15:46Z; attempts 76, accepted 6, lines changed vs v2.6.1: 
 
 Injection completeness (stored, not re-scored): dev 0.808, val 0.797
 
-This run: rejected=8, llm-error=2, ACCEPTED=1
+This run: rejected=16, llm-error=5
 
 ## Accepted changes
 
@@ -22,18 +22,18 @@ This run: rejected=8, llm-error=2, ACCEPTED=1
 
 ## Last 15 attempts
 
-- #62 rejected:no-diff (gemini)
-- #63 rejected:patch-failed: patching file /tmp/tmpo7bertlx/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
-- #64 rejected:patch-failed: patching file /tmp/tmptu395bfc/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
-- #65 rejected:no-diff (openrouter)
-- #66 rejected:patch-failed: patching file /tmp/tmp662wmie5/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
-- #67 rejected:dev-J-not-better (gemini)
-- #68 rejected:dev-J-not-better (openrouter)
-- #69 llm-error: gemini: TimeoutError; z-ai/glm-5.3:free: HTTP 429 Provider returned error; nvidia/nemotron-3-ultra-550b-a55b:free: openrouter empty; google/gemma-4-31b-it:free: HTTP 429 Provider returned error; nvidi (-)
-- #70 llm-error: gemini: TimeoutError; z-ai/glm-5.3:free: HTTP 429 Provider returned error; nvidia/nemotron-3-ultra-550b-a55b:free: openrouter empty; google/gemma-4-31b-it:free: HTTP 429 Provider returned error; nvidi (-)
-- #71 rejected:patch-failed: patching file /tmp/tmp7vpthdsr/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
-- #72 rejected:patch-failed: patching file /tmp/tmp667_d5wh/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
-- #73 rejected:no-diff (openrouter)
-- #74 rejected:patch-failed: patching file /tmp/tmp1041so9x/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
-- #75 ACCEPTED (openrouter)
-- #76 rejected:no-diff (openrouter)
+- #83 rejected:no-diff (gemini)
+- #84 rejected:no-diff (openrouter)
+- #85 rejected:dev-J-not-better (openrouter)
+- #86 rejected:patch-failed: patching file /tmp/tmp6fpuvhpk/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
+- #87 rejected:patch-failed: patching file /tmp/tmpbkcm8u6c/section.py Hunk #1 FAILED at 1. 1 out of 1 hunk FAILED -- saving rejects to file /dev/null  (openrouter)
+- #88 llm-error: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free: openrouter empty; paid: openrouter empty (-)
+- #89 rejected:dev-J-not-better (openrouter)
+- #90 llm-error: z-ai/glm-5.3:free: HTTP 429 Provider returned error; nvidia/nemotron-3-ultra-550b-a55b:free: HTTP 400 Provider returned error; google/gemma-4-31b-it:free: HTTP 429 Provider returned error; nvidia/nemo (-)
+- #91 rejected:dev-J-not-better (openrouter)
+- #92 rejected:duplicate-diff (openrouter)
+- #93 llm-error: recursive/flint-v1.1:free: openrouter empty; nvidia/nemotron-3.5-lightning:free: openrouter empty; nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free: openrouter empty; paid: openrouter empty (-)
+- #94 rejected:dev-J-not-better (openrouter)
+- #95 llm-error: z-ai/glm-5.3:free: HTTP 429 Provider returned error; nvidia/nemotron-3-ultra-550b-a55b:free: HTTP 400 Provider returned error; google/gemma-4-31b-it:free: HTTP 429 Provider returned error; nvidia/nemo (-)
+- #96 llm-error: gemini: HTTP 429 RESOURCE_EXHAUSTED; z-ai/glm-5.3:free: HTTP 429 Provider returned error; nvidia/nemotron-3-ultra-550b-a55b:free: HTTP 400 Provider returned error; google/gemma-4-31b-it:free: HTTP 429 (-)
+- #97 rejected:dev-J-not-better (openrouter)
