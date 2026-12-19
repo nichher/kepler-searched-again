@@ -96,6 +96,27 @@ vet_batch() {
   if [ -n "$want" ] && [ "$want" != "$(sha256sum < "$w/stage/$pod/batches/$b.tgz" | cut -d' ' -f1)" ]; then log "$key: sha256 mismatch"; return 1; fi
   bash tools/analysis/unpack_results.sh "$w/stage" "$w/un" > /dev/null || return 1
   $PY tools/analysis/batch_candidates.py "$w/un" --tce "$VL_STATE/tce.csv" --koi "$VL_STATE/koi.csv" --out "$w/cands.csv" || return 1
+  # VL_SIBLINGS=1 (default): every detection of each star of the batch (known ones too: the search masked them all) as
+  # vet_periodic.py --siblings rows, so each candidate is vetted with its star's earlier passes cut out (v2.6.5); the
+  # candidate rows get a 'pass' column (= pass_). VL_SIBLINGS=0: as before.
+  SIBARG=""
+  if [ "${VL_SIBLINGS:-1}" != 0 ]; then
+    $PY - "$w/un" "$w/sib.csv" <<'PYS' || return 1
+import csv, sys
+sys.path.insert(0, 'tools/analysis')
+import kr_common as kc
+status, lines = kc.read_results([sys.argv[1]])
+with open(sys.argv[2], 'w', newline='') as fh:
+    w = csv.writer(fh); w.writerow(['kic', 'pass', 'period_d', 'epoch_mjd', 'duration_h'])
+    for k in status:
+        if status[k][0] != 'ok': continue
+        for d in kc.passes(lines.get(k, []), 6):
+            if d['det']: w.writerow([k, d['ps'], d['P'], d['E'], d['dur']])
+PYS
+    awk -F, 'BEGIN { OFS = "," } { sub(/\r$/, "") } NR == 1 { for (i = 1; i <= NF; i++) if ($i == "pass_") c = i; print $0, "pass"; next } { print $0, $c }' \
+      "$w/cands.csv" > "$w/cands_p.csv" && mv "$w/cands_p.csv" "$w/cands.csv" || return 1
+    SIBARG="--siblings $w/sib.csv"
+  fi
   # robust rows only, dealt round-robin to PROCS input files
   awk -F, -v p="$PROCS" -v d="$w/vet" 'NR == 1 { h = $0; for (i = 1; i <= NF; i++) if ($i == "robust") c = i; next }
     $c == 1 { f = d "/in" (n % p) ".csv"; if (!(f in seen)) { print h > f; seen[f] = 1 }; print >> f; n++ }
@@ -105,7 +126,7 @@ vet_batch() {
   case "$stage" in fainv*) export VET_TRANSFORM=invert ;; fascr*) export VET_TRANSFORM=scramble ;; *) unset VET_TRANSFORM ;; esac
   if [ "$n" -gt 0 ]; then
     ls "$w"/vet/in*.csv | sed 's/.*in\([0-9]*\)\.csv/\1/' | nice -n "$VL_NICE" xargs -P "$PROCS" -I{} sh -c \
-      "$PY tools/analysis/vet_periodic.py '$w/vet/in{}.csv' --outdir '$w/vet/o{}' --cache '$VL_CACHE' $VET_ARGS > '$w/vet/log{}' 2>&1 || tail -3 '$w/vet/log{}'"
+      "$PY tools/analysis/vet_periodic.py '$w/vet/in{}.csv' --outdir '$w/vet/o{}' --cache '$VL_CACHE' $VET_ARGS $SIBARG > '$w/vet/log{}' 2>&1 || tail -3 '$w/vet/log{}'"
   fi
   # merge the shards (union of columns; a fixed header when nothing was vetted) and refuse a batch where most rows
   # failed with an error (a MAST outage, a broken environment): that would publish noise as a result
