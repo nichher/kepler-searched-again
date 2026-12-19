@@ -33,6 +33,8 @@ A second-stage, calibrated noise score on top of `vet_periodic.py` v2.6.3. A det
 - Model choice and threshold on 5-fold out-of-fold scores, folds by star, on the dev + val splits and the flipped rows.
   Threshold rule fixed before the test: the largest value that keeps at least 99 % of the confirmed planets v2.6.3 passes.
 - The locked test split (25 % of stars) was scored once, after the model, feature set and threshold rule were fixed.
+- Injections (run_rows.py, `inj = 1`) must be among the positives: a model trained on confirmed planets alone lost about a
+  quarter of the SNR 7-10 injections that v2.6.3 passes; with injections as positives the loss is about 1 %.
 - Trained models, row labels and scored rows are not in this repository.
 
 Results are in the project notes (not in this repository, as they sit next to private candidate work); the summary table
