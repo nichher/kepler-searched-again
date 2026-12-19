@@ -13,6 +13,14 @@ git fetch -q --filter=blob:none --depth=1 origin +pilot-results:refs/ra/res || e
 git fetch -q --filter=blob:none --depth=1 origin +data:refs/ra/data || exit 1
 git cat-file blob refs/ra/data:data/dr25_tce.csv > "$W/tce.csv" && git cat-file blob refs/ra/data:data/dr25_koi.csv > "$W/koi.csv" || exit 1
 git ls-tree -r -l refs/ra/res -- results/ > "$W/tree.txt"
+# the duration-vs-density check's DR25 stellar table, fetched once (vet_periodic would silently switch the check off
+# when a fetch fails; 4 processes fetching at once would race)
+export VET_STELLAR=$W/dr25_stellar.csv
+for t in 1 2 3 4 5; do
+  $PY -c "import sys; sys.path.insert(0, 'tools/analysis'); import stellar_density as sd; sd.fetch_dr25_stellar('$VET_STELLAR')" 2>/dev/null && [ -s "$VET_STELLAR" ] && break
+  sleep $((t * 20))
+done
+[ -s "$VET_STELLAR" ] || { echo "DR25 stellar table unavailable"; exit 1; }
 $PY scripts/revet_all/assign.py "$W/tree.txt" "$N" "$I" $STAGES > "$O/keys.txt"
 echo "shard $I/$N: $(wc -l < "$O/keys.txt") batches"
 nb=0; nfail=0
