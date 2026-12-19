@@ -589,22 +589,25 @@ int main(int argc, char **argv) {
      with only its own durations reports */
   double *kdrop = (double *)xcalloc((size_t)ndur, sizeof(double)), *kflare = (double *)xcalloc((size_t)ndur, sizeof(double));
   int *kinvalid = (int *)xcalloc((size_t)ndur, sizeof(int)), *kbadin = (int *)xcalloc((size_t)ndur, sizeof(int));
-  int *knonfin = (int *)xcalloc((size_t)ndur, sizeof(int));
+  int *knonfin = (int *)xcalloc((size_t)ndur, sizeof(int)), ext_fail = 0;
   for (long k = 0; k < ndur; k++) {
     double dur = durs[k];
     int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, varx);
-    if (wh_whitening_coefficients(&st, vw, w)) { fprintf(stderr, "%ld: whitening failed\n", kic); return 1; }
+    /* a hard failure of an EXTRA duration ends only section 2 (a run with the base durations alone would not see it) */
+#define KFAIL(msg) do { fprintf(stderr, "%ld: " msg "\n", kic); if (k < nbase) return 1; ext_fail = 1; } while (0)
+    if (ext_fail && k >= nbase) continue;
+    if (wh_whitening_coefficients(&st, vw, w)) { KFAIL("whitening failed"); continue; }
     int bad = wh_hires(&st, w, width, ch, nh);
     /* dropout (+) and flare (-) step statistics, max over the three sub-cadence phases */
     int L = width, half = L / 2, shift = L / 2 + 1;
-    if (L + 1 > 4096) { fprintf(stderr, "%ld: pulse too long\n", kic); return 1; }
-    for (int sign = 1; sign >= -1; sign -= 2) {
+    if (L + 1 > 4096) { KFAIL("pulse too long"); continue; }
+    for (int sign = 1; sign >= -1 && !(ext_fail && k >= nbase); sign -= 2) {
       for (int j = 0; j < 3; j++) {
         double mid = j == 0 ? 0.0 : (j == 1 ? 1.0 / 3 : 2 * (1.0 / 3));
         for (int i = 0; i < L; i++) pulse[i] = i < half ? 1.0 : (i == half ? mid : 0.0);
         if (sign < 0) for (int i = 0; i < L; i++) pulse[i] = -1. * pulse[i];
         int src = wh_statistics(&st, w, pulse, L, shift, c1, n1);
-        if (src < 0) { fprintf(stderr, "%ld: dropout statistics failed\n", kic); return 1; }
+        if (src < 0) { KFAIL("dropout statistics failed"); break; }
         knonfin[k] += src;   /* non-finite values: NaN counts as 0, +Inf exceeds any threshold */
         for (long i = 0; i < n; i++) {
           double v = c1[i] / n1[i];
@@ -613,6 +616,7 @@ int main(int argc, char **argv) {
         }
       }
     }
+    if (ext_fail && k >= nbase) continue;
     if (bad) { kinvalid[k] = 1; continue; }   /* reported as "fold <kic> <dur> invalid" in each section */
     /* apply_deemphasis_weights, then NASA's fold_periods squares the normalization */
     for (long i = 0; i < 3 * n; i++) {
@@ -640,6 +644,7 @@ int main(int argc, char **argv) {
     int64_t badin = kf_check_inputs(cf, nf2, (int32_t)(3 * n));
     if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); kbadin[k] = 1; free(cfs[k]); cfs[k] = NULL; }
   }
+#undef KFAIL
   /* Time origin of lag 0 for each duration, as NASA's initialize_search_start_cadence_timestamp:
      the middle of the first cadence for an odd pulse width in cadences, its start for an even width
      (older dumps without t0start_mjd: start = middle - half a cadence). */
@@ -757,6 +762,9 @@ int main(int argc, char **argv) {
   long *dh_k = (long *)xcalloc((size_t)maxpass + 1, sizeof(long));
   double *fluxm = NULL, *rbuf = NULL; unsigned char *repl = NULL;
   for (int sec = 0; sec < nsec; sec++) {
+    if (sec > 0 && ext_fail) {   /* the separate run with the extra durations would have stopped with exit 1 */
+      printf("x star %ld extra-duration-failed\n", kic); continue;
+    }
     long nds = sec == 0 ? nbase : ndur;          /* this section's durations: the first nd of durs */
     const char *pfx = sec == 0 ? "" : "x ";     /* section 1's lines are prefixed "x " (scripts/combined_star.sh splits them) */
     char *otxt = NULL; size_t olen = 0;

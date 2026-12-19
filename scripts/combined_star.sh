@@ -24,6 +24,7 @@
 set -u -o pipefail
 KIC=$1; OUT=$2
 HERE=$(cd "$(dirname "$0")" && pwd)
+cd "$HERE/.." || exit 2   # repo root: tools/, build/ and tests/ are used by relative path below
 case "$KIC" in ''|*[!0-9]*) echo "bad KIC '$KIC'" >&2; exit 2;; esac
 KIC=$((10#$KIC))
 if [ -n "${KR_THRESH:-}" ] && ! [[ "$KR_THRESH" =~ ^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$ && ! "$KR_THRESH" =~ ^[0.]+([eE].*)?$ ]]; then
@@ -38,7 +39,7 @@ EXTRA=${CMB_EXTRA_DURATIONS-18,21,24,30}
 mkdir -p "$OUT/stars" "$OUT/tmp" "$OUT/fail" "$OUT/locks"
 exec 9>"$OUT/locks/$KIC.lock"
 flock -n 9 || { echo "$KIC: already running in another process" >&2; exit 3; }
-if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$KIC.txt" ] && head -1 "$OUT/stars/$KIC.txt" | grep -qE '^status [0-9]+ ok'; then
+if [ "${FORCE:-0}" != 1 ] && [ -f "$OUT/stars/$KIC.txt" ] && awk 'NR == 1 { exit !/^status [0-9]+ ok/ }' "$OUT/stars/$KIC.txt"; then
   echo "$KIC: summary exists (FORCE=1 to rerun)" >&2; exit 0
 fi
 KICP=$(printf '%09d' "$KIC")
@@ -100,7 +101,7 @@ t3=$(now)
 # 4. searches
 DR25_DUR_LIST="1.50,2.00,2.50,3.00,3.50,4.50,5.00,6.00,7.50,9.00,10.50,12.00,12.50,15.00"
 lines=$(mktemp)
-tsearch=0
+tsearch=0; bad=""   # passes that failed or have no result file: the summary then says "fail", so the star is retried
 for p in "${names[@]}"; do
   case "$p" in real) n1=real; n2=ext;; flip) n1=flip; n2=flipx;; esac
   D=${DUMPD[$p]}
@@ -110,12 +111,12 @@ for p in "${names[@]}"; do
   nchk=$(grep -c 'gapfill-check' "$W/oct_$p.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/oct_$p.log")
   ost=$(grep -m1 "^==CMB-STITCH-END $p " "$W/octave.log" | cut -d' ' -f3-)
   sec_names="$n1"; [ -n "$EXTRA" ] && sec_names="$n1 $n2"
-  if [ ! -f "$D/meta.txt" ]; then   # stitch failed (or Octave died): every section of this pass fails at octave
+  if [ ! -f "$D/meta.txt" ] || [ "${ost%% *}" != ok ]; then   # stitch failed (or Octave died): every section of this pass fails at octave
     for nm in $sec_names; do
       mkdir -p "$OUT/p_$nm/stars" "$OUT/p_$nm/tmp" "$OUT/p_$nm/fail"
       { echo "== $KIC failed at octave (pass $nm, octave exit $orc, $(date -u +%FT%TZ))"; tail -n 60 "$W/oct_$p.log"; grep -m1 "^==CMB-STITCH-END $p " "$W/octave.log"; } > "$OUT/p_$nm/fail/$KIC.log"
       echo "status $KIC fail octave" > "$OUT/p_$nm/tmp/$KIC.txt" && mv -f "$OUT/p_$nm/tmp/$KIC.txt" "$OUT/p_$nm/stars/$KIC.txt"
-      echo "pass $nm fail octave" >> "$lines"
+      echo "pass $nm fail octave" >> "$lines"; bad="$bad $nm"
     done
     continue
   fi
@@ -129,7 +130,8 @@ for p in "${names[@]}"; do
   secs=$(grep '^seconds' "$D/meta.txt" | cut -d' ' -f2-)
   for nm in $sec_names; do
     mkdir -p "$OUT/p_$nm/stars" "$OUT/p_$nm/tmp" "$OUT/p_$nm/fail"
-    if [ "$nm" = "$n1" ]; then grep -v '^x ' "$W/fold_$p.txt" > "$W/sec.txt"; else sed -n 's/^x //p' "$W/fold_$p.txt" > "$W/sec.txt"; fi
+    # section 2 without its "split" bookkeeping line (a separate 18-duration run prints none; it goes to the summary)
+    if [ "$nm" = "$n1" ]; then grep -v '^x ' "$W/fold_$p.txt" > "$W/sec.txt"; else sed -n 's/^x //p' "$W/fold_$p.txt" | grep -v '^split ' > "$W/sec.txt"; fi
     if [ "$src" != 0 ]; then
       { echo "== $KIC failed at search (pass $nm, exit $src, $(date -u +%FT%TZ))"; cat "$W/fold_$p.err"; } > "$OUT/p_$nm/fail/$KIC.log"
       st="fail search"; body=/dev/null
@@ -155,7 +157,8 @@ for p in "${names[@]}"; do
       [ "${CMB_REDACT_REAL:-0}" = 1 ] && [ "$p" = real ] && [ "$EQ" != 1 ] && ntce=redacted
       sl=$(awk '$1 == "star"' "$W/sec.txt" | head -1)
       echo "pass $nm $st tce_det $ntce fold_s $(echo "$sl" | awk '{ for (i = 1; i < NF; i++) if ($i == "fold_s") print $(i + 1) }') whiten_s $(echo "$sl" | awk '{ for (i = 1; i < NF; i++) if ($i == "whiten_s") print $(i + 1) }') gpu_wait_s $(echo "$sl" | awk '{ for (i = 1; i < NF; i++) if ($i == "gpu_wait_s") print $(i + 1) }')" >> "$lines"
-    else echo "pass $nm fail search" >> "$lines"; fi
+    else echo "pass $nm fail search" >> "$lines"; bad="$bad $nm"; fi
+    [ -s "$OUT/p_$nm/stars/$KIC.txt" ] || { echo "pass $nm no-result-file" >> "$lines"; bad="$bad $nm"; }
   done
   grep -h '^x split ' "$W/fold_$p.txt" | sed "s/^x split /reuse $p /" >> "$lines"
 done
@@ -172,5 +175,6 @@ if [ "$EQ" = 1 ]; then
   done
   echo "equiv secs $(dt "$te0" "$(now)")" >> "$lines"
 fi
+if [ -n "$bad" ]; then summ "fail passes $(echo $bad | tr ' ' ,) combined" "$lines"; rm -f "$lines"; rm -rf "$W"; exit 1; fi
 summ "ok combined passes $(echo "${names[@]}" | tr ' ' ,) extra ${EXTRA:-none}" "$lines"
 rm -f "$lines"; rm -rf "$W"
