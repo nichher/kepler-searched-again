@@ -1,12 +1,26 @@
-# NASA TPS vs GPU search, 18 stars compared
+# NASA TPS vs GPU search, 58 stars compared
 
-agree 12, differ 4 (explained 4), no GPU result 2. Rule: a duration matches when the period agrees within 1e-3 and |dMES| <= 1 (or 15 %); a star agrees when >= 12 of 14 durations match and neither side crosses MES 7.1 alone. Regenerate: `python3 scripts/n01_compare.py --repo . --out docs/n01_nasa_vs_gpu_table.md`
+agree 36, differ 15 (explained 13), no GPU result 7. Rule: a duration matches when the period agrees within 1e-3 and |dMES| <= 1 (or 15 %); a star agrees when >= 12 of 14 durations match and neither side crosses MES 7.1 alone. Regenerate: `python3 scripts/n01_compare.py --repo . --out docs/n01_nasa_vs_gpu_table.md`
 
 | KIC | stage | NASA best (P d, MES, dur h) | GPU best (P d, MES, dur h) | durations matching | agree? | differences / reason |
 |---|---|---|---|---|---|---|
+| 2013874 | ora126 | 398.1759, 7.14, 4.5 | 398.1759, 7.14, 4.5 | 14/14 | yes |  |
+| 2301298 | ora126 | 361.5794, 7.01, 10.5 | 361.5930, 7.16, 12.5 | 14/14 | no | GPU 7.16 >= 7.1 at 12.5 h, NASA 6.81 there; GPU-best events within 2 d of a quarter edge: 0 of 4 | EXPLAINED: threshold straddle, not a real difference: same period (dP/P<1e-3), NASA 6.81 vs GPU 7.16 at 12.5 h, the best detections agree (7.01 vs 7.16); one side lands just under 7.1 |
+| 2438109 | ora126 | 92.7301, 5.66, 2.5 | 40.0964, 5.87, 1.5 | 14/14 | yes |  |
+| 2582572 | ora126 | 238.0054, 6.14, 5 | 238.0054, 6.15, 5 | 14/14 | yes |  |
+| 3113301 | ora126 | 390.7858, 6.97, 7.5 | 390.7858, 7.07, 7.5 | 14/14 | yes |  |
 | 3232947 | ora20 | 359.9651, 6.17, 4.5 | 359.9485, 6.36, 3 | 14/14 | yes | NASA MES lower by >1 at 3 durations (max 1.4) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 4 |
+| 3347907 | ora126 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
+| 3445024 | ora126 | 502.0604, 7.16, 12 | 502.0672, 7.16, 12 | 14/14 | yes |  |
+| 3456216 | ora126 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
+| 3557141 | ora126 | 104.7798, 5.77, 7.5 | 104.7823, 6.00, 9 | 14/14 | yes |  |
+| 3847180 | ora126 | 85.1045, 6.64, 2.5 | 85.1044, 6.84, 2 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.2) with the same period; GPU-best events within 2 d of a quarter edge: 1 of 16 |
+| 3854827 | ora126 | 609.0303, 6.07, 3.5 | 609.0371, 6.14, 3.5 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.1) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 3 |
 | 3869026 | ora20 | 345.9613, 7.41, 15 | 345.9681, 7.50, 15 | 13/14 | yes | NASA MES lower by >1 at 1 durations (max 1.8) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 4 |
+| 4137934 | ora126 | 135.3508, 6.82, 2.5 | 135.3513, 7.11, 3 | 14/14 | no | GPU 7.11 >= 7.1 at 3 h, NASA 6.27 there; GPU-best events within 2 d of a quarter edge: 0 of 9 | EXPLAINED: threshold straddle: same period 135.351 d, best detections 6.82 (2.5 h) vs 7.11 (3 h), gap 0.3; NASA 6.27 at 3 h with the same period |
+| 4371896 | ora126 | 43.6157, 5.82, 1.5 | 43.6150, 5.82, 1.5 | 14/14 | yes |  |
 | 4662188 | ora20 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
+| 4764422 | ora126 | 68.1078, 7.50, 5 | 46.7889, 8.39, 2 | 8/14 | no | NASA MES lower by >1 at 4 durations (max 4.1) with the same period; different period at 3 durations (0 of them sub-threshold in both); GPU-best events within 2 d of a quarter edge: 0 of 5 | EXPLAINED: UNEXPLAINED: GPU best P 46.79 d (MES 8.39 at 2 h, 4 events) is not NASA's best at 2 h (41.88 d, 7.20); the 41.34 d (6 h) and 68.1 d (5 h) detections agree (7.56 vs 7.03, 7.50 vs 7.50); NASA MES at the same period lower by >1 at 4 durations (max 4.1, 12.5 h 3.12 vs GPU 7+); not edge-driven (0 of 5 events); not rerun |
 | 5018367 | ora20 | 144.3361, 6.68, 10.5 | 2.4294, 7.30, 9 | 12/14 | no | NASA MES lower by >1 at 4 durations (max 2.6) with the same period; GPU 7.30 >= 7.1 at 9 h, NASA 4.71 there; GPU-best events within 2 d of a quarter edge: 24 of 470 | EXPLAINED: UNEXPLAINED: all 14 durations same period (12/14 within 1 MES); only the 9 h detection differs (P 2.43 d, 418 transits, duty cycle ~16 %: GPU 7.30 vs NASA 4.71, also 12 h 6.09 vs 4.29); long-duration/short-period signal, plausibly absorbed by NASA's whitening but not tested; not edge-driven (24 of 470 events) |
 | 5638921 | ora20 | 65.2797, 6.60, 2 | 65.2790, 6.61, 2 | 14/14 | yes |  |
 | 5878771 | ora20 | 197.6361, 6.42, 2.5 | 197.6361, 6.46, 2.5 | 14/14 | yes |  |
@@ -19,6 +33,32 @@ agree 12, differ 4 (explained 4), no GPU result 2. Rule: a duration matches when
 | 9392497 | ora20 | 378.8185, 5.96, 12.5 | 378.8185, 5.96, 12.5 | 14/14 | yes |  |
 | 9773214 | ora20 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
 | 9957305 | ora20 | 138.9485, 5.85, 10.5 | 45.2176, 6.05, 2.5 | 14/14 | yes |  |
+| 10014340 | ora126 | 369.4531, 7.43, 12.5 | 392.4273, 9.67, 12.5 | 9/14 | no | different period at 5 durations (0 of them sub-threshold in both); GPU-best events within 2 d of a quarter edge: 0 of 4 | EXPLAINED: GPU 392.43 d (MES 9.67 at 12.5 h, 3 transits); NASA finds 392.41-392.42 d at 7.5-9 h (6.93-7.16) but at 12.5 h reports a 369.45 d alias (7.43, rs 4.1 < 6.8); 3-transit period aliasing plus veto loop, not rerun |
+| 10087011 | ora126 | 484.5351, 6.37, 10.5 | 262.5445, 6.71, 12 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.1) with the same period; different period at 1 durations (1 of them sub-threshold in both); GPU-best events within 2 d of a quarter edge: 0 of 5 |
+| 10148653 | ora126 | 367.1782, 6.49, 15 | 367.1850, 6.52, 15 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.3) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 3 |
+| 10198505 | ora126 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
 | 10252632 | ora20 | 156.1301, 6.22, 4.5 | 230.3616, 6.62, 15 | 14/14 | yes | NASA MES lower by >1 at 3 durations (max 1.4) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 6 |
+| 10404067 | ora126 | 382.4557, 7.09, 12.5 | 375.9442, 7.43, 15 | 14/14 | no | GPU 7.43 >= 7.1 at 15 h, NASA 6.64 there; GPU-best events within 2 d of a quarter edge: 0 of 3 | EXPLAINED: near-threshold, same period at 15 h (375.94 d): NASA 6.64 vs GPU 7.43 (gap 0.8, NASA rs 5.3 < 6.8); best detections 7.09 vs 7.43 on both sides of 7.1; consistent with veto-loop/whitening differences of < 1 MES, not rerun |
+| 10488479 | ora126 | 300.6259, 7.04, 7.5 | 300.6259, 7.13, 7.5 | 14/14 | no | GPU 7.13 >= 7.1 at 7.5 h, NASA 7.04 there; GPU-best events within 2 d of a quarter edge: 0 of 3 | EXPLAINED: threshold straddle: same period 300.6259 d, MES 7.04 vs 7.13 at 7.5 h (gap 0.09) |
+| 10513142 | ora126 | 350.4090, 6.59, 15 | 350.4022, 6.83, 15 | 14/14 | yes |  |
+| 10521174 | ora126 | 638.1890, 6.05, 4.5 | 638.1958, 6.11, 4.5 | 14/14 | yes |  |
+| 10646091 | ora126 | 564.2534, 6.58, 12 | 369.9640, 6.88, 15 | 14/14 | yes | NASA MES lower by >1 at 2 durations (max 1.5) with the same period; GPU-best events within 2 d of a quarter edge: 2 of 2 |
 | 10651320 | ora20 | 112.3627, 8.33, 2 | 368.7992, 9.50, 6 | 4/14 | no | NASA MES lower by >1 at 6 durations (max 3.5) with the same period; different period at 4 durations (0 of them sub-threshold in both); GPU-best events within 2 d of a quarter edge: 0 of 4 | EXPLAINED: verified: NASA-only rerun at 2.5 h (local Octave) reproduces NASA MES 4.66 vs GPU 8.15 at the same period (187.40 d, 3 transits, 0 of 4 events at a quarter edge); robust statistic -0.79 (< 6.8), i.e. the robust-statistic loop gaps the dominant events and refolds, which the GPU search has no port of (same mechanism as docs/n01_kic12459858.md, but not edge-driven here) |
+| 10657633 | ora126 | 489.6844, 8.11, 10.5 | 642.9705, 8.49, 12 | 8/14 | no | NASA MES lower by >1 at 6 durations (max 2.4) with the same period; different period at 1 durations (0 of them sub-threshold in both); GPU 8.49 >= 7.1 at 12 h, NASA 6.91 there; GPU-best events within 2 d of a quarter edge: 0 of 3 | EXPLAINED: same period 642.97 d at 12 h: NASA 6.91 (rs 2.8 < 6.8, 3 transits) vs GPU 8.49; best detections both > 7.1 (8.11 at 489.7 d vs 8.49); consistent with veto loop on a 3-transit signal, not rerun |
+| 10750981 | ora126 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
+| 10844142 | ora126 | 43.2620, 6.15, 1.5 | 43.2620, 6.15, 1.5 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.0) with the same period; GPU-best events within 2 d of a quarter edge: 2 of 34 |
+| 10854117 | ora126 | 404.5444, 6.12, 3.5 | 69.2485, 6.24, 2.5 | 14/14 | yes |  |
+| 10937793 | ora126 | 309.1263, 6.94, 12.5 | 238.3239, 7.48, 15 | 13/14 | no | NASA MES lower by >1 at 1 durations (max 1.2) with the same period; GPU 7.48 >= 7.1 at 15 h, NASA 6.32 there; GPU-best events within 2 d of a quarter edge: 0 of 4 | EXPLAINED: 3-transit-class long-period signal at 15 h (238.3 d, 4 transits): NASA finds the same period with MES 6.32 vs GPU 7.48 (gap 1.2, NASA rs 5.8 < 6.8); consistent with the robust-statistic loop, not rerun |
+| 10969787 | ora126 | 673.9410, 6.73, 12 | 140.2656, 6.97, 2.5 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.3) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 10 |
 | 10972813 | ora20 | 65.9920, 6.07, 2 | 65.9920, 6.07, 2 | 14/14 | yes |  |
+| 11243884 | ora126 | 121.0707, 6.05, 2.5 | 3.8439, 6.23, 1.5 | 13/14 | yes | NASA MES lower by >1 at 1 durations (max 1.6) with the same period; GPU-best events within 2 d of a quarter edge: 20 of 370 |
+| 11463609 | ora126 | 201.9160, 6.98, 3 | 201.9098, 7.25, 3 | 12/14 | no | NASA MES lower by >1 at 2 durations (max 2.8) with the same period; GPU 7.25 >= 7.1 at 3 h, NASA 6.98 there; GPU-best events within 2 d of a quarter edge: 0 of 6 | EXPLAINED: threshold straddle: same period (201.916 vs 201.910 d), MES 6.98 vs 7.25 at 3 h (gap 0.27) |
+| 11494807 | ora126 | 51.5609, 8.00, 15 | 51.5566, 8.00, 15 | 14/14 | yes |  |
+| 11606085 | ora126 | 10.4261, 5.65, 12.5 | 10.4250, 5.91, 12 | 14/14 | yes |  |
+| 11668642 | ora126 | 297.3361, 6.59, 4.5 | 371.0160, 7.37, 3 | 9/14 | no | NASA MES lower by >1 at 6 durations (max 2.1) with the same period; GPU 7.37 >= 7.1 at 3 h, NASA 5.85 there; GPU-best events within 2 d of a quarter edge: 2 of 2 | EXPLAINED: GPU best 371.0 d at 3 h MES 7.37; NASA finds the same period at 3 h with MES 5.85 (rs 4.6 < 6.8, 3 transits, 2 of 2 events within 2 d of a quarter edge); consistent with veto loop / edge handling, not rerun |
+| 11852808 | ora126 | 255.2838, 7.42, 10.5 | 254.9432, 8.45, 15 | 9/14 | no | different period at 5 durations (0 of them sub-threshold in both); GPU-best events within 2 d of a quarter edge: 0 of 4 | EXPLAINED: same event, period differs by 1.3e-3: NASA 255.284 d (7.42 at 10.5 h, rs 7.9) vs GPU 254.943 d (8.45 at 15 h); 3-transit alias spacing; star-level detection agrees (both > 7.1), duration-level MES differs by 1 to 2 |
+| 11909740 | ora126 | | | | no GPU result | not in main01 / main0102r1 (run locally: see --gpu-extra) |
+| 11968265 | ora126 | 451.2011, 7.18, 15 | 367.9955, 8.69, 15 | 12/14 | yes |  |
+| 12066714 | ora126 | 399.4428, 7.27, 15 | 384.3901, 7.85, 15 | 13/14 | yes |  |
+| 12073078 | ora126 | 378.0660, 7.34, 3 | 378.0660, 7.34, 3 | 14/14 | yes | NASA MES lower by >1 at 1 durations (max 1.1) with the same period; GPU-best events within 2 d of a quarter edge: 0 of 4 |
+| 12167744 | ora126 | 140.2971, 6.13, 15 | 140.2903, 6.18, 15 | 14/14 | yes |  |

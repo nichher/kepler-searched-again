@@ -225,7 +225,7 @@ def main():
             na += 1
         else:
             nd += 1
-            ne += k in expl
+            ne += (k in expl) and not expl[k].startswith("UNEXPLAINED")
         lines.append(f"| {k} | {stage} | {n['P']:.4f}, {n['mes']:.2f}, {c['bn']['dur']:g} | "
                      f"{g['P']:.4f}, {g['mes']:.2f}, {c['bg']['dur']:g} | {c['nok']}/{c['nd']} | {'yes' if c['agree'] else 'no'} | {reason} |")
     hdr = (f"# NASA TPS vs GPU search, {len(ks)} stars compared\n\nagree {na}, differ {nd} (explained {ne}), "
