@@ -4,12 +4,13 @@
 # /root/job/queue.txt = jobs appended by the controller, one per line: "ID TREE KIND SET KIC".
 #   KIND tv : bash scripts/tps_veto_shard.sh SET KIC /root/out/tv-SET   (same env as .github/workflows/tps-veto.yml)
 #   KIND n01: bash scripts/search_star.sh KIC /root/out/n01             (same env as .github/workflows/n01-search.yml)
+#   KIND ntps: NASA TPS (Octave) of ONE trial duration SET=dDUR of star KIC: bash scripts/nasa_star.sh KIC /root/out/ntps-dDUR (tree ntps = n01-oracle-run)
 # Every finished job writes /root/job/done/ID (its exit code); the controller pulls /root/out + done/ + logs/ often.
 # Usage: vastcpu_worker.sh setup        (toolchain + NASA code + build in every tree; touches /root/job/setup_ok)
 #        vastcpu_worker.sh run SLOTS    (dispatcher: heavy jobs (tv cmp, n01) use 4 slots / 4 threads, light ones 1)
 set -u
 J=/root/job
-weight() { case "$1/$2" in tv/cmp|n01/*) echo 4;; *) echo 1;; esac; }
+weight() { case "$1/$2" in tv/cmp|n01/*) echo 4;; *) echo 1;; esac; }   # ntps (NASA TPS, one trial duration of one star): 1 core
 
 setup() {
   export DEBIAN_FRONTEND=noninteractive
@@ -22,6 +23,11 @@ setup() {
            dpkg --configure -a; apt-get install -f $AO && apt-get install $AO $PK; }; }; } > $J/apt.log 2>&1 \
     || { echo "apt failed"; tr '\r' '\n' < $J/apt.log | grep -vE '^\(Reading database' | grep -E '^(E:|W:|dpkg)|rror' | tail -15; tr '\r' '\n' < $J/apt.log | grep -vE '^\(Reading database' | tail -15; exit 1; }
   for t in $J/trees/*/; do
+    if [ "$(basename "$t")" = ntps ]; then   # NASA TPS under Octave (scripts/nasa_star.sh), CPU mex only, as on the Oracle runner
+      ( cd "$t" && bash scripts/get_nasa_code.sh > build_nasa.log 2>&1 && make mex-cpu > build.log 2>&1 ) \
+        || { echo "build failed in $t"; tail -30 "$t/build.log" "$t/build_nasa.log" 2>/dev/null; exit 1; }
+      continue
+    fi
     ( cd "$t" && bash scripts/get_nasa_code.sh > build_nasa.log 2>&1 && make all kr_search_cpu prefold-shims > build.log 2>&1 \
         && ln -sf kr_search_cpu build/kr_search ) || { echo "build failed in $t"; tail -30 "$t/build.log" "$t/build_nasa.log" 2>/dev/null; exit 1; }
   done
@@ -35,9 +41,14 @@ job() {   # ID TREE KIND SET KIC WEIGHT
   case "$kind" in
     tv)  SEARCH_TIMEOUT=18500 KR_VETO_MAX_S=600 WORK_ROOT=/root/w/tv-$set bash scripts/tps_veto_shard.sh "$set" "$kic" /root/out/tv-$set ;;
     n01) SEARCH_TIMEOUT=15000 WORK_ROOT=/root/w/n01 bash scripts/search_star.sh "$kic" /root/out/n01 ;;
+    ntps) # SET = dDUR (trial pulse duration in hours): NASA's TPS for that one duration only (KR_TPS_DURATIONS; durations are
+          # independent in TPS); env as scripts/nasa_run.sh (no KR_FAST_MEX / gapfill mex); result /root/out/ntps-dDUR/stars/KIC.txt
+          unset KR_FAST_MEX KR_GAPFILL_MEX KR_GAPFILL_MODE
+          LC_ALL=C KR_FAST_TPS=1 KR_MEX_LOG=1 KR_INVERT=0 FORCE=1 KR_TPS_DURATIONS="${set#d}" OCT_TIMEOUT=${NTPS_OCT_TIMEOUT:-19000} \
+            WORK_ROOT=/root/w/ntps-$set bash scripts/nasa_star.sh "$kic" /root/out/ntps-$set ;;
     *)   echo "unknown kind $kind"; false ;;
   esac > $J/logs/$id.log 2>&1; rc=$?
-  rm -rf "/root/w/$kind-$set/$kic" "/root/w/n01/$kic" 2>/dev/null
+  rm -rf "/root/w/$kind-$set/$kic" "/root/w/n01/$kic" "/root/w/ntps-$set/$kic" 2>/dev/null
   echo "$rc $(date -u +%FT%TZ)" > $J/done/$id.tmp && mv $J/done/$id.tmp $J/done/$id
 }
 

@@ -1,0 +1,115 @@
+name: Vast NASA-TPS (Octave) split by trial duration on interruptible CPU machines (spends money, cap in vast-ntps.conf)
+# push vast-ntps.conf to branch ntps-vast. Same machinery as vast-cpu.yml (cheapest interruptible $ per effective core-hour,
+# bid <= BID_MAX, ledger-capped, every machine destroyed, labels ntps<run id>-*), but the jobs are NASA's TPS for the stars whose
+# full search timed out on the Oracle VM (one job = one star x one trial pulse duration, scripts/nasa_star.sh with KR_TPS_DURATIONS).
+# One machine first: it runs 3 setup-test jobs (fast star, 3 durations) ahead of the real jobs; they must reproduce branch
+# nasa-results (scripts/ntps_gate.py) before a second machine is rented (a failed test stops the first one too). Public comparison stars only. Rented machines never see a token.
+on:
+  push:
+    branches: [ntps-vast]
+    paths: [vast-ntps.conf]
+permissions:
+  contents: read
+concurrency:
+  group: vast-ntps-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  batch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+      KLAB: ntps${{ github.run_id }}
+    steps:
+      - name: Job start
+        run: echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Vast CLI and SSH key
+        id: cli
+        timeout-minutes: 10
+        run: |
+          pip install -q vastai==1.14.0
+          timeout 60 vastai set api-key "$VAST_API_KEY" > /dev/null
+          echo "credit: $(timeout 90 vastai show user --raw | jq -r '.credit // .balance // "?"')"
+          mkdir -p ~/.ssh && ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "gha-$GITHUB_RUN_ID"
+          kid=$(timeout 90 vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)" -y --raw 2>/dev/null | jq -r '.id // .key.id // empty' || true)
+          echo "ssh key registered: ${kid:-?}"; echo "$kid" > /tmp/ssh_key_id
+      - name: Offers (cheapest interruptible $ per effective core-hour)
+        timeout-minutes: 5
+        run: |
+          source vast-ntps.conf
+          timeout 90 vastai search offers "cpu_cores_effective>=$MIN_CORES cpu_ram>=$MIN_RAM_GB reliability>0.95 inet_down>=100 disk_space>=40 min_bid<=$BID_MAX verified=true rentable=true" --type=bid --storage 40 -o 'min_bid' --raw \
+            | jq -r '[.[] | select((.geolocation // "") | test("China|Hong Kong") | not) | .h = ((.min_bid * 1.25) + (.storage_cost // 0) * 40 / 730) | .pc = (.h / .cpu_cores_effective)] | sort_by(.pc) | .[0:12][]
+              | "  $\(.pc * 100000 | round / 100000)/core-h  min_bid $\(.min_bid * 1000 | round / 1000)  \(.cpu_cores_effective | floor) cores \(.cpu_name) \(.cpu_ram / 1024 | floor) GB  \(.gpu_name)  dl $\(.inet_down_cost // "?")/GB  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
+      - name: Payload (pinned trees + worker)
+        run: |
+          set -eu; source vast-ntps.conf
+          mkdir -p ctl p/trees res
+          for t in $TREES; do n=${t%%=*}; c=${t#*=}; mkdir -p p/trees/$n; git archive "$c" | tar x -C p/trees/$n; echo "tree $n = $(git rev-parse "$c")"; done
+          cp scripts/vastcpu_worker.sh p/
+          tar czf ctl/payload.tgz -C p .; ls -la ctl/payload.tgz
+          grep -vE '^#|^$' "$TESTQUEUE" > ctl/test.txt; awk '{print $1}' ctl/test.txt > ctl/test_ids.txt
+          grep -vE '^#|^$' "$QUEUE" > ctl/real.txt; cat ctl/test.txt ctl/real.txt > ctl/todo.txt; cp ctl/todo.txt res/queue_at_start.txt
+          : > ctl/ledger.txt; : > ctl/bad_offers; : > ctl/bad_ips
+          echo "test jobs: $(wc -l < ctl/todo.txt), real jobs: $(wc -l < ctl/real.txt)"; awk '{print $3"/"$4}' ctl/real.txt | sort | uniq -c
+      - name: Run
+        timeout-minutes: 330
+        run: |
+          set -u; source vast-ntps.conf
+          export CTL=$PWD/ctl CAP_USD BID_MAX BID_MULT MIN_CORES MIN_RAM_GB HOURS PULL_MIN DL_PRICE_MAX SLOTS_OVERRIDE GB_PER_SLOT CLAIM_MULT CLAIM_ADD NTPS_OCT_TIMEOUT
+          export HARD_BY=$(( JOB_T0 + (360 - 40) * 60 ))
+          python3 -I scripts/ntps_gate.py "$CTL" res data/vastcpu/ntps_expected.txt "$GATE_MAX_MIN" > /tmp/gate.log 2>&1 &
+          for s in $(seq 1 $MACHINES); do
+            ( if [ "$s" -gt 1 ]; then   # only after the first machine passed the setup test
+                until [ -e "$CTL/gate_ok" ] || [ -e "$CTL/gate_fail" ]; do sleep 20; done
+                [ -e "$CTL/gate_ok" ] || { echo "[slot $s] gate failed: not renting"; exit 0; }
+              fi
+              for a in $(seq 1 $MAX_ATTEMPTS); do
+                [ -s "$CTL/todo.txt" ] || break
+                rc=0; SKIP_OFFERS="$(cat $CTL/bad_offers | xargs)" SKIP_IPS="$(cat $CTL/bad_ips | xargs)" \
+                  timeout -k 120 $(( HARD_BY - $(date +%s) + 300 )) bash scripts/vastcpu_machine.sh $s $a >> /tmp/m_$s.log 2>&1 || rc=$?
+                echo "[slot $s] attempt $a exit $rc" >> /tmp/m_$s.log
+                case $rc in 2|3|6) sleep 30;; *) break;; esac
+              done
+              [ "$s" = 1 ] && touch "$CTL/slot1_done"; true ) &
+            if [ "$s" = 1 ]; then sleep 90; fi
+          done
+          wait
+          echo "######## gate"; cat /tmp/gate.log; cp /tmp/gate.log res/ 2>/dev/null || true
+          for s in $(seq 1 $MACHINES); do echo "######## slot $s"; cat /tmp/m_$s.log 2>/dev/null || true; done
+          echo "######## ledger"; cat ctl/ledger.txt; awk '{s += $NF} END{printf "total (USED + any unsettled RESERVE): $%.3f\n", s}' ctl/ledger.txt
+          echo "jobs left in the queue: $(wc -l < ctl/todo.txt)"
+      - name: Cleanup (destroy every cpu<run id>- instance; validated read)
+        if: always() && steps.cli.outcome == 'success'
+        timeout-minutes: 12
+        run: |
+          read_list() { local out t; for t in 1 2 3 4 5; do
+              if out=$(timeout 60 vastai show instances --raw 2>/dev/null) && echo "$out" | jq -e 'type == "array"' > /dev/null 2>&1; then echo "$out"; return 0; fi
+              sleep 10; done; return 1; }
+          L=$(read_list) || { echo "::error::could not read the instance list"; exit 1; }
+          for t in 1 2 3; do
+            ids=$(echo "$L" | jq -r --arg p "$KLAB-" '.[] | select((.label // "") | startswith($p)) | .id')
+            [ -z "$ids" ] && break
+            for id in $ids; do echo "destroying leftover $id"; timeout 60 vastai destroy instance "$id" -y || true; done
+            sleep 20; L=$(read_list) || { echo "::error::could not re-read the instance list"; exit 1; }
+          done
+          left=$(echo "$L" | jq -r --arg p "$KLAB-" '[.[] | select((.label // "") | startswith($p))] | length')
+          echo "validated read: $left instances with label $KLAB-*" | tee res/cleanup.txt
+          kid=$(cat /tmp/ssh_key_id 2>/dev/null); [ -n "$kid" ] && timeout 60 vastai delete ssh-key "$kid" > /dev/null 2>&1 || true
+          echo "credit: $(timeout 90 vastai show user --raw | jq -r '.credit // .balance // "?"')" | tee -a res/cleanup.txt
+          [ "$left" = 0 ] || { echo "::error::$left instances still listed"; exit 1; }
+      - name: Collect
+        if: always()
+        run: |
+          cp ctl/ledger.txt ctl/rentals.txt ctl/destroyed.txt ctl/todo.txt res/ 2>/dev/null || true
+          for s in /tmp/m_*.log; do [ -f "$s" ] && cp "$s" res/; done
+          find res -name '*.tgz' -delete; du -sh res
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vastcpu-results
+          path: res
+          retention-days: 14

@@ -116,6 +116,11 @@ until SSHT 60 'test -f /root/job/setup_ok' 2>/dev/null; do
 done
 log "setup done in $(( $(date +%s) - ts )) s"
 SLOTS=$cores; [ -n "${SLOTS_OVERRIDE:-}" ] && SLOTS=$SLOTS_OVERRIDE
+if [ -n "${GB_PER_SLOT:-}" ]; then   # memory cap on parallel jobs (NASA TPS in Octave: up to ~3 GB per star)
+  rs=$(echo "$offer" | jq -r --argjson g "$GB_PER_SLOT" '(.cpu_ram / 1024 / $g) | floor'); [ "$rs" -ge 1 ] && [ "$rs" -lt "$SLOTS" ] && SLOTS=$rs
+fi
+CM=${CLAIM_MULT:-2}; CA=${CLAIM_ADD:-8}   # a machine holds at most CM x SLOTS + CA weight of claimed, unfinished jobs
+log "job slots $SLOTS (cores $cores)"
 SSHT 60 "cd /root/job && (setsid nohup bash vastcpu_worker.sh run $SLOTS > dispatcher.log 2>&1 < /dev/null &); sleep 3; test -f dispatcher_started" || { log "dispatcher did not start"; exit 3; }
 mkdir -p "$CTL/claimed"; : >> "$CTL/claimed/$LABEL"
 pending_w() {   # weight of claimed jobs without a pulled done marker
@@ -156,6 +161,7 @@ offc=0; lastpull=0; lastst=0
 while :; do
   if [ $(( $(date +%s) - lastpull )) -ge $(( ${PULL_MIN:-3} * 60 )) ]; then pull; lastpull=$(date +%s); fi
   [ "$fails" -ge 4 ] && { log "unreachable for 4 pulls: treated as lost"; touch "$d/LOST"; exit 6; }
+  [ -e "$CTL/gate_fail" ] && { log "setup test failed (gate_fail): stopping"; break; }
   if [ $(( $(date +%s) - lastst )) -ge 120 ]; then
     lastst=$(date +%s); js=$(VAST_TIMEOUT=60 V show instance "$iid" --raw 2>/dev/null)
     a=$(echo "$js" | jq -r '.actual_status // "?"' 2>/dev/null); it=$(echo "$js" | jq -r '.intended_status // "?"' 2>/dev/null)
@@ -163,8 +169,8 @@ while :; do
     [ "$offc" -ge 2 ] && { log "PREEMPTED (status $a, intended $it)"; touch "$d/PREEMPTED"; exit 6; }
   fi
   pw=$(pending_w)
-  if [ "$pw" -lt $(( 2 * SLOTS + 8 )) ] && [ -s "$CTL/todo.txt" ] && [ "$(left_s)" -gt 1500 ]; then claim $(( 2 * SLOTS + 8 - pw )); fi
-  if [ "$pw" = 0 ] && [ ! -s "$CTL/todo.txt" ]; then pull; lastpull=$(date +%s)
+  if [ "$pw" -lt $(( CM * SLOTS + CA )) ] && [ -s "$CTL/todo.txt" ] && [ "$(left_s)" -gt 1500 ]; then claim $(( CM * SLOTS + CA - pw )); fi
+  if [ "$pw" = 0 ] && [ ! -s "$CTL/todo.txt" ] && [ ! -e "$CTL/hold" ]; then pull; lastpull=$(date +%s)
     nd=0; while read -r id rest; do [ -e "$d/job/done/$id" ] || nd=$((nd + 1)); done < "$CTL/claimed/$LABEL"
     [ "$nd" = 0 ] && { log "queue empty and all my jobs done and pulled"; break; }; fi
   [ "$(left_s)" -gt 900 ] || { log "job deadline: wrapping up"; break; }
