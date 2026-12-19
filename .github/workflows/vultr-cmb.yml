@@ -1,0 +1,105 @@
+name: Vultr combined-pass bench (info = read-only; bench = ONE GPU VM, <= $5 of credit, always destroyed)
+# Push to branch vultr-launch; vultr-cmb.conf says ACTION=info (default: read-only account credit, GPU and CPU plans,
+# stock) or ACTION=bench (scripts/vultr_cmb.sh: spend gate (hourly price x watchdog hours rounded up <= MAX_USD <= $5,
+# and enough Vultr credit left), ONE GPU VM labelled vultr<run id>-<attempt>, the combined pass exactly as on Vast
+# (scripts/pilot_pod_run.sh PIPELINE=combined) on LIST for at most SEARCH_MIN minutes, results to this run's artifact,
+# VM destroyed by the destroy step, by a watchdog at WATCHDOG_MIN (<= 75) minutes, and by the independent check job).
+# The key reaches api.vultr.com on curl's stdin only; it is never printed and never sent to the VM.
+on:
+  push:
+    branches: [vultr-launch]
+    paths: [vultr-cmb.conf, .github/workflows/vultr-cmb.yml]
+permissions:
+  contents: read
+concurrency: {group: vultr-cmb, cancel-in-progress: false}
+jobs:
+  conf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      action: ${{ steps.c.outputs.action }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: c
+        run: |
+          ACTION=info; [ -f vultr-cmb.conf ] && source vultr-cmb.conf
+          case "$ACTION" in info|bench) ;; *) echo "unknown ACTION=$ACTION (info or bench)"; exit 1;; esac
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"; echo "ACTION=$ACTION"
+
+  info:
+    needs: conf
+    if: needs.conf.outputs.action == 'info'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Account credit, GPU / CPU plans, stock (read-only)
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_cmb.sh info
+
+  bench:
+    needs: conf
+    if: needs.conf.outputs.action == 'bench'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Spend gate, plans in stock
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_cmb.sh settings
+      - name: Create the VM (fresh ssh key; starts the watchdog)
+        id: create
+        timeout-minutes: 35
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_cmb.sh create
+      - name: Start the combined pass on the VM
+        id: start
+        timeout-minutes: 10
+        run: bash scripts/vultr_cmb.sh start
+      - name: Wait (timeline every minute, results pulled every 5 min)
+        timeout-minutes: 75
+        run: bash scripts/vultr_cmb.sh poll
+      - name: Fetch results, batches, logs; throughput
+        if: always() && steps.start.outcome == 'success'
+        timeout-minutes: 12
+        run: bash scripts/vultr_cmb.sh fetch
+      - name: Destroy the VM and the ssh key, prove none is left
+        if: always()
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_cmb.sh destroy
+      - name: Keep results
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: vultr-cmb-${{ github.run_id }}
+          path: |
+            res/results
+            ${{ runner.temp }}/watchdog.log
+          retention-days: 90
+          if-no-files-found: warn
+
+  check:
+    needs: [conf, bench]
+    if: always() && needs.conf.outputs.action == 'bench'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Independent check - no instance labelled vultr<this run id>-* is left
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_cmb.sh check
