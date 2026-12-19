@@ -35,6 +35,14 @@ def main():
         if not R: continue
         print(f'\n== {title}: {len(R)}')
         if kind == 'flip':
+            # whole-search calibration: each flipped detection is its star's strongest with MES >= 7.1, so a right
+            # whole-search null S gives S(MES) / S(7.1) ~ U(0, 1)
+            for key, k71 in (('fap_star', 'S_R_7p1'), ('fap_star_strata', 'S_strata_7p1')):
+                u = [r[key] / r[k71] for r in R if r.get(k71)]
+                if u:
+                    ks, n = ks_uniform(np.clip(u, 0, 1))
+                    print(f'  conditional {key}/S(7.1): n {n}, median {np.median(u):.3f}, KS-uniform p {ks:.3f}, '
+                          f'median S(7.1) {np.median([r[k71] for r in R if r.get(k71)]):.3f}')
             d = np.array([r['mes'] - r['search_mes'] for r in R])
             print(f'periodic window MES - search MES: median {np.median(d):+.4f}, max |d| {np.abs(d).max():.4f}, '
                   f'|d| < 0.01 for {(np.abs(d) < 0.01).sum()}/{len(d)}')

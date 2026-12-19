@@ -344,12 +344,13 @@ def summary(cfg, quiet=False):
                nst_window_quantiles={str(q): float(np.quantile(w, q)) for q in (0.5, 0.9, 0.99)},
                gev=dict(c=float(par[0]), loc=float(par[1]), scale=float(par[2])))
     out.update(faps(mes, w, R, ns, par))
+    s71 = gev_sf(7.1, par); out['S_R_7p1'] = 1 - (1 - s71) ** R if s71 > 1e-12 else s71 * R
     sg = strata_global(cfg)
     if sg:
         S, info = sg
         xs = math.sqrt(max(mes ** 2 - 2 * math.log(ns), 0.0))
         fs = S(mes)
-        out.update(strata=info, fap_star_strata=fs, fap_survey_paper_strata=S(xs),
+        out.update(strata=info, fap_star_strata=fs, fap_survey_paper_strata=S(xs), S_strata_7p1=S(7.1),
                    fap_survey_strata=(1 - (1 - fs) ** ns) if fs > 1e-12 else fs * ns,
                    full_nst_median_strata=info['median'])
     # bootstrap spread of the GEV-extrapolated numbers

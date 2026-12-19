@@ -5,9 +5,10 @@ Job kinds (validation_jobs.json, public stars only):
   flip   {kic, P, epoch, dur, mes, rho}                  a flipped-light-curve detection (pass 1) -> KR_INVERT=1
   inj    {kic, rho, seed}                                random injection, P 5-100 d, target MES 7-10
                                                           (export_tps.py KR_INJECT_RANDOM=1, KR_INJ_MES=7,10)
-  noise  {kic, rho, seed}                                flipped star with no selection: (a) NST at a random period
-                                                          window (local calibration) and (b) NST at the star's own
-                                                          strongest detection of a full search (global calibration)
+  noise  {kic, rho, seed}                                flipped star with no selection: NST at a random period window,
+                                                          the detection = the periodic maximum there (local calibration)
+Whole-search calibration uses the flipped detections (each its star's strongest, MES >= 7.1): if the strata
+estimate S of the whole-search null is right, S(MES) / S(7.1) is uniform for them.
 Usage: run_job.py JOBS.json SHARD NSHARDS OUTDIR [--n N]"""
 import json, math, os, re, subprocess, sys
 import numpy as np
@@ -18,7 +19,7 @@ sys.path.insert(0, HERE)
 import nst  # noqa: E402
 
 COMMON = dict(window=0.01, dur_factor=2.0, chunk=50, n_stars=200038)
-STRATA = dict(strata=12, strata_nst=100)        # whole-search estimate (known, noise-global)
+STRATA = dict(strata=6, strata_nst=100)         # whole-search estimate (known, flip)
 
 
 def dump(kic, out, env):
@@ -48,17 +49,16 @@ def main():
             if kind in ('flip', 'noise'): env['KR_INVERT'] = '1'
             if kind == 'inj':
                 env.update(KR_INJECT_RANDOM='1', KR_INJ_PMIN='5', KR_INJ_PMAX='100', KR_INJ_MES='7,10')
-            if kind == 'noise': env['NST_FULLFOLD'] = '1'
             if not dump(kic, sd, env):
                 res.append(dict(job=tag, error='dump failed')); continue
             d = os.path.join(sd, str(kic))
             base = dict(COMMON, kic=kic, dump=d, rho=j['rho'], n_nst=N, seed=1000 + kic % 100000)
             if kind == 'known':
-                cfg = dict(base, strata=12, strata_nst=200, n_nst=max(N, 1000), label=j['label'], P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=j.get('masks', []),
+                cfg = dict(base, **STRATA, n_nst=max(N, 1000), label=j['label'], P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=j.get('masks', []),
                            out=os.path.join(outd, tag))
                 res.append(dict(job=tag, **go(cfg)))
             elif kind == 'flip':
-                cfg = dict(base, label='flip', P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=[],
+                cfg = dict(base, **STRATA, label='flip', P=j['P'], epoch=j['epoch'], dur=j['dur'], masks=[],
                            out=os.path.join(outd, tag))
                 s = go(cfg); s['search_mes'] = j['mes']; res.append(dict(job=tag, **s))
             elif kind == 'inj':
@@ -74,13 +74,6 @@ def main():
                 cfg = dict(base, label='noise-window', P=P, epoch=0.0, dur=dur, masks=[], out=os.path.join(outd, tag + '_win'),
                            find_epoch=True)
                 res.append(dict(job=tag + '_win', **go(cfg)))
-                # (b) the star's strongest detection of the full search (kr_search pass 1)
-                t = [l.split() for l in open(os.path.join(d, 'kr_status.txt')) if l.startswith('tce ')]
-                if t:
-                    f = t[0]
-                    cfg = dict(base, **STRATA, label='noise-global', P=float(f[5]), epoch=float(f[6]), dur=float(f[3]), masks=[],
-                               out=os.path.join(outd, tag + '_glob'))
-                    s = go(cfg); s['search_mes'] = float(f[4]); res.append(dict(job=tag + '_glob', **s))
         except Exception as ex:  # keep the shard going
             res.append(dict(job=tag, error=repr(ex)))
         json.dump(res, open(os.path.join(outd, f'results_shard{shard}.json'), 'w'), indent=1)
