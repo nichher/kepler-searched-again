@@ -27,7 +27,7 @@ def sh(args, cwd, **kw):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, **kw).stdout
 
 
-def read_nasa(repo):
+def read_nasa(repo, extra=None):
     sh(["git", "fetch", "-q", "origin", "nasa-results"], repo)
     names = sh(["git", "ls-tree", "-r", "--name-only", "origin/nasa-results"], repo).decode().split()
     res = {}
@@ -45,6 +45,18 @@ def read_nasa(repo):
                 rows.append(dict(dur=float(f[2]), mes=float(f[3]), P=float(f[4]), ep=float(f[5]),
                                  cand=int(float(f[6])), rs=float(f[7]), chi2=float(f[8]), n=int(float(f[10]))))
         res[int(m.group(2))] = (m.group(1), rows)
+    for d in (extra or []):   # local dir with stars/KIC.txt in the same format (Vast split-by-duration run, scripts/ntps_merge.py)
+        for p in glob.glob(os.path.join(d, "stars", "*.txt")):
+            txt = open(p).read(); k = int(os.path.basename(p)[:-4])
+            if not re.match(rf"status {k} ok", txt):
+                continue
+            rows = []
+            for l in txt.splitlines():
+                f = l.split()
+                if f and f[0] == "nasa" and len(f) >= 12:
+                    rows.append(dict(dur=float(f[2]), mes=float(f[3]), P=float(f[4]), ep=float(f[5]),
+                                     cand=int(float(f[6])), rs=float(f[7]), chi2=float(f[8]), n=int(float(f[10]))))
+            res[k] = ("ntpsv", rows)
     return res
 
 
@@ -183,6 +195,7 @@ def main():
     ap.add_argument("--private-skip", default=None)
     ap.add_argument("--explain", default="docs/n01_explanations.txt")
     ap.add_argument("--gpu-extra", action="append", default=[], help="dir with stars/KIC.txt from local search_star.sh runs")
+    ap.add_argument("--nasa-extra", action="append", default=[], help="dir with stars/KIC.txt of NASA TPS runs not on branch nasa-results")
     ap.add_argument("--lists", default="data/lists/nasa_cmp150.txt")
     a = ap.parse_args()
     repo = os.path.abspath(a.repo)
@@ -196,7 +209,7 @@ def main():
             m = re.match(r"(\d+)\s*[|:]\s*(.*)", l.strip())
             if m:
                 expl[int(m.group(1))] = m.group(2)
-    nasa = read_nasa(repo)
+    nasa = read_nasa(repo, a.nasa_extra)
     ks = sorted(k for k in nasa if k not in skip)
     gpu = read_gpu(repo, ks, a.cache, a.gpu_extra)
     lines = ["| KIC | stage | NASA best (P d, MES, dur h) | GPU best (P d, MES, dur h) | durations matching | agree? | differences / reason |",
