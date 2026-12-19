@@ -107,4 +107,17 @@ Free GitHub runners, workflow `.github/workflows/tps-veto.yml` (branch `tps-veto
 * flipped controls: the 715 robust inverted-flux detections (5-100 d) behind the false-alarm count
   (`checks_flip.txt`), vetoes at each detection's ephemeris.
 
-Results: (filled in when the runs finish)
+### Results so far (2026-12-19; partial, runs continuing)
+
+* **Statistics vs NASA's own values**: at NASA's per-duration ephemerides on three comparison stars
+  (`KR_VETO_CHECK`, `KR_VETO_FORCE=1`), MES is identical to 4 decimals at most durations; on the 19 rows with equal
+  MES the robust statistic differs from NASA's printed value by a median 0.08 (max 1.8, where NASA's weights had
+  removed features) and the raw chi-square by a median 5 %.
+* **Known planets**: 100 confirmed DR25 planets with DR25 MES 7.1-12: **98 pass** every veto at the catalogue
+  ephemeris; 2 fail the robust statistic (RS 6.6 and 5.0).
+* **Injections** (14 of 182 so far): 9 pass; the failures are the chi-square vetoes at MES 7.3-7.6 (chi2/dof
+  1.06-1.25), i.e. the veto acts like a raised threshold for marginal signals, as in DR25.
+* **Flipped controls** (92 of 715 rows so far): 14 survive (15.6 %). Of the 11 rows that passed vetter v2.6.1,
+  9 survive the TPS vetoes: they are 12-15 h, 20-45 d signals with tens of transits (inverted stellar
+  variability), so the vetoes remove mostly detections the vetter already rejects.
+* **Comparison sample**: full searches queued (run 50447170958).
