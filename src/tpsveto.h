@@ -48,6 +48,8 @@ typedef struct {
   double rs_thr, chi2_thr, gof_thr;   /* 6.8, 7.0, 6.8 */
   int minses;                  /* 3 */
   uint64_t seed;               /* fill noise generator seed (reset for every evaluation) */
+  int force;                   /* compute RS and chi-square even after a failed step (NASA's forceChiSquareCalculation,
+                                  used for its reported values when nothing passes); the verdict is unchanged */
 } tv_star;
 
 typedef struct {

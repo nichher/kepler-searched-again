@@ -131,7 +131,7 @@ int tv_evaluate(const tv_star *S, double dur_h, const double *wc, const float *c
       if ((double)nd / (i - a) >= 0.5) single = 1;
     }
     r->fit_single = nch == S->minses && single;
-    if (r->fit_single) { r->stage = 1; rc = 0; goto done; }
+    if (r->fit_single && !S->force) { r->stage = 1; rc = 0; goto done; }
   }
   /* padded in-transit indicator from all SES positions */
   {
@@ -221,7 +221,7 @@ int tv_evaluate(const tv_star *S, double dur_h, const double *wc, const float *c
     free(work);
     r->rs = rs; r->stage = 2;
   }
-  if (!(r->rs >= S->rs_thr)) { rc = 0; goto done; }
+  if (!(r->rs >= S->rs_thr) && !S->force) { rc = 0; goto done; }
   /* chi-square: compute_single_pulse_statistics_time_domain per transit (the transit's contiguous
      in-transit cadences of the valid-SES pulse train) */
   {
@@ -277,7 +277,7 @@ int tv_evaluate(const tv_star *S, double dur_h, const double *wc, const float *c
     r->chi2stat = mes / sqrt(r->chi2 / r->chi2dof);
     r->gofstat = mes / sqrt(r->gof / r->gofdof);
     r->stage = 3;
-    r->pass = r->chi2stat >= S->chi2_thr && r->gofstat >= S->gof_thr;
+    r->pass = r->chi2stat >= S->chi2_thr && r->gofstat >= S->gof_thr && r->rs >= S->rs_thr && !r->fit_single;
     free(qi); free(qs); free(xo); free(so); free(qof); free(pos); free(cc); free(cn);
   }
   rc = 0;

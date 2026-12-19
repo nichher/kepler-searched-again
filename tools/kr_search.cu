@@ -672,6 +672,7 @@ int main(int argc, char **argv) {
     TS.ctx = ctx; TS.lab = lab; TS.n = (int)n; TS.flux = flux; TS.out = out; TS.ofill = ofill; TS.nf = (int)nf;
     tv_default_gf_params(&TS.gfp); TS.gfp.maxArOrderLimit = maxar; TS.gfp.maxCorrelationWindowXFactor = corrx;
     TS.cph = cph; TS.var_win_x = varx; TS.minses = minses; TS.seed = 0x5eed0000ULL + (uint64_t)kic;
+    TS.force = getenv("KR_VETO_FORCE") && atoi(getenv("KR_VETO_FORCE")) > 0;   /* diagnostics: all statistics, same verdicts */
     TS.rs_thr = getenv("KR_VETO_RS") ? atof(getenv("KR_VETO_RS")) : 6.8;
     TS.chi2_thr = getenv("KR_VETO_CHI2") ? atof(getenv("KR_VETO_CHI2")) : 7.0;
     TS.gof_thr = getenv("KR_VETO_GOF") ? atof(getenv("KR_VETO_GOF")) : 6.8;
