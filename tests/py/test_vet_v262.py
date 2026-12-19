@@ -13,7 +13,7 @@ SEC = dict(depth_ppm=1000.0, sec_depth_ppm=20.0, sec_phase=0.37, sec_sig_scan=30
 
 
 def test_v262_version():
-    assert vp.VERSION == '2.6.2'
+    assert vp.VERSION >= '2.6.2'
 
 
 def test_v262_strong_small_secondary_fails():

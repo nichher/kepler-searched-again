@@ -289,6 +289,49 @@ def rho_star(kepid, csv_path=DEFAULT_CSV):
     return rho, err_plus, err_minus
 
 
+def rho_lower(row, nsig=2.0, floor_frac=0.1):
+    """Lower density bound for a max-duration check: (rho_lo, rho, source), or None if unusable (v2.6.3).
+
+    rho_lo is the density at the lowest plausible mass and the largest plausible radius,
+        M_lo = max(M - nsig*|mass_err2|, floor_frac*M),  R_hi = R + nsig*radius_err1,
+        rho_lo = RHO_SUN * M_lo / R_hi**3                    source 'mass_radius'
+    The two bounds are taken independently although M and R are positively correlated in the isochrone fit, so this is
+    wider than a joint nsig bound (the safe side for a veto).  Without usable mass/radius errors it falls back to the
+    tabulated density, rho_lo = max(dens - nsig*|dens_err2|, floor_frac*dens)  (source 'dens').  None if neither works.
+    rho is the central density from rho_from_row (the same row).
+    """
+    try:
+        rho = rho_from_row(row)[0]
+    except ValueError:
+        rho = float("nan")
+    M, R = _as_float(row.get("mass")), _as_float(row.get("radius"))
+    Mm, Rp = abs(_as_float(row.get("mass_err2"))), _as_float(row.get("radius_err1"))
+    if all(math.isfinite(x) for x in (M, R, Mm, Rp)) and M > 0 and R > 0 and Rp >= 0:
+        M_lo = max(M - nsig * Mm, floor_frac * M)
+        R_hi = R + nsig * Rp
+        return RHO_SUN * M_lo / R_hi ** 3, (rho if math.isfinite(rho) else RHO_SUN * M / R ** 3), "mass_radius"
+    dens, em = _as_float(row.get("dens")), abs(_as_float(row.get("dens_err2")))
+    if math.isfinite(dens) and dens > 0 and math.isfinite(em):
+        return max(dens - nsig * em, floor_frac * dens), dens, "dens"
+    return None
+
+
+def t14_max(P, row, depth=None, nsig=2.0, ecc=0.2):
+    """Longest plausible total duration (hours) of a transit at period P (days) of the star in `row` (v2.6.3).
+
+    Central transit (b = 0) of the (1+k) chord around a star of density rho_lo (rho_lower, ~nsig sigma low), times the
+    eccentric-orbit allowance sqrt((1+e)/(1-e)) (transit at apastron, omega = 90 deg; 1.22 for e = 0.2).
+    Returns (t14_max_h, rho_lo, rho, source) or None when the row has no usable mass/radius or density.
+    """
+    if not 0.0 <= ecc < 1.0:
+        raise ValueError("ecc must be in [0, 1), got %r" % (ecc,))
+    lo = rho_lower(row, nsig)
+    if lo is None or not lo[0] > 0:
+        return None
+    t = t14_expected(P, lo[0], 0.0, depth) * math.sqrt((1.0 + ecc) / (1.0 - ecc))
+    return t, lo[0], lo[1], lo[2]
+
+
 # ---------------------------------------------------------------------------
 # Transit duration <-> period
 # ---------------------------------------------------------------------------
