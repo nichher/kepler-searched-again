@@ -80,6 +80,39 @@ def get_lcs(ra, dec):
     return out, 'ok'
 
 
+def fit1d(rr, lo, hi, step):
+    """1-parameter fit by chi2 grid + fine grid + parabola. rr(p) -> residual vector.
+    Returns (x, sigma, chi2_min, ndata). sigma from curvature (delta chi2 = 1), scaled by sqrt(redchi) if > 1."""
+    g = np.arange(lo, hi + 1e-12, step)
+    c = np.array([np.sum(rr([x]) ** 2) for x in g])
+    i = int(np.argmin(c))
+    fg = np.linspace(g[max(i - 1, 0)], g[min(i + 1, len(g) - 1)], 41)
+    fc = np.array([np.sum(rr([x]) ** 2) for x in fg])
+    j = int(np.argmin(fc))
+    x0 = fg[j]; cmin = fc[j]
+    # widen until delta chi2 >= 4 on both sides to fit parabola
+    h = (fg[1] - fg[0]) * 2
+    for _ in range(30):
+        cl = np.sum(rr([x0 - h]) ** 2); cr = np.sum(rr([x0 + h]) ** 2)
+        if min(cl, cr) - cmin >= 2:
+            break
+        h *= 1.6
+    xs = np.linspace(x0 - h, x0 + h, 21)
+    cs = np.array([np.sum(rr([x]) ** 2) for x in xs])
+    a, b, cc = np.polyfit(xs - x0, cs, 2)
+    if a > 0:
+        xv = x0 - b / (2 * a)
+        if abs(xv - x0) < h:
+            x0 = xv
+        sig = np.sqrt(1 / a)
+    else:
+        sig = h
+    n = len(rr([x0]))
+    cmin = float(np.sum(rr([x0]) ** 2))
+    red = cmin / max(n - 1, 1)
+    return float(x0), float(sig * np.sqrt(max(red, 1.0))), cmin, n
+
+
 class Model:
     def __init__(self, rp, a, b, u, P):
         self.rp, self.a, self.b, self.u, self.P = rp, a, b, u, P
@@ -206,12 +239,14 @@ def run_target(r):
         try:
             if nspan < 2:
                 fit = least_squares(lambda p: resid([p[0], 0.0, p[1], p[2]]), [g0, 1.0, 1.0],
-                                    bounds=([-scn * 1.5, 0.05, 0.3], [scn * 1.5, 5, 3]), x_scale=[dur / 20, 0.1, 0.1])
+                                    bounds=([-scn * 1.5, 0.05, 0.3], [scn * 1.5, 5, 3]), x_scale=[dur / 20, 0.1, 0.1], diff_step=1e-3)
                 x = [fit.x[0], 0.0, fit.x[1], fit.x[2]]; J = fit.jac; idx = [0, None, 1, 2]
             else:
-                fit = least_squares(resid, p0, bounds=([-scn * 1.5, -0.01 * P, 0.05, 0.3], [scn * 1.5, 0.01 * P, 5, 3]),
-                                    x_scale=[dur / 20, dur / 20 / max(nspan, 1), 0.1, 0.1])
-                x = list(fit.x); J = fit.jac; idx = [0, 1, 2, 3]
+                sp = float(max(nspan, 1))
+                fit = least_squares(lambda p: resid([p[0], p[1] / sp, p[2], p[3]]), [g0, 0.0, 1.0, 1.0],
+                                    bounds=([-scn * 1.5, -0.01 * P * sp, 0.05, 0.3], [scn * 1.5, 0.01 * P * sp, 5, 3]),
+                                    x_scale=[dur / 20, dur / 20, 0.1, 0.1], diff_step=1e-3)
+                x = [fit.x[0], fit.x[1] / sp, fit.x[2], fit.x[3]]; J = fit.jac.copy(); J[:, 1] *= sp; idx = [0, 1, 2, 3]
             chi = float(np.sum(fit.fun ** 2)); dof = max(len(ff) - J.shape[1], 1)
             red = chi / dof
             cov = np.linalg.pinv(J.T @ J) * max(red, 1.0)
@@ -250,14 +285,9 @@ def run_target(r):
                     m[g] = model.flux(tt[sel][g] - tc[g], 0.0, k, s, ex)
             return (ff[sel] - m) / ee[sel]
         c0 = float(np.sum(((ff[sel] - 1) / ee[sel]) ** 2))
-        lg = np.arange(guess - wide, guess + wide + 1e-9, dur / 15) if wide else np.linspace(guess - 0.6 * dur, guess + 0.6 * dur, 41)
-        cs = [np.sum(rr([g]) ** 2) for g in lg]
-        g1 = lg[int(np.argmin(cs))]
-        ft = least_squares(rr, [g1], x_scale=[dur / 30])
-        ch = float(np.sum(ft.fun ** 2)); dof = max(sel.sum() - 1, 1)
-        cv = np.linalg.pinv(ft.jac.T @ ft.jac) * max(ch / dof, 1.0)
-        # also asymmetric errors via chi2 scan
-        return float(ft.x[0]), float(np.sqrt(cv[0, 0])), c0 - ch, ch / dof
+        w_ = wide if wide else 0.6 * dur
+        xx, ee_, ch, nd = fit1d(rr, guess - w_, guess + w_, dur / 20)
+        return xx, ee_, c0 - ch, ch / max(nd - 1, 1)
     secs = np.concatenate([np.full(len(w['t']), w['sector']) for w in W])
     out['per_sector'] = []
     for sc in np.unique(secs):

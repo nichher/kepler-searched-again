@@ -46,15 +46,10 @@ def per_transit(W, model, T0, P, dur, k, s, guess_fn, wide):
             return (w['f'] - model.flux(w['t'], T0 + w['n'] * P + p[0], k, s, ex)) / w['e']
         c0 = float(np.sum(((w['f'] - 1) / w['e']) ** 2))
         g = guess_fn(w)
-        lg = np.arange(g - wide, g + wide + 1e-9, dur / 20)
-        cs = np.array([np.sum(rr([x]) ** 2) for x in lg])
-        g1 = lg[int(np.argmin(cs))]
-        ft = least_squares(rr, [g1], x_scale=[dur / 30])
-        ch = float(np.sum(ft.fun ** 2)); dof = max(len(w['t']) - 1, 1)
-        cv = np.linalg.pinv(ft.jac.T @ ft.jac) * max(ch / dof, 1.0)
-        # chi2-scan error (handles non-Gaussian): half-width where chi2 rises by 1 (scaled)
-        res.append(dict(n=int(w['n']), sector=int(w['sector']), tc=float(T0 + w['n'] * P + ft.x[0]),
-                        e=float(np.sqrt(cv[0, 0])), dchi2=c0 - ch, redchi=ch / dof, npts=len(w['t'])))
+        xx, ee_, ch, nd = T.fit1d(rr, g - wide, g + wide, dur / 20)
+        dof = max(nd - 1, 1)
+        res.append(dict(n=int(w['n']), sector=int(w['sector']), tc=float(T0 + w['n'] * P + xx),
+                        e=ee_, dchi2=c0 - ch, redchi=ch / dof, npts=len(w['t'])))
     return res
 
 
@@ -93,12 +88,14 @@ def main():
         tt = np.concatenate([w['t'] for w in Wk]); ff = np.concatenate([w['f'] for w in Wk]); ee = np.concatenate([w['e'] for w in Wk])
         nn = np.concatenate([np.full(len(w['t']), w['n']) for w in Wk])
         ttb = tt  # windows() returns BKJD times
+        nsp = float(max(nn.max(), 1))
         def rk(p):
-            return (ff - model.flux(ttb, T0 + nn * P + p[0] + nn * p[1], p[2], p[3], 1765.5 / 86400)) / ee
-        fk = least_squares(rk, [0, 0, 1, 1], x_scale=[dur / 30, dur / 3000, 0.05, 0.05])
+            return (ff - model.flux(ttb, T0 + nn * P + p[0] + nn * p[1] / nsp, p[2], p[3], 1765.5 / 86400)) / ee
+        fk = least_squares(rk, [0, 0, 1, 1], x_scale=[dur / 30, dur / 30, 0.05, 0.05], diff_step=1e-3)
         kk, ss = fk.x[2], fk.x[3]
-        out['kepler_shape'] = dict(k=kk, s=ss, dt=fk.x[0], dP=fk.x[1])
-        ktr = per_transit(Wk, model, T0, P, dur, kk, ss, lambda w: fk.x[0] + w['n'] * fk.x[1], max(0.5 * dur, 0.05))
+        kdP = fk.x[1] / nsp
+        out['kepler_shape'] = dict(k=kk, s=ss, dt=fk.x[0], dP=kdP)
+        ktr = per_transit(Wk, model, T0, P, dur, kk, ss, lambda w: fk.x[0] + w['n'] * kdP, max(0.5 * dur, 0.05))
         ktr = [x for x in ktr if x['dchi2'] > 9 and x['e'] < dur]
         # ---- TESS
         tl, st = T.get_lcs(T.f(r['ra']), T.f(r['dec']))
@@ -149,12 +146,9 @@ def main():
                     ns = np.concatenate([np.full(len(w['t']), w['n']) for w in ws]); ex = ws[0]['exptime'] / 86400.
                     def rs(p):
                         return (fs - model.flux(ts, ck[0] + ns * ck[1] + p[0], kk, ss, ex)) / es
-                    lg = np.arange(g0 - 0.6 * dur, g0 + 0.6 * dur, dur / 30)
-                    g1 = lg[int(np.argmin([np.sum(rs([x]) ** 2) for x in lg]))]
-                    fsx = least_squares(rs, [g1], x_scale=[dur / 30])
-                    ch = float(np.sum(fsx.fun ** 2)); cv = np.linalg.pinv(fsx.jac.T @ fsx.jac) * max(ch / max(len(ts) - 1, 1), 1)
+                    xx, ee_, ch, nd = T.fit1d(rs, g0 - 0.6 * dur, g0 + 0.6 * dur, dur / 20)
                     nmid = float(np.mean([w['n'] for w in ws]))
-                    out['tess_sector_times'].append(dict(sector=int(sc), n=nmid, oc=float(fsx.x[0]), e=float(np.sqrt(cv[0, 0])),
+                    out['tess_sector_times'].append(dict(sector=int(sc), n=nmid, oc=xx, e=ee_,
                                                          dchi2=float(np.sum(((fs - 1) / es) ** 2) - ch), ntr=len(ws)))
                 # folded data for plot
                 ph = t2 - (ck[0] + n2 * ck[1] + g0)
