@@ -122,7 +122,7 @@ def windows(lcs, T0, P, dur, halfw, nref):
             oot = np.abs(tw - tp) > (0.5 * dur + 0.5 * (halfw - 0.5 * dur))
             # require data on both sides and some in transit
             intr = np.abs(tw - tp) < 0.5 * dur
-            if oot.sum() < 10 or intr.sum() < 3:
+            if oot.sum() < 10 or intr.sum() < 2:
                 continue
             if (tw[oot] < tp).sum() < 4 or (tw[oot] > tp).sum() < 4:
                 continue
