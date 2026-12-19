@@ -28,7 +28,14 @@ def index(roots):
 
 def body(p):
     lines = open(p).read().splitlines()[1:]   # without the status line (timings, combined fields)
-    return [TIMING.sub(r'\1 T', l) for l in lines if not l.startswith('split ')]
+    out = []
+    for l in lines:
+        if l.startswith('split '):
+            continue
+        if l.startswith('fold '):   # last column = per-fold time in ms (timing, not a result)
+            l = l.rsplit(None, 1)[0]
+        out.append(TIMING.sub(r'\1 T', l))
+    return out
 
 
 def main(roots):
