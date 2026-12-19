@@ -20,12 +20,12 @@ fetch() {   # $1 = chunk file -> $1.d/fits/
   touch $d/fetched
 }
 search1() { d=$1; b=$(basename $d)
-  timeout 600 $R/${K2_SEARCH_BIN:-build/kr_search} $d 2> $d.err | grep -E '^(tce|best|star|fold) ' > $d.res || echo "star ${b%%-*} fail rc $? $(tail -c 200 $d.err | tr '\n' ' ')" >> $d.res; }
+  timeout 600 $R/${K2_SEARCH_BIN:-build/kr_search} $d 2> $d.err | grep -E '^(tce|best|star|fold|spsd) ' > $d.res || echo "star ${b%%-*} fail rc $? $(tail -c 200 $d.err | tr '\n' ' ')" >> $d.res; }
 searchb() {   # $1 = list of dump dirs; per star, its lines go to <dir>.res; k2done marks the finished ones
   timeout 1200 $R/${K2_SEARCH_BIN:-build/kr_search} --k2-batch 7.1 $(cat $1) 2> $1.err | awk -v L="$1" '
     BEGIN { while ((getline d < L) > 0) dirs[n++] = d }
     $1 == "k2done" { for (j = 0; j < nb; j++) print buf[j] > (dirs[$2] ".res"); close(dirs[$2] ".res"); nb = 0; print dirs[$2] > (L ".ok"); next }
-    $1 ~ /^(tce|best|star|fold)$/ { buf[nb++] = $0 }'
+    $1 ~ /^(tce|best|star|fold|spsd)$/ { buf[nb++] = $0 }'
 }
 export -f search1 searchb; export R K2_SEARCH_BIN
 chunks=$(ls $W/chunk.* | grep -v '\.d$')
