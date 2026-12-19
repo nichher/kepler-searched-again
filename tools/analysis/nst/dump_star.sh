@@ -21,7 +21,7 @@ if [ "${NST_KBONUS:-0}" = 1 ]; then
   # (scripts/kbonus_download.sh; may export KR_MAX_PERIOD / KR_PASSES as the KBonus run did). env KB_LIST, KB_FLUX.
   export KB_LIST=${KB_LIST:-data/lists/kbonus_full.txt} KB_CACHE=${KB_CACHE:-none}
   fail() { echo "$KIC: kbonus download failed at $1" >&2; exit 1; }
-  set +u; source scripts/kbonus_download.sh; download; set -u
+  set +u; source scripts/kbonus_download.sh; download || true; set -u   # its last test returns 1
 else
 s3=https://stpubdata.s3.amazonaws.com; pre=kepler/public/lightcurves/${KICP:0:4}/$KICP/
 mast=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
