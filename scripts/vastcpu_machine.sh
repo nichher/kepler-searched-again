@@ -21,6 +21,24 @@ left_s() { echo $(( HARD_BY - $(date +%s) )); }
 [ "$(left_s)" -gt $(( 75 * 60 )) ] || { log "less than 75 min of job time left: not renting"; exit 5; }
 [ -s "$CTL/todo.txt" ] || { log "queue empty: not renting"; exit 0; }
 
+ONDEMAND=0; offer=""
+if [ -n "${ONDEMAND_MAX:-}" ]; then   # on-demand (non-preemptible) first if the cheapest one fits ONDEMAND_MAX $/h all-in
+  qo="cpu_cores_effective>=${MIN_CORES:-32} cpu_ram>=${MIN_RAM_GB:-32} reliability>0.95 inet_down>=${MIN_INET:-100} disk_space>=$DISK_GB verified=true rentable=true"
+  offer=$(V search offers "$qo" --type=on-demand --storage "$DISK_GB" -o 'dph_total' --raw | jq -c --arg skip "${SKIP_IPS:-}" --arg skipo "${SKIP_OFFERS:-}" \
+    --arg geo "${SKIP_GEO-China|Hong Kong}" --argjson omax "$ONDEMAND_MAX" --argjson disk "$DISK_GB" \
+    --argjson dlmax "${DL_PRICE_MAX:-0.02}" --argjson mc "${MIN_CORES:-32}" \
+    '[.[] | select((.public_ipaddr // "") as $ip | ($skip | split(" ") | index($ip)) | not)
+          | select((.id | tostring) as $o | ($skipo | split(" ") | index($o)) | not)
+          | select($geo == "" or ((.geolocation // "") | test($geo) | not))
+          | select((.cpu_cores_effective // 0) >= $mc)
+          | .bid = 0 | .min_bid = (.dph_total // 99) | .hourly = ((.dph_total // 99) + ((.storage_cost // 0) * $disk / 730))
+          | select(.hourly <= $omax)
+          | select((.inet_down_cost // 99) <= $dlmax)
+          | .per_core = .hourly]
+     | sort_by(.per_core) | .[0] // empty') || offer=""
+  if [ -n "$offer" ]; then ONDEMAND=1; log "on-demand offer chosen (<= \$$ONDEMAND_MAX/h all-in)"; else log "no on-demand offer <= \$$ONDEMAND_MAX/h: falling back to interruptible"; fi
+fi
+if [ -z "$offer" ]; then
 q="cpu_cores_effective>=${MIN_CORES:-32} cpu_ram>=${MIN_RAM_GB:-32} reliability>0.95 inet_down>=${MIN_INET:-100} disk_space>=$DISK_GB min_bid<=$BID_MAX verified=true rentable=true"
 offer=$(V search offers "$q" --type=bid --storage "$DISK_GB" -o 'min_bid' --raw | jq -c --arg skip "${SKIP_IPS:-}" --arg skipo "${SKIP_OFFERS:-}" \
   --arg geo "${SKIP_GEO-China|Hong Kong}" --argjson bmax "$BID_MAX" --argjson bmult "$BID_MULT" --argjson disk "$DISK_GB" \
@@ -35,6 +53,7 @@ offer=$(V search offers "$q" --type=bid --storage "$DISK_GB" -o 'min_bid' --raw 
         | select((.inet_down_cost // 99) <= $dlmax)
         | .per_core = (.hourly / .cpu_cores_effective)]
    | sort_by(.per_core) | .[0] // empty')
+fi
 [ -n "$offer" ] || { log "no offer for: $q"; exit 2; }
 oid=$(echo "$offer" | jq -r .id); bid=$(echo "$offer" | jq -r .bid); rate=$(echo "$offer" | jq -r '.hourly | . * 10000 | ceil / 10000')
 cores=$(echo "$offer" | jq -r '.cpu_cores_effective | floor')
@@ -53,7 +72,7 @@ settle() {   # replace the reservation by what the machine cost (rate x hours si
   log "cost: \$$used (${1:-0} s at \$$rate/h)"
 }
 guard="(sleep $(printf %.0f "$(echo "$gh * 3600" | bc -l)"); for t in 1 2 3 4 5; do curl -sSf --max-time 30 -X DELETE -H \"Authorization: Bearer \$CONTAINER_API_KEY\" https://console.vast.ai/api/v0/instances/\$CONTAINER_ID/ && break; sleep 60; done) > /root/guard.log 2>&1 &"
-r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk "$DISK_GB" --ssh --direct --label "$LABEL" --onstart-cmd "$guard" --bid_price "$bid" --raw)
+r=$(V create instance "$oid" --image nvidia/cuda:12.6.3-devel-ubuntu24.04 --disk "$DISK_GB" --ssh --direct --label "$LABEL" --onstart-cmd "$guard" $([ "$ONDEMAND" = 1 ] || echo "--bid_price $bid") --raw)
 iid=$(echo "$r" | jq -r '.new_contract // empty' 2>/dev/null)
 [ -n "$iid" ] || { log "create failed: $(echo "$r" | head -c 300)"; settle 0; echo "$oid" >> "$CTL/bad_offers"; exit 2; }
 tc=$(date +%s); d=res/m/$LABEL; mkdir -p "$d"; echo "$oid" >> "$CTL/bad_offers"   # other slots must not try the same offer
