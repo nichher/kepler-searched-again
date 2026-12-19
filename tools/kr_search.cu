@@ -438,6 +438,8 @@ static int search_one(int argc, char **argv) {
     else if (!strcmp(key, "zero_cross")) sscanf(line, "%*s %d", &zero_cross);
   }
   fclose(m);
+  /* KR_SPSD_THR (tests only): override pixelSensitivityDropoutThreshold so the SPSD path runs on any star */
+  if (getenv("KR_SPSD_THR") && *getenv("KR_SPSD_THR")) dthr = atof(getenv("KR_SPSD_THR"));
   if (sr != 3 || !ncad || !cph) { fprintf(stderr, "%ld: unsupported meta\n", kic); return 2; }
   /* reaction-wheel zero-crossing de-weighting (off in DR25) is not ported: refuse rather than ignore it */
   if (zero_cross != 0) { printf("star %ld unsupported-zero-crossing\n", kic); return 3; }
