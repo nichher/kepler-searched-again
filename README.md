@@ -4,15 +4,15 @@
 against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target stars to look for what the original
 search was not built to find.**
 
-[Results page](https://nichher.github.io/kepler-tps-rewrite/) ·
-[Videos](https://nichher.github.io/kepler-tps-rewrite/#videos) ·
+[Results page](https://nichher.github.io/kepler-searched-again/) ·
+[Videos](https://nichher.github.io/kepler-searched-again/#videos) ·
 [Signals and evidence](candidates/README.md) ·
 [Rules fixed before results](FREEZE.md) ·
-[Reproduce the top signal](https://nichher.github.io/kepler-tps-rewrite/#reproduce)
+[Reproduce the top signal](https://nichher.github.io/kepler-searched-again/#reproduce)
 
-<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Project trailer" width="100%"></a>
+<a href="https://nichher.github.io/kepler-searched-again/assets/video/kepler-trailer-project-16x9.mp4"><img src="docs/media/trailer-project.jpg" alt="Project trailer" width="100%"></a>
 
-<a href="https://nichher.github.io/kepler-tps-rewrite/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Top-signal trailer" width="100%"></a>
+<a href="https://nichher.github.io/kepler-searched-again/assets/video/kepler-trailer-signal-16x9.mp4"><img src="docs/media/trailer-signal.jpg" alt="Top-signal trailer" width="100%"></a>
 
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
@@ -22,7 +22,7 @@ search was not built to find.**
 > and three other short-period signals stay on the list. A single
 > 15-hour transit on KIC 10284655 is the other lead (that test does not cover single transits). **None is a
 > confirmed planet or a planet candidate yet.** The K2 search and a 1-minute-cadence search are still
-> running. Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
+> running. Criticism welcome: [open an issue](https://github.com/nichher/kepler-searched-again/issues).
 
 | | |
 |---|---|

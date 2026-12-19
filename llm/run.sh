@@ -41,7 +41,7 @@ for MODEL in $CANDIDATES; do
   for attempt in 1 2; do
     printf '%s' "$req" > "llm/out/$JOB.request.json"   # from a file: one argument may not exceed 128 kB
     resp=$(curl -sS -m 900 https://openrouter.ai/api/v1/chat/completions -H "Authorization: Bearer $OPENROUTER_API_KEY" \
-      -H 'Content-Type: application/json' -H 'X-Title: kepler-tps-rewrite' --data-binary "@llm/out/$JOB.request.json") || resp='{}'
+      -H 'Content-Type: application/json' -H 'X-Title: kepler-searched-again' --data-binary "@llm/out/$JOB.request.json") || resp='{}'
     echo "$resp" | jq -e '.choices[0].message.content | length > 0' >/dev/null 2>&1 && { ok=1; break 2; }
     echo "$MODEL attempt $attempt failed: $(echo "$resp" | jq -c '(.error // .choices[0].finish_reason // .)' | head -c 300)"; sleep 20
   done
