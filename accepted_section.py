@@ -231,8 +231,9 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # warning only: as a failure it cost 4 of 207 held-out confirmed planets (main01+02) for 1 false positive
     if abs(g('wing_frac')) > 0.3 and abs(g('wing_sig')) > 3:
         warn.append('wide-dip')
-        # v2.6.2: a very strong positive wing excess is not a confined transit (inverted/variable light curves)
-        if g('wing_frac') > 0.4 and g('wing_sig') > 7: f.append('wide-dip-strong')
+        # v2.6.2: a very strong wing excess (positive or negative) indicates an inverted or variable dip
+        if (g('wing_frac') > 0.4 and g('wing_sig') > 7) or (g('wing_frac') < -0.4 and g('wing_sig') < -7):
+            f.append('wide-dip-strong')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
     if g('shape') < 0.3: warn.append('v-shape')     # v2.5 (MAI-2): computed but unused before; a warning only
