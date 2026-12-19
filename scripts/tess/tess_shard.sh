@@ -23,7 +23,7 @@ one() {   # $1 = job number, $2.. = job line
     *) python3 -I $R/tools/tess/tess_dump.py $d/dump $tic $d/f/*.fits ;;
   esac > $d/dump.txt 2>&1
   if grep -q ' ok$' $d/dump.txt; then
-    timeout 3000 $R/build/kr_search_cpu $d/dump 7.1 2> $d/err | grep -E '^(tce|star) ' > $d/res || echo "star $tic fail rc $? $(tail -c 150 $d/err | tr '\n' ' ')" >> $d/res
+    timeout ${TESS_STAR_TIMEOUT:-5400} $R/build/kr_search_cpu $d/dump 7.1 2> $d/err | grep -E '^(tce|star) ' > $d/res || echo "star $tic fail rc $? $(tail -c 150 $d/err | tr '\n' ' ')" >> $d/res
   fi
   t2=$(date +%s)
   { cat $d/dump.txt $d/res 2>/dev/null; echo "time $tic dl_s $((t1 - t0)) search_s $((t2 - t1)) files $(ls $d/f | wc -l)"; } | sed "s/^/J$j $mode /"

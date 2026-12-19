@@ -16,6 +16,8 @@ What replaces NASA's quarter stitching for TESS:
     handled by the per-segment whitening, as Kepler's per-quarter noise is;
   * positive outliers (> 5 robust sigma) marked as in k2_dump; gaps and inter-sector cadences filled with
     zero-weight white noise (fillidx), label -1 between sectors.
+TESS_BIN_MIN (default 29.424394): grid step in minutes; 58.85 or 117.7 bin 2x / 4x coarser for a cheap
+long-period pass (the fold costs ~ cadences^2, as the period-grid density grows with the cadence count).
 Controls: TESS_INVERT=1 flips the flux (false-alarm runs); TESS_INJ="P_d t0_btjd depth_frac dur_h" adds a
 box-shaped (limb-darkening-free) transit to the raw flux of every sector BEFORE detrending, so recovery
 measures what the detrending and the search together lose.
@@ -32,7 +34,7 @@ from astropy.io import fits
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "k2"))
 from k2_dump import DR25_DURS, POS_SIG, baseline, robust_cdpp, robust_sigma  # noqa: E402
 
-CAD_D = 29.424394 / 1440.0          # Kepler long cadence, days
+CAD_D = float(os.environ.get("TESS_BIN_MIN", "29.424394")) / 1440.0   # grid step (default Kepler long cadence), days
 CPD = 1.0 / CAD_D
 CPH = CPD / 24.0
 GRID0 = 1325.0                      # BTJD origin of the shared grid (Sector 1 starts at 1325.3)
