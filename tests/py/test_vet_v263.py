@@ -18,7 +18,7 @@ SUN = dict(kepid='1', mass='1.0', mass_err1='0.1', mass_err2='-0.1', radius='1.0
 
 
 def test_v263_version():
-    assert vp.VERSION == '2.6.3'
+    assert vp.VERSION >= '2.6.3'          # later versions keep the v2.6.3 density rule
 
 
 def test_rho_lower_mass_radius():

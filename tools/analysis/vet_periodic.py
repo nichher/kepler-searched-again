@@ -91,6 +91,13 @@ density as the fallback), times an eccentricity allowance sqrt((1+e)/(1-e)) at e
 duration_h / that maximum; > 2.0 fails 'duration-density', > 1.5 warns; a star without usable parameters warns
 'density-unknown'. New columns dens_status, dens_src, dens_rho, dens_rho_lo, dens_t14max_h, dur_ratio; the verdict reads only
 dur_ratio / dens_status, so rows without them (older metrics, --stellar none, --kbonus background sources) are unchanged.
+v2.6.4 (event-robust secondary; a KBonus background-source candidate): the secondary scan is repeated with the
+sec_drop_k(n) = min(3, max(1, n // 15)) events of strongest dip dropped from each phase window (never fewer than 2 events left);
+the robust significances are put on the raw scale by the shift of the two scans' medians. New columns sec_sig_rob,
+sec_depth_rob_ppm, sec_phase_rob, sec_sig_scan_rob, sec_half_min_rob, sec_kdrop (robust scan's own best phase). A
+secondary-family fail (secondary, secondary-local, kb-secondary) is released (warn 'secondary-event-driven') only if the
+drop removes most of it (sec_sig_rob <= 0.6 x sec_sig), the row has >= 10 transits, and the same tests on the robust columns pass; otherwise it stands. The robust view never adds a fail; rows without the columns and
+--sec-robust off are judged as v2.6.3.
 Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
 difference image); wide-dip when
@@ -312,6 +319,53 @@ def loo_median(ns, x, h=3):
         sel = (np.abs(ns - ns[i]) <= h) & (np.arange(len(x)) != i) & np.isfinite(x)
         if sel.any(): y[i] = np.median(x[sel])
     return y
+
+
+SEC_DROP_MAX = 3          # v2.6.4: at most this many events dropped per secondary-scan window
+SEC_DROP_PER = 15         # v2.6.4: one dropped event per this many events in the window (at least 1, at most SEC_DROP_MAX)
+
+
+def sec_drop_k(n_ev):
+    """v2.6.4: events dropped from a secondary-scan window holding n_ev events: min(3, max(1, n_ev // 15)), never
+    leaving fewer than 2 events (0 for windows with < 3 events)"""
+    k = min(SEC_DROP_MAX, max(1, n_ev // SEC_DROP_PER))
+    return max(0, min(k, n_ev - 2))
+
+
+def sec_scan_robust(res, t, ep, P, dur, nin, sig1, hlo, p0s):
+    """v2.6.4 event-robust secondary scan. For each phase window p0 (the same windows as the raw scan), the per-event
+    (orbit) sums of the residuals are formed and the sec_drop_k(n) events with the largest dip (sum of -res over the
+    event's in-window cadences, i.e. their pull on the window mean) are dropped; the box depth and significance are then
+    computed on the remaining cadences, also in each mission half. Returns rows (p0, sig, depth, sig_half1, sig_half2,
+    kdrop). A secondary eclipse is in every event and loses ~k / n of its signal; a dip made by 1-3 bad events (a
+    glitch, a detrending edge, single-event junk in KBonus PSF photometry) is gone."""
+    phase = ((t - ep) / P) % 1.0
+    cyc = np.floor((t - ep) / P).astype(np.int64)
+    fin = np.isfinite(res)
+    rows = []
+    for p0 in p0s:
+        m = (np.abs(((phase - p0 + 0.5) % 1) - 0.5) < 0.5 * dur / P) & fin
+        if m.sum() < nin:
+            continue
+        ev = cyc[m]; v = res[m]
+        u, inv = np.unique(ev, return_inverse=True)
+        s = np.bincount(inv, v); kk = sec_drop_k(u.size)
+        keep = np.ones(m.sum(), bool)
+        if kk > 0:
+            dip = -s
+            top = np.argsort(dip)[::-1][:kk]
+            top = top[dip[top] > 0]                  # only events that pull the window down
+            keep = ~np.isin(inv, top)
+        k = int(keep.sum())
+        if k < nin:
+            continue
+        dd = -float(np.mean(v[keep])); es = sig1 * math.sqrt(nin / k)
+        hrow = []
+        for hm in (hlo[m], ~hlo[m]):
+            kh = int((keep & hm).sum())
+            hrow.append(-float(np.mean(v[keep & hm])) / (sig1 * math.sqrt(nin / kh)) if kh >= nin else np.nan)
+        rows.append((p0, dd / es, dd, hrow[0], hrow[1], kk))
+    return rows
 
 
 def chi2_wm(d, w):
@@ -770,6 +824,38 @@ def vet(c, files, others=(), _lc=None, _sub=False):
             else:
                 hs.append(np.nan)
         out['sec_half_min'] = float(min(hs)) if np.all(np.isfinite(hs)) else np.nan
+    # v2.6.4 (a KBonus background-source candidate): the event-robust secondary. The same scan with the 1-3 strongest-dip
+    # events of each window dropped (sec_scan_robust); its significances are put on the raw scan's scale by the shift
+    # of the scan medians (dropping the deepest events lowers every window, noise ones too, by about the same amount),
+    # so sec_sig_rob is directly comparable with sec_sig. sec_sig_scan_rob and sec_half_min_rob are computed as the raw
+    # ones, at the robust scan's own best phase. verdict() fails a secondary only if the robust view fails too.
+    for k_ in ('sec_sig_rob', 'sec_depth_rob_ppm', 'sec_phase_rob', 'sec_sig_scan_rob', 'sec_half_min_rob', 'sec_kdrop'):
+        out[k_] = np.nan
+    if len(scan) >= 2:
+        sp = np.array(scan)
+        rr = sec_scan_robust(res, t, ep, P, dur, nin, sig1, hlo, sp[:, 0])
+        if len(rr) >= 2:
+            ra = np.array(rr, float)
+            corr = float(np.median(sp[:, 1]) - np.median(ra[:, 1]))
+            sr = ra[:, 1] + corr
+            ib = int(np.argmax(sr))
+            out['sec_sig_rob'] = float(sr[ib]); out['sec_depth_rob_ppm'] = float(ra[ib, 2] * sr[ib] / ra[ib, 1] * 1e6) if ra[ib, 1] != 0 else float(ra[ib, 2] * 1e6)   # same shift
+            out['sec_phase_rob'] = float(ra[ib, 0]); out['sec_kdrop'] = int(ra[ib, 5])
+            dph = np.abs(((ra[:, 0] - ra[ib, 0] + 0.5) % 1) - 0.5)
+            oth = sr[dph > dur / P]
+            if oth.size >= 20:
+                mad = 1.4826 * np.median(np.abs(oth - np.median(oth)))
+                if mad > 0:
+                    out['sec_sig_scan_rob'] = float((sr[ib] - np.median(oth)) / mad)
+            hs = []
+            for j in (3, 4):
+                col = ra[:, j]; oth_h = col[(dph > dur / P) & np.isfinite(col)]
+                if np.isfinite(col[ib]) and oth_h.size >= 20:
+                    mad_h = 1.4826 * np.median(np.abs(oth_h - np.median(oth_h)))
+                    hs.append((col[ib] - np.median(oth_h)) / mad_h if mad_h > 0 else np.nan)
+                else:
+                    hs.append(np.nan)
+            out['sec_half_min_rob'] = float(min(hs)) if np.all(np.isfinite(hs)) else np.nan
     # v2.5 (vetter queue V05 b, Kepler-10 b): the largest occultation a planet can give, as a fraction of the transit
     # depth: reflected light with geometric albedo 1, (R*/a)^2, plus dayside thermal emission with no heat
     # redistribution, T_day = T* sqrt(R*/a) (2/3)^(1/4), Planck ratio at 650 nm for a 5,800 K star. R*/a = pi T / P
@@ -1004,7 +1090,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-VERSION = '2.6.3'
+VERSION = '2.6.4'
 
 
 def welch_dof(e1, n1, e2, n2):
@@ -1083,7 +1169,9 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
                  ttv_rms_min=2, occ_max_frac=4, odd_even_sig_emp=2, cen_sig_det_cal=2, cen_det_null_scale=3, sec_phase=3, sec_sig_scan=2, sec_scan_cut=2,
-                 sec_half_min=3, odd_even_dof_emp=2, dur_ratio=3, dens_rho=4, dens_rho_lo=4, dens_t14max_h=3)
+                 sec_half_min=3, odd_even_dof_emp=2, dur_ratio=3, dens_rho=4, dens_rho_lo=4, dens_t14max_h=3,
+                 # v2.6.4 robust secondary: 6 decimals, so a row re-scored from the CSV keeps its verdict
+                 sec_sig_rob=6, sec_depth_rob_ppm=4, sec_phase_rob=4, sec_sig_scan_rob=6, sec_half_min_rob=6)
 
 
 # verdict thresholds the rounded value must not cross (v2.6.1): a rounded value on the other side of one of them keeps 6
@@ -1148,6 +1236,66 @@ def occultation_ok(o):
     return bool(near05 and g('occ_max_frac') > 0.03 and g('sec_depth_ppm') <= g('occ_max_frac') * g('depth_ppm'))
 
 
+def _secondary_checks(o, cu, scale):
+    """the secondary-eclipse tests of verdict() on one view of the row (v2.6.4: the raw columns, or the event-robust
+    ones substituted): returns (fails, warns, ss); ss is the --sec-mode significance (kb-secondary uses it)"""
+    sf, sw = [], []
+    g = lambda k: o.get(k, np.nan)
+    mode = cu.get('sec_mode', SEC_MODE)
+    ss_scaled = g('sec_sig') / math.sqrt(scale)
+    if mode in ('raw', 'tier'):
+        ss = g('sec_sig')
+    elif mode == 'gated':
+        scn, cut_, hm_ = g('sec_sig_scan'), g('sec_scan_cut'), g('sec_half_min')
+        if not np.isfinite(cut_): cut_ = SEC_SCAN_CUT        # v2.6.1: the global floor where the row has no per-star cut
+        has_cols = 'sec_sig_scan' in o or 'sec_half_min' in o
+        if not has_cols:
+            ss = ss_scaled                                   # rows before v2.5: v2.4
+        elif not (np.isfinite(scn) or np.isfinite(hm_)):
+            # v2.6.1: neither confirmation can be computed (too few phase windows, zero MAD, no half coverage): a deep
+            # secondary falls back to the v2.5 raw rule so a red-noise star cannot hide a 40 %-deep 20-sigma dip
+            ss = g('sec_sig') if g('sec_depth_ppm') > 0.2 * g('depth_ppm') else ss_scaled
+            if g('sec_sig') >= 3: sw.append('secondary-unconfirmable')
+        else:
+            sec_conf = (scn >= cut_) or (hm_ >= float(cu.get('sec_half_cut', SEC_HALF_CUT)))
+            ss = g('sec_sig') if sec_conf else ss_scaled
+    else:
+        ss = ss_scaled
+    sfrac = cu.get('sec_frac', 0.03) if ss < 10 else 0.01      # v2.6.2: a >= 10 sigma secondary fails from 1 % of the depth
+    sec_hit = ss >= 5 and g('sec_depth_ppm') > sfrac * g('depth_ppm')
+    if mode == 'tier' and not sec_hit:
+        sec_hit = g('sec_sig') >= 3 and g('sec_depth_ppm') >= 0.10 * g('depth_ppm')
+    if sec_hit:
+        # v2.5: a secondary at phase 0.5 (within half a duration, the scan's resolution) no deeper than a planet's
+        # occultation can be (occ_max_frac, an upper bound from the period and duration: albedo 1 + no-redistribution
+        # dayside, so no further error margin) is the planet's own occultation: a warning (Kepler-10 b). Only short
+        # periods reach occ_max_frac > 0.03. An EB whose secondary is within that bound cannot be told apart by depth
+        # alone (DeepSeek review): the warning names it. Rows without occ_max_frac (older versions) keep the 3 % rule.
+        if occultation_ok(o):
+            sw.append('secondary-occultation')
+        else:
+            sf.append('secondary')
+    # v2.5 (Kepler-1541 b): a deep secondary (> 20 % of the transit, any phase, so eccentric orbits too) that stands out
+    # of its own phase scan (sec_sig_scan >= SEC_SCAN_CUT) at raw sec_sig >= 3 fails even where the red-noise scale hides
+    # it. No planetary occultation reaches 20 % (occ_max_frac <= 0.1). Rows without sec_sig_scan: not applied.
+    # Needs --known (as the production runs use): an unmasked sibling at a commensurate period folds to one phase too.
+    elif (g('depth_ppm') > 0 and g('sec_depth_ppm') > 0.2 * g('depth_ppm') and g('sec_sig') >= 3
+          and g('sec_sig_scan') >= (g('sec_scan_cut') if np.isfinite(g('sec_scan_cut')) else SEC_SCAN_CUT) and g('sec_half_min') >= 1.5
+          and not occultation_ok(o)):                     # (occultation_ok cannot hold above 20 %: defensive)
+        sf.append('secondary-local')
+    if cu.get('kbonus') and (ss >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
+                             and 'secondary' not in sf and not occultation_ok(o)):
+        sf.append('kb-secondary')                    # v2.5 allowance too; appended by verdict() at its old place
+    return sf, sw, ss
+
+
+ROB_KEYS = dict(sec_sig='sec_sig_rob', sec_depth_ppm='sec_depth_rob_ppm', sec_phase='sec_phase_rob',
+                sec_sig_scan='sec_sig_scan_rob', sec_half_min='sec_half_min_rob')
+SEC_ROB_FRAC = 0.6       # v2.6.4: event-driven only if the robust significance is <= this fraction of the raw one
+SEC_ROB_MIN_TR = 10      # v2.6.4: ... and only on rows with at least this many transits (n_tr)
+SEC_ROBUST = True        # v2.6.4: a secondary fails only if the event-robust view fails too (cuts['sec_robust'] / --sec-robust)
+
+
 def verdict(o, min_events, min_snr=7.0, cuts=None):
     cu = dict(V22_CUTS, **(cuts or {}))
     if o.get('fails') == 'no-data':
@@ -1188,48 +1336,26 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # both mission halves (sec_half_min >= sec_half_cut); otherwise the v2.4 scaled value. Red-noise / phase-coherent
     # variability whose deepest scan window reaches raw 5 sigma no longer fails a planet; Kepler-1541 b (raw 7.2,
     # 3.2 sigma in each half) still does. Rows without the v2.5 columns: scaled (v2.4).
-    mode = cu.get('sec_mode', SEC_MODE)
-    ss_scaled = g('sec_sig') / math.sqrt(scale)
-    if mode in ('raw', 'tier'):
-        ss = g('sec_sig')
-    elif mode == 'gated':
-        scn, cut_, hm_ = g('sec_sig_scan'), g('sec_scan_cut'), g('sec_half_min')
-        if not np.isfinite(cut_): cut_ = SEC_SCAN_CUT        # v2.6.1: the global floor where the row has no per-star cut
-        has_cols = 'sec_sig_scan' in o or 'sec_half_min' in o
-        if not has_cols:
-            ss = ss_scaled                                   # rows before v2.5: v2.4
-        elif not (np.isfinite(scn) or np.isfinite(hm_)):
-            # v2.6.1: neither confirmation can be computed (too few phase windows, zero MAD, no half coverage): a deep
-            # secondary falls back to the v2.5 raw rule so a red-noise star cannot hide a 40 %-deep 20-sigma dip
-            ss = g('sec_sig') if g('sec_depth_ppm') > 0.2 * g('depth_ppm') else ss_scaled
-            if g('sec_sig') >= 3: warn.append('secondary-unconfirmable')
-        else:
-            sec_conf = (scn >= cut_) or (hm_ >= float(cu.get('sec_half_cut', SEC_HALF_CUT)))
-            ss = g('sec_sig') if sec_conf else ss_scaled
-    else:
-        ss = ss_scaled
-    sfrac = cu.get('sec_frac', 0.03) if ss < 10 else 0.01      # v2.6.2: a >= 10 sigma secondary fails from 1 % of the depth
-    sec_hit = ss >= 5 and g('sec_depth_ppm') > sfrac * g('depth_ppm')
-    if mode == 'tier' and not sec_hit:
-        sec_hit = g('sec_sig') >= 3 and g('sec_depth_ppm') >= 0.10 * g('depth_ppm')
-    if sec_hit:
-        # v2.5: a secondary at phase 0.5 (within half a duration, the scan's resolution) no deeper than a planet's
-        # occultation can be (occ_max_frac, an upper bound from the period and duration: albedo 1 + no-redistribution
-        # dayside, so no further error margin) is the planet's own occultation: a warning (Kepler-10 b). Only short
-        # periods reach occ_max_frac > 0.03. An EB whose secondary is within that bound cannot be told apart by depth
-        # alone (DeepSeek review): the warning names it. Rows without occ_max_frac (older versions) keep the 3 % rule.
-        if occultation_ok(o):
-            warn.append('secondary-occultation')
-        else:
-            f.append('secondary')
-    # v2.5 (Kepler-1541 b): a deep secondary (> 20 % of the transit, any phase, so eccentric orbits too) that stands out
-    # of its own phase scan (sec_sig_scan >= SEC_SCAN_CUT) at raw sec_sig >= 3 fails even where the red-noise scale hides
-    # it. No planetary occultation reaches 20 % (occ_max_frac <= 0.1). Rows without sec_sig_scan: not applied.
-    # Needs --known (as the production runs use): an unmasked sibling at a commensurate period folds to one phase too.
-    elif (g('depth_ppm') > 0 and g('sec_depth_ppm') > 0.2 * g('depth_ppm') and g('sec_sig') >= 3
-          and g('sec_sig_scan') >= (g('sec_scan_cut') if np.isfinite(g('sec_scan_cut')) else SEC_SCAN_CUT) and g('sec_half_min') >= 1.5
-          and not occultation_ok(o)):                     # (occultation_ok cannot hold above 20 %: defensive)
-        f.append('secondary-local')
+    # v2.6.4 (a KBonus background-source candidate): the secondary tests run on the raw columns and, where the row has them, on
+    # the event-robust columns (the scan with the 1-3 strongest-dip events of each window dropped, ROB_KEYS). A raw
+    # secondary-family fail stands only if the robust view fails as well; otherwise it was made by a few events (a glitch,
+    # single-event junk) and only warns 'secondary-event-driven'. The robust view never adds a fail. Rows without the
+    # robust columns (before v2.6.4) and --sec-robust off: v2.6.3.
+    sf, sw, ss = _secondary_checks(o, cu, scale)
+    rob_on = cu.get('sec_robust', SEC_ROBUST)
+    if isinstance(rob_on, str): rob_on = rob_on.strip().lower() not in ('0', 'off', 'false', 'no', '')   # name@key:value cuts
+    # only a secondary the drop really removes counts as event-driven (robust <= SEC_ROB_FRAC x raw): a secondary that
+    # merely slides under a threshold (the 20 % depth line, the 4-sigma kb cut) after losing k / n of its events is not
+    # and only with >= SEC_ROB_MIN_TR transits: with fewer, one orbit is > 10 % of the data (gate: 2 inverted false alarms
+    # at 181 / 237 d with 6 / 4 transits were released, against 1 confirmed planet with 5 transits)
+    if (sf and rob_on and np.isfinite(g('sec_sig_rob')) and g('sec_sig_rob') <= SEC_ROB_FRAC * g('sec_sig')
+            and g('n_tr') >= SEC_ROB_MIN_TR):
+        rv = dict(o); rv.update({k: o.get(r_, np.nan) for k, r_ in ROB_KEYS.items()})
+        rf, _, _ = _secondary_checks(rv, cu, scale)
+        if not rf:
+            sf = []; sw.append('secondary-event-driven')
+    warn += sw
+    f += [x for x in sf if x != 'kb-secondary']
     if not g('chi2_p_clip') > 1e-3:
         # v2.5: depths consistent once each transit is measured at its own (smoothed) time, with the timing shifts
         # correlated from transit to transit (TTVs, not noise): a warning
@@ -1255,9 +1381,8 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         # with --kbonus, so main-run verdicts are unaffected (tests/py/test_vet_kbonus_cuts.py).
         if np.isfinite(sc) and min_snr <= sc < KBONUS_CUTS['snr_clip']: f.append('kb-snr-clipped')
         if g('season_minfrac') < KBONUS_CUTS['season_minfrac']: f.append('kb-seasonal')
-        # v2.6 (MAI-2 review 3): ss, the --sec-mode significance selected above (v2.5 always divided by sqrt(scale))
-        if (ss >= KBONUS_CUTS['sec_sig'] and g('sec_depth_ppm') > 0.03 * g('depth_ppm')
-                and 'secondary' not in f and not occultation_ok(o)): f.append('kb-secondary')   # v2.5 allowance too
+        # v2.6 (MAI-2 review 3): ss, the --sec-mode significance (_secondary_checks); v2.6.4: robust view as above
+        if 'kb-secondary' in sf: f.append('kb-secondary')
     else:
         # PDC removes the contaminating flux that SAP keeps, so a transit on the target is shallower in SAP by
         # CROWDSAP: compare the ratio with CROWDSAP, not 1 (DeepSeek review 2026-12-17; a true planet on a star with
@@ -1430,6 +1555,9 @@ def main():
                          'raw (v2.5), scaled (v2.4, / sqrt(null_chi2red)), tier (raw + >= 3 sigma at >= 10 %% depth)')
     ap.add_argument('--oe-mode', default=OE_MODE, choices=('emp', 'scaled'),
                     help='odd/even significance: emp (default, per-class scatter), scaled (v2.4, / sqrt(null_chi2red))')
+    ap.add_argument('--sec-robust', default='on', choices=('on', 'off'),
+                    help='v2.6.4: a secondary fails only if it also fails with the 1-3 strongest-dip events of each scan window '
+                         'dropped (on, default); off = v2.6.3')
     ap.add_argument('--legacy-rows', action='store_true', help='rows from versions before 2.4: a missing snr_clip only warns (no-snr-clip)')
     ap.add_argument('--stellar', default='auto', help="v2.6.3 duration-vs-density check: DR25 stellar CSV (stellar_density.fetch_dr25_stellar), "
                     "'auto' (default: $VET_STELLAR or CACHE/dr25_stellar.csv, fetched when absent; off with a message if unavailable) or 'none'. "
@@ -1449,6 +1577,8 @@ def main():
         cuts['sec_mode'] = a.sec_mode
     if a.oe_mode != OE_MODE:
         cuts['oe_mode'] = a.oe_mode
+    if a.sec_robust == 'off':
+        cuts['sec_robust'] = 0
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join((f'{k}={v:g}' if isinstance(v, (int, float)) else f'{k}={v}') for k, v in cuts.items())
     stellar = None if a.kbonus else load_stellar(a.stellar, a.cache)
     if stellar is not None:
