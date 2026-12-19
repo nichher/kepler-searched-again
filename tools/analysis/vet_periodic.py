@@ -262,6 +262,38 @@ NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
 CEN_NULL_PHASES = (0.17, 0.29, 0.41, 0.59, 0.71, 0.83)     # centroid null epochs (v2.4)
 
 
+def load_siblings(path):
+    """--siblings CSV -> {kic: [(pass, period_d, epoch_mjd, duration_d), ...]}. The search's detections of each star
+    (kr_search tce lines as candidate rows: kic, pass, period_d, epoch_mjd, duration_h); rows without a usable
+    pass or ephemeris are skipped. (2026-12-19: on a background source a pass-2 planet was vetted with the pass-1 planet's
+    transits still in the light curve; the search had masked them, the vetter did not.)"""
+    sib = {}
+    for r in csv.DictReader(open(path)):
+        try:
+            e = (int(r['pass']), float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24)
+            k = str(int(float(r['kic'])))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if all(np.isfinite(e[1:])) and e[1] > 0 and e[3] > 0:
+            sib.setdefault(k, []).append(e)
+    return sib
+
+
+def sibling_others(sib, c):
+    """The 'others' (period_d, epoch_mjd, duration_d) of candidate row c from load_siblings: its star's detections in
+    passes before c's own pass (the search masked those before it found c), de-duplicated. A row without a pass
+    column (or pass <= 1) gets none. other_mask still skips entries at c's period or 2x, 1/2x, 3x, 1/3x of it."""
+    try:
+        ps = int(c['pass']); k = str(int(float(c['kic'])))
+    except (ValueError, KeyError, TypeError):
+        return ()
+    out = []
+    for (p, P, ep, d) in sib.get(k, ()):
+        if p < ps and (P, ep, d) not in out:
+            out.append((P, ep, d))
+    return tuple(out)
+
+
 def other_mask(t, P, others):
     """Cadences within +-1 duration of another known transit on the star (other planets, an EB).
     Entries at the candidate's own period, or 2x / 1/2x / 3x / 1/3x of it, are the same signal: skipped."""
@@ -1563,6 +1595,9 @@ def main():
                     "'auto' (default: $VET_STELLAR or CACHE/dr25_stellar.csv, fetched when absent; off with a message if unavailable) or 'none'. "
                     "Ignored with --kbonus (background sources are not the target star)")
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
+    ap.add_argument('--siblings', help='CSV kic,pass,period_d,epoch_mjd,duration_h of the search\'s detections (e.g. the '
+                    'candidate CSV itself): a candidate row with a pass column is vetted with the transits of its own '
+                    'star\'s EARLIER passes cut out, as the search masked them (load_siblings). Off: unchanged')
     a = ap.parse_args()
     if a.min_events < 1:
         ap.error('--min-events must be >= 1')
@@ -1591,12 +1626,16 @@ def main():
                 known.setdefault(str(int(r['kic'])), []).append((float(r['period_d']), float(r['epoch_mjd']), float(r['duration_h']) / 24))
             except (ValueError, KeyError):
                 continue
+    sibs = load_siblings(a.siblings) if a.siblings else {}
     os.makedirs(a.outdir, exist_ok=True)
     rows = list(csv.DictReader(open(a.csv)))[:a.top]
     outs = []
     for c in rows:
         try:
-            o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
+            others = known.get(str(int(c['kic'])), ())
+            if sibs:
+                others = tuple(others) + sibling_others(sibs, c)
+            o, p = vet(c, fetch(int(c['kic']), a.cache), others)
             if stellar is not None:
                 o.update(density_columns(stellar.get(int(float(c['kic']))), o.get('period_d', np.nan), o.get('duration_h', np.nan), o.get('depth_ppm', np.nan)))
             verdict(o, a.min_events, a.min_snr, cuts)
