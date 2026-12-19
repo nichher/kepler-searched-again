@@ -31,7 +31,8 @@ FEATURES = [
     ('season_minfrac', 'season_minfrac', 'lin', 0.0, 0.8, +1),
     ('half_z',       'half_z',         'lin', 0.0, 6.0, -1),
     ('ph05_frac',    'ph05_frac',      'lin', 0.0, 1.0, -1),
-    ('dur_excess',   'dur_ratio',      'log', 1.0, 4.0, -1),     # duration / longest central transit for the star's density
+    ('dur_excess',   'dur_ratio_c',    'log', 1.0, 4.0, -1),     # duration / central circular transit at the star's catalogue density (add_derived)
+    ('dur_ratio_lo', 'dur_ratio',      'log', 1.0, 3.0, -1),     # v2.6.3: duration / longest allowed transit (2-sigma low density, e = 0.2)
     # events.py: search-stage statistics
     ('mes',          'e_mes',          'log', 3.0, 30.0, +1),
     ('mes_drop1',    'e_mes_drop1',    'log', 2.0, 30.0, +1),
@@ -61,7 +62,17 @@ NOISE_FAILS = {'snr', 'snr-clipped', 'one-event', 'few-transits', 'inconsistent-
                'wide-dip-strong', 'antiphase', 'half-period'}
 
 
+def dur_ratio_c(period_d, duration_h, dens_rho):
+    """duration over the central (b = 0), circular transit duration for a star of mean density dens_rho (g/cm3):
+    13 h (P / 1 yr)^(1/3) (rho / rho_sun)^(-1/3). NaN where the density is missing."""
+    P = np.asarray(period_d, float); d = np.asarray(duration_h, float); rho = np.asarray(dens_rho, float) / 1.408
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return np.where(np.isfinite(rho) & (rho > 0), d / (13.0 * (P / 365.25) ** (1 / 3) * rho ** (-1 / 3)), np.nan)
+
+
 def _col(rows, c):
+    if c == 'dur_ratio_c' and not (hasattr(rows, 'columns') and c in rows.columns) and not (len(rows) and not hasattr(rows, 'columns') and c in rows[0]):
+        return dur_ratio_c(_col(rows, 'period_d'), _col(rows, 'duration_h'), _col(rows, 'dens_rho'))
     if hasattr(rows, 'columns'):
         if c not in rows.columns:
             return np.full(len(rows), np.nan)
