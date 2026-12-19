@@ -19,7 +19,8 @@
 #   OUTDIR/stars/KIC.txt           summary, written last: "status KIC ok combined ...", one "pass NAME STATUS ..."
 #                                  line per pass, one "timing ..." line (download / export / stitch / search seconds)
 # CMB_REDACT_REAL=1: real-pass results reduced to status/timing lines (public runners; see below).
-# CMB_PASSES (default "real flip") picks the searches; CMB_EXTRA_DURATIONS="" gives section 1 only.
+# CMB_PASSES (default "real flip") picks the searches; CMB_EXTRA_DURATIONS="" gives section 1 only; CMB_FLIP_EXTRA (default = CMB_EXTRA_DURATIONS)
+# overrides it for the inverted pass only (CMB_FLIP_EXTRA="" = no flipx).
 # Env as scripts/search_star.sh: KR_GAPFILL_MODE, STOP_NEW, OCT_TIMEOUT, SEARCH_TIMEOUT, KR_THRESH, WORK_ROOT.
 set -u -o pipefail
 KIC=$1; OUT=$2
@@ -114,7 +115,8 @@ for p in "${names[@]}"; do
   grep 'gapfill-check\|astro-check\|fill_short_gaps.mex\|identify_astrophysical_events.mex' "$W/oct_$p.log" > "$W/check_$p.txt"
   nchk=$(grep -c 'gapfill-check' "$W/oct_$p.log"); nbad=$(grep -c 'MISMATCH\|declined' "$W/oct_$p.log")
   ost=$(grep -m1 "^==CMB-STITCH-END $p " "$W/octave.log" | cut -d' ' -f3-)
-  sec_names="$n1"; [ -n "$EXTRA" ] && sec_names="$n1 $n2"
+  XP=$EXTRA; [ "$p" = flip ] && XP=${CMB_FLIP_EXTRA-$EXTRA}   # CMB_FLIP_EXTRA="" : inverted pass without the extra durations (no flipx)
+  sec_names="$n1"; [ -n "$XP" ] && sec_names="$n1 $n2"
   if [ ! -f "$D/meta.txt" ] || [ "${ost%% *}" != ok ]; then   # stitch failed (or Octave died): every section of this pass fails at octave
     for nm in $sec_names; do
       mkdir -p "$OUT/p_$nm/stars" "$OUT/p_$nm/tmp" "$OUT/p_$nm/fail"
@@ -127,7 +129,7 @@ for p in "${names[@]}"; do
   INJF=""; [ "$p" = real ] && [ -s "${TBL[real]}.inject" ] && INJF="${TBL[real]}.inject"
   ts=$(now)
   dmp=""; [ "$EQ" = 1 ] && { dmp=$OUT/p_eqcmb$p/dumps; mkdir -p "$dmp"; }
-  KR_DUMP="$dmp" KR_INJ_FILE="$INJF" KR_EXTRA_DURATIONS="$EXTRA" timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search_$p.rss" \
+  KR_DUMP="$dmp" KR_INJ_FILE="$INJF" KR_EXTRA_DURATIONS="$XP" timeout -k 30 "${SEARCH_TIMEOUT:-1800}" /usr/bin/time -f "rss_kb %M" -o "$W/search_$p.rss" \
     ./build/kr_search "$D" ${KR_THRESH:+"$KR_THRESH"} > "$W/fold_$p.txt" 2> "$W/fold_$p.err"
   src=$?
   te=$(now); tsearch=$(echo "$tsearch + $te - $ts" | bc)
@@ -144,7 +146,7 @@ for p in "${names[@]}"; do
       st=ok; [ "$kst" = ok ] || { st="fallback ${kst:-no-star-line}"; cp "$W/fold_$p.err" "$OUT/p_$nm/fail/$KIC.search.err" 2>/dev/null; }
       body=$W/sec.txt
     fi
-    durlist=$DR25_DUR_LIST; [ "$nm" = "$n2" ] && durlist="$DR25_DUR_LIST,$EXTRA"
+    durlist=$DR25_DUR_LIST; [ "$nm" = "$n2" ] && durlist="$DR25_DUR_LIST,$XP"
     stl=$(printf '%s download %.1f stitch %.1f search %.1f | %s | gapfill calls %s bad %s | files %s rss_mb octave %s search %s | combined %s durations %s' \
       "$st" "$(echo "$t1 - $t0" | bc)" "$(echo "$t3 - $t1" | bc)" "$(echo "$te - $ts" | bc)" "$secs" "$nchk" "$nbad" \
       "$NFILES" "$(rss_mb "$W/octave.rss")" "$(rss_mb "$W/search_$p.rss")" "$p" "$durlist")

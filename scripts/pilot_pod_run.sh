@@ -86,6 +86,15 @@ free -g | head -2
 export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 # at most KR_GPU_SLOTS searches fold on the GPU at a time (the rest wait, without a CUDA context); 1:
 # two folds at once ran 3.8x slower each on an A4000 (its 4 MB L2 holds one star's arrays, not two)
+# KR_GPU_SLOTS_AB=1,2 (combined pass A/B trial): on RTX 3090/4090/5090-class GPUs (big L2) each machine takes slots 1 or 2 by
+# the parity of its hostname checksum (roughly half and half); every other GPU keeps 1. The choice is printed.
+if [ -n "${KR_GPU_SLOTS_AB:-}" ]; then
+  gname=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
+  if echo "$gname" | grep -Eq '3090|4090|5090'; then
+    par=$(( $(hostname | cksum | cut -d' ' -f1) % 2 )); KR_GPU_SLOTS=$(echo "$KR_GPU_SLOTS_AB" | cut -d, -f$((par + 1)))
+  else KR_GPU_SLOTS=1; fi
+  echo "KR_GPU_SLOTS A/B: gpu '$gname' -> KR_GPU_SLOTS=$KR_GPU_SLOTS"
+fi
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
