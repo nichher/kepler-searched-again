@@ -1340,7 +1340,9 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     # single-event junk) and only warns 'secondary-event-driven'. The robust view never adds a fail. Rows without the
     # robust columns (before v2.6.4) and --sec-robust off: v2.6.3.
     sf, sw, ss = _secondary_checks(o, cu, scale)
-    if sf and cu.get('sec_robust', SEC_ROBUST) and np.isfinite(g('sec_sig_rob')):
+    rob_on = cu.get('sec_robust', SEC_ROBUST)
+    if isinstance(rob_on, str): rob_on = rob_on.strip().lower() not in ('0', 'off', 'false', 'no', '')   # name@key:value cuts
+    if sf and rob_on and np.isfinite(g('sec_sig_rob')):
         rv = dict(o); rv.update({k: o.get(r_, np.nan) for k, r_ in ROB_KEYS.items()})
         rf, _, _ = _secondary_checks(rv, cu, scale)
         if not rf:

@@ -108,8 +108,9 @@ def test_v264_verdict_rules():
     for cu in ({}, {'kbonus': 1}):
         o = verdict(cu)
         assert o['pass'] == 1 and 'secondary-event-driven' in o['warn'].split(), o
-        o = verdict(dict(cu, sec_robust=0))
-        assert 'secondary' in o['fails'].split(), o                      # v2.6.3
+        for off in (0, '0', 'off'):
+            o = verdict(dict(cu, sec_robust=off))
+            assert 'secondary' in o['fails'].split(), o                  # v2.6.3
         # robust view fails too (a real secondary that survives the drop): fails with the raw name
         o = verdict(cu, sec_sig_rob=6.0, sec_depth_rob_ppm=58.0, sec_sig_scan_rob=5.5, sec_phase_rob=0.80)
         assert 'secondary' in o['fails'].split() and 'secondary-event-driven' not in o['warn'], o
