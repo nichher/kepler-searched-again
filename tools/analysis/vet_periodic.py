@@ -84,6 +84,13 @@ keeps every verdict-relevant value on its side of its threshold.
 v2.6.2 (autovet loop, patches #4 and #15; verdict-only, no new metric columns): a secondary with sec_sig >= 10 fails from 1 % of the
 transit depth (was 3 %; the occultation exemption still applies); wing_frac > 0.4 and wing_sig > 10 fails 'wide-dip-strong' (the
 looser wide-dip stays a warning). Held-out main01+02: 0 of 207 confirmed planets change verdict.
+v2.6.3 (research idea #1, duration vs stellar density): with a DR25 stellar table (--stellar, default auto) the detected
+duration is compared with the longest transit the star allows at the detected period: a central transit (b = 0, chord 1+k
+from the depth) of a circular orbit around the star's ~2-sigma LOW density (M - 2 sigma, R + 2 sigma, independent; tabulated
+density as the fallback), times an eccentricity allowance sqrt((1+e)/(1-e)) at e = 0.2 (stellar_density.t14_max). dur_ratio =
+duration_h / that maximum; > 2.0 fails 'duration-density', > 1.5 warns; a star without usable parameters warns
+'density-unknown'. New columns dens_status, dens_src, dens_rho, dens_rho_lo, dens_t14max_h, dur_ratio; the verdict reads only
+dur_ratio / dens_status, so rows without them (older metrics, --stellar none, --kbonus background sources) are unchanged.
 Each failed test is named in `fails`; `warn` =
 centroid-check when cen_sig >= 3 and 1 < cen_offset_pix <= 3, or cen_sig >= 5 at any offset (v2.4; look at a
 difference image); wide-dip when
@@ -112,6 +119,7 @@ from astropy.io import fits
 from scipy import stats
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vet_events import fetch, BKJD_TO_MJD, CAD  # noqa: E402
+import stellar_density as sd  # noqa: E402
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt  # noqa: E402
@@ -996,7 +1004,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-VERSION = '2.6.2'
+VERSION = '2.6.3'
 
 
 def welch_dof(e1, n1, e2, n2):
@@ -1026,6 +1034,47 @@ def two_sided_p(t, dof):
     return float(2 * (stats.norm.sf(abs(t)) if not np.isfinite(dof) else stats.t.sf(abs(t), dof)))
 
 
+# v2.6.3 duration vs stellar density (see the module docstring); the check is gated on a stellar table
+DENS_FAIL, DENS_WARN = 2.0, 1.5      # dur_ratio above these fails / warns (ratio to the 2-sigma-low-density, e = 0.2 maximum)
+DENS_NSIG, DENS_ECC = 2.0, 0.2
+
+
+def load_stellar(spec, cache='.'):
+    """DR25 stellar rows {kepid: row} from --stellar: a CSV path, 'auto' ($VET_STELLAR, else <cache>/dr25_stellar.csv, fetched from the
+    NASA Exoplanet Archive when absent) or 'none'. None (check off, stderr says so) when unavailable: never an error"""
+    if spec in (None, '', 'none'):
+        return None
+    try:
+        path = spec
+        if spec == 'auto':
+            path = os.environ.get('VET_STELLAR') or os.path.join(cache, 'dr25_stellar.csv')
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+                print(f'vet_periodic: fetching the DR25 stellar table to {path}', file=sys.stderr)
+                sd.fetch_dr25_stellar(path)
+        return sd._load_csv(path)
+    except Exception as ex:
+        print(f'vet_periodic: DENSITY CHECK OFF (stellar table unavailable: {str(ex)[:120]})', file=sys.stderr)
+        return None
+
+
+def density_columns(row, P, dur_h, depth_ppm, nsig=DENS_NSIG, ecc=DENS_ECC):
+    """duration-vs-density columns for one candidate: row = DR25 stellar row (None: star not in the table)"""
+    out = dict(dens_status='unknown', dens_src='', dur_ratio=np.nan)
+    try:
+        d = float(depth_ppm) / 1e6
+        res = sd.t14_max(float(P), row, d if np.isfinite(d) and d > 0 else None, nsig, ecc) if row is not None else None
+        if res is None or not (np.isfinite(dur_h) and dur_h > 0):
+            return out
+        t, rlo, rho, src = res
+        if not (np.isfinite(t) and t > 0):
+            return out
+        out.update(dens_status='ok', dens_src=src, dens_rho=rho, dens_rho_lo=rlo, dens_t14max_h=t, dur_ratio=float(dur_h) / t)
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        pass
+    return out
+
+
 OE_P_CUT = 2 * stats.norm.sf(3.0)   # v2.6: odd/even fails below the two-sided 3-sigma normal tail (0.0027)
 # vet() keeps full precision; values are rounded only when written (Code Router review, S4: thresholds on rounded
 # values moved boundary cases, e.g. cen_sig 2.996 -> 3.00)
@@ -1034,13 +1083,13 @@ OUT_ROUND = dict(crowdsap=3, depth_ppm=1, snr=2, snr_clip=2, null_chi2red=3, max
                  cen_offset_pix=3, cen_sig_det=2, cen_offset_pix_det=3, cen_shift_sig=2, cen_shift_sig_raw=2, half_z=2,
                  half_z_all=2, season_minfrac=3, ph05_snr=2, ph05_frac=3, ph05_share=3,
                  ttv_rms_min=2, occ_max_frac=4, odd_even_sig_emp=2, cen_sig_det_cal=2, cen_det_null_scale=3, sec_phase=3, sec_sig_scan=2, sec_scan_cut=2,
-                 sec_half_min=3, odd_even_dof_emp=2)
+                 sec_half_min=3, odd_even_dof_emp=2, dur_ratio=3, dens_rho=4, dens_rho_lo=4, dens_t14max_h=3)
 
 
 # verdict thresholds the rounded value must not cross (v2.6.1): a rounded value on the other side of one of them keeps 6
 # decimals, so a row re-scored from the CSV gets the verdict vet() gave
 ROUND_GUARD = dict(sec_sig=(3.0, 5.0), sec_half_min=(1.5, 3.0), odd_even_sig=(3.0,), odd_even_sig_emp=(3.0,), snr=(7.0,),
-                   snr_clip=(7.0,), half_z=(4.0,), cen_sig=(3.0,), sec_sig_scan=(4.0,))
+                   snr_clip=(7.0,), half_z=(4.0,), cen_sig=(3.0,), sec_sig_scan=(4.0,), dur_ratio=(DENS_WARN, DENS_FAIL))
 
 
 def round_row(o):
@@ -1304,6 +1353,11 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
         warn.append('wide-dip')
         # v2.6.2: a very strong positive wing excess is not a confined transit (inverted/variable light curves)
         if g('wing_frac') > 0.4 and g('wing_sig') > 10: f.append('wide-dip-strong')
+    # v2.6.3: duration vs the star's density at this period (columns only exist when --stellar is on, never for --kbonus)
+    if o.get('dens_status') == 'unknown': warn.append('density-unknown')
+    elif np.isfinite(g('dur_ratio')):
+        if g('dur_ratio') > DENS_FAIL: f.append('duration-density')
+        elif g('dur_ratio') > DENS_WARN: warn.append('duration-density')
     # 330-400 d: Kepler's orbit puts the star on the same CCD module every ~372 d
     if 330 < g('period_d') < 400: warn.append('annual-period')
     if g('shape') < 0.3: warn.append('v-shape')     # v2.5 (MAI-2): computed but unused before; a warning only
@@ -1377,6 +1431,9 @@ def main():
     ap.add_argument('--oe-mode', default=OE_MODE, choices=('emp', 'scaled'),
                     help='odd/even significance: emp (default, per-class scatter), scaled (v2.4, / sqrt(null_chi2red))')
     ap.add_argument('--legacy-rows', action='store_true', help='rows from versions before 2.4: a missing snr_clip only warns (no-snr-clip)')
+    ap.add_argument('--stellar', default='auto', help="v2.6.3 duration-vs-density check: DR25 stellar CSV (stellar_density.fetch_dr25_stellar), "
+                    "'auto' (default: $VET_STELLAR or CACHE/dr25_stellar.csv, fetched when absent; off with a message if unavailable) or 'none'. "
+                    "Ignored with --kbonus (background sources are not the target star)")
     ap.add_argument('--known', help='CSV kic,period_d,epoch_mjd,duration_h of known transits to cut out')
     a = ap.parse_args()
     if a.min_events < 1:
@@ -1393,6 +1450,9 @@ def main():
     if a.oe_mode != OE_MODE:
         cuts['oe_mode'] = a.oe_mode
     cfg = f'v{VERSION} min_snr={a.min_snr} min_events={a.min_events} ' + ' '.join((f'{k}={v:g}' if isinstance(v, (int, float)) else f'{k}={v}') for k, v in cuts.items())
+    stellar = None if a.kbonus else load_stellar(a.stellar, a.cache)
+    if stellar is not None:
+        cfg += f' dens_check=on(fail>{DENS_FAIL:g},warn>{DENS_WARN:g},nsig={DENS_NSIG:g},e={DENS_ECC:g})'
     print('vet_periodic', cfg, file=sys.stderr)
     known = {}
     if a.known:
@@ -1407,6 +1467,8 @@ def main():
     for c in rows:
         try:
             o, p = vet(c, fetch(int(c['kic']), a.cache), known.get(str(int(c['kic'])), ()))
+            if stellar is not None:
+                o.update(density_columns(stellar.get(int(float(c['kic']))), o.get('period_d', np.nan), o.get('duration_h', np.nan), o.get('depth_ppm', np.nan)))
             verdict(o, a.min_events, a.min_snr, cuts)
             if p is not None:
                 plot(os.path.join(a.outdir, f"{c['kic']}_{float(c['period_d']):.4f}.png"), o, p)
