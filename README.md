@@ -4,10 +4,10 @@
 against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target stars to look for what the original
 search was not built to find.**
 
-[Results page](https://nichher.github.io/kepler-tps-rewrite/) ·
+[Results page](https://nichher.github.io/kepler-searched-again/) ·
 [Signals and evidence](candidates/README.md) ·
 [Rules fixed before results](FREEZE.md) ·
-[Reproduce the top signal](https://nichher.github.io/kepler-tps-rewrite/#reproduce)
+[Reproduce the top signal](https://nichher.github.io/kepler-searched-again/#reproduce)
 
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
@@ -21,7 +21,7 @@ search was not built to find.**
 > signals of interest; the 1-minute search found no planet); the main side projects, including what did not work, are under
 > [Stretch goals](#stretch-goals-what-we-tried). A check against the NASA archive, ExoFOP, SIMBAD, arXiv, OpenAlex and other published
 > Kepler searches found no earlier report of any of these signals ([details](docs/literature_check.md)). The vetter, the GPU search and several side searches were improved on 18 Dec (see [Current status](#current-status-2026-12-18)).
-> Criticism welcome: [open an issue](https://github.com/nichher/kepler-tps-rewrite/issues).
+> Criticism welcome: [open an issue](https://github.com/nichher/kepler-searched-again/issues).
 
 | | |
 |---|---|
@@ -99,12 +99,12 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   RunPod and Vast.ai, saving results to GitHub as they go. For main06-09, all 69,938 stars are
   saved (after reruns of machines that failed). Every result batch is vetted as it lands
   (`vet-live` workflow) on free GitHub runners and the project's own machines.
-- **Vetter v2.6.1 (merged, [PR #24](https://github.com/nichher/kepler-tps-rewrite/pull/24), 86df82fc):** two
+- **Vetter v2.6.1 (merged, [PR #24](https://github.com/nichher/kepler-searched-again/pull/24), 86df82fc):** two
   changes. The secondary-eclipse test is gated, and its mission-half confirmation is measured in empirical
   noise units; the odd/even test is now a Welch t-test (p < 0.0027). On the DR25 held-out set it keeps
   408 of 438 confirmed planets, passes 82 of 590 known false positives, and passes 18 of 2,235 inverted
   (flipped) false alarms; injection completeness is 0.801.
-- **Faster GPU search (merged, [PR #25](https://github.com/nichher/kepler-tps-rewrite/pull/25), 8da5852a):** the screen kernel
+- **Faster GPU search (merged, [PR #25](https://github.com/nichher/kepler-searched-again/pull/25), 8da5852a):** the screen kernel
   skips gaps (about 1.12x on an RTX 3090) and one download per source feeds all passes. Output is bit-identical to the
   previous version on 60 searched stars (real, flipped, scrambled and injected light curves, and the
   fallback for more than 4,096 events); the test cost $0.60 on one Vast RTX 3090.
@@ -164,7 +164,7 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 
 | Stretch goal | What we tried | Cost | Result | Status |
 |---|---|---|---|---|
-| **K2 search** | The same GPU search on every K2 light curve: 430,745 of 431,030 star-campaigns, 10 RTX 3090s on Vast plus two smaller reruns, and a false-alarm run on ~40,000 flipped light curves | Approved up to $11; exact cost not yet totalled from Vast's bill | 172 strong signals not in NASA's K2 table; the flipped run gave 0 pure-noise detections. 79 already catalogued, 49 look like eclipsing binaries, 6 deeper than 1%, leaving **38 signals of interest** ([results/k2](https://github.com/nichher/kepler-tps-rewrite/blob/k2-run/results/k2/README.md)) | Search done; follow-up (Gaia neighbours, community K2 catalogs such as Kruse 2019 and Zink 2021, pixel centroids) not done yet |
+| **K2 search** | The same GPU search on every K2 light curve: 430,745 of 431,030 star-campaigns, 10 RTX 3090s on Vast plus two smaller reruns, and a false-alarm run on ~40,000 flipped light curves | Approved up to $11; exact cost not yet totalled from Vast's bill | 172 strong signals not in NASA's K2 table; the flipped run gave 0 pure-noise detections. 79 already catalogued, 49 look like eclipsing binaries, 6 deeper than 1%, leaving **38 signals of interest** ([results/k2](https://github.com/nichher/kepler-searched-again/blob/k2-run/results/k2/README.md)) | Search done; follow-up (Gaia neighbours, community K2 catalogs such as Kruse 2019 and Zink 2021, pixel centroids) not done yet |
 | **1-minute-cadence search** | Ultra-short periods (0.06–2 days, 15-minute to 2-hour transits) in the 1-minute light curves: 5,297 stars, 24,254 star-months | About $7 (about 16.7 GPU-hours) | 3,448 detections, 1,498 matching known signals; 46 known ultra-short-period KOIs found, 18 missed. After review fixes 67 rows had no hard flag, almost all pulsating stars; the two left (KIC 9776474 at 0.526 days, and a 0.2815-day signal in the theta Cygni aperture) both look more likely stellar or from a fainter neighbour than a planet | Done; nothing ruled a planet |
 | **Glow (phase-curve) search** | Reflected light, Doppler beaming and ellipsoidal modulation of close-in planets, which NASA's pipeline never searched, on many-core rented CPUs and free runners (`tools/analysis/glow_search.py`) | First run $4.86; rerun about $5 on Vast plus Oracle and Vultr credits | First run covered 151,734 of 200,038 stars: 102 survivors, 55 of them known. After review fixes the search was rerun on all 200,038 stars: 158 strong signals after sanity cuts, 51 with no known signal. Most would be 20–80 Jupiter masses if real, so brown dwarfs or small stars rather than planets. The five lowest-mass ones were checked in depth (season-by-season amplitudes, per-pixel maps, Gaia neighbours): four look like starspots, a binary or a neighbouring star, and KIC 8911885 (3.26 days) is still open, though its period matches the star's main brightness variation, so spots are the likelier cause | Rerun and follow-up done; nothing ruled a planet |
 | **Background stars** | Searching the fainter stars that fall in the pixel stamps of Kepler's targets, not just the targets themselves (branch `stretch/background-stars`, PR #12; B02 and B03 on `bigrun-launch`) | About $14 for the first stages (stage 2 about $4.70, full-run part A at most about $9); B02 and B03 are paced to available credit | On 10,000 background sources the real sky passed 1 weak signal (19.6 days, 125 ppm) and the flipped control passed 2, so the test **did not beat noise**. 38 of the 50 searchable DR25 KOI hosts had their KOI recovered. After method fixes, full-run part A searched 47,791 of 65,892 sources; the rest go into a retry | Runs in progress on interruptible Vast GPUs (bid at most $0.15/hour): the B02 calibrated set at about $0.26-0.30 per 1,000 sources so far; B03 (all 406,548 sources) approved and starting, paced to the available credit |
@@ -178,7 +178,7 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 | **Re-whitening** | A different noise whitening to find the later planets of multi-planet systems | Small | Recovered fewer of NASA's later detections (54 of 129, against 64 without it) | Not adopted |
 | **Faster GPU fold** | A rewritten fold kernel | Small | Slower than the existing kernel | Dropped |
 | **Wobble-tolerant search** | A fold that lets each transit shift in time, to catch planets whose transits wobble (timing variations) | Free (GitHub runners) | Mixed: in planted-planet tests at a 1 % false-alarm level the tolerant fold recovered slightly more wobbling planets than the plain fold (e.g. 16 vs 15 of 31), but far fewer steady ones (12 vs 24 of 28), and at 5 % it was tied or behind. No clear overall gain | Dropped; not worth a GPU version. The test had limits (the flipped-curve veto was applied to the noise threshold but not to the planted planets) |
-| **Faster detrending and TLS** | Ported the `wotan` robust detrending to C and CUDA (checked against wotan to about 1e-15), and profiled the limb-darkened Transit Least Squares search (`transitleastsquares` 2.3) on CPUs and a GPU | About $1.45 | The ports are correct but not faster: wotan already does a 4-year light curve in about 12 ms, and the CUDA version is slower than the C one (consumer GPUs are slow in double precision). TLS already ships a fast GPU backend (about 4 s per 4-year star), so no port was needed | Not adopted for speed; TLS kept for re-scoring candidates ([details](https://github.com/nichher/kepler-tps-rewrite/blob/followup-ports/docs/followup_ports.md)) |
+| **Faster detrending and TLS** | Ported the `wotan` robust detrending to C and CUDA (checked against wotan to about 1e-15), and profiled the limb-darkened Transit Least Squares search (`transitleastsquares` 2.3) on CPUs and a GPU | About $1.45 | The ports are correct but not faster: wotan already does a 4-year light curve in about 12 ms, and the CUDA version is slower than the C one (consumer GPUs are slow in double precision). TLS already ships a fast GPU backend (about 4 s per 4-year star), so no port was needed | Not adopted for speed; TLS kept for re-scoring candidates ([details](https://github.com/nichher/kepler-searched-again/blob/followup-ports/docs/followup_ports.md)) |
 | **Weirdness search** | An anomaly score over every light curve, to find signals that look like neither a planet, a star nor a known glitch, tested on known oddballs | Free | Pilot on 10,000 stars: nothing artificial. Boyajian's (Tabby's) star ranked 6th of 9,860 random stars, and heartbeat binaries mostly land in the top 1%. The oddest unexplained signals were flares and red giants, plus three stars with large repeating bursts (probably pulsating stars) and KIC 8386982, which looks like a heartbeat binary not in published lists | Full run on all ~200,000 stars queued on free runners |
 | **TESS FFI single-dip pilot** | Looked for single dips in TESS full-frame images for stars in the Kepler field | Free | TESS is too faint and sparse for the Kepler field: 19 of 27 known planets could not be tested at all | Dropped; TESS cannot check single transits here |
 | **Planet-host sub-threshold stage** | A search below the normal threshold (MES 6.5-7.1) on about 3,069 KOI host stars, to find extra planets in known systems, with inverted light curves as the false-alarm control | Small | 31 survivors in the real light curves against about 32 expected from the flipped control, so no excess over noise | Stopped; nothing to follow up |
@@ -193,8 +193,8 @@ here, failures included (smaller trials are logged in [FREEZE.md](FREEZE.md)). C
 
 Most items are merged into `nasa-gpu` (the results above come from it); the rest live on their own branches.
 
-- **Vetter v2.6.1** (merged, [PR #24](https://github.com/nichher/kepler-tps-rewrite/pull/24)): gated secondary-eclipse test and Welch odd/even test; numbers under "Current status". It replaces v2.5 ([PR #22](https://github.com/nichher/kepler-tps-rewrite/pull/22), 395 of 438 planets kept, 78 of 590 false positives passed, 15 of 2,235 inverted false alarms passed on the same held-out set).
-- **Faster GPU search** (merged, [PR #25](https://github.com/nichher/kepler-tps-rewrite/pull/25)): gap-skipping screen kernel, shared downloads, bit-identical to the previous version on 60 searched stars.
+- **Vetter v2.6.1** (merged, [PR #24](https://github.com/nichher/kepler-searched-again/pull/24)): gated secondary-eclipse test and Welch odd/even test; numbers under "Current status". It replaces v2.5 ([PR #22](https://github.com/nichher/kepler-searched-again/pull/22), 395 of 438 planets kept, 78 of 590 false positives passed, 15 of 2,235 inverted false alarms passed on the same held-out set).
+- **Faster GPU search** (merged, [PR #25](https://github.com/nichher/kepler-searched-again/pull/25)): gap-skipping screen kernel, shared downloads, bit-identical to the previous version on 60 searched stars.
 - **Vetter auto-improvement loop** (branch `autovet`): free runners, locked test split; see "Current status".
 - **Circumbinary-planet search** of Kepler eclipsing binaries (branch `cbp-pilot`): physics-based transit-timing search with a known-system check; see "Current status".
 - **Roman Space Telescope blend census** (branch `roman-pilot`, `docs/roman_koi_census.md`): at 0.1 arcsec resolution, about 42% of KOI hosts have a Roman-detected source within 4 arcsec; 66% of the Roman companions are not in Gaia DR3 (22% for F146 < 20.5). The catalogue misses close pairs, so this is a lower bound. Aggregate numbers only.

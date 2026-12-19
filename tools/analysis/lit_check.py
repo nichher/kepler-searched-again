@@ -44,7 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import xmatch_known  # noqa: E402
 
-UA = 'kepler-tps-rewrite lit_check (github.com/nichher/kepler-tps-rewrite)'
+UA = 'kepler-searched-again lit_check (github.com/nichher/kepler-searched-again)'
 ARCHIVE = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync'
 # The CDS host answers GitHub's runners with a 'Page unavailable' page, so the Harvard mirror goes first.
 SIMBAD = ['https://simbad.harvard.edu/simbad/sim-tap/sync', 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync']
