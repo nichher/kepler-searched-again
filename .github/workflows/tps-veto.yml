@@ -1,0 +1,73 @@
+name: tps-veto (NASA TPS veto port validation; free runners)
+# docs/tps_veto.md. Shards in data/tps_veto/shards.txt (or only the names in data/tps_veto/run_only.txt when that file
+# exists, for reruns): comparison-sample stars (full search, veto on), known confirmed planets, hostJ injections and
+# flux-inverted control stars (veto checks at listed ephemerides, no search). Ordinary sample stars, known planets,
+# injections and flipped controls only; no candidate data. Push-triggered on branch tps-veto-run.
+on:
+  push:
+    branches: [tps-veto-run]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: m
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          only = set()
+          if os.path.exists('data/tps_veto/run_only.txt'):
+              only = {l.split()[0] for l in open('data/tps_veto/run_only.txt') if l.strip() and not l.startswith('#')}
+          inc = []
+          for l in open('data/tps_veto/shards.txt'):
+              if l.startswith('#') or not l.strip():
+                  continue
+              n, s, k = l.split()
+              if not only or n in only:
+                  inc.append({'name': n, 'set': s, 'kics': k})
+          print('matrix=' + json.dumps({'include': inc}))
+          EOF
+  shard:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal libfftw3-dev liblapack-dev libblas-dev python3-numpy python3-astropy bc
+      - name: NASA code
+        run: scripts/get_nasa_code.sh
+      - name: Build
+        run: |
+          make all kr_search_cpu prefold-shims
+          ln -sf kr_search_cpu build/kr_search
+      - name: Run shard
+        env:
+          KR_FAST_MEX: "1"
+          KR_GAPFILL_MEX: "1"
+          KR_GAPFILL_MODE: c
+          OCT_TIMEOUT: "9000"
+          SEARCH_TIMEOUT: "18500"
+          WORK_ROOT: /tmp/tvw
+        run: bash scripts/tps_veto_shard.sh ${{ matrix.set }} ${{ matrix.kics }} /tmp/tvout
+      - name: Keep result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tv-${{ matrix.name }}
+          path: /tmp/tvout
+          retention-days: 14

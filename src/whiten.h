@@ -100,6 +100,10 @@ int wh_hires(const wh_star *s, const double *w, int width, double *corr_hr, doub
 /* apply_whitening_to_time_series on the star's extended flux; out has n_cad entries. */
 int wh_whitened_flux(const wh_star *s, const double *w, double *out);
 
+/* apply_whitening_to_time_series on one quarter's samples (in/out: len[q] values in cadence order),
+ * zero padding (zero_pad = 1) or reflection; for the TPS veto port (src/tpsveto.c). */
+int wh_whiten_quarter(const wh_star *s, const double *w, int q, const double *in, int zero_pad, double *out);
+
 /* identify_positive_outliers; idx_out (capacity n_cad) gets 0-based cadence indices, ascending.
  * Returns the count (0 for empty input), or -1. */
 int wh_positive_outliers(const double *whitened, const double *flux, int n_cad, double threshold,

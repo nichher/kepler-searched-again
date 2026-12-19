@@ -762,6 +762,46 @@ done:
   return rc;
 }
 
+/* apply_whitening_to_time_series(obj, series, doZeroPadding) for one quarter q (TPS veto port,
+ * src/tpsveto.c): in = the quarter's len[q] samples in cadence order; the quarter is extended to F
+ * with zeros (zero_pad = 1) or by reflection (fill_missing_quarters_via_reflection, zero_pad = 0),
+ * transformed, weighted by sqrt(w) and reconstructed; out gets len[q] samples. The other quarters do
+ * not enter (noiseEstimationByQuarterEnabled: each quarter is whitened by itself). */
+int wh_whiten_quarter(const wh_star *s, const double *w, int q, const double *in, int zero_pad, double *out) {
+  if (!s || !s->ctx || !w || !in || !out || q < 0 || q >= s->lay.nq) return -1;
+  const wh_ctx *c = s->ctx;
+  int F = c->F, nb = s->nb, len = s->lay.len[q];
+  const double inv = 1.0 / F;
+  double *e = fftw_malloc((size_t)F * sizeof(double)), *x = fftw_malloc((size_t)F * sizeof(double));
+  double *tr = fftw_malloc((size_t)F * sizeof(double)), *co = malloc((size_t)F * nb * sizeof(double));
+  double *rec = malloc((size_t)F * sizeof(double));
+  fftw_complex *X = fftw_malloc((size_t)c->nhp * sizeof(fftw_complex)), *Y = fftw_malloc((size_t)c->nhp * sizeof(fftw_complex));
+  int rc = -1;
+  if (!e || !x || !tr || !co || !rec || !X || !Y) goto done;
+  for (int i = 0; i < len; i++) e[i] = in[i];
+  for (int i = len; i < F; i++) e[i] = 0.0;
+  if (!zero_pad && len != F && reflect_fill(e, len, F)) goto done;
+  owt(c, e, co, tr, X, Y);
+  memset(rec, 0, (size_t)F * sizeof(double));
+  for (int b = 0; b < nb; b++) {
+    const double *xb = co + (size_t)b * F, *wb = w + ((size_t)q * nb + b) * F;
+    int ifac = (b + 1 < nb - 1) ? b + 1 : nb - 1;
+    int sh = c->shift[b] % F;
+    for (int k = 0; k < F; k++) { int j = k + sh; if (j >= F) j -= F; x[k] = xb[j] * sqrt(wb[j]); }
+    fftw_execute_dft_r2c(c->r2c, x, X);
+    const fftw_complex *Gb = c->G + (size_t)b * c->nhp;
+    for (int k = 0; k < c->nh; k++) X[k] = X[k] * Gb[k];
+    fftw_execute_dft_c2r(c->c2r, X, tr);
+    double fac = ldexp(1.0, -ifac);
+    for (int k = 0; k < F; k++) { int j = k - (c->L - 1); if (j < 0) j += F; rec[k] = rec[k] + (tr[j] * inv) * fac; }
+  }
+  for (int i = 0; i < len; i++) out[i] = rec[i];
+  rc = 0;
+done:
+  fftw_free(e); fftw_free(x); fftw_free(tr); free(co); free(rec); fftw_free(X); fftw_free(Y);
+  return rc;
+}
+
 /* identify_positive_outliers (compute_cdpp_time_series.m), local_max as the gate-3b stand-in:
  * interior i with x(i) > x(i-1) and x(i) >= x(i+1). NASA reuses `nCadences` for the number of
  * above-threshold cadences inside the spike-widening loop; that is reproduced (see README). */

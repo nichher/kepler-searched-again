@@ -53,9 +53,25 @@ whiten: $(B)/whiten_units $(B)/whiten_golden
 
 # kr_search with the CPU reference fold instead of CUDA (tests: tests/py/test_inj_mes_e2e.py; not for production)
 CXX ?= g++
+VETO_OBJS := $(B)/tpsveto.o $(B)/gapfill.o $(B)/octnum.o
 kr_search_cpu: $(B)/kr_search_cpu
-$(B)/kr_search_cpu: tools/kr_search.cu src/kfold.h src/whiten.h $(B)/kfold.o $(B)/whiten.o
-	$(CXX) -O2 -fopenmp -DFOLD_CPU -x c++ $< -x none $(B)/kfold.o $(B)/whiten.o -o $@ $(FFTW_LIBS) -lm
+$(B)/kr_search_cpu: tools/kr_search.cu src/kfold.h src/whiten.h src/tpsveto.h $(B)/kfold.o $(B)/whiten.o $(VETO_OBJS)
+	$(CXX) -O2 -fopenmp -DFOLD_CPU -DKR_TPSVETO -x c++ $< -x none $(B)/kfold.o $(B)/whiten.o $(VETO_OBJS) -o $@ $(FFTW_LIBS) -llapack -lblas -lm
+
+# NASA TPS veto loop (KR_TPS_VETO=1, src/tpsveto.c, docs/tps_veto.md): the veto port plus the gap-filling port it calls.
+# GPU builds: add -DKR_TPSVETO and these objects (+ -llapack -lblas) to the nvcc line to get the option.
+# unit tests of the veto port (no fold): make test-tpsveto
+.PHONY: test-tpsveto
+test-tpsveto: $(B)/test_tpsveto
+	./$(B)/test_tpsveto
+$(B)/test_tpsveto: tests/c/test_tpsveto.c $(VETO_OBJS) $(B)/whiten.o $(B)/kfold.o
+	$(CC) -O2 -Wall $< $(VETO_OBJS) $(B)/whiten.o $(B)/kfold.o -o $@ $(FFTW_LIBS) -llapack -lblas -fopenmp -lm
+$(B)/tpsveto.o: src/tpsveto.c src/tpsveto.h src/whiten.h src/gapfill.h src/kfold.h | $(B)
+	$(CC) -O2 -ffp-contract=off -std=gnu11 -Wall -c $< -o $@
+$(B)/gapfill.o: src/gapfill.c src/gapfill.h src/octnum.h | $(B)
+	$(CC) -O2 -ffp-contract=off -std=gnu11 -c $< -o $@
+$(B)/octnum.o: src/octnum.c src/octnum.h src/octnum_tinv.inc | $(B)
+	$(CC) -O2 -ffp-contract=off -std=gnu11 -c $< -o $@
 
 $(B)/whiten.o: src/whiten.c src/whiten.h | $(B)
 	$(CC) $(WHITEN_CFLAGS) -c $< -o $@

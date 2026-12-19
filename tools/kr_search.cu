@@ -32,6 +32,9 @@
 #ifndef FOLD_CPU
 #include "../src/kfold_cuda.h"
 #endif
+#ifdef KR_TPSVETO
+#include "../src/tpsveto.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -376,6 +379,185 @@ static double mes_at(const float *c, const float *nn, long nsr, double cpd, int 
   return isfinite(best) ? best : NAN;
 }
 
+#ifdef KR_TPSVETO
+/* ---------------------------------------------------------------- NASA TPS veto loop (KR_TPS_VETO=1)
+   Port of fold_statistics_and_apply_vetoes.m / search_for_valid_detections and
+   locate_strongest_statistics.m (DR25: maxRemovedFeatureCount 2, maxFoldingLoopCount 1000); the per-
+   detection vetoes are src/tpsveto.c. Off by default: without KR_TPS_VETO the search is unchanged. */
+
+/* determine_range_of_asymmetric_peak (1-based MATLAB indices returned 0-based) */
+static void asym_range(const float *v, long n, double limit, long *lo, long *hi) {
+  double mn = INFINITY; int any = 0;
+  for (long i = 0; i < n; i++) if (v[i] > 0) { any = 1; if (v[i] < mn) mn = v[i]; }
+  if (!any) mn = 0;
+  long mi = 0; double mv = -INFINITY;
+  for (long i = 0; i < n; i++) { double x = (double)v[i] - mn; if (x >= mv) { mv = x; mi = i; } }   /* find_last_max_value */
+  double half = mv / 2;
+  long f = -1;   /* find(v(maxIndex:end) < half, 1) - 1: offset of the first sample below half the peak */
+  for (long i = mi; i < n; i++) if ((double)v[i] - mn < half) { f = i - mi; break; }
+  if (f >= 0) { if (f > limit) f = (long)limit; f = f + mi; }
+  else f = mi;
+  long b = -1;
+  for (long i = mi; i >= 0; i--) if ((double)v[i] - mn < half) { b = i; break; }
+  if (b >= 0) { if (b < mi - limit) b = (long)(mi - limit); }
+  else b = mi;
+  *lo = b; *hi = f;
+}
+/* index of the strongest value (MATLAB max: first) -- stand-in for locate_center_of_asymmetric_peak */
+/* largest SES of a fold (find_index_of_ses_added_to_yield_mes + max) and its 0-based super-resolution index */
+static int max_ses_of(const float *cf, const float *nf, long nsr, kf_q pq, kf_q lq, double *ms, int32_t *mi) {
+  int64_t cap = (int64_t)((double)nsr / kf_from_q(pq)) + 3; double m = 0;
+  int32_t *ix = (int32_t *)xmalloc((size_t)cap * 4); float *se = (float *)xmalloc((size_t)cap * 4);
+  int64_t ne = kf_find_ses(cf, nf, (int32_t)nsr, pq, lq, ix, se, cap, &m);
+  *ms = -INFINITY; *mi = -1;
+  for (int64_t j = 0; j < ne; j++) if (se[j] > *ms) { *ms = se[j]; *mi = ix[j]; }
+  free(ix); free(se);
+  return ne < 0 ? -1 : 0;
+}
+static long argmax_f(const float *v, long n) { long b = 0; for (long i = 1; i < n; i++) if (v[i] > v[b]) b = i; return b; }
+
+typedef struct { double mes; kf_q pq, lq; } vcand;
+static int vcand_cmp(const void *a, const void *b) {
+  double x = ((const vcand *)a)->mes, y = ((const vcand *)b)->mes; return (x < y) - (x > y);   /* descending */
+}
+
+/* locate_strongest_statistics on one duration's fold (per-period max MES mx[]), phases by kf_fold_phases */
+static int vlocate(const float *cf, const float *nf, long nsr, const double *per, int32_t np, const float *mx_in,
+                   double step, int minses, int maxloop, double thr, double tlen_sr, vcand **out) {
+  float *fs = (float *)xmalloc((size_t)np * sizeof(float)); memcpy(fs, mx_in, (size_t)np * sizeof(float));
+  long cap = 64, nl = 0; vcand *L = (vcand *)xmalloc((size_t)cap * sizeof(vcand));
+  int stillP = 1, nP = 0, above = 1; double minlatch = thr;
+  long pcap = 0; float *pm = NULL; kf_q *plg = NULL;
+  while (stillP && nP < maxloop) {
+    long ib = argmax_f(fs, np); double best = fs[ib];
+    if (nP == 0 && best < minlatch) above = 0;
+    if (best < minlatch && above) break;
+    double P = per[ib]; nP++;
+    int64_t nph = kf_num_phases(kf_to_q(P), kf_to_q(step));
+    if (nph > pcap) { pcap = nph; free(pm); free(plg); pm = (float *)xmalloc((size_t)pcap * 4); plg = (kf_q *)xmalloc((size_t)pcap * 8); }
+    int64_t got = kf_fold_phases(cf, nf, (int32_t)nsr, kf_to_q(P), kf_to_q(step), minses, pm, plg, pcap);
+    if (got < 0) got = 0;
+    double maxlag = (double)nsr - (minses - 1) * P - 1;
+    long last = -1;
+    for (long i = 0; i < got; i++) if (kf_from_q(plg[i]) <= maxlag) last = i;
+    long nphs = last + 1;
+    for (long i = 0; i < nphs; i++) if (isnan(pm[i])) pm[i] = 0;
+    int nPh = 0;
+    while (nphs > 0 && nPh < maxloop) {
+      long jb = argmax_f(pm, nphs); double bm = pm[jb];
+      if (bm < minlatch && nPh > 0) break;
+      nPh++;
+      if (nl == cap) { cap *= 2; L = (vcand *)realloc(L, (size_t)cap * sizeof(vcand)); if (!L) { fprintf(stderr, "kr_search: out of memory\n"); exit(3); } }
+      L[nl].mes = bm; L[nl].pq = kf_to_q(P); L[nl].lq = plg[jb]; nl++;
+      if (nl % maxloop == 0) {
+        vcand *tmp = (vcand *)xmalloc((size_t)nl * sizeof(vcand)); memcpy(tmp, L, (size_t)nl * sizeof(vcand));
+        qsort(tmp, (size_t)nl, sizeof(vcand), vcand_cmp); minlatch = tmp[maxloop - 1].mes; free(tmp);
+      }
+      double bl = kf_from_q(plg[jb]); long ed = 0; double bd = INFINITY;
+      for (long i = 0; i < nphs; i++) { double d = fabs(kf_from_q(plg[i]) - (bl + tlen_sr)); if (d < bd) { bd = d; ed = i; } }
+      long lo, hi; asym_range(pm, nphs, (double)(ed - jb), &lo, &hi);
+      for (long i = lo; i <= hi; i++) pm[i] = 0;
+      if (!above) break;
+    }
+    if (!above) break;
+    long ed = 0; double bd = INFINITY;
+    for (long i = 0; i < np; i++) { double d = fabs(per[i] - (P + tlen_sr)); if (d < bd) { bd = d; ed = i; } }
+    long lo, hi; asym_range(fs, np, (double)(ed - ib), &lo, &hi);
+    for (long i = lo; i <= hi; i++) fs[i] = 0;
+  }
+  free(fs); free(pm); free(plg);
+  long nint = 0;
+  qsort(L, (size_t)nl, sizeof(vcand), vcand_cmp);
+  for (long i = 0; i < nl; i++) nint += L[i].mes >= thr;
+  if (nint < 1) nint = 1;
+  if (nint > maxloop) nint = maxloop;
+  if (nint > nl) nint = nl;
+  *out = L;
+  return (int)nint;
+}
+
+typedef struct {
+  int cand, nev, nrem, exitc;        /* exitc: 0 done, 1 loop-count limit, 2 time limit */
+  double mes; kf_q pq, lq;
+  tv_result tv;
+} vres;
+
+/* fold one duration over its period grid (the same call as the search passes) */
+static int vfold(float *cf, float *nf, long nsr, const kf_q *pq, int32_t np, double step, int minses, float *mx, kf_q *lx, float *mn) {
+  double ms = 0; (void)ms;
+#ifdef FOLD_CPU
+  return kf_fold_periods(cf, nf, (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL);
+#else
+  return !(getenv("KR_FOLD_SCREEN") && !atoi(getenv("KR_FOLD_SCREEN")))
+    ? kfg_fold_periods_screen(cf, nf, (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL, &ms)
+    : kfg_fold_periods(cf, nf, (int32_t)nsr, pq, np, kf_to_q(step), minses, mx, lx, mn, NULL, NULL, NULL, NULL, NULL, &ms);
+#endif
+}
+
+/* search_for_valid_detections for one duration. mx/lx: this pass's fold of cf/nf (refolded here after a
+   feature removal, which zeroes cf/nf/wc/ses1 in place: the removal persists for later passes). */
+static void veto_duration(const tv_star *S, double dur, double cph, double cpd, float *cf, float *nf, double *wc,
+                          const double *ses1, long n, long nsr, const double *per, const kf_q *pq, int32_t np,
+                          double step, int minses, double thr, const float *mx0, int maxloop, int maxrem,
+                          double tmax, vres *R) {
+  memset(R, 0, sizeof *R); R->mes = -1;
+  float *mx = (float *)xmalloc((size_t)np * 4), *mn = (float *)xmalloc((size_t)np * 4);
+  kf_q *lx = (kf_q *)xmalloc((size_t)np * 8);
+  memcpy(mx, mx0, (size_t)np * 4);
+  double tlen = (double)lround(dur / 24.0 * cpd) * 3, t0 = now_s();
+  vcand last = {-1, 0, 0}; tv_result lastv; memset(&lastv, 0, sizeof lastv); lastv.rs = lastv.chi2stat = lastv.gofstat = NAN;
+  int complete = 0, removed = 0, it = 0;
+  while (!complete) {
+    if (it++ > 0 && vfold(cf, nf, nsr, pq, np, step, minses, mx, lx, mn)) { fprintf(stderr, "veto refold failed\n"); break; }
+    int nwant = removed < maxrem ? 1 : maxloop;
+    vcand *L = NULL;
+    int nL = vlocate(cf, nf, nsr, per, np, mx, step, minses, nwant, thr, tlen, &L);
+    if (nL < 1) { free(L); break; }
+    if (L[0].mes < thr) {   /* nothing above threshold (left): NASA latches this strongest sub-threshold value */
+      last = L[nL - 1]; memset(&lastv, 0, sizeof lastv); lastv.rs = lastv.chi2stat = lastv.gofstat = NAN;
+      complete = 1; free(L); break;
+    }
+    int i = 0;
+    while (!complete && i < nL) {
+      tv_result v;
+      if (tv_evaluate(S, dur, wc, cf, nf, nsr, L[i].pq, L[i].lq, L[i].mes, &v)) v.pass = 0;
+      R->nev++;
+      last = L[i]; lastv = v;
+      if (v.pass && L[i].mes >= thr && L[i].mes > R->mes) {
+        R->cand = 1; R->mes = L[i].mes; R->pq = L[i].pq; R->lq = L[i].lq; R->tv = v;
+        if (i == nL - 1 || R->mes >= L[i + 1].mes) complete = 1;
+      }
+      i++;
+      if (now_s() - t0 > tmax) { complete = 1; R->exitc = 2; }
+    }
+    if (i >= maxloop) R->exitc = R->exitc ? R->exitc : 1;
+    if (!complete && removed < maxrem) {
+      /* remove_feature: the strongest SES of the first candidate, if >= thr * sqrt(minSes): de-emphasize the
+         cadences around it where the (normal-resolution, unweighted) SES stays >= thr */
+      double msv; int32_t msi;
+      int ok = max_ses_of(cf, nf, nsr, L[0].pq, L[0].lq, &msv, &msi) == 0;
+      int fr = 0;
+      if (ok && msi >= 0 && msv >= thr * sqrt((double)minses)) {
+        long c1 = lround((double)(msi + 1) / 3.0);   /* round(indexHiRes / 3), 1-based */
+        if (c1 < 1) c1 = 1;
+        if (c1 > n) c1 = n;
+        long a = -1, b = -1;
+        for (long t = c1; t >= 1; t--) if (ses1[t - 1] < thr) { a = t; break; }
+        if (a < 0) a = 1;
+        for (long t = c1 + 1; t <= n; t++) if (ses1[t - 1] < thr) { b = t; break; }
+        if (b < 0) b = n;
+        for (long t = a; t <= b; t++) { wc[t - 1] = 0; for (int j = 0; j < 3; j++) { cf[3 * (t - 1) + j] = 0; nf[3 * (t - 1) + j] = 0; } }
+        fr = 1; removed++; R->nrem++;
+      }
+      if (!fr) maxrem = removed;
+    } else complete = 1;
+    free(L);
+  }
+  if (!R->cand) { R->mes = last.mes; R->pq = last.pq; R->lq = last.lq; R->tv = lastv; }
+  free(mx); free(mn); free(lx);
+}
+#endif
+
 /* KR_DUMP=path|dir (opt-in, for equivalence checks; tools/perf/compare_results.py --dump): the full-precision record of a
    run. Per (pass, duration) fold: FNV-1a 64 hashes of the float32 bits of every period's max MES, min MES and lag
    (quantised), so any single differing result bit changes the line; with KR_DUMP_ARRAYS=1 also every period's raw
@@ -472,6 +654,29 @@ int main(int argc, char **argv) {
              round(cpd * safemode), corrx * maxar);
   double *wsr_d = (double *)xmalloc((size_t)3 * n * sizeof(double));
   for (long i = 0; i < n; i++) { double w = to_weight(dp[i]); for (int j = 0; j < 3; j++) wsr_d[3 * i + j] = w; }
+  /* KR_TPS_VETO=1: NASA's veto loop after each fold (robust statistic, chi-square, removal of dominant
+     single events; tools/kr_search.cu veto_duration, src/tpsveto.c). Default off: nothing below changes. */
+  int veto = getenv("KR_TPS_VETO") && atoi(getenv("KR_TPS_VETO")) > 0;
+  const char *vcheck = getenv("KR_VETO_CHECK"); if (vcheck && !*vcheck) vcheck = NULL;
+#ifndef KR_TPSVETO
+  if (veto || vcheck) { fprintf(stderr, "kr_search: KR_TPS_VETO=1 but this build has no veto port (build with -DKR_TPSVETO)\n"); return 2; }
+#else
+  double **vwc = NULL, **vses1 = NULL; tv_star TS; memset(&TS, 0, sizeof TS);
+  int vmaxloop = 1000; double vtmax = 1800;
+  if (veto || vcheck) {
+    if (veto && getenv("KR_REWHITEN") && atoi(getenv("KR_REWHITEN")) > 0) { fprintf(stderr, "kr_search: KR_TPS_VETO with KR_REWHITEN is not supported\n"); return 2; }
+    if (getenv("KR_VETO_MAXLOOP")) vmaxloop = atoi(getenv("KR_VETO_MAXLOOP"));
+    if (getenv("KR_VETO_MAX_S")) vtmax = atof(getenv("KR_VETO_MAX_S"));
+    if (vmaxloop < 1) vmaxloop = 1;
+    vwc = (double **)xcalloc((size_t)ndur, sizeof(double *)); vses1 = (double **)xcalloc((size_t)ndur, sizeof(double *));
+    TS.ctx = ctx; TS.lab = lab; TS.n = (int)n; TS.flux = flux; TS.out = out; TS.ofill = ofill; TS.nf = (int)nf;
+    tv_default_gf_params(&TS.gfp); TS.gfp.maxArOrderLimit = maxar; TS.gfp.maxCorrelationWindowXFactor = corrx;
+    TS.cph = cph; TS.var_win_x = varx; TS.minses = minses; TS.seed = 0x5eed0000ULL + (uint64_t)kic;
+    TS.rs_thr = getenv("KR_VETO_RS") ? atof(getenv("KR_VETO_RS")) : 6.8;
+    TS.chi2_thr = getenv("KR_VETO_CHI2") ? atof(getenv("KR_VETO_CHI2")) : 7.0;
+    TS.gof_thr = getenv("KR_VETO_GOF") ? atof(getenv("KR_VETO_GOF")) : 6.8;
+  }
+#endif
   double *w = (double *)xmalloc((size_t)F * nb * nq * sizeof(double));
   double *ch = (double *)xmalloc((size_t)3 * n * sizeof(double)), *nh = (double *)xmalloc((size_t)3 * n * sizeof(double));
   double *c1 = (double *)xmalloc(n * sizeof(double)), *n1 = (double *)xmalloc(n * sizeof(double));
@@ -526,6 +731,12 @@ int main(int argc, char **argv) {
     /* keep this duration's fold inputs for the search passes below */
     cfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float));
     memcpy(cfs[k], cf, (size_t)3 * n * sizeof(float)); memcpy(nfs[k], nf2, (size_t)3 * n * sizeof(float));
+#ifdef KR_TPSVETO
+    if (veto || vcheck) {   /* this duration's cadence weights and normal-resolution SES (hi-res pulse 1, unweighted) */
+      vwc[k] = (double *)xmalloc((size_t)n * sizeof(double)); vses1[k] = (double *)xmalloc((size_t)n * sizeof(double));
+      for (long i = 0; i < n; i++) { vwc[k][i] = wsr_d[3 * i]; vses1[k][i] = ch[3 * i] / nh[3 * i]; }
+    }
+#endif
     /* injected signals through this duration's whitening coefficients and de-emphasis (corr is linear
        in the flux for fixed coefficients; the normalization depends on the coefficients only) */
     for (int j = 0; j < ninj; j++) {
@@ -650,6 +861,43 @@ int main(int argc, char **argv) {
   }
   free(inj);
   int grid_fail = 0;
+#ifdef KR_TPSVETO
+  /* KR_VETO_CHECK=<file>: the per-detection vetoes (src/tpsveto.c) at given ephemerides, on the unmasked
+     fold inputs, without the search. Lines "<dur_h> <period_d> <epoch_mjd> [tag]"; dur_h 0 = every duration
+     (the one with the largest MES is reported, as TPS's choice among durations). For each duration the lag
+     within +-3 samples (one cadence) of the epoch with the largest MES is used. Output:
+     vcheck <kic> <tag> <dur_h> <period_d> <epoch_mjd> <mes> ntr <k> stage <s> rs <x> chi2 <x> gof <x> pass <0|1> */
+  if (vcheck) {
+    FILE *vf = fopen(vcheck, "r");
+    if (!vf) { fprintf(stderr, "kr_search: cannot read KR_VETO_CHECK=%s\n", vcheck); return 2; }
+    char vl[512];
+    while (fgets(vl, sizeof vl, vf)) {
+      double vd, vP, vE; char tag[128] = "-";
+      if (sscanf(vl, "%lf %lf %lf %127s", &vd, &vP, &vE, tag) < 3 || !(vP > 0)) continue;
+      double bm = -INFINITY; long bk = -1; kf_q bpq = 0, blq = 0;
+      for (long k = 0; k < ndur; k++) {
+        if (!cfs[k] || (vd > 0 && fabs(durs[k] - vd) > 0.01)) continue;
+        double ps = vP * cpd * sr, c0 = (vE - orig[k]) * cpd * sr;
+        double lag0 = fmod(c0, ps); if (lag0 < 0) lag0 += ps;
+        int32_t cap = (int32_t)(nsr / ps) + 3;
+        int32_t *ix = (int32_t *)xmalloc((size_t)cap * 4); float *se = (float *)xmalloc((size_t)cap * 4);
+        for (int dd = -3; dd <= 3; dd++) {
+          double l = fmod(lag0 + dd, ps); if (l < 0) l += ps;
+          double m = NAN;
+          if (kf_find_ses(cfs[k], nfs[k], (int32_t)nsr, kf_to_q(ps), kf_to_q(l), ix, se, cap, &m) >= 0 && isfinite(m) &&
+              (m > bm || (m == bm && durs[k] > durs[bk]))) { bm = m; bk = k; bpq = kf_to_q(ps); blq = kf_to_q(l); }
+        }
+        free(ix); free(se);
+      }
+      if (bk < 0) { printf("vcheck %ld %s %.2f %.8f %.6f nan ntr 0 stage -2 rs nan chi2 nan gof nan pass 0\n", kic, tag, vd, vP, vE); continue; }
+      tv_result v;
+      if (tv_evaluate(&TS, durs[bk], vwc[bk], cfs[bk], nfs[bk], nsr, bpq, blq, bm, &v)) v.pass = 0;
+      printf("vcheck %ld %s %.2f %.8f %.6f %.4f ntr %d stage %d rs %.4f chi2 %.4f gof %.4f pass %d\n", kic, tag, durs[bk], vP,
+             orig[bk] + (kf_from_q(blq) / sr) / cpd, bm, v.ntr, v.stage, v.rs, v.chi2stat, v.gofstat, v.pass && bm >= thr);
+    }
+    fclose(vf);
+  }
+#endif
   /* KR_REWHITEN=1: after each detection, remove its transits from the flux and whiten again (DV's
      multiple-planet search gaps and refills the flux; masking the fold inputs alone keeps the removed
      planet in the whitening's noise estimate). Off by default (the frozen configuration). */
@@ -663,9 +911,16 @@ int main(int argc, char **argv) {
     fluxm = (double *)xmalloc((size_t)n * sizeof(double)); memcpy(fluxm, flux, (size_t)n * sizeof(double));
     repl = (unsigned char *)xcalloc((size_t)n, 1); rbuf = (double *)xmalloc((size_t)n * sizeof(double));
   }
+#ifdef KR_TPSVETO
+  double vb_mes = -1, vb_p = 0, vb_e = 0, vb_d = 0;
+#endif
   for (int pass = 1; pass <= maxpass; pass++) {
     double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
     long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
+#ifdef KR_TPSVETO
+    double rb_mes = -1, rb_p = 0, rb_e = 0, rb_d = 0, rb_pc = 0, rb_lag = 0; long rb_k = -1; kf_q rb_pq = 0, rb_lq = 0;
+    int vno_det = 0; tv_result pb_tv; memset(&pb_tv, 0, sizeof pb_tv);
+#endif
     for (long k = 0; k < ndur; k++) {
       if (!cfs[k]) continue;
       double dur = durs[k], step; int32_t np;
@@ -728,12 +983,38 @@ int main(int argc, char **argv) {
            down with a strict improvement test */
         if (mx[bi] > best_mes || (mx[bi] == best_mes && dur > best_d)) { best_mes = mx[bi]; best_p = pd; best_e = ep; best_d = dur; }
       }
+#ifdef KR_TPSVETO
+      if (veto) {
+        if (mx[bi] > rb_mes || (mx[bi] == rb_mes && dur > rb_d)) {
+          rb_mes = mx[bi]; rb_p = pd; rb_e = ep; rb_d = dur; rb_pc = per[bi]; rb_lag = kf_from_q(lx[bi]); rb_k = k; rb_pq = pq[bi]; rb_lq = lx[bi];
+        }
+        vres R;
+        double tvs = now_s();
+        veto_duration(&TS, dur, cph, cpd, cfs[k], nfs[k], vwc[k], vses1[k], n, nsr, per, pq, np, step, minses, thr, mx,
+                      vmaxloop, 2, vtmax, &R);
+        double vp = kf_from_q(R.pq) / (sr * cpd), ve = orig[k] + (kf_from_q(R.lq) / sr) / cpd;
+        printf("vfold %ld %d %.2f %.4f %.8f %.6f %d rs %.4f chi2 %.4f gof %.4f ntr %d stage %d evals %d removed %d exit %d s %.1f\n",
+               kic, pass, dur, R.mes, vp, ve, R.cand, R.tv.rs, R.tv.chi2stat, R.tv.gofstat, R.tv.ntr, R.tv.stage, R.nev, R.nrem,
+               R.exitc, now_s() - tvs);
+        if (R.cand && (R.mes > pb_mes || (R.mes == pb_mes && dur > pb_d))) {
+          pb_mes = R.mes; pb_p = vp; pb_e = ve; pb_d = dur; pb_pc = kf_from_q(R.pq); pb_lag = kf_from_q(R.lq);
+          pb_k = k; pb_pq = R.pq; pb_lq = R.lq; pb_tv = R.tv;
+        }
+      } else
+#endif
       if (mx[bi] > pb_mes || (mx[bi] == pb_mes && dur > pb_d)) {
         pb_mes = mx[bi]; pb_p = pd; pb_e = ep; pb_d = dur; pb_pc = per[bi]; pb_lag = kf_from_q(lx[bi]);
         pb_k = k; pb_pq = pq[bi]; pb_lq = lx[bi];
       }
       free(per); free(pq); free(mx); free(mn); free(lx);
     }
+#ifdef KR_TPSVETO
+    if (veto && pb_mes < 0 && rb_mes >= 0) {   /* no duration passes the vetoes: report the raw winner, no detection */
+      pb_mes = rb_mes; pb_p = rb_p; pb_e = rb_e; pb_d = rb_d; pb_pc = rb_pc; pb_lag = rb_lag; pb_k = rb_k; pb_pq = rb_pq; pb_lq = rb_lq;
+      vno_det = 1;
+    }
+    if (veto && pass == 1 && !vno_det) { vb_mes = pb_mes; vb_p = pb_p; vb_e = pb_e; vb_d = pb_d; }
+#endif
     if (pb_mes < 0) break;
     /* the winner's single events, now and on the original (unmasked) inputs: number counting,
        largest SES, MES without the largest event, MES and events without earlier masks, and the
@@ -757,6 +1038,14 @@ int main(int argc, char **argv) {
     double masked = npos0[pb_k] > 0 ? 1.0 - (double)npos / (double)npos0[pb_k] : 0;
     free(eidx); free(eses);
     int det = pb_mes >= thr;               /* the decision this program acts on (float MES vs double threshold) */
+#ifdef KR_TPSVETO
+    if (veto) {
+      if (vno_det) det = 0;
+      printf("tce %ld %d %.2f %.6f %.8f %.6f %ld %.4f %.4f det %d mes_unmasked %.4f events_unmasked %ld masked_frac %.4f"
+             " veto %d rs %.4f chi2 %.4f gof %.4f\n", kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo, det, mes0,
+             (long)nev0, masked, !vno_det, pb_tv.rs, pb_tv.chi2stat, pb_tv.gofstat);
+    } else
+#endif
     printf("tce %ld %d %.2f %.6f %.8f %.6f %ld %.4f %.4f det %d mes_unmasked %.4f events_unmasked %ld masked_frac %.4f\n",
            kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo, det, mes0, (long)nev0, masked);
     if (dumpf) fprintf(dumpf, "tce %ld %d %.2f %.9g %.17g %.17g %ld %.17g %.17g det %d mes_unmasked %.17g events_unmasked %ld masked_frac %.17g\n",
@@ -798,6 +1087,10 @@ int main(int argc, char **argv) {
   const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations" : grid_fail ? "grid-cap"
                      : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : no_fold ? "no-fold" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
+#ifdef KR_TPSVETO
+  if (veto && vb_mes >= 0) printf("vbest %ld %.2f %.4f %.8f %.6f\n", kic, vb_d, vb_mes, vb_p, vb_e);   /* NASA's TCE (nasatce) */
+  if (veto || vcheck) { for (long k = 0; k < ndur; k++) { free(vwc[k]); free(vses1[k]); } free(vwc); free(vses1); }
+#endif
   if (dumpf) { fprintf(dumpf, "best %ld %.2f %.9g %.17g %.17g\n", kic, best_d, best_mes, best_p, best_e); if (fclose(dumpf)) return 2; }
   printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
          " nonfinite_stats %d gpu_wait_s %.1f\n", kic, status, now_s() - tw0 - fold_s - gpu_wait, fold_s, maxdrop, maxflare,
