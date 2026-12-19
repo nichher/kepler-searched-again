@@ -52,3 +52,26 @@ is reproduced in the pull-request description when one is opened.
 - Periods below about 1 d have too few null phases; those features are missing there and the trees fall back on the rest.
 - The score is trained with balanced classes on near-threshold rows: it ranks planet-like against noise-like, it is not
   a probability that a candidate is real.
+
+## v3.1 retrained on the full feature run (workflow run 50443115296, 16/16 shards)
+All 5,763 labelled rows and 1,785 injections now have the full `e_*` features. Same model class (monotone boosted trees, 25
+features, v2.6.3 pass AND score >= thr), injections as positives (1,144 injection + confirmed positives, 780 noise negatives),
+development + validation + flipped only, out-of-fold by star; the locked DR25 test split was not used (injections on
+test-split stars are held out and only scored). Threshold rule as before: largest out-of-fold threshold losing at most 3 of
+the 305 v2.6.3-passing confirmed planets (thr 0.535).
+
+| dev+val+flipped, out-of-fold | v2.6.3 | v3 | v3.1 (partial run) | v3.1 full |
+|---|---|---|---|---|
+| Confirmed kept (of 305 v2.6.3 passes) | 305 | 302 | 302 | 302 |
+| FPs passed | 54 | 41 | 44 | 43 |
+| Inverted false alarms passed | 9 | 1 | 2 | 2 |
+| Flipped passed (of 715) | 4 | 2 | 3 | 4 |
+| Injections kept (976 pass v2.6.3) | 976 | 913 | n/a | 963 |
+| Injections SNR < 12 and P >= 50 d kept (of 79) | 79 | 49 | 19/20 | 75 |
+| Held-out test-split injections kept (of 312) | 312 | 290 | n/a | 308 |
+
+With more injection positives the model gives up the flipped-pass gain at the same planet-loss budget: flipped 4 (21.4 per
+200k stars, Garwood 5.8-54.8), the same as v2.6.3. Inverted and FP passes still fall (9 -> 2, 54 -> 43). Raising the threshold to
+0.8 gives flipped 1 (5.4 per 200k, 0.1-29.8) but loses 7 more confirmed planets and 6 more injections. The exported trees are
+`tools/analysis/vet_v3/data/model_v31.json` (`combine.export_gb_json` / `predict_gb_json`, numpy only, matches scikit-learn to
+1e-16). NST and the search-stage veto outputs are not features yet.

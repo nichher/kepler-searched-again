@@ -169,6 +169,16 @@ def test_gb_is_monotone():
     assert 0 <= cb.predict(m, [dict()])[0] <= 1
 
 
+def test_gb_json_export_matches_sklearn():
+    pytest.importorskip('sklearn')
+    import json
+    rows, y = _toy(1500, seed=5)
+    m = cb.fit_gb(rows, y, feats=['snr', 'max_frac', 'n_tr', 'ses_kurt'])
+    j = json.loads(json.dumps(cb.export_gb_json(m)))
+    test = rows[:200] + [dict(snr=8.0)]   # last row: missing values
+    assert np.allclose(cb.predict(m, test), cb.predict_gb_json(j, test), atol=1e-9)
+
+
 def test_central_duration_ratio():
     # Sun-like star (1.408 g/cm3), 1 yr: the central transit lasts 13 h
     assert cb.dur_ratio_c(365.25, 13.0, 1.408) == pytest.approx(1.0)

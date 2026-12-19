@@ -162,6 +162,43 @@ def predict(model, rows):
     return 1 / (1 + np.exp(-(model['intercept'] + X @ np.asarray(model['coef']))))
 
 
+def export_gb_json(model, path=None):
+    """Export a fit_gb model to plain JSON (trees as parallel arrays) so the vetter can score with numpy only."""
+    est = model['est']
+    trees = []
+    for it in est._predictors:
+        nd = it[0].nodes
+        trees.append(dict(feature=[int(x) for x in nd['feature_idx']], thr=[float(x) for x in nd['num_threshold']],
+                          left=[int(x) for x in nd['left']], right=[int(x) for x in nd['right']],
+                          miss_left=[bool(x) for x in nd['missing_go_to_left']], leaf=[bool(x) for x in nd['is_leaf']],
+                          value=[float(x) for x in nd['value']]))
+    out = dict(version=model.get('version', 'v3.1'), kind='gb-json', feats=list(model['feats']),
+               baseline=float(np.ravel(est._baseline_prediction)[0]), trees=trees, thr=model.get('thr'), mode=model.get('mode', 'gate'))
+    if path:
+        with open(path, 'w') as fh:
+            json.dump(out, fh, separators=(',', ':'))
+    return out
+
+
+def predict_gb_json(model, rows):
+    """numpy-only scoring of a model exported by export_gb_json (same probabilities as sklearn's predict_proba)."""
+    X = transform(rows, model['feats'])
+    raw = np.full(len(X), model['baseline'])
+    for t in model['trees']:
+        feat = np.asarray(t['feature']); thr = np.asarray(t['thr']); left = np.asarray(t['left']); right = np.asarray(t['right'])
+        ml = np.asarray(t['miss_left'], bool); leaf = np.asarray(t['leaf'], bool); val = np.asarray(t['value'])
+        node = np.zeros(len(X), int)
+        for _ in range(64):
+            act = ~leaf[node]
+            if not act.any():
+                break
+            idx = np.where(act)[0]; nn = node[idx]; x = X[idx, feat[nn]]
+            go_left = np.where(np.isnan(x), ml[nn], x <= thr[nn])
+            node[idx] = np.where(go_left, left[nn], right[nn])
+        raw += val[node]
+    return 1 / (1 + np.exp(-raw))
+
+
 def star_folds(groups, k=5, seed=20261218):
     g = np.asarray(groups); u = np.unique(g)
     rng = np.random.RandomState(seed); rng.shuffle(u)
