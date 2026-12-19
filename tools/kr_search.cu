@@ -3,10 +3,11 @@
  * de-emphasis inputs). Steps, each mirroring NASA's TPS (DR25 configuration):
  *   1. whitening + hi-res correlation/normalization for every trial duration (src/whiten.c, the
  *      port of compute_cdpp_time_series' per-duration work);
- *   2. detect_pixel_sensitivity_dropouts' dropout / flare statistics (step pulses through the same
- *      whitening). DR25's pixelSensitivityDropoutThreshold is 1e6, so a dropout or flare can only
- *      be flagged where a statistic exceeds 1e6; the star is then reported (status "dropout-check")
- *      for NASA's Octave path instead of porting the rest of that routine;
+ *   2. detect_pixel_sensitivity_dropouts (SPSD): dropout / flare statistics (step pulses through the same
+ *      whitening). DR25's pixelSensitivityDropoutThreshold is 1e6, so only a star with a statistic above
+ *      1e6 goes on to the rest of NASA's routine (src/spsd.h: detection, transit veto, widening, false-
+ *      detection removal); its SPSD cadences are then de-emphasised with the gaps and outliers and the
+ *      fold inputs rebuilt (line "spsd <kic> cadences <k> clusters <c>"). Every other star is unchanged;
  *   3. initialize_deemphasis_weights -> populate_deemphasis_weight -> apply_deemphasis_weights;
  *   4. the fold over NASA's period grid (GPU kfold), as tools/fold_star.cu.
  * Usage: kr_search <dump dir> [threshold]   env KR_DUMP_FOLD=dir: also write the fold inputs.
@@ -16,8 +17,8 @@
  *     strongest detection of each search pass
  *     (after each pass with MES >= threshold, that signal's transits are zero-weighted; KR_PASSES, default 6)
  *   star <kic> <status> whiten_s <s> fold_s <s> max_dropout_stat <x> max_flare_stat <x> invalid_durations <k>
- *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (NASA's dropout path
- *     needed) | unsupported-zero-crossing. Only "ok" results are final.
+ *     nonfinite_stats <k>; status ok | fold-input | no-valid-durations | dropout-check (the SPSD port
+ *     failed on this star) | unsupported-zero-crossing. Only "ok" results are final.
  * peak lines: up to 5 local maxima per duration with MES >= KR_PEAK_MIN (default: the threshold).
  * ses lines (KR_SES_PEAKS=N only): the N strongest single events per duration, see below.
  * injmes lines (KR_INJ_FILE=<table>.inject only, injection runs): for each "inj kic P t0 depth dur [mes]"
@@ -29,6 +30,7 @@
  *        within one cadence of the injected epoch. E is nan when the signal file is missing or unusable. */
 #include "../src/kfold.h"
 #include "../src/whiten.h"
+#include "../src/spsd.h"
 #ifndef FOLD_CPU
 #include "../src/kfold_cuda.h"
 #endif
@@ -408,7 +410,8 @@ static int search_one(int argc, char **argv) {
   FILE *m = fopen(path, "r");
   if (!m) { perror(path); return 2; }
   long kic = 0; int ncad = 0, sr = 3, minses = 3, disc_r = 0, disc_c = 0, zero_cross = -1;
-  double cph = 0, cpd = 0, t0 = 0, t0s = NAN, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7;
+  double cph = 0, cpd = 0, t0 = 0, t0s = NAN, rho = 0.95, tweak = 12, safemode = 2, maxar = 25, corrx = 5, dthr = 1e6, varx = 7, tthr = 7.1, spsd_mf = 1.5, spsd_so = 3.0, spsd_cp = 1;
+  int is_k2 = 0;
   while (fgets(line, sizeof line, m)) {
     if (sscanf(line, "%63s", key) != 1) continue;
     if (!strcmp(key, "kic")) sscanf(line, "%*s %ld", &kic);
@@ -426,10 +429,17 @@ static int search_one(int argc, char **argv) {
     else if (!strcmp(key, "max_corr_win_x")) sscanf(line, "%*s %lf", &corrx);
     else if (!strcmp(key, "dropout_thr")) sscanf(line, "%*s %lf", &dthr);
     else if (!strcmp(key, "var_win_x")) sscanf(line, "%*s %lf", &varx);
+    else if (!strcmp(key, "transit_thr")) sscanf(line, "%*s %lf", &tthr);
+    else if (!strcmp(key, "medfilt_window_days")) sscanf(line, "%*s %lf", &spsd_mf);
+    else if (!strcmp(key, "medfilt_standoff_days")) sscanf(line, "%*s %lf", &spsd_so);
+    else if (!strcmp(key, "cluster_proximity")) sscanf(line, "%*s %lf", &spsd_cp);
+    else if (!strcmp(key, "campaign")) is_k2 = 1;
     else if (!strcmp(key, "disc_shape")) sscanf(line, "%*s %d %d", &disc_r, &disc_c);
     else if (!strcmp(key, "zero_cross")) sscanf(line, "%*s %d", &zero_cross);
   }
   fclose(m);
+  /* KR_SPSD_THR (tests only): override pixelSensitivityDropoutThreshold so the SPSD path runs on any star */
+  if (getenv("KR_SPSD_THR") && *getenv("KR_SPSD_THR")) dthr = atof(getenv("KR_SPSD_THR"));
   if (sr != 3 || !ncad || !cph) { fprintf(stderr, "%ld: unsupported meta\n", kic); return 2; }
   /* reaction-wheel zero-crossing de-weighting (off in DR25) is not ported: refuse rather than ignore it */
   if (zero_cross != 0) { printf("star %ld unsupported-zero-crossing\n", kic); return 3; }
@@ -485,6 +495,11 @@ static int search_one(int argc, char **argv) {
   int status_ok = 1, n_invalid = 0, n_stat_nonfinite = 0, n_valid = 0;
   const char *dumpdir = getenv("KR_DUMP_FOLD");
   float **cfs = (float **)xcalloc((size_t)ndur, sizeof(float *)), **nfs = (float **)xcalloc((size_t)ndur, sizeof(float *));
+  /* SPSD (detect_pixel_sensitivity_dropouts): per-cadence statistics of every duration, reduced on the fly */
+  spsd_acc sacc;
+  if (spsd_acc_init(&sacc, n, dthr, tthr)) { fprintf(stderr, "kr_search: out of memory (spsd)\n"); exit(3); }
+  double *sph = (double *)xmalloc((size_t)3 * n * sizeof(double)), *sdrop = (double *)xmalloc(n * sizeof(double));
+  double *sflare = (double *)xmalloc(n * sizeof(double)), *strans = (double *)xmalloc(n * sizeof(double));
   for (long k = 0; k < ndur; k++) {
     double dur = durs[k];
     int width = wh_pulse_width(cph, dur), vw = wh_variance_window(width, varx);
@@ -503,10 +518,22 @@ static int search_one(int argc, char **argv) {
         n_stat_nonfinite += src;   /* non-finite values: NaN counts as 0, +Inf exceeds any threshold */
         for (long i = 0; i < n; i++) {
           double v = c1[i] / n1[i];
+          sph[(size_t)j * n + i] = v;
           if (isnan(v)) v = 0;
           if (sign > 0) { if (v > maxdrop) maxdrop = v; } else { if (v > maxflare) maxflare = v; }
         }
       }
+      double *dst = sign > 0 ? sdrop : sflare;   /* max over the phases ignoring NaN, then NaN -> 0 (NASA) */
+      for (long i = 0; i < n; i++) dst[i] = spsd_nanmax3(sph[i], sph[n + i], sph[2 * n + i]);
+    }
+    /* transit statistic: max over the 3 hi-res samples of corr/norm, NaN -> 0 */
+    for (long i = 0; i < n; i++)
+      strans[i] = spsd_nanmax3(ch[3 * i] / nh[3 * i], ch[3 * i + 1] / nh[3 * i + 1], ch[3 * i + 2] / nh[3 * i + 2]);
+    spsd_acc_add(&sacc, sdrop, sflare, strans);
+    if (getenv("KR_SPSD_DUMP") && *getenv("KR_SPSD_DUMP")) {   /* tests: per-duration statistics for the Octave reference */
+      const char *sd = getenv("KR_SPSD_DUMP"); char p[1024]; mkdir(sd, 0755);
+      const char *nm[3] = {"drop", "flare", "trans"}; const double *ar[3] = {sdrop, sflare, strans};
+      for (int q = 0; q < 3; q++) { snprintf(p, sizeof p, "%s/%s.f64", sd, nm[q]); FILE *f = fopen(p, k ? "ab" : "wb"); if (f) { fwrite(ar[q], 8, n, f); fclose(f); } }
     }
     if (bad) { n_invalid++; printf("fold %ld %.2f invalid\n", kic, dur); continue; }
     /* apply_deemphasis_weights, then NASA's fold_periods squares the normalization */
@@ -536,6 +563,76 @@ static int search_one(int argc, char **argv) {
     if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, dur, (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
     else n_valid++;
   }
+  /* NASA's dropout path (detect_pixel_sensitivity_dropouts, then initialize_deemphasis_weights): only
+     reached when a dropout or flare statistic exceeds pixelSensitivityDropoutThreshold (1e6 in DR25), so
+     nothing below runs, and the output is unchanged, for any star that never reaches it. The flagged
+     cadences join the de-emphasised ones and every duration's fold inputs are rebuilt with the new
+     weights (the whitening itself does not depend on them). */
+  long spsd_ncad = -1, spsd_nclu = 0;
+  int spsd_fail = 0;
+  if (maxdrop > dthr || maxflare > dthr) {
+    unsigned char *scad = (unsigned char *)xmalloc(n);
+    /* NASA passes tpsResults(:,1).detrendedFluxTimeSeries (flux.f64 of a Kepler dump). A K2 dump's flux
+       still carries its positive outliers (k2_dump.py leaves the haircut to the whitening's outlier
+       fill), so apply that fill here to get the same post-haircut series. */
+    double *dflux = (double *)xmalloc(n * sizeof(double));
+    memcpy(dflux, flux, n * sizeof(double));
+    if (is_k2) for (long i = 0, m = 0; i < n; i++) if (out[i]) { if (m < nf) dflux[i] = ofill[m]; m++; }
+    spsd_ncad = spsd_cadences(&sacc, dflux, cpd, spsd_mf, spsd_so, (long)spsd_cp, scad);
+    if (getenv("KR_SPSD_DUMP") && *getenv("KR_SPSD_DUMP")) {
+      char p[1024]; FILE *f;
+      snprintf(p, sizeof p, "%s/dflux.f64", getenv("KR_SPSD_DUMP")); if ((f = fopen(p, "wb"))) { fwrite(dflux, 8, n, f); fclose(f); }
+      snprintf(p, sizeof p, "%s/cadences_c.u8", getenv("KR_SPSD_DUMP")); if ((f = fopen(p, "wb"))) { fwrite(scad, 1, n, f); fclose(f); }
+      snprintf(p, sizeof p, "%s/params.txt", getenv("KR_SPSD_DUMP"));
+      if ((f = fopen(p, "w"))) { fprintf(f, "%.17g %.17g %.17g %.17g %.17g %.17g %ld\n", dthr, tthr, cpd, spsd_mf, spsd_so, spsd_cp, ndur); fclose(f); }
+    }
+    free(dflux);
+    if (spsd_ncad < 0) spsd_fail = 1;
+    else if (spsd_ncad > 0) {
+      for (long i = 0; i < n; i++) if (scad[i] && (i == 0 || !scad[i - 1])) spsd_nclu++;
+      double *pos2 = (double *)xmalloc((size_t)(np_ + spsd_ncad) * sizeof(double));
+      long np2 = 0;
+      for (long i = 0; i < np_; i++) pos2[np2++] = pos[i];
+      for (long i = 0; i < n; i++) if (scad[i]) pos2[np2++] = (double)(i + 1);
+      memcpy(dp, dp0, n * sizeof(double));
+      deemphasis(dp, (int)n, gap, ng, fill, nfi, outl, nou, pos2, np2, disc, nd, disc_c == 1 || nd <= 1, tweak,
+                 round(cpd * safemode), corrx * maxar);
+      free(pos2);
+      for (long i = 0; i < n; i++) { double wt = to_weight(dp[i]); for (int j = 0; j < 3; j++) wsr_d[3 * i + j] = wt; }
+      status_ok = 1; n_valid = 0;
+      for (long k = 0; k < ndur; k++) {
+        int width = wh_pulse_width(cph, durs[k]), vw = wh_variance_window(width, varx);
+        free(cfs[k]); cfs[k] = NULL; free(nfs[k]); nfs[k] = NULL;
+        if (wh_whitening_coefficients(&st, vw, w)) { fprintf(stderr, "%ld: whitening failed\n", kic); return 1; }
+        if (wh_hires(&st, w, width, ch, nh)) continue;                 /* invalid duration, as above */
+        for (long i = 0; i < 3 * n; i++) {
+          double wv = wsr_d[i];
+          cf[i] = (float)(ch[i] * wv);
+          nf2[i] = wv == 0 ? 0.0f : (float)(nh[i] * nh[i]);
+        }
+        if (dumpdir) {
+          char p[1024];
+          snprintf(p, sizeof p, "%s/d%02ld_corr.f32", dumpdir, k + 1); FILE *f = fopen(p, "wb"); fwrite(cf, 4, 3 * n, f); fclose(f);
+          snprintf(p, sizeof p, "%s/d%02ld_norm.f32", dumpdir, k + 1); f = fopen(p, "wb"); fwrite(nf2, 4, 3 * n, f); fclose(f);
+        }
+        cfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float)); nfs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float));
+        memcpy(cfs[k], cf, (size_t)3 * n * sizeof(float)); memcpy(nfs[k], nf2, (size_t)3 * n * sizeof(float));
+        for (int j = 0; j < ninj; j++) {
+          if (!inj[j].have_sig) continue;
+          free(inj[j].cs[k]); inj[j].cs[k] = NULL;
+          if (wh_hires(&inj[j].st, w, width, ch, nh)) continue;
+          inj[j].cs[k] = (float *)xmalloc((size_t)3 * n * sizeof(float));
+          for (long i = 0; i < 3 * n; i++) inj[j].cs[k][i] = (float)(ch[i] * wsr_d[i]);
+        }
+        int64_t badin = kf_check_inputs(cfs[k], nfs[k], (int32_t)(3 * n));
+        if (badin) { fprintf(stderr, "%ld %.2f: invalid fold input at %lld\n", kic, durs[k], (long long)badin - 1); status_ok = 0; free(cfs[k]); cfs[k] = NULL; }
+        else n_valid++;
+      }
+    }
+    free(scad);
+    printf("spsd %ld cadences %ld clusters %ld%s\n", kic, spsd_ncad, spsd_nclu, spsd_fail ? " failed" : "");
+  }
+  spsd_acc_free(&sacc); free(sph); free(sdrop); free(sflare); free(strans);
   /* Time origin of lag 0 for each duration, as NASA's initialize_search_start_cadence_timestamp:
      the middle of the first cadence for an odd pulse width in cadences, its start for an even width
      (older dumps without t0start_mjd: start = middle - half a cadence). */
@@ -778,7 +875,7 @@ static int search_one(int argc, char **argv) {
   for (long k = 0; k < ndur; k++) { free(cfs[k]); free(nfs[k]); }
   free(cfs); free(nfs);
   const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations" : grid_fail ? "grid-cap"
-                     : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : no_fold ? "no-fold" : "ok";
+                     : spsd_fail ? "dropout-check" : no_fold ? "no-fold" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
   if (g_batch) {   /* a batch process searches many stars: give this one's memory back */
     free(flux); free(qlab); free(oind); free(ofill); free(pos); free(gap); free(fill); free(outl); free(disc);

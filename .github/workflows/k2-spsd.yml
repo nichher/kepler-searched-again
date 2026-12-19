@@ -1,0 +1,118 @@
+name: K2 SPSD port - tests and rerun of the dropout-check star-campaigns (free runners)
+# Push to branch k2-dropout. units: src/spsd.h against NASA's own subfunctions (Octave), Kepler outputs
+# unchanged; rerun: the 259 K2 star-campaigns that stopped at "dropout-check" (tools/k2/spsd_jobs.txt) with
+# the port, NASA's Octave reference on their statistics, flipped and injected copies (results encrypted to
+# tools/k2/spsd_pub.pem: star-level results stay private); known: confirmed K2 planets, old vs new code and the
+# SPSD path forced on (KR_SPSD_THR).
+on:
+  push:
+    branches: [k2-dropout]
+    paths: ['.github/workflows/k2-spsd.yml', 'src/spsd.h', 'tools/kr_search.cu', 'scripts/k2/spsd_rerun.sh', 'tools/k2/spsd_*', 'tests/octave/spsd/**']
+  workflow_dispatch:
+env:
+  BASE_COMMIT: 9b800cc7
+jobs:
+  units:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential octave octave-statistics octave-signal libfftw3-dev
+      - uses: actions/cache@v4
+        with:
+          path: third_party/kepler-pipeline
+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+      - name: Build (new and base)
+        run: |
+          scripts/get_nasa_code.sh
+          make build/kr_search_cpu && gcc -O2 -std=gnu11 -o build/spsd_driver tests/octave/spsd/spsd_driver.c -lm
+          git worktree add -f /tmp/base $BASE_COMMIT && make -C /tmp/base build/kr_search_cpu && cp /tmp/base/build/kr_search_cpu build/kr_search_base
+      - name: spsd.h vs NASA subfunctions (Octave, random light curves)
+        run: |
+          octave-cli -q --eval "addpath('tests/octave/spsd'); spsd_units(500, 3)" 2>/dev/null | grep '^spsd_units' | tee units.txt
+      - name: Kepler path unchanged (Kepler-7 dump; fold inputs and all output lines, timings excluded)
+        run: |
+          export OMP_NUM_THREADS=4 KR_GPU_LOCK_DIR=none
+          norm() { sed -E 's/(whiten_s|fold_s|gpu_wait_s) [0-9.]+/\1 X/g' "$1"; }
+          d=tests/data/k7_stitch
+          KR_DUMP_FOLD=/tmp/fa build/kr_search_base $d 7.1 > /tmp/a.txt 2>/dev/null; KR_DUMP_FOLD=/tmp/fb build/kr_search_cpu $d 7.1 > /tmp/b.txt 2>/dev/null
+          diff -rq /tmp/fa /tmp/fb && echo "fold inputs identical ($(ls /tmp/fa | wc -l) files)" | tee -a units.txt
+          diff <(norm /tmp/a.txt) <(norm /tmp/b.txt) && echo "kepler-7 output identical: $(wc -l < /tmp/a.txt) lines, $(grep -c '^tce' /tmp/a.txt) tce" | tee -a units.txt
+          grep -E '^(tce|star)' /tmp/b.txt | head -3
+          for t in 1 2 3; do s=$(date +%s.%N); KR_NO_FOLD=1 build/kr_search_base $d 7.1 >/dev/null 2>&1; m=$(date +%s.%N); KR_NO_FOLD=1 build/kr_search_cpu $d 7.1 >/dev/null 2>&1; e=$(date +%s.%N)
+            echo "timing whitening+stats (no fold) base $(echo "$m - $s" | bc) s new $(echo "$e - $m" | bc) s" | tee -a units.txt; done
+      - uses: actions/upload-artifact@v4
+        with: {name: units, path: units.txt}
+  rerun:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: {shard: [0, 1, 2, 3, 4, 5, 6, 7]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential octave octave-statistics octave-signal libfftw3-dev python3-numpy python3-astropy bc
+      - uses: actions/cache@v4
+        with:
+          path: third_party/kepler-pipeline
+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+      - name: Build (new and base)
+        run: |
+          scripts/get_nasa_code.sh
+          make build/kr_search_cpu
+          git worktree add -f /tmp/base $BASE_COMMIT && make -C /tmp/base build/kr_search_cpu && cp /tmp/base/build/kr_search_cpu build/kr_search_base
+      - name: Rerun shard (output private)
+        run: |
+          awk -v s=${{ matrix.shard }} 'NR % 8 == s' tools/k2/spsd_jobs.txt > /tmp/jobs
+          P=4 scripts/k2/spsd_rerun.sh /tmp/jobs /tmp/out > /tmp/log.txt 2>&1; tail -1 /tmp/log.txt
+          tar czf /tmp/out.tgz -C /tmp out /tmp/log.txt && rm -rf /tmp/out
+          openssl rand -hex 32 > /tmp/k && openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/out.tgz -out enc.bin -pass file:/tmp/k
+          openssl pkeyutl -encrypt -pubin -inkey tools/k2/spsd_pub.pem -in /tmp/k -out key.bin && rm -f /tmp/k /tmp/out.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 'rerun-${{ matrix.shard }}'
+          path: |
+            enc.bin
+            key.bin
+  known:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: {shard: [0, 1]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential libfftw3-dev python3-numpy python3-astropy
+      - name: Build (new and base)
+        run: |
+          make build/kr_search_cpu
+          git worktree add -f /tmp/base $BASE_COMMIT && make -C /tmp/base build/kr_search_cpu && cp /tmp/base/build/kr_search_cpu build/kr_search_base
+      - name: Known planets (NASA k2pandc, confirmed, P 1-20 d, 30 by a fixed shuffle)
+        run: |
+          curl -sSf --retry 3 -o /tmp/k2pandc.csv "https://exoplanetarchive.ipac.caltech.edu/TAP/sync?query=select+epic_hostname,pl_name,pl_orbper,pl_tranmid,disposition+from+k2pandc&format=csv"
+          python3 -I - <<'PY' > /tmp/kjobs
+          import csv, gzip, random
+          jobs = {}
+          for l in gzip.open('tools/k2/k2_jobs.txt.gz', 'rt'):
+              w = l.split()
+              if w: jobs.setdefault(int(w[0]), l.strip())
+          seen, sel = set(), []
+          for r in csv.DictReader(open('/tmp/k2pandc.csv')):
+              h = r['epic_hostname'] or ''
+              if r['disposition'] != 'CONFIRMED' or 'EPIC' not in h or not r['pl_orbper']: continue
+              e = int(''.join(c for c in h.split('EPIC')[1] if c.isdigit())[:9])
+              if 1 <= float(r['pl_orbper']) <= 20 and e in jobs and e not in seen: seen.add(e); sel.append(jobs[e])
+          sel.sort(); random.Random(20261219).shuffle(sel)
+          print('\n'.join(sel[:30]))
+          PY
+          awk -v s=${{ matrix.shard }} 'NR % 2 == s' /tmp/kjobs > /tmp/jobs; wc -l < /tmp/jobs
+          MODE=known P=4 scripts/k2/spsd_rerun.sh /tmp/jobs /tmp/kout > /tmp/klog.txt 2>&1; tail -1 /tmp/klog.txt
+          cp /tmp/k2pandc.csv /tmp/kout/
+      - uses: actions/upload-artifact@v4
+        with: {name: 'known-${{ matrix.shard }}', path: /tmp/kout}
