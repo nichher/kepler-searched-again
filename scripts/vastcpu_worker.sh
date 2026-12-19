@@ -13,9 +13,10 @@ weight() { case "$1/$2" in tv/cmp|n01/*) echo 4;; *) echo 1;; esac; }
 
 setup() {
   export DEBIAN_FRONTEND=noninteractive
-  { apt-get update -qq && apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal \
+  rm -f /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/nvidia*.list 2>/dev/null   # CUDA repo not needed (CPU only)
+  { apt-get update -qq && apt-get install -y -qq -o Dpkg::Use-Pty=0 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold build-essential octave octave-dev octave-statistics octave-signal \
       libfftw3-dev liblapack-dev libblas-dev python3-numpy python3-astropy bc git curl time ca-certificates; } > $J/apt.log 2>&1 \
-    || { echo "apt failed"; tail -20 $J/apt.log; exit 1; }
+    || { echo "apt failed"; tr '\r' '\n' < $J/apt.log | grep -vE '^\(Reading database' | grep -E '^(E:|W:|dpkg)|rror' | tail -15; tr '\r' '\n' < $J/apt.log | grep -vE '^\(Reading database' | tail -15; exit 1; }
   for t in $J/trees/*/; do
     ( cd "$t" && bash scripts/get_nasa_code.sh > build_nasa.log 2>&1 && make all kr_search_cpu prefold-shims > build.log 2>&1 \
         && ln -sf kr_search_cpu build/kr_search ) || { echo "build failed in $t"; tail -30 "$t/build.log" "$t/build_nasa.log" 2>/dev/null; exit 1; }

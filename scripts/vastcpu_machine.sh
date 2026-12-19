@@ -106,16 +106,17 @@ SCPT() { local t=$1; shift; timeout "$t" scp -q -o StrictHostKeyChecking=no -P "
 log "up at $S:$P after $(( $(date +%s) - tc )) s"
 SSHT 120 'mkdir -p /root/job' && SCPT 900 "$CTL/payload.tgz" "$S:/root/job/payload.tgz" && SSHT 300 'cd /root/job && tar xzf payload.tgz && nproc && free -g | head -2' \
   || { log "upload failed"; echo "$S" | cut -d@ -f2 >> "$CTL/bad_ips"; exit 3; }
-SSHT 60 "cd /root/job && (nohup bash vastcpu_worker.sh setup > setup.log 2>&1 &)"
+SSHT 60 "cd /root/job && (setsid nohup bash vastcpu_worker.sh setup > setup.log 2>&1 < /dev/null &); sleep 2"   # fully detached: an ssh timeout must not HUP apt/dpkg
 ts=$(date +%s)
 until SSHT 60 'test -f /root/job/setup_ok' 2>/dev/null; do
   if SSHT 60 'grep -q "failed" /root/job/setup.log' 2>/dev/null || [ $(( $(date +%s) - ts )) -gt 2700 ] || [ "$(left_s)" -lt 1800 ]; then
-    log "setup failed or too slow:"; SSHT 60 'tail -40 /root/job/setup.log' 2>&1 | sed 's/^/    /'; exit 3; fi
+    log "setup failed or too slow:"; SSHT 60 'tail -40 /root/job/setup.log' 2>&1 | sed 's/^/    /'
+    SCPT 120 "$S:/root/job/apt.log" "$d/apt.log" 2>/dev/null; SCPT 60 "$S:/root/job/setup.log" "$d/setup.log" 2>/dev/null; exit 3; fi
   sleep 30
 done
 log "setup done in $(( $(date +%s) - ts )) s"
 SLOTS=$cores; [ -n "${SLOTS_OVERRIDE:-}" ] && SLOTS=$SLOTS_OVERRIDE
-SSHT 60 "cd /root/job && (nohup bash vastcpu_worker.sh run $SLOTS > dispatcher.log 2>&1 &); sleep 3; test -f dispatcher_started" || { log "dispatcher did not start"; exit 3; }
+SSHT 60 "cd /root/job && (setsid nohup bash vastcpu_worker.sh run $SLOTS > dispatcher.log 2>&1 < /dev/null &); sleep 3; test -f dispatcher_started" || { log "dispatcher did not start"; exit 3; }
 mkdir -p "$CTL/claimed"; : >> "$CTL/claimed/$LABEL"
 pending_w() {   # weight of claimed jobs without a pulled done marker
   local w=0 id tree kind set kic
