@@ -69,11 +69,13 @@ def read_meta(d):
     return m
 
 
-def grid(dur_h, cph, cpd, n_lc, n_sr, rho=0.95, sr=3, minp_d=0.5, duty=0.16):
+def grid(dur_h, cph, cpd, n_lc, n_sr, rho=0.95, sr=3, minp_d=0.5, duty=0.16, maxp_d=0):
     """kr_search.cu grid() with DR25 parameters (compute_search_periods.m): periods in samples, step."""
     dur_cad = dur_h * cph * sr
     minP = max((dur_h / 24.0) / duty, minp_d) * cpd * sr
-    maxP = min(((dur_h / 24.0) / 0.01696) ** 3, (math.ceil(n_lc / 2.0) - 1.0) / cpd) * cpd * sr
+    maxP_d = min(((dur_h / 24.0) / 0.01696) ** 3, (math.ceil(n_lc / 2.0) - 1.0) / cpd)
+    if maxp_d > 0: maxP_d = min(maxP_d, maxp_d)      # KR_MAX_PERIOD (KBonus sources)
+    maxP = maxP_d * cpd * sr
     maxSep = 4.0 * (1.0 - rho) * dur_cad
     step = min((1.0 - rho) * dur_cad, 1.0)
     p, P = [], minP
@@ -100,6 +102,11 @@ class Star:
         self.t0, self.t0s = m['t0mjd'], m.get('t0start_mjd', m['t0mjd'] - 0.5 / m['cpd'])
         self.minses = int(m.get('minses', 3)); self.rho_grid = m.get('rho', 0.95)
         self.durs = np.fromfile(os.path.join(d, 'durations.f64'))
+        self.maxp_d = 0.0
+        ev = os.path.join(d, 'nst_env.txt')
+        if os.path.exists(ev):
+            for line in open(ev):
+                if line.startswith('max_period_d'): self.maxp_d = float(line.split()[1])
         self.orig = np.array([self.t0 if (round(x * self.cph) % 2) else self.t0s for x in self.durs])
         self.c, self.nn = [], []
         for k in range(len(self.durs)):
@@ -138,7 +145,7 @@ def plan(star, cfg):
     out, tot_all, tot_win = [], 0.0, 0.0
     for k, dk in enumerate(star.durs):
         if star.c[k] is None: out.append(None); continue
-        per, step = grid(dk, star.cph, star.cpd, star.n, star.nsr, star.rho_grid)
+        per, step = grid(dk, star.cph, star.cpd, star.n, star.nsr, star.rho_grid, maxp_d=star.maxp_d)
         if len(per) == 0: out.append(None); continue
         nph = np.ceil(per / step)
         tot_all += nph.sum()

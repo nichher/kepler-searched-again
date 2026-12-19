@@ -16,6 +16,13 @@ DEST=$OUTD/$KIC
 [ -s "$DEST/meta.txt" ] && [ -s "$DEST/d01_corr.f32" ] && { echo "$KIC: dump exists"; exit 0; }
 W=${WORK_ROOT:-${TMPDIR:-/tmp}}/nstw_${KIC}_$$; rm -rf "$W"; mkdir -p "$W/fits"
 trap 'rm -rf "$W"' EXIT
+if [ "${NST_KBONUS:-0}" = 1 ]; then
+  # KBonus background source (pid instead of KIC): the search's own KBonus download + conversion
+  # (scripts/kbonus_download.sh; may export KR_MAX_PERIOD / KR_PASSES as the KBonus run did). env KB_LIST, KB_FLUX.
+  export KB_LIST=${KB_LIST:-data/lists/kbonus_full.txt} KB_CACHE=${KB_CACHE:-none}
+  fail() { echo "$KIC: kbonus download failed at $1" >&2; exit 1; }
+  set +u; source scripts/kbonus_download.sh; download; set -u
+else
 s3=https://stpubdata.s3.amazonaws.com; pre=kepler/public/lightcurves/${KICP:0:4}/$KICP/
 mast=https://archive.stsci.edu/missions/kepler/lightcurves/${KICP:0:4}/$KICP/
 files=""
@@ -32,6 +39,7 @@ for f in $files; do
   if [ $src = s3 ]; then curl -fsSL --retry 5 --retry-delay 3 --max-time 300 -o "$W/fits/$f" "$s3/$pre$f" || curl -fsSL --retry 5 --max-time 300 -o "$W/fits/$f" "$mast$f"
   else curl -fsSL --retry 5 --retry-delay 5 --max-time 300 -o "$W/fits/$f" "$mast$f"; fi
 done
+fi
 python3 tools/export_tps.py "$W/fits" "$W/table.txt" 1105 72531 "$KIC" > "$W/export.log" 2>&1 || { cat "$W/export.log" >&2; exit 1; }
 rm -rf "$W/fits"
 timeout -k 30 "${OCT_TIMEOUT:-2400}" octave-cli -q --eval \
@@ -48,6 +56,7 @@ mkdir -p "$DEST.part"
 cp "$W/dump/meta.txt" "$W/dump/durations.f64" "$DEST.part/"
 cp "$W"/fold/d*_corr.f32 "$W"/fold/d*_norm.f32 "$DEST.part/"
 grep '^star\|^fold\|^tce\|^best' "$W/fold.txt" > "$DEST.part/kr_status.txt" || true
+[ -n "${KR_MAX_PERIOD:-}" ] && echo "max_period_d $KR_MAX_PERIOD" > "$DEST.part/nst_env.txt"
 [ -s "$W/table.txt.inject" ] && cp "$W/table.txt.inject" "$DEST.part/inject.txt" || true
 rm -rf "$DEST"; mv "$DEST.part" "$DEST"
 echo "$KIC: dump ok ($(ls "$DEST" | wc -l) files)"
