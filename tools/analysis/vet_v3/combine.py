@@ -7,6 +7,7 @@ helps, ...). Features are fixed, clipped transforms of vet_periodic metrics and 
 model is a few dozen numbers in a JSON file and needs only numpy to apply.
 
   fit(rows, y, w)            -> model dict           (rows: list of dicts or DataFrame-like with the raw columns)
+  fit_gb(rows, y, w)         -> the same constraints with gradient-boosted trees (interactions allowed; needs scikit-learn)
   predict(model, rows)       -> probabilities
   cv_scores(rows, y, groups) -> out-of-fold probabilities, folds split by star
   v3_verdict(row, model, thr)-> (passes, reasons): the astrophysical v2.6.2 tests stay as hard vetoes; the noise-type tests
@@ -132,7 +133,30 @@ def fit(rows, y, w=None, feats=None, l2=1.0, impute=None):
                 impute=[float(v) for v in impute], l2=l2)
 
 
+# feature set chosen on out-of-fold data (docs/vetter_v3.md): v2.6.x metrics + density + non-Gaussian SES + per-event shapes + instrument
+FEATS_V3 = ['snr', 'snr_clip', 'n_tr', 'max_frac', 'chi2_p_clip', 'null_chi2red', 'wing_frac', 'wing_sig', 'season_minfrac', 'half_z',
+            'ph05_frac', 'dur_excess', 'dur_ratio_lo', 'cmes', 'cmes_drop1', 'ses_kurt', 'mes_phase_z', 'mes_nullmax', 'mes_absmin',
+            'ms_dbic_w', 'ms_art_share', 'mes_clean', 'flag_share', 'gap_share', 'p_year']
+
+
+def fit_gb(rows, y, w=None, feats=None, seed=0):
+    """monotone-constrained gradient-boosted trees (scikit-learn HistGradientBoostingClassifier, monotonic_cst = each
+    feature's sign in FEATURES): the same physical direction constraints as fit(), but interactions are allowed (e.g. a
+    large artefact share matters more with few events). Missing values are handled by the trees. Needs scikit-learn; the
+    model is kept as a Python object (save with joblib), not JSON."""
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    feats = feats or FEATS_V3
+    spec = {f[0]: f for f in FEATURES}
+    y = np.asarray(y, float); w = np.ones(y.size) if w is None else np.asarray(w, float)
+    est = HistGradientBoostingClassifier(monotonic_cst=[spec[f][5] for f in feats], max_depth=3, max_iter=150, learning_rate=0.06,
+                                         l2_regularization=1.0, min_samples_leaf=10, random_state=seed)
+    est.fit(transform(rows, feats), y, sample_weight=w * y.size / w.sum())
+    return dict(version='v3-proto', kind='gb', feats=list(feats), est=est)
+
+
 def predict(model, rows):
+    if model.get('kind') == 'gb':
+        return model['est'].predict_proba(transform(rows, model['feats']))[:, 1]
     X = transform(rows, model['feats'])
     X = np.where(np.isfinite(X), X, np.asarray(model['impute'])[None, :])
     return 1 / (1 + np.exp(-(model['intercept'] + X @ np.asarray(model['coef']))))
@@ -174,7 +198,10 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('cmd', choices=['apply']); ap.add_argument('model'); ap.add_argument('metrics')
     ap.add_argument('--thr', type=float); ap.add_argument('--mode', default=None)
     a = ap.parse_args()
-    model = json.load(open(a.model))
+    if a.model.endswith('.json'):
+        model = json.load(open(a.model))
+    else:
+        import joblib; model = joblib.load(a.model)
     rows = list(csv.DictReader(open(a.metrics)))
     s = predict(model, rows)
     thr = a.thr if a.thr is not None else model.get('thr', 0.5); mode = a.mode or model.get('mode', 'full')

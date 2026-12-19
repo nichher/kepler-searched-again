@@ -5,7 +5,8 @@ Everything is measured on the PDCSAP light curve as vet_periodic.py prepares it 
 running median that skips the transit). No verdict here: combine.py turns these features plus vet_periodic's metrics into one
 calibrated score. Feature groups and the papers they follow:
 
-  SES / MES (search-stage vetoes; Seader et al. 2013, Twicken et al. 2016, Thompson et al. 2018)
+  SES / MES proxies at the vetting stage (after Twicken et al. 2016, Thompson et al. 2018; NOT the search-stage veto loop,
+  which is ported separately on branch tps-veto; these are not in the chosen v3 feature set)
     mes, n_ev             multiple-event statistic of the whitened box SES at the transit times, number of events
     ses_max, ses_max_frac largest single event and its ratio to the MES (DR25 Robovetter: SES/MES)
     mes_drop1, mes_drop2  MES with the largest one / two events left out (one-strong-event triggers)

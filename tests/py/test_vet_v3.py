@@ -155,3 +155,23 @@ def test_v3_verdict_modes():
     assert cb.v3_verdict('one-event snr', 0.9, 0.5, 'full')[0] is True      # noise-type fails are left to the score
     assert cb.v3_verdict('secondary', 0.9, 0.5, 'full') == (False, 'secondary')
     assert cb.v3_verdict(float('nan'), 0.9, 0.5, 'gate')[0] is True
+
+
+def test_gb_is_monotone():
+    pytest.importorskip('sklearn')
+    rows, y = _toy(1500, seed=4)
+    m = cb.fit_gb(rows, y, feats=['snr', 'max_frac', 'n_tr', 'ses_kurt'])
+    base = dict(snr=8.0, max_frac=0.3, n_tr=10.0, e_ses_kurt=1.0)
+    p = [cb.predict(m, [dict(base, snr=s)])[0] for s in (4, 6, 9, 15, 40)]
+    assert all(b >= a - 1e-12 for a, b in zip(p, p[1:])) and p[-1] > p[0] + 0.2
+    q = [cb.predict(m, [dict(base, e_ses_kurt=s)])[0] for s in (0.0, 1.0, 3.0, 6.0)]
+    assert all(b <= a + 1e-12 for a, b in zip(q, q[1:]))
+    assert 0 <= cb.predict(m, [dict()])[0] <= 1
+
+
+def test_central_duration_ratio():
+    # Sun-like star (1.408 g/cm3), 1 yr: the central transit lasts 13 h
+    assert cb.dur_ratio_c(365.25, 13.0, 1.408) == pytest.approx(1.0)
+    assert np.isnan(cb.dur_ratio_c(10.0, 3.0, float('nan')))
+    X = cb.transform([dict(period_d=365.25, duration_h=26.0, dens_rho=1.408)], ['dur_excess'])
+    assert X[0, 0] == pytest.approx(0.0, abs=1e-9)      # ratio 2 = middle of the log range 1..4
