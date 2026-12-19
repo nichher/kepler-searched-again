@@ -63,8 +63,8 @@ def test_planet():
         inj = open(table + '.inject').read().split()
         open(f'{d}/chk.txt', 'w').write(f'0 {inj[2]} {inj[3]} inj\n{float(inj[5]):.2f} {float(inj[2]) * 1.37} {inj[3]} wrongP\n')
         ck = rows(run(dump, 0.9 * P, 1.1 * P, KR_VETO_CHECK=f'{d}/chk.txt', KR_NO_FOLD='1'), 'vcheck')
-        assert len(ck) == 2 and ck[0][2] == 'inj' and ck[0][-1] == '1', ck
-        assert ck[1][-1] == '0', ck
+        assert len(ck) == 2 and ck[0][2] == 'inj' and ck[0][ck[0].index('pass') + 1] == '1', ck
+        assert ck[1][ck[1].index('pass') + 1] == '0', ck
 
 
 def test_single_event_vetoed():

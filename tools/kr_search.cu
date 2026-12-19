@@ -892,8 +892,9 @@ int main(int argc, char **argv) {
       if (bk < 0) { printf("vcheck %ld %s %.2f %.8f %.6f nan ntr 0 stage -2 rs nan chi2 nan gof nan pass 0\n", kic, tag, vd, vP, vE); continue; }
       tv_result v;
       if (tv_evaluate(&TS, durs[bk], vwc[bk], cfs[bk], nfs[bk], nsr, bpq, blq, bm, &v)) v.pass = 0;
-      printf("vcheck %ld %s %.2f %.8f %.6f %.4f ntr %d stage %d rs %.4f chi2 %.4f gof %.4f pass %d\n", kic, tag, durs[bk], vP,
-             orig[bk] + (kf_from_q(blq) / sr) / cpd, bm, v.ntr, v.stage, v.rs, v.chi2stat, v.gofstat, v.pass && bm >= thr);
+      printf("vcheck %ld %s %.2f %.8f %.6f %.4f ntr %d stage %d rs %.4f chi2 %.4f gof %.4f pass %d chi2raw %.6g dof2 %.6g gofraw %.6g gofdof %.6g\n",
+             kic, tag, durs[bk], vP, orig[bk] + (kf_from_q(blq) / sr) / cpd, bm, v.ntr, v.stage, v.rs, v.chi2stat, v.gofstat,
+             v.pass && bm >= thr, v.chi2, v.chi2dof, v.gof, v.gofdof);
     }
     fclose(vf);
   }
@@ -993,9 +994,10 @@ int main(int argc, char **argv) {
         veto_duration(&TS, dur, cph, cpd, cfs[k], nfs[k], vwc[k], vses1[k], n, nsr, per, pq, np, step, minses, thr, mx,
                       vmaxloop, 2, vtmax, &R);
         double vp = kf_from_q(R.pq) / (sr * cpd), ve = orig[k] + (kf_from_q(R.lq) / sr) / cpd;
-        printf("vfold %ld %d %.2f %.4f %.8f %.6f %d rs %.4f chi2 %.4f gof %.4f ntr %d stage %d evals %d removed %d exit %d s %.1f\n",
+        printf("vfold %ld %d %.2f %.4f %.8f %.6f %d rs %.4f chi2 %.4f gof %.4f ntr %d stage %d evals %d removed %d exit %d s %.1f"
+               " chi2raw %.6g dof2 %.6g gofraw %.6g gofdof %.6g\n",
                kic, pass, dur, R.mes, vp, ve, R.cand, R.tv.rs, R.tv.chi2stat, R.tv.gofstat, R.tv.ntr, R.tv.stage, R.nev, R.nrem,
-               R.exitc, now_s() - tvs);
+               R.exitc, now_s() - tvs, R.tv.chi2, R.tv.chi2dof, R.tv.gof, R.tv.gofdof);
         if (R.cand && (R.mes > pb_mes || (R.mes == pb_mes && dur > pb_d))) {
           pb_mes = R.mes; pb_p = vp; pb_e = ve; pb_d = dur; pb_pc = kf_from_q(R.pq); pb_lag = kf_from_q(R.lq);
           pb_k = k; pb_pq = R.pq; pb_lq = R.lq; pb_tv = R.tv;
