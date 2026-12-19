@@ -1,0 +1,40 @@
+name: Vast CPU check (validated list; destroy only cpu<run id>- leftovers; no spend)
+# push vast-cpu-check.conf (PREFIX=cpu<run id>-) to branch vast-cpu. Independent post-run check for vast-cpu.yml.
+on:
+  push:
+    branches: [vast-cpu]
+    paths: [vast-cpu-check.conf]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: List, destroy PREFIX's instances, confirm
+        run: |
+          set -u; source vast-cpu-check.conf
+          case "${PREFIX:-}" in cpu[0-9]*-) ;; *) echo "PREFIX must look like cpu<run id>-"; exit 1;; esac
+          pip install -q vastai==1.14.0
+          vastai set api-key "$VAST_API_KEY" > /dev/null
+          read_list() { local out t; for t in 1 2 3 4 5; do
+              if out=$(timeout 60 vastai show instances --raw 2>/tmp/err) && echo "$out" | jq -e 'type == "array"' > /dev/null 2>&1; then echo "$out"; return 0; fi
+              echo "read $t failed" >&2; sleep 10; done; return 1; }
+          L=$(read_list) || { echo "::error::could not read the instance list"; exit 1; }
+          echo "read ok: $(echo "$L" | jq length) instances on the account"
+          echo "$L" | jq -r '.[] | "  \(.id) \(.label // "-") \(.actual_status) $\(.dph_total * 1000 | round / 1000)/h"'
+          for t in 1 2 3; do
+            ids=$(echo "$L" | jq -r --arg p "$PREFIX" '.[] | select((.label // "") | startswith($p)) | .id')
+            [ -z "$ids" ] && break
+            for id in $ids; do echo "destroying $id"; timeout 60 vastai destroy instance "$id" -y || true; done
+            sleep 20; L=$(read_list) || { echo "::error::could not re-read the instance list"; exit 1; }
+          done
+          left=$(echo "$L" | jq -r --arg p "$PREFIX" '[.[] | select((.label // "") | startswith($p))] | length')
+          echo "validated read: instances with label $PREFIX*: $left"
+          echo "credit: $(vastai show user --raw | jq -r '.credit // .balance // empty')"
+          [ "$left" = 0 ] || { echo "::error::$left instances still listed"; exit 1; }
