@@ -1181,7 +1181,7 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     if not g('chi2_p_clip') > 1e-3:
         # v2.5: depths consistent once each transit is measured at its own (smoothed) time, with the timing shifts
         # correlated from transit to transit (TTVs, not noise): a warning
-        if g('chi2_p_ttv') > 1e-3 and g('ttv_coh_p') < 1e-3:
+        if g('chi2_p_ttv') > 1e-4 and g('ttv_coh_p') < 1e-3:
             warn.append('inconsistent-depths-ttv')
         else:
             f.append('inconsistent-depths')
