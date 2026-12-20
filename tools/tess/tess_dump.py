@@ -37,15 +37,104 @@ from k2_dump import DR25_DURS, POS_SIG, baseline, robust_cdpp, robust_sigma  # n
 CAD_D = float(os.environ.get("TESS_BIN_MIN", "29.424394")) / 1440.0   # grid step (default Kepler long cadence), days
 CPD = 1.0 / CAD_D
 CPH = CPD / 24.0
-GRID0 = 1325.0                      # BTJD origin of the shared grid (Sector 1 starts at 1325.3)
+FLUXCOL = os.environ.get("TESS_FLUX", "det").lower()      # det (QLP DET/KSPSAP, or SPOC PDCSAP) | sap
+HP_D = float(os.environ.get("TESS_HP_D", "0"))             # >0: own per-orbit high-pass, running-median window (d)
+RED_FAC = float(os.environ.get("TESS_RED_FAC", "0"))       # >0: drop 0.5 d stretches with rms > RED_FAC x median
+TRIM_END_D = float(os.environ.get("TESS_TRIM_END_D", "0"))  # >0: also trim before gaps/sector end (d)
+MIN_FILL = float(os.environ.get("TESS_MIN_FILL", "0"))      # >0: drop bins with < MIN_FILL x median count
+GRID0 = 1325.0                     # BTJD origin of the shared grid (Sector 1 starts at 1325.3)
 BTJD_TO_MJD = 2457000.0 - 2400000.5
+
+
+def hp_baseline(t, f, win_d, bin_d=1.0 / 24):
+    """Transit-preserving high-pass baseline of one orbit segment: medians in bin_d bins, a running median of
+    those over win_d, interpolated; 4 rounds, each excluding points below -2.5 or above +4 robust sigma of the
+    residual (dips are excluded early, so a transit does not pull the baseline down), the exclusion widened by
+    1.5 h each side so a transit's ingress/egress goes with it."""
+    keep = np.ones(len(t), bool)
+    base = np.full(len(t), np.median(f))
+    for _ in range(4):
+        e = np.arange(t[0], t[-1] + bin_d, bin_d)
+        idx = np.clip(np.digitize(t, e) - 1, 0, len(e) - 2)
+        bx, by = [], []
+        for b in np.unique(idx[keep]):
+            m = keep & (idx == b)
+            if m.sum() >= 2:
+                bx.append(t[m].mean())
+                by.append(np.median(f[m]))
+        if len(bx) < 3:
+            return base
+        bx, by = np.array(bx), np.array(by)
+        lo = np.searchsorted(bx, bx - 0.5 * win_d)
+        hi = np.searchsorted(bx, bx + 0.5 * win_d, side="right")
+        sm = np.array([np.median(by[a:b]) for a, b in zip(lo, hi)])
+        base = np.interp(t, bx, sm)
+        r = f - base
+        s = robust_sigma(r[keep])
+        if not np.isfinite(s) or s == 0:
+            break
+        bad = (r < -2.5 * s) | (r > 4 * s)
+        if bad.any():   # widen each excluded point by 1.5 h
+            tb = t[bad]
+            j = np.searchsorted(tb, t)
+            dl = np.abs(t - tb[np.clip(j - 1, 0, len(tb) - 1)])
+            dr = np.abs(tb[np.clip(j, 0, len(tb) - 1)] - t)
+            bad = np.minimum(dl, dr) < 1.5 / 24
+        keep = ~bad
+        if keep.sum() < 20:
+            break
+    return base
+
+
+def red_mask(t, r, win_d=0.5, fac=2.5):
+    """True where the point-to-point scatter of the residual in a win_d window exceeds fac x the segment's median
+    (scattered light, pointing jitter: noisy stretches that make single-event false alarms). Point-to-point
+    differences are used so that a transit itself (a smooth dip) does not raise its window's scatter."""
+    e = np.arange(t[0], t[-1] + win_d, win_d)
+    idx = np.clip(np.digitize(t, e) - 1, 0, len(e) - 2)
+    rms = np.full(len(e) - 1, np.nan)
+    for b in np.unique(idx):
+        m = np.where(idx == b)[0]
+        if len(m) >= 6:
+            rms[b] = robust_sigma(np.diff(r[m]))
+    ref = np.nanmedian(rms)
+    if not np.isfinite(ref) or ref == 0:
+        return np.zeros(len(t), bool)
+    badb = ~(rms <= fac * ref)          # NaN (too few points) counts as bad
+    return badb[idx]
+
+
+def excursion_mask(t, r, nsig=4.0, maxlen_d=0.75, edge_d=1.0, pad_d=0.25):
+    """Sign-symmetric mask of systematics the high-pass cannot follow (SAP scattered light, edge ramps): runs of
+    same-sign points beyond nsig robust sigma (gaps < 1 h bridged) that last longer than maxlen_d (longer than
+    any trial transit) are cut with pad_d each side; runs starting or ending within edge_d of the segment's
+    start or end are cut through to that edge. Symmetric in sign, so flipped controls stay a fair test."""
+    sg = robust_sigma(r)
+    bad = np.zeros(len(t), bool)
+    if not np.isfinite(sg) or sg == 0:
+        return bad
+    for sgn in (1, -1):
+        x = np.where(sgn * r > nsig * sg)[0]
+        if len(x) == 0:
+            continue
+        br = np.where(np.diff(t[x]) > 1.0 / 24)[0]
+        for a, b in zip(np.concatenate([[0], br + 1]), np.concatenate([br, [len(x) - 1]])):
+            ta, tb = t[x[a]], t[x[b]]
+            if tb - ta > maxlen_d:
+                bad |= (t > ta - pad_d) & (t < tb + pad_d)
+            if ta - t[0] < edge_d:
+                bad |= t < tb + pad_d
+            if t[-1] - tb < edge_d:
+                bad |= t > ta - pad_d
+    return bad
 
 
 def read_sector(path, trim_d, inj, invert):
     with fits.open(path, memmap=False) as h:
         d = h[1].data
         names = d.columns.names
-        col = next((c for c in ("DET_FLUX", "KSPSAP_FLUX", "PDCSAP_FLUX") if c in names), None)
+        order = ("SAP_FLUX",) if FLUXCOL == "sap" else ("DET_FLUX", "KSPSAP_FLUX", "PDCSAP_FLUX")
+        col = next((c for c in order if c in names), None)
         if col is None:
             return None
         sector = h[0].header.get("SECTOR")
@@ -58,7 +147,7 @@ def read_sector(path, trim_d, inj, invert):
         return None
     t, f = t[g], f[g]
     med = np.median(f)
-    if col == "PDCSAP_FLUX" or med > 0.5:      # QLP detrended flux is ~1; SPOC is in e-/s
+    if col in ("PDCSAP_FLUX", "SAP_FLUX") or med > 0.5:      # QLP detrended flux is ~1; SAP/SPOC in e-/s
         f = f / med - 1.0
     else:
         f = f - med
@@ -70,12 +159,36 @@ def read_sector(path, trim_d, inj, invert):
     starts = np.concatenate([[t[0]], t[1:][np.diff(t) > 0.5]])
     for s0 in starts:
         keep &= ~((t >= s0) & (t < s0 + trim_d))
+    if TRIM_END_D > 0:      # also before every gap > 0.5 d and the sector end (end-of-orbit ramps)
+        for e0 in np.concatenate([t[:-1][np.diff(t) > 0.5], [t[-1]]]):
+            keep &= ~((t <= e0) & (t > e0 - TRIM_END_D))
     t, f = t[keep], f[keep]
     if len(t) < 50:
         return None
     if invert:
         f = -f
-    return dict(t=t, f=f, sector=sector, tic=tic, col=col)
+    if HP_D > 0:
+        # own detrending, per orbit segment (split at gaps > 0.5 d): transit-preserving running-median high-pass,
+        # then drop red-noise stretches. QLP's DET/KSPSAP spline (0.5 d knots) cuts long transits to ~20% depth.
+        seg = np.concatenate([[0], np.cumsum(np.diff(t) > 0.5)])
+        r = np.zeros(len(t))
+        ok = np.ones(len(t), bool)
+        for s in np.unique(seg):
+            m = seg == s
+            if m.sum() < 30:
+                ok[m] = False
+                continue
+            r[m] = f[m] - hp_baseline(t[m], f[m], HP_D)
+            if RED_FAC > 0:
+                bm = excursion_mask(t[m], r[m])
+                ok[m] = ~bm
+                mi = np.where(m)[0][~bm]
+                if len(mi) >= 30:
+                    ok[mi] = ~red_mask(t[mi], r[mi], 0.5, RED_FAC)
+        t, f = t[ok], r[ok]
+        if len(t) < 50:
+            return None
+    return dict(t=t, f=f, sector=sector, tic=tic, col=col, hp=HP_D > 0)
 
 
 def run(argv):
@@ -102,11 +215,14 @@ def run(argv):
     # bin each sector onto the shared Kepler-cadence grid, after its own baseline removal
     bins = []
     for s in secs:
-        r = s["f"] - baseline(s["t"], s["f"], knot_d)
+        r = s["f"] if s["hp"] else s["f"] - baseline(s["t"], s["f"], knot_d)
         idx = np.floor((s["t"] - GRID0) / CAD_D).astype(np.int64)
         u, inv = np.unique(idx, return_inverse=True)
         sm = np.bincount(inv, weights=r)
         ct = np.bincount(inv)
+        if MIN_FILL > 0:    # drop bins holding < MIN_FILL x the sector's typical count (partial edge bins are noisy)
+            full = ct >= MIN_FILL * np.median(ct)
+            u, sm, ct = u[full], sm[full], ct[full]
         bins.append((u, sm / ct))
     i0 = min(b[0][0] for b in bins)
     i1 = max(b[0][-1] for b in bins)

@@ -17,16 +17,26 @@ one() {   # $1 = job number, $2.. = job line
     echo "mast/hlsp/qlp/$S/${T:0:4}/${T:4:4}/${T:8:4}/${T:12:4}/hlsp_qlp_tess_ffi_$S-${T}_tess_v01_llc.fits"; done |
     xargs -P 16 -I{} sh -c 'curl -sf --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 120 -o '"$d"'/f/$(basename {}) https://stpubdata.s3.amazonaws.com/{} || true'
   t1=$(date +%s)
-  case $mode in
-    f) env TESS_INVERT=1 python3 -I $R/tools/tess/tess_dump.py $d/dump $tic $d/f/*.fits ;;
-    i:*) IFS=: read -r _ P E D H <<< "$mode"; env TESS_INJ="$P $E $D $H" python3 -I $R/tools/tess/tess_dump.py $d/dump $tic $d/f/*.fits ;;
-    *) python3 -I $R/tools/tess/tess_dump.py $d/dump $tic $d/f/*.fits ;;
-  esac > $d/dump.txt 2>&1
-  if grep -q ' ok$' $d/dump.txt; then
-    timeout ${TESS_STAR_TIMEOUT:-5400} $R/build/kr_search_cpu $d/dump 7.1 2> $d/err | grep -E '^(tce|star) ' > $d/res || echo "star $tic fail rc $? $(tail -c 150 $d/err | tr '\n' ' ')" >> $d/res
-  fi
+  # TESS_BANDS="PMIN:PMAX[:BIN_MIN[:DUR/DUR/..]] ...": search each period band separately (own dump, bins,
+  # durations and KR_PASSES), so long-period junk cannot use up the short band's passes; lines get " band B".
+  # Unset: one search over everything, as before.
+  local bands=${TESS_BANDS:-"0:0"} b=0 bd pmin pmax bmin bdur
+  for bd in $bands; do b=$((b + 1)); IFS=: read -r pmin pmax bmin bdur <<< "$bd"
+    ( [ -n "$bmin" ] && export TESS_BIN_MIN=$bmin; [ -n "$bdur" ] && export TESS_DURATIONS=${bdur//\//,}
+      [ "$pmin" != 0 ] && export KR_MIN_PERIOD=$pmin; [ "$pmax" != 0 ] && export KR_MAX_PERIOD=$pmax
+      case $mode in
+        f) export TESS_INVERT=1 ;;
+        i:*) IFS=: read -r _ P E D H <<< "$mode"; export TESS_INJ="$P $E $D $H" ;;
+      esac
+      python3 -I $R/tools/tess/tess_dump.py $d/dump$b $tic $d/f/*.fits > $d/dump$b.txt 2>&1
+      if grep -q ' ok$' $d/dump$b.txt; then
+        timeout ${TESS_STAR_TIMEOUT:-5400} $R/build/kr_search_cpu $d/dump$b 7.1 2> $d/err | grep -E '^(tce|star|veto) ' > $d/res$b \
+          || echo "star $tic fail rc $? $(tail -c 150 $d/err | tr '\n' ' ')" >> $d/res$b
+      fi
+      cat $d/dump$b.txt $d/res$b 2>/dev/null | sed "s/\$/ band $b/"; rm -rf $d/dump$b $d/res$b $d/dump$b.txt ) >> $d/out
+  done
   t2=$(date +%s)
-  { cat $d/dump.txt $d/res 2>/dev/null; echo "time $tic dl_s $((t1 - t0)) search_s $((t2 - t1)) files $(ls $d/f | wc -l)"; } | sed "s/^/J$j $mode /"
+  { cat $d/out 2>/dev/null; echo "time $tic dl_s $((t1 - t0)) search_s $((t2 - t1)) files $(ls $d/f | wc -l)"; } | sed "s/^/J$j $mode /"
   rm -rf $d
 }
 export -f one

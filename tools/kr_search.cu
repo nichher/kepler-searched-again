@@ -202,6 +202,19 @@ static double to_weight(double p) { return p + (1 - p) * (1 - exp(-2 * p)); }
 /* Zero the fold inputs, in every duration, of all samples whose pulse centre lies strictly inside
    (1.5 D + d)/2 of a transit centre of a detection (duration D at index kd, origin orig[kd], period pc
    and lag in kd's samples). */
+/* one event only (KR_VETO_*): zero every duration's samples whose pulse centre lies inside (1.5 D + d)/2 of
+   sample c (duration kd's sample index) */
+static void mask_event(float **cfs, float **nfs, long ndur, const double *durs, const double *orig,
+                       double cph, double cpd, int sr, long nsr, double c, long kd, double dd) {
+  for (long k = 0; k < ndur; k++) {
+    if (!cfs[k]) continue;
+    double half = 0.5 * (1.5 * dd + durs[k]) * cph * sr, ck = c + (orig[kd] - orig[k]) * cpd * sr;
+    long a = (long)floor(ck - half) + 1, b = (long)ceil(ck + half) - 1;
+    if (a < 0) a = 0;
+    if (b > nsr - 1) b = nsr - 1;
+    for (long i = a; i <= b; i++) { cfs[k][i] = 0.0f; nfs[k][i] = 0.0f; }
+  }
+}
 static void mask_detection(float **cfs, float **nfs, long ndur, const double *durs, const double *orig,
                            double cph, double cpd, int sr, long nsr, double pc, double lag, long kd, double dd) {
   for (long k = 0; k < ndur; k++) {
@@ -659,6 +672,37 @@ static int search_one(int argc, char **argv) {
     fluxm = (double *)xmalloc((size_t)n * sizeof(double)); memcpy(fluxm, flux, (size_t)n * sizeof(double));
     repl = (unsigned char *)xcalloc((size_t)n, 1); rbuf = (double *)xmalloc((size_t)n * sizeof(double));
   }
+  /* Between-pass veto (TESS long-baseline search; all off by default, so Kepler/K2 runs are unchanged):
+     a detection above the threshold that is carried by one event (MES without its strongest event
+     < KR_VETO_WO) or has fewer than KR_VETO_MINEV events (default 4) at P < KR_VETO_NEV_P days is printed as a
+     "veto" line instead of a tce, does NOT use up a pass, and is masked (only its strongest event when one event
+     dominates; the whole detection otherwise) before the search repeats; at most KR_VETO_MAX (default 12) vetoes
+     per star. Lets one big systematic dip no longer eat every pass and hide a real weaker signal. */
+  double veto_wo = getenv("KR_VETO_WO") ? atof(getenv("KR_VETO_WO")) : 0;
+  double veto_np = getenv("KR_VETO_NEV_P") ? atof(getenv("KR_VETO_NEV_P")) : 0;
+  long veto_minev = getenv("KR_VETO_MINEV") ? atol(getenv("KR_VETO_MINEV")) : 4;
+  int veto_max = getenv("KR_VETO_MAX") ? atoi(getenv("KR_VETO_MAX")) : 12, nveto = 0;
+  /* KR_VETO_EDGE_D (days, default 0 = off): events whose centre lies within this of a gap/fill cadence (or the
+     data's ends) are edge events; a detection whose MES without its edge events is below the threshold is vetoed
+     ("edge") and its edge events masked. TESS orbit/sector edges carry ramps and scattered light. */
+  /* KR_VETO_CHI (default 0 = off): TPS-style consistency of the events. depth = sum c / sum n; chi2 = sum over
+     events (c_i - depth n_i)^2 / n_i; veto ("chi2") when MES / sqrt(max(1, chi2 / (nev - 1))) < KR_VETO_CHI, and
+     mask the whole detection: a few strong systematics plus noise events are inconsistent, real transits are not. */
+  double veto_chi = getenv("KR_VETO_CHI") ? atof(getenv("KR_VETO_CHI")) : 0;
+  double veto_edge = getenv("KR_VETO_EDGE_D") ? atof(getenv("KR_VETO_EDGE_D")) : 0;
+  unsigned char *near_gap = NULL;
+  if (veto_edge > 0) {
+    long ec = (long)ceil(veto_edge * cpd);
+    near_gap = (unsigned char *)xcalloc((size_t)n, 1);
+    unsigned char *isf = (unsigned char *)xcalloc((size_t)n, 1);
+    for (long j = 0; j < nfi; j++) { long c = (long)fill[j] - 1; if (c >= 0 && c < n) isf[c] = 1; }
+    long last = -1000000000L;
+    for (long c = 0; c < n; c++) { if (isf[c] || c == 0) last = c; if (c - last <= ec) near_gap[c] = 1; }
+    last = 2000000000L;
+    for (long c = n - 1; c >= 0; c--) { if (isf[c] || c == n - 1) last = c; if (last - c <= ec) near_gap[c] = 1; }
+    free(isf);
+  }
+  if (rewhite && (veto_wo > 0 || veto_np > 0)) { fprintf(stderr, "kr_search: KR_VETO_* does not combine with KR_REWHITEN\n"); return 2; }
   for (int pass = 1; pass <= maxpass; pass++) {
     double pb_mes = -1, pb_p = 0, pb_e = 0, pb_d = 0, pb_pc = 0, pb_lag = 0;
     long pb_k = -1; kf_q pb_pq = 0, pb_lq = 0;
@@ -726,13 +770,52 @@ static int search_one(int argc, char **argv) {
     int32_t *eidx = (int32_t *)xmalloc((size_t)cap * sizeof(int32_t));
     float *eses = (float *)xmalloc((size_t)cap * sizeof(float));
     double mes_chk = 0, sesmax = 0, num = 0, den = 0, cmax = 0, nmax = 0, mes0 = 0;
+    long imax = -1;
     int64_t ne = kf_find_ses(cfs[pb_k], nfs[pb_k], (int32_t)nsr, pb_pq, pb_lq, eidx, eses, cap, &mes_chk);
     for (int64_t j = 0; j < ne; j++) {
       int32_t i = eidx[j];
       num += cfs[pb_k][i]; den += nfs[pb_k][i];
-      if (nfs[pb_k][i] > 0) { nev++; if (eses[j] > sesmax) { sesmax = eses[j]; cmax = cfs[pb_k][i]; nmax = nfs[pb_k][i]; } }
+      if (nfs[pb_k][i] > 0) { nev++; if (imax < 0 || eses[j] > sesmax) { sesmax = eses[j]; cmax = cfs[pb_k][i]; nmax = nfs[pb_k][i]; imax = i; } }
     }
     double mes_wo = den - nmax > 0 ? (num - cmax) / sqrt(den - nmax) : 0;
+    if (pb_mes >= thr && (veto_wo > 0 || veto_np > 0 || veto_edge > 0 || veto_chi > 0)) {
+      int dom = veto_wo > 0 && mes_wo < veto_wo, few = veto_np > 0 && pb_p < veto_np && nev < veto_minev, edge = 0;
+      if (near_gap && !dom && !few) {
+        double ne_num = 0, ne_den = 0; long ned = 0;
+        for (int64_t j = 0; j < ne; j++) {
+          int32_t i = eidx[j];
+          if (nfs[pb_k][i] <= 0) continue;
+          if (near_gap[i / sr]) ned++; else { ne_num += cfs[pb_k][i]; ne_den += nfs[pb_k][i]; }
+        }
+        edge = ned > 0 && !(ne_den > 0 && ne_num / sqrt(ne_den) >= thr);
+        if (edge)
+          for (int64_t j = 0; j < ne; j++)
+            if (nfs[pb_k][eidx[j]] > 0 && near_gap[eidx[j] / sr])
+              mask_event(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, (double)eidx[j], pb_k, pb_d);
+      }
+      int chi = 0; double chistat = 0;
+      if (veto_chi > 0 && !dom && !few && !edge && nev >= 2 && den > 0) {
+        double dep = num / den, c2 = 0;
+        for (int64_t j = 0; j < ne; j++) {
+          int32_t i = eidx[j];
+          if (nfs[pb_k][i] > 0) { double r = cfs[pb_k][i] - dep * nfs[pb_k][i]; c2 += r * r / nfs[pb_k][i]; }
+        }
+        chistat = pb_mes / sqrt(fmax(1.0, c2 / (double)(nev - 1)));
+        chi = chistat < veto_chi;
+      }
+      if (dom || few || edge || chi) {
+        free(eidx); free(eses);
+        nveto++;
+        printf("veto %ld %d %.2f %.6f %.8f %.6f %ld %.4f %.4f reason %s n %d\n", kic, pass, pb_d, pb_mes, pb_p, pb_e,
+               (long)nev, sesmax, mes_wo, dom ? "one-event" : few ? "few-events" : edge ? "edge" : "chi2", nveto);
+        if (nveto > veto_max) break;
+        if (edge) { pass--; continue; }   /* its edge events are masked above */
+        if (dom && imax >= 0) mask_event(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, (double)imax, pb_k, pb_d);
+        else mask_detection(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, pb_pc, pb_lag, pb_k, pb_d);
+        pass--;            /* a vetoed detection does not use up a search pass */
+        continue;
+      }
+    }
     int64_t ne0 = kf_find_ses(cfs0[pb_k], nfs0[pb_k], (int32_t)nsr, pb_pq, pb_lq, eidx, eses, cap, &mes0);
     for (int64_t j = 0; j < ne0; j++) nev0 += nfs0[pb_k][eidx[j]] > 0;
     if (!(mes0 == mes0)) mes0 = 0;   /* no usable event at all */
@@ -772,6 +855,7 @@ static int search_one(int argc, char **argv) {
     } else
       mask_detection(cfs, nfs, ndur, durs, orig, cph, cpd, sr, nsr, pb_pc, pb_lag, pb_k, pb_d);
   }
+  free(near_gap);
   for (long k = 0; k < ndur; k++) { free(cfs0[k]); free(nfs0[k]); }
   free(cfs0); free(nfs0); free(npos0); free(orig);
   if (gpu_fd >= 0) close(gpu_fd);   /* releases the slot */
