@@ -264,7 +264,33 @@ static long remove_transits(double *flux, unsigned char *repl, const int *lab, l
 
 /* GPU slots: with KR_GPU_LOCK_DIR set, hold one of KR_GPU_SLOTS (default 2) lock files while folding,
    so that only that many processes use the GPU (and hold a CUDA context) at a time. Returns the
-   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting. */
+   locked fd, or -1 when no locking is asked for; *wait_s gets the time spent waiting.
+   Several GPUs (KR_NGPUS = G > 1, default 1): G x KR_GPU_SLOTS slots, and the process holding slot i folds on
+   GPU i mod G (CUDA_VISIBLE_DEVICES set before the first CUDA call; an existing CUDA_VISIBLE_DEVICES list is
+   indexed into). With KR_NGPUS unset the slots and the device are exactly as before. */
+/* KR_NGPUS: unset -> 1; otherwise must be a whole positive integer (a typo must not silently mean one GPU) */
+static int kr_ngpus(void) {
+  const char *e = getenv("KR_NGPUS"); if (!e || !*e) return 1;
+  char *end; errno = 0; long v = strtol(e, &end, 10);
+  if (errno || *end || v < 1 || v > 64) { fprintf(stderr, "KR_NGPUS='%s' is not an integer in 1..64\n", e); exit(2); }
+  return (int)v;
+}
+static void gpu_pick_device(int slot) {
+  int g = kr_ngpus();
+  if (g <= 1) return;
+  int k = slot % g;
+  const char *vis = getenv("CUDA_VISIBLE_DEVICES");
+  char buf[64];
+  if (vis && *vis) {                                   /* pick the k-th entry of the existing list */
+    const char *q = vis;
+    for (int j = 0; j < k && q; j++) { q = strchr(q, ','); if (q) q++; }
+    if (!q) { fprintf(stderr, "KR_NGPUS=%d but CUDA_VISIBLE_DEVICES=%s has fewer entries\n", g, vis); exit(2); }
+    size_t len = strcspn(q, ","); if (len >= sizeof buf) len = sizeof buf - 1;
+    memcpy(buf, q, len); buf[len] = 0;
+  } else snprintf(buf, sizeof buf, "%d", k);
+  setenv("CUDA_VISIBLE_DEVICES", buf, 1);
+}
+
 static int gpu_slot_acquire(double *wait_s) {
   const char *dir = getenv("KR_GPU_LOCK_DIR");
   *wait_s = 0;
@@ -280,9 +306,11 @@ static int gpu_slot_acquire(double *wait_s) {
     }
     dir = defdir;
   }
-  if (!strcmp(dir, "none")) return -1;
+  if (!strcmp(dir, "none")) { gpu_pick_device(0); return -1; }
   int n = getenv("KR_GPU_SLOTS") ? atoi(getenv("KR_GPU_SLOTS")) : 2;
   if (n < 1) n = 1;
+  int ng = kr_ngpus();
+  if (ng > 1) n *= ng;
   double t0 = now_s();
   char p[1024];
   for (;;) {
@@ -290,7 +318,7 @@ static int gpu_slot_acquire(double *wait_s) {
       snprintf(p, sizeof p, "%s/gpu%d.lock", dir, i);
       int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
       if (fd < 0) { perror(p); exit(2); }                      /* missing or unwritable lock directory */
-      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; return fd; }
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *wait_s = now_s() - t0; gpu_pick_device(i); return fd; }
       int e = errno; close(fd);
       if (e != EWOULDBLOCK && e != EAGAIN) { errno = e; perror(p); exit(2); }
     }
@@ -346,6 +374,16 @@ static double mes_at(const float *c, const float *nn, long nsr, double cpd, int 
   }
   free(ix); free(se);
   return isfinite(best) ? best : NAN;
+}
+
+/* KR_DUMP=path|dir (opt-in, for equivalence checks; tools/perf/compare_results.py --dump): the full-precision record of a
+   run. Per (pass, duration) fold: FNV-1a 64 hashes of the float32 bits of every period's max MES, min MES and lag
+   (quantised), so any single differing result bit changes the line; with KR_DUMP_ARRAYS=1 also every period's raw
+   bits ("arr" lines, large). Winner, peaks, tces and best are written with %.9g (float) / %.17g (double): exact. */
+static uint64_t dump_fnv(const void *p, size_t nbytes) {
+  const unsigned char *b = (const unsigned char *)p; uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < nbytes; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+  return h;
 }
 
 int main(int argc, char **argv) {
@@ -442,6 +480,12 @@ int main(int argc, char **argv) {
   double maxdrop = 0, maxflare = 0, best_mes = -1, best_p = 0, best_e = 0, best_d = 0, fold_s = 0;
   int status_ok = 1, n_invalid = 0, n_stat_nonfinite = 0, n_valid = 0;
   const char *dumpdir = getenv("KR_DUMP_FOLD");
+  FILE *dumpf = NULL; const char *dumppath = getenv("KR_DUMP"); int dump_arrays = getenv("KR_DUMP_ARRAYS") && atoi(getenv("KR_DUMP_ARRAYS")) > 0;
+  if (dumppath && *dumppath) {   /* a directory (must exist): DIR/<kic>.dump, so one setting serves a whole run; else the file itself */
+    char dp[4096]; struct stat dst;
+    if (stat(dumppath, &dst) == 0 && S_ISDIR(dst.st_mode)) snprintf(dp, sizeof dp, "%s/%ld.dump", dumppath, kic); else snprintf(dp, sizeof dp, "%s", dumppath);
+    dumpf = fopen(dp, "w"); if (!dumpf) { fprintf(stderr, "kr_search: cannot write KR_DUMP=%s\n", dp); return 2; }
+  }
   float **cfs = (float **)xcalloc((size_t)ndur, sizeof(float *)), **nfs = (float **)xcalloc((size_t)ndur, sizeof(float *));
   for (long k = 0; k < ndur; k++) {
     double dur = durs[k];
@@ -598,6 +642,8 @@ int main(int argc, char **argv) {
     }
     printf("injmes %ld %d %.8f %.6f %.4f exp %.4f exp_dur %.2f meas %.4f meas_dur %.2f\n",
            kic, j, inj[j].P, inj[j].t0, inj[j].dur, E, dE, M, dM);
+    if (dumpf) fprintf(dumpf, "injmes %ld %d %.17g %.17g %.17g exp %.17g exp_dur %.2f meas %.17g meas_dur %.2f\n",
+                       kic, j, inj[j].P, inj[j].t0, inj[j].dur, E, dE, M, dM);
     for (long k = 0; k < ndur; k++) free(inj[j].cs[k]);
     free(inj[j].cs);
     if (inj[j].have_sig) wh_star_free(&inj[j].st);
@@ -650,6 +696,16 @@ int main(int argc, char **argv) {
         if (mn[i] < minm) minm = mn[i];
       }
       double pd = per[bi] / (sr * cpd), ep = orig[k] + (kf_from_q(lx[bi]) / sr) / cpd;
+      if (dumpf) {
+        fprintf(dumpf, "fold %ld %d %.2f np %d bi %d mes %.9g min %.9g period %.17g epoch %.17g nab %d h_mx %016llx h_mn %016llx h_lx %016llx\n",
+                kic, pass, dur, np, bi, mx[bi], minm, pd, ep, nab, (unsigned long long)dump_fnv(mx, (size_t)np * 4),
+                (unsigned long long)dump_fnv(mn, (size_t)np * 4), (unsigned long long)dump_fnv(lx, (size_t)np * sizeof(kf_q)));
+        if (dump_arrays)
+          for (int32_t i = 0; i < np; i++) {
+            uint32_t a, b2; memcpy(&a, &mx[i], 4); memcpy(&b2, &mn[i], 4);
+            fprintf(dumpf, "arr %ld %d %.2f %d %08x %08x %lld\n", kic, pass, dur, i, a, b2, (long long)lx[i]);
+          }
+      }
       if (pass == 1) {
         printf("fold %ld %.2f %.4f %.8f %.6f %.4f %d %d %.4f %.1f\n", kic, dur, mx[bi], pd, ep, minm, np, nab, 0.0, ms);
         enum { K = 5 };
@@ -665,6 +721,8 @@ int main(int argc, char **argv) {
           if (b < 0 || mx[b] < peak_min) break;
           pk[npk++] = b;
           printf("peak %ld %.2f %d %.4f %.8f %.6f\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd), orig[k] + (kf_from_q(lx[b]) / sr) / cpd);
+          if (dumpf) fprintf(dumpf, "peak %ld %.2f %d %.9g %.17g %.17g\n", kic, dur, r + 1, mx[b], per[b] / (sr * cpd),
+                             orig[k] + (kf_from_q(lx[b]) / sr) / cpd);
         }
         /* across durations the longer one wins ties: NASA loops over durations from the longest
            down with a strict improvement test */
@@ -701,6 +759,8 @@ int main(int argc, char **argv) {
     int det = pb_mes >= thr;               /* the decision this program acts on (float MES vs double threshold) */
     printf("tce %ld %d %.2f %.6f %.8f %.6f %ld %.4f %.4f det %d mes_unmasked %.4f events_unmasked %ld masked_frac %.4f\n",
            kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo, det, mes0, (long)nev0, masked);
+    if (dumpf) fprintf(dumpf, "tce %ld %d %.2f %.9g %.17g %.17g %ld %.17g %.17g det %d mes_unmasked %.17g events_unmasked %ld masked_frac %.17g\n",
+                       kic, pass, pb_d, pb_mes, pb_p, pb_e, (long)nev, sesmax, mes_wo, det, mes0, (long)nev0, masked);
     if (!det || pass == maxpass) break;
     /* mask: for trial duration d (origin o_d), a sample i is removed when its pulse centre lies
        strictly inside (1.5 D + d)/2 of a transit centre of the detection (duration D, origin o_D):
@@ -738,6 +798,7 @@ int main(int argc, char **argv) {
   const char *status = !status_ok ? "fold-input" : n_valid == 0 ? "no-valid-durations" : grid_fail ? "grid-cap"
                      : (maxdrop > dthr || maxflare > dthr) ? "dropout-check" : no_fold ? "no-fold" : "ok";
   printf("best %ld %.2f %.4f %.8f %.6f\n", kic, best_d, best_mes, best_p, best_e);
+  if (dumpf) { fprintf(dumpf, "best %ld %.2f %.9g %.17g %.17g\n", kic, best_d, best_mes, best_p, best_e); if (fclose(dumpf)) return 2; }
   printf("star %ld %s whiten_s %.2f fold_s %.2f max_dropout_stat %.4g max_flare_stat %.4g invalid_durations %d"
          " nonfinite_stats %d gpu_wait_s %.1f\n", kic, status, now_s() - tw0 - fold_s - gpu_wait, fold_s, maxdrop, maxflare,
          n_invalid, n_stat_nonfinite, gpu_wait);

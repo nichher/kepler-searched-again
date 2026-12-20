@@ -1,5 +1,29 @@
 # Candidate log
 
+## Update 2026-12-16 16:30 UTC (false-alarm test; details in FREEZE.md, 16:30 entry)
+- The same search and vetter run on 17,856 stars with inverted or season-scrambled light curves (noise only)
+  passed 6 signals, none under 50 days. Scaled to main06–09 (69,938 stars), under 50 d at most 11.6 false passes
+  are expected (95%) against 27 new real ones; over 50 d about 20 are expected against 19 real ones.
+- Kept (under 50 d, where noise gave nothing): KIC 7287677 24.25 d, KIC 11259686 18.52 d, KIC 12166755 22.91 d,
+  KIC 11822200 41.05 d. This test does not make them planets; the checks listed below still apply.
+- Downgraded to "consistent with noise" (over 50 d): KIC 8056914 and KIC 4356441.
+- Single transits (KIC 10284655, 5868059) are outside this test.
+
+## Update 2026-12-16 14:10 UTC (main06–09 complete; details in FREEZE.md, 13:20 and 14:00 entries)
+- KIC 7287677: NASA's K04815.01 on this star is a DR25 and cumulative CANDIDATE (score 0.848, no false-positive
+  flags, 1.12 Earth radii). The new 24.2479 d signal is not an alias of it (period ratio 1.3198, 1.0% from 4:3).
+  Its second-pass MES is 7.75, just above the 7.1 threshold: the most likely reason DR25 has no second TCE.
+  Only 3 of its 61 predicted transits fall within 2.5 h of a K04815.01 transit. TESS cannot see a signal this
+  shallow (TESS-silent).
+- KIC 7031027 (250.9 d, 1,019 ppm) is dropped: the host is a red giant (DR25 logg 1.36, 46.9 Rsun), so the
+  signal would need a star-sized companion.
+- KIC 8056914: the host is a subgiant (2.25 Rsun, logg 3.69), about 5 Earth radii if real. TESS-silent.
+- TESS cross-check of the 48 new main06–09 vet passes: 46 TESS-silent (all the top signals); KIC 9291618
+  (1.906 d) is contradicted by TESS (expected SNR 10.3, nothing at the predicted phase); KIC 7258889 (44.84 d,
+  3.5% deep) is unclear, most likely an eclipsing binary with a drifted ephemeris.
+- Still to come: the false-alarm runs (inverted and season-scrambled light curves on 10,000 random stars) and the
+  survey-wide threshold they give; every line above is rechecked against it.
+
 ## Current status (2026-12-15 15:10 UTC, after two outside reviews; details in the dated entries below)
 None of these is a planet candidate yet. Each line says what would change that.
 - KIC 7287677 (host of KOI K04815.01, 18.372 d), new signal at 24.2479 d, 130 ppm, 4.5 h (17:06 UTC): the best

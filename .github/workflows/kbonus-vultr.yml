@@ -1,0 +1,91 @@
+name: KBonus Vultr GPU (probe = read-only; prof = Nsight Compute on one rented GPU VM, always destroyed)
+# Push to branch kbonus-vultr; kbonus-vultr.conf says ACTION=probe (read-only listing via scripts/vultr_gpu_probe.sh) or
+# ACTION=prof (scripts/vultr_gpu_prof.sh: one GPU VM, A40 first then A16, fold kernels under Nsight Compute, which
+# Vast containers refuse with ERR_NVGPUCTRPERM; VM and ssh key always destroyed; the scheduled vultr-reaper covers
+# kr-gpuprobe-* too). The key goes to api.vultr.com on curl's stdin only and is never sent to the VM.
+on:
+  push:
+    branches: [kbonus-vultr]
+permissions:
+  contents: read
+concurrency: {group: kbonus-vultr, cancel-in-progress: false}
+jobs:
+  conf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      action: ${{ steps.c.outputs.action }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: c
+        run: |
+          ACTION=probe; [ -f kbonus-vultr.conf ] && source kbonus-vultr.conf
+          case "$ACTION" in probe|prof) ;; *) echo "unknown ACTION=$ACTION"; exit 1;; esac
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"; echo "ACTION=$ACTION"
+
+  probe:
+    needs: conf
+    if: needs.conf.outputs.action == 'probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Probe
+        run: |
+          PROBE_CREATE=0; PROBE_PLAN=; PROBE_TINY=0
+          [ -f kbonus-vultr.conf ] && source kbonus-vultr.conf
+          export PROBE_CREATE PROBE_PLAN PROBE_TINY
+          bash scripts/vultr_gpu_probe.sh
+
+  prof:
+    needs: conf
+    if: needs.conf.outputs.action == 'prof'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Settings, price check, plans in stock
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_gpu_prof.sh settings
+      - name: Destroy leftovers of earlier runs (kr-gpuprobe-*)
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_gpu_prof.sh cleanup
+      - name: Create the VM (A40, else A16; fresh ssh key)
+        timeout-minutes: 45
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_gpu_prof.sh create
+      - name: Start the profile on the VM
+        timeout-minutes: 10
+        run: scripts/vultr_gpu_prof.sh start
+      - name: Wait (phase every 30 s)
+        timeout-minutes: 125
+        run: scripts/vultr_gpu_prof.sh poll
+      - name: Fetch reports
+        if: always()
+        timeout-minutes: 12
+        run: scripts/vultr_gpu_prof.sh fetch
+      - name: Destroy the VM and the ssh key, prove none is left
+        if: always()
+        timeout-minutes: 15
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: scripts/vultr_gpu_prof.sh destroy
+      - name: Keep reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kbonus-vultr-prof
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn

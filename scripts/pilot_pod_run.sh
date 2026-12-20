@@ -3,7 +3,7 @@
 # code + our mex/CUDA tools, checks the C port against the m-files on this machine (a failed check
 # stops the run), then searches every star of the list, one star per CPU of the pod's real allowance
 # (cgroup quota).
-# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa] [STOP_NEW] [VCPU]
+# Usage: pilot_pod_run.sh STARLIST MODE(c|check|m) [PIPELINE v1|v2|nasa|kbonus] [STOP_NEW] [VCPU]
 #   v1: scripts/pilot_star.sh (NASA's Octave code up to the fold inputs, then tools/fold_star.cu)
 #   v2: scripts/search_star.sh (Octave through stitching, then tools/kr_search.cu)
 #   STOP_NEW: no star is started after this time (seconds since 1970; 0 = no limit), so that results
@@ -24,9 +24,17 @@ mkdir -p "$OUT/fail" "$OUT/stars" "$OUT/tmp"
 export DEBIAN_FRONTEND=noninteractive
 echo "start $(date -u); stop starting new stars at $( [ "$STOP_NEW" -gt 0 ] && date -u -d "@$STOP_NEW" || echo never)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends build-essential git curl bc time \
-  ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
-  libfftw3-dev libopenblas0-pthread >/dev/null 2>&1 || { echo "apt failed"; exit 1; }
+# apt: a mirror mid-sync ("File has unexpected size") made apt-get update fail and killed a whole machine (kbprof,
+# 2026-12-16). Retry update; then try the install whatever update said (a partial index is usually enough), and fail
+# only if the install itself fails twice.
+for a in 1 2 3 4; do apt-get update -q >/tmp/apt_update.log 2>&1 && break; echo "apt-get update attempt $a failed: $(grep -m1 '^E:' /tmp/apt_update.log)"; sleep $((20 * a)); done
+for a in 1 2; do
+  apt-get install -y -q --no-install-recommends build-essential git curl bc time \
+    ca-certificates util-linux octave octave-dev octave-statistics octave-signal python3-astropy python3-numpy \
+    libfftw3-dev libopenblas0-pthread >/tmp/apt_install.log 2>&1 && break
+  [ $a = 2 ] && { echo "apt failed"; tail -5 /tmp/apt_install.log; exit 1; }
+  echo "apt install attempt $a failed; retrying after update"; sleep 30; apt-get update -q >/dev/null 2>&1
+done
 octave-cli --version | head -1
 update-alternatives --display libblas.so.3-x86_64-linux-gnu 2>/dev/null | grep 'link currently'
 scripts/get_nasa_code.sh >/dev/null || { echo "NASA code fetch failed"; exit 1; }
@@ -54,9 +62,17 @@ urc=$?
 grep -v "^warning\|shadows\|^    \|^$" /root/unit.log | tail -15
 echo "unit check exit $urc"
 [ "$urc" = 0 ] || { echo "unit check failed: not searching"; exit 2; }
-# one star per CPU the pod may really use: the cgroup quota, else the pod's vCPU count, else nproc
+# one star per CPU the pod may really use: the cgroup quota (v2 cpu.max, else v1 cfs quota), else RunPod's
+# RUNPOD_CPU_COUNT, else the pod's vCPU count, else nproc. RunPod pods are cgroup v1 and launch.sh passed VCPU=0,
+# so a 32-vCPU pod fell through to nproc = the host's 256 and ran 256 stars at once (load 64; main06, 2026-12-16).
 Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/cpu.max 2>/dev/null)
-[ -n "$Q" ] && [ "$Q" -ge 1 ] || Q=$(OMP_NUM_THREADS= nproc)
+if ! [ "${Q:-0}" -ge 1 ] 2>/dev/null; then
+  cq=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us 2>/dev/null | head -1)
+  cp=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us 2>/dev/null | head -1)
+  Q=0; [ "${cq:-0}" -gt 0 ] 2>/dev/null && [ "${cp:-0}" -gt 0 ] 2>/dev/null && Q=$((cq / cp))
+fi
+[ "${Q:-0}" -ge 1 ] 2>/dev/null || { [ "${RUNPOD_CPU_COUNT:-0}" -ge 1 ] 2>/dev/null && Q=$RUNPOD_CPU_COUNT; }
+[ "${Q:-0}" -ge 1 ] 2>/dev/null || Q=$(OMP_NUM_THREADS= nproc)
 [ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
 # pipeline nasa: Octave runs NASA's whole search per star; keep ~2 GB of RAM per star
 if [ "$PIPE" = nasa ]; then M=$(awk '/MemAvailable/ { print int($2 / 2097152) }' /proc/meminfo); [ "$M" -ge 1 ] && [ "$M" -lt "$Q" ] && Q=$M; fi
@@ -71,17 +87,71 @@ export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=$MODE OMP_NUM_THREADS=1 OP
 export KR_GPU_LOCK_DIR=/root/gpulock KR_GPU_SLOTS=${KR_GPU_SLOTS:-1}; mkdir -p "$KR_GPU_LOCK_DIR"
 export STAR=scripts/pilot_star.sh OUT STOP_NEW STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 [ "$PIPE" = v2 ] && STAR=scripts/search_star.sh
+if [ "$PIPE" = kbonus ]; then   # KBonus background sources (docs/background_stars.md); list = pids
+  STAR=scripts/kbonus_star.sh
+  # vet_periodic.py (KB_VET) needs scipy + matplotlib + pandas; kbs2 lost its on-machine vetting without them
+  apt-get install -y -q --no-install-recommends python3-scipy python3-matplotlib python3-pandas >/dev/null 2>&1 || { echo "apt (vet deps) failed"; exit 1; }
+  python3 -c 'import scipy, matplotlib, astropy, pandas' || { echo "vet deps missing"; exit 1; }
+  make kbonus-mex >> /root/build.log 2>&1 || { echo "kbonus-mex build failed"; tail -20 /root/build.log; exit 1; }
+  export KR_EXTRA_PATH=$PWD/build/mex_kbonus OCTAVE_PATH=$PWD/tests/octave/kbonus_shims   # speed only: same numbers
+  export KR_TABLE_BIN=${KR_TABLE_BIN:-1}   # speed only: binary copy of the parsed table (tools/export_tps.py), same doubles
+  export KR_NGPUS=${KR_NGPUS:-$(nvidia-smi -L 2>/dev/null | grep -c '^GPU')}   # multi-GPU machines: folds spread over all
+  echo "GPUs: $KR_NGPUS (KR_GPU_SLOTS=$KR_GPU_SLOTS each)"
+  KB_VET_AFTER=${KB_VET:-0}   # after the stars: vet on this machine's CPUs (below)
+  if [ -n "${KB_VARIANTS_FILE:-}" ]; then
+    [ -s "$KB_VARIANTS_FILE" ] || { echo "KB_VARIANTS_FILE=$KB_VARIANTS_FILE: missing or empty"; exit 1; }
+    export KB_VARIANTS_FILE KB_SHARE=${KB_SHARE:-/root/kbshare}; mkdir -p "$KB_SHARE"
+    echo "runs per source (one download each): $(grep -vE '^(#|$)' "$KB_VARIANTS_FILE" | awk '{ print $1 }' | tr '\n' ' ')"
+  fi
+  if [ "${KB_PROFILE:-0}" = 1 ]; then (export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=1; bash scripts/kbonus_profile.sh "${KB_PROFILE_PID:-$(grep -m1 -E "^[0-9]+$" "$LIST")}"); fi
+fi
 [ "$PIPE" = nasa ] && { STAR=scripts/nasa_star.sh; export KR_FAST_TPS=1 KR_GPU_FOLD=1 KR_MEX_LOG=1; }
-one() {   # one star under an outer deadline; a star that ends without a result file gets a failure record
-  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$OUT"; local rc=$?
-  [ "$rc" = 99 ] && return 0            # not started (past STOP_NEW): no file, so it is retried
-  [ -f "$OUT/stars/$1.txt" ] || { echo "status $1 fail exit-$rc" > "$OUT/tmp/$1.txt" && mv "$OUT/tmp/$1.txt" "$OUT/stars/$1.txt"
-                                  rm -rf "/root/work/$1"; }
+one1() {   # one star, one run, under an outer deadline; a star that ends without a result file gets a failure record
+  local o=${2:-$OUT}
+  timeout -k 60 "$STAR_TIMEOUT" bash "$STAR" "$1" "$o"; local rc=$?
+  [ "$rc" = 99 ] && return 99           # not started (past STOP_NEW): no file, so it is retried
+  [ -f "$o/stars/$1.txt" ] || { mkdir -p "$o/tmp" "$o/stars"; echo "status $1 fail exit-$rc" > "$o/tmp/$1.txt" && mv "$o/tmp/$1.txt" "$o/stars/$1.txt"
+                                rm -rf "${WORK_ROOT:-/root/work}/$1"; }
   return 0
 }
-export -f one
+# KB_VARIANTS_FILE (pipeline kbonus, perf): several runs of each source in one visit, sharing one download and one
+# conversion of its KBonus file (scripts/kbonus_download.sh KB_SHARE). One line per run:
+#   NAME [list=FILE] [K=V ...]
+# NAME "main" writes to $OUT as a plain run does; any other NAME writes to $OUT/variants/NAME (same layout:
+# stars/, fail/). K=V are that run's settings (e.g. KR_INVERT=1, KR_SCRAMBLE=1, KR_INJECT_RANDOM=1 ...; no spaces
+# inside a value); list=FILE runs it only for the ids in FILE (one per line), e.g. injections on a quarter of
+# the sources. Each run is exactly the command a separate machine run with those settings would execute; only
+# the download step's input is shared. Lines starting with # are ignored. Unset: one plain run per source.
+one() {
+  if [ -z "${KB_VARIANTS_FILE:-}" ]; then one1 "$1"; return 0; fi
+  local name rest kv o lst
+  while read -r name rest <&3; do
+    case "$name" in ''|'#'*) continue;; esac
+    lst=""; local -a envs=()
+    for kv in $rest; do case "$kv" in list=*) lst=${kv#list=};; *=*) envs+=("$kv");; esac; done
+    [ -n "$lst" ] && ! grep -qxF "$1" "$lst" && continue
+    o=$OUT; [ "$name" = main ] || o=$OUT/variants/$name
+    ( for kv in "${envs[@]}"; do export "$kv"; done; one1 "$1" "$o" ) || break    # past STOP_NEW: later runs wait for the retry too
+  done 3< "$KB_VARIANTS_FILE"
+  rm -rf "${KB_SHARE:?}/$(printf '%09d' "$((10#$1))")".*
+  return 0
+}
+export -f one one1
 xargs -P "$NJOBS" -I{} bash -c 'one "$1"' _ {} < /root/stars_canon.txt
 echo "xargs exit $?"
 echo "result files $(ls "$OUT/stars" | wc -l) of $(wc -l < /root/stars_canon.txt) stars"
+if [ "$PIPE" = kbonus ] && [ "${KB_VET_AFTER:-0}" = 1 ]; then   # vet here: the CPUs are idle once the folds end
+  echo "vetting start $(date -u)"
+  mkdir -p "$OUT/vetres"
+  # star results stay usable whatever happens here, so the pod still exits 0; a failed vet leaves vetres/VET_FAILED
+  rm -f "$OUT/vetres/VET_FAILED"
+  if python3 tools/kbonus/pilot_summary.py "${KB_LIST:-data/lists/kbonus_pilot.txt}" "$OUT" --out "$OUT/vetres/cands.csv" > "$OUT/vetres/summary.txt" 2>&1; then
+    cat "$OUT/vetres/summary.txt"
+    if VET_JOBS=$NJOBS KB_LIST=${KB_LIST:-data/lists/kbonus_pilot.txt} bash tools/kbonus/vet_pilot.sh "$OUT/vetres/cands.csv" "$OUT/vetres" \
+         $([ "${KR_INVERT:-0}" = 1 ] && echo invert) > "$OUT/vetres/driver.log" 2>&1; then
+      echo "vetting end $(date -u): $(grep -c ' PASS$' "$OUT/vetres/vet.log") pass of $(($(wc -l < "$OUT/vetres/tovet.csv") - 1)), $(wc -l < "$OUT/vetres/fetch_failed.txt") sources not fetched"
+    else echo "vet_pilot failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED $(date -u)"; tail -20 "$OUT/vetres/driver.log"; fi
+  else echo "pilot_summary failed" > "$OUT/vetres/VET_FAILED"; echo "vetting FAILED (summary) $(date -u)"; tail -20 "$OUT/vetres/summary.txt"; fi
+fi
 echo "end $(date -u)"
 exit 0

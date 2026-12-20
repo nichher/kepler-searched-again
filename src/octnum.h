@@ -38,6 +38,7 @@ double on_median(const double *x, int n);              /* shadow9 median; NaN if
 double on_mad1(const double *x, int n);                /* shadow9 mad(x, 1)                    */
 double on_norm2(const double *x, int n);               /* norm(x), Octave's scaled accumulator */
 double on_pow2(double x);                              /* scalar x^2 (Octave: std::pow(x, 2))  */
+double on_select(double *x, int n, int k);            /* k-th smallest (0-based), in place, no NaN */
 void   on_sort(double *x, int n);                      /* ascending, NaN last                  */
 void   on_sort_descend(double *x, int n);              /* descending, NaN first                */
 
@@ -100,6 +101,8 @@ int on_sgolayfilt(const double *x, int len, int p, int n, double *y);  /* sgolay
 int on_xcorr_biased_pos(const double *x, int n, double *r);
 /* [a, E, k] = autoregressburg_modified(x, p): a has p + 1 entries, E p + 1, k p */
 int on_burg(const double *x, int n, int p, double *a, double *E, double *k);
+/* E only, bitwise equal to on_burg's E (speed) */
+int on_burg_energy(const double *x, int n, int p, double *E);
 
 #ifdef __cplusplus
 }

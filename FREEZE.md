@@ -715,3 +715,106 @@ with their date and reason; results are reported against the plan below, not a p
   machine and those offers have 12 CPUs per GPU (runs use 24), so 8 single-GPU machines are faster. Instead
   main07 moves from RunPod to Vast now (12 machines, MAX_RATE $0.45/h, run 49741530847); main06 stays on
   RunPod (saving every 10 min).
+- 08:12 UTC: main0809r2 (vast-run 1daaed6, data/lists/main0809_retry2.txt, 6,644 stars): main08 shares 10-11 and
+  main09 shares 4-5, whose 4080/4070 Ti machines never started, on 5 RTX 3090s at up to $0.45/h.
+- Live vetting (Nick, 07:15 UTC: vet each batch as it lands): branch vet-live-code, workflow vet-live.yml (push
+  vet-live-run, run 49749536263): 10 hosted jobs + Oracle, RockPro64 and laptop runners claim batches of
+  pilot-results through branch vet-live and run vet_periodic.py (v2.3, --min-events 3 --known
+  data/known/dr25_koi_ephem.csv) on the robust candidates (rows identical to pilot_report.py's, checked on 10
+  batches and in tests.yml). Results: vet-live out/<stage>/<pod>/bNNNN.csv; summary tools/analysis/vet_live_summary.py.
+- 08:20-08:30 UTC (Vast balance $81 per Nick, $78.42 read at 08:24): main0809r2 cancelled after minutes (a
+  cancelled run skips its Clean up step: its one live machine was destroyed by the new ACTION=destroy, vast-run
+  d7cd5e7) and rerun as main0809r3 on 10 RTX 3090s (RUN_MIN 120). main06v: the last 500-1,000 stars of RunPod
+  main06 shards 0, 2, 4, 5, 6 (data/lists/main06_tail1.txt, 3,300 stars; those pods would not reach them before
+  their stop) on 5 Vast machines; stars searched twice are counted once. Live vetting cut to 4 hosted jobs
+  (run 49752646885) because the Vast controller runs queued for hosted job slots.
+
+## 2026-12-16 11:35 UTC — main06–09 status, retry staged (refresh)
+- Saved to pilot-results: main06–09 69,292 of 69,938 stars. Missing 646: 354 main06 (the main06v share whose machine never reported), 292 main07 (rtx-4080-0 ran out of time).
+- Retry list data/lists/main0607_retry1.txt (vast-run f53ebcd), stage main0607r1 on 2× RTX 3090, ACTION=offers until launched.
+- Live vetting: all 426 batches vetted, 65 passing rows; 15 match older KOI/DR24/Q1Q16 signals not in the DR25 match tables (e.g. KIC 8474892 = K05520.01 FP, 9147029 = K05626.01, 10743597 = K00989). Final report must cross-match against data/known/all_known_signals.csv, not DR25 only.
+- Vast credit 59.02 at 11:25 UTC; one instance left (main06v-rtx-3090-1, 0.251/h) is removed by its run's cleanup. RunPod 26.77, no pods.
+
+## 2026-12-16 13:20 UTC — main06–09 complete, TESS check, archive lookup
+- main0607r1 (vast-run 22e7c75, run 49796610812): both RTX 3090 machines saved 250 of 250 stars (machine 1 never
+  reported; its share ran on replacement -7). main06–09 now 69,938 of 69,938 stars saved. vet-live picks up the
+  retry batches (VL_STAGES main06v main0607r1).
+- TESS cross-check (tools/analysis/tess_check.py, merged 5dfe572) on the 48 main06–09 vet passes not in any older
+  catalogue (stage main0609b): 46 TESS-silent (too faint, too shallow or too long-period; all the top signals),
+  KIC 9291618 (1.906 d) TESS-contradicts (expected SNR 10.3, nothing at the predicted phase), KIC 7258889 (44.84 d,
+  3.5% deep) TESS-unclear: a 10-sigma dip away from the predicted phase, most likely an eclipsing binary with a
+  drifted ephemeris.
+- Archive lookup (archive-lookup.yml, read-only, GitHub runners; this session cannot reach the archive):
+  K04815.01 on KIC 7287677 is a DR25 and cumulative CANDIDATE, score 0.848, no FP flags, 1.12 Earth radii.
+  DR25 stellar: 7287677 5937 K, logg 4.56, 0.83 Rsun, 0.91 Msun, [Fe/H] -0.42. KIC 7031027 is a red giant
+  (logg 1.36, 46.9 Rsun): its 250.9 d, 1,019 ppm signal would need a star-sized companion, so it is dropped.
+  8056914 is a subgiant (2.25 Rsun, logg 3.69): ~5 Earth radii if real.
+- 7287677 24.25 d vs K04815.01 18.37 d: ratio 1.3198 (1.0% from 4:3, super-period 598 d), not an alias; 3 of 61
+  predicted transits fall within 2.5 h of a K04815.01 transit, and those carry zero weight in the pass-2 search
+  and are masked in vetting. Second-pass MES 7.75, just above 7.1: best guess for why DR25 has no second TCE.
+- Season scramble for TPS false-alarm runs (KR_SCRAMBLE=1, tools/season_scramble.py, branch fa-scramble): years
+  Q1-Q16 reversed in yearly blocks, seasons kept, Q0/Q17 untouched. Not DR25's exact block order.
+
+## 2026-12-16 14:00 UTC — false-alarm runs, Vast CPU machines, main merge, grid note
+- False-alarm runs on 10,000 random main stars (vast-run): fainv10k (light curves inverted, ca89fc2, run
+  49806460032) and fascr10k (season-scrambled, KR_SCRAMBLE=1, becbf76, run 49806979966), 8x RTX 3090 each,
+  about $11 each. Batches land in pilot-results results/<stage>/; vetting on a Vast CPU machine (ACTION=cpu
+  KIND=vet, run 49810084753) writes to vet-live out/<stage>. tools/analysis/false_alarm.py --vet (branch
+  fa-analysis) counts robust detections and vet passes per star and gives the survey-wide expectation.
+- CPU work moves off slow machines (Nick, 13:31 UTC): scripts/vast_cpu.sh rents the many-core Vast CPU offer with
+  the most cores per dollar (reliability > 0.97, verified), runs glow_batch.py (KIND=glow) or vet_live.sh in
+  local mode (KIND=vet, VL_LOCAL_OUT; tested on main0607r1, same rows as Oracle), and the Actions job pushes
+  results every COLLECT_MIN minutes; the machine never holds a GitHub token. glowv2d runs there (run
+  49809887784); glowv2c runs on 10 GitHub-hosted jobs (glow-hosted.yml, run 49810953783); glowv2b on Vultr.
+- GPT-6.3 speed review of glow and vet (llm-out llm/out/speed_glowvet.md, $0.99): suggestions recorded, none
+  applied yet; each needs a regression test against the current outputs first.
+- PR 8 (C whitening port) and PR 4 were stacked on the old main; the same whiten.c is on nasa-gpu and is linked
+  into kr_search with KR_FAST_MEX=1, so every search stage used it. nasa-gpu merged into main on Nick's go;
+  main's warp-shuffle fold kernel (#7) gives way to nasa-gpu's kernel, which every stage ran.
+- Note only, not built: a lattice-placed period/duration grid. Today the period grid is spaced for a fixed MES
+  loss and every period is searched at every pulse duration. Placing (period, duration) templates on a 2-D
+  hexagonal lattice in coordinates where the mismatch is close to isotropic (log P and log D, scaled by the
+  local mismatch metric), and limiting durations at each period to the range allowed by main-sequence stellar
+  densities (D roughly proportional to P^(1/3)), would cover the same worst-case MES loss with fewer templates
+  (the hexagonal lattice alone needs about 23% fewer points than a square one in 2-D (covering density 1.209 vs 1.571); the duration limit saves
+  more at long periods). Cost: it departs from NASA's TPS grid, so the false-alarm runs, injection recovery and
+  the DR25 comparison would all have to be redone. Worth considering only for a new survey (the K2 run), not
+  for this rerun.
+
+## 2026-12-16 16:30 UTC — False-alarm test result (inverted and season-scrambled TPS runs)
+- Runs: fainv10k (vast-run, run 49806460032; 8,721 stars saved, one machine stalled with ~1,250 stars undone)
+  and fascr10k (run 49806979966, complete; 9,135 stars). Same search, same live vetter as main06–09. 17,856 stars.
+- tools/analysis/false_alarm.py (branch fa-analysis): known-signal matches on integer period ratios only
+  (1:1, 2:1..5:1, 1:2..1:5, 1% tolerance); robust detection = det, >=3 events, MES >= 7.1 with and without masking.
+- Vetter passes in the noise-only runs: 6 (inverted 2, scrambled 4), none under 50 d, all at MES >= 8.5.
+  Scaled to the real search (69,938 stars):
+  - Under 50 d: 0 false alarms seen, 95% upper limit 11.6. Real search: 27 new passes (+10 matching known signals).
+    P(>=27 | 11.6) = 8e-5. The short-period new passes are mostly real astrophysical signals (planet or not).
+  - Over 50 d: 19.6 false alarms expected (95% upper 41.2). Real search: 19 new passes. The long-period new passes
+    are as many as noise alone gives, so none of them is a candidate on the search alone.
+- Survey-wide threshold (all 169,938 stars): tail fit gives 1 expected false alarm at MES 42; empirically below 1
+  from MES 34. Both are set by long-period scrambled passes, some of which are real eclipses that survive a
+  yearly scramble, so they overstate the noise. The period split is the usable result.
+- Candidate consequences:
+  - Under 50 d, kept: KIC 7287677 24.25 d (MES 7.75), KIC 11259686 18.52 d, KIC 12166755 22.91 d, KIC 11822200
+    41.05 d. Noise-only runs produced nothing in this period range at any MES.
+  - Over 50 d, downgraded to "consistent with noise": KIC 8056914 (214.8 / 303.2 / 495.5 d), KIC 4356441 (472.6 d).
+  - Single transits (KIC 10284655, 5868059) are outside this test (it counts >=3 events).
+- The 28 short-period new passes from main06–09 went to Kitty as Task 25 (per-star triage).
+
+## 2026-12-16 16:45 UTC — Background-stars session's vetter notes checked (docs/note_for_duet_vetter_2026-12-16.md)
+- Its --invert bug is in tools/kbonus_to_llc.py only. Our KR_INVERT (export_tps.py, used by search_star.sh via
+  pod.env) works: in fainv10k, 141 detections on confirmed-planet hosts match the planet's period, but none lies within
+  1 h of the real transit epoch (all are 1.4 h or more off, on the side lobes of the flipped transit). They are known-signal
+  matches and the vetter skips them, as in the real search.
+- vet_periodic.py issues, all confirmed in the code, none changed yet:
+  1. Secondary scan (line 301) overlaps the primary when dur/P > 0.1: can only fail P < ~2 d signals; no effect on
+     the candidates (all > 18 d) or on the noise-vs-real comparison.
+  2. SNR cut (line 417) uses all events; snr_clip is enforced only with --kbonus and is not written to the CSV.
+     9 of 65 real main06–09 passes have n_clip > 0 (7619120 3.38 d at snr 7.11 is the only one near the cut);
+     none of the noise-run passes has a clipped event. No candidate is among the 9.
+  3. Centroid shift averaged over quarters in detector coordinates (lines 326-345): blended EBs can pass.
+     The candidates had separate difference-image checks; Kitty's Task 25 covers neighbours for the 28.
+- Its vet_live.sh:128 note does not hold: VL_CACHE uses ${VL_CACHE:-...}, which also replaces an empty value.
+- pilot_pod_run.sh cgroup v1 CPU fix and the faster stitch (PR #12): worth taking for future RunPod runs, after
+  Nick's MAI-2 review; main06–09 is complete, so no rerun depends on them.

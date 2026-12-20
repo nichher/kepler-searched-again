@@ -3,7 +3,8 @@ Columns: cadence, startMJD, midMJD, endMJD, flux, sigma, targetGap, cadenceGap, 
 Covers cadences start..end (DR25 TPS used 1105..72531, i.e. Q1-Q17).
 Usage: export_tps.py FITSDIR OUT START END [KIC]   (with KIC, every file's KEPLERID must match)
 KR_INVERT=1: invert the flux about its per-quarter median (false-alarm runs; self-lensing search); refused
-together with KR_INJECT / KR_INJECT_RANDOM=1 (see below). Injection depth for a target MES: tools/inj_depth.py."""
+together with KR_INJECT / KR_INJECT_RANDOM=1 (see below). KR_SCRAMBLE=1: season-preserving year scramble
+(tools/season_scramble.py), the second DR25-style false-alarm run; refused with KR_INVERT or injection. Injection depth for a target MES: tools/inj_depth.py."""
 import glob, os, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from inj_depth import (target_depth_ppm, search_valid, transit_shape, check_params, parse_range,  # noqa: E402
@@ -58,6 +59,24 @@ lo, hi = idx[okt][0], idx[okt][-1]
 fill[:lo] = mid[lo] - (lo - idx[:lo]) * step
 fill[hi + 1:] = mid[hi] + (idx[hi + 1:] - hi) * step
 mid = fill
+# KR_SCRAMBLE=1: season-preserving year scramble for false-alarm runs (tools/season_scramble.py). Slots keep
+# their own timestamps and quarter labels; only the data move. Refused with KR_INVERT=1 or any injection:
+# each false-alarm run is one transformation of the real data.
+if os.environ.get('KR_SCRAMBLE') == '1':
+    if (os.environ.get('KR_INVERT') == '1' or os.environ.get('KR_INJECT')
+            or os.environ.get('KR_INJECT_RANDOM') == '1'):
+        sys.exit('export_tps.py: KR_SCRAMBLE=1 cannot be combined with KR_INVERT=1 or KR_INJECT / KR_INJECT_RANDOM=1')
+    from season_scramble import scramble_cols
+    _sc = scramble_cols(qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present},
+                        {'flux': np.nan, 'sig': np.nan, 'qual': 0, 'present': False})
+    flux, sig, qual, present = _sc['flux'], _sc['sig'], _sc['qual'], _sc['present']
+    # a slot whose source quarter has no data at all becomes an inter-quarter gap (quarter -1), as for a
+    # quarter the star was never observed in, so stitching never sees a quarter without valid cadences
+    for _q in range(1, 17):
+        _slot = qtr == _q
+        if _slot.any() and not present[_slot].any():
+            qtr[_slot] = -1
+    print('season scramble: Q1-Q16 data moved by year (1<->4, 2<->3), seasons kept')
 half = 29.4243814 / 1440 / 2
 bkjd2mjd = 2454833.0 - 2400000.5
 cadgap = ~present
@@ -178,5 +197,12 @@ tab = np.column_stack([c_start + idx, mid - half + bkjd2mjd, mid + bkjd2mjd, mid
 # inverted: full double precision so the written flux keeps the reflection exact; normal runs keep the validated 6
 ffmt = '%.17g' if INVERT else '%.6f'
 np.savetxt(out, tab, fmt=['%d', '%.8f', '%.8f', '%.8f', ffmt, ffmt, '%d', '%d', '%d', '%d'])
+# KR_TABLE_BIN=1 (speed, KBonus): also write OUT.f64, the text above parsed back (column-major float64), which
+# make_tps_input.m reads in place of Octave's ASCII load (~0.8 s per star). numpy's loadtxt parses with correct
+# rounding, as Octave's load does: bitwise equal on real and synthetic tables (%.8f, %.6f, %.17g).
+if os.environ.get('KR_TABLE_BIN') == '1':
+    np.asfortranarray(np.loadtxt(out, dtype='<f8', ndmin=2)).T.tofile(out + '.f64')
+elif os.path.exists(out + '.f64'):
+    os.remove(out + '.f64')                                  # never leave a sidecar from an older table
 assert okt.sum() >= 2, 'need at least two valid timestamps'
 print(f'{n} cadences {c_start}-{c_end}; target gaps {tgtgap.sum()}, cadence gaps {cadgap.sum()}, quarters {sorted(set(qf))}')

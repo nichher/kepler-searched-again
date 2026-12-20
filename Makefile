@@ -9,8 +9,8 @@ B := build
 PATCHED := compute_trial_transit_durations locate_strongest_statistics \
            fold_statistics_and_apply_vetoes collect_results_for_dawg_file
 
-.PHONY: all test quick clean fixed mex mex-gpu check-nasa
-all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
+.PHONY: all test quick clean fixed mex mex-gpu check-nasa kbonus-mex
+all: check-nasa $(B)/test_kernel_equiv $(B)/test_regression_phase_count $(B)/test_api_edges $(B)/test_gapskip $(B)/fold_real $(B)/asan_overflow_demo mex fixed whiten
 
 check-nasa:
 	@test -d $(NASA_MEX) || { echo "NASA code not found at $(KEPLER_PIPELINE). Run scripts/get_nasa_code.sh or set KEPLER_PIPELINE."; exit 1; }
@@ -31,6 +31,10 @@ $(B)/test_kernel_equiv: tests/c/test_kernel_equiv.c tests/c/synth.h $(B)/kfold.o
 
 $(B)/test_regression_phase_count: tests/c/test_regression_phase_count.c tests/c/synth.h $(B)/kfold.o
 	$(CC) $(CFLAGS) $< $(B)/kfold.o -o $@ -lm
+
+# gap skipping of the screening fold (src/kfold_gapskip.h): same accumulators bit for bit, CPU only
+$(B)/test_gapskip: tests/c/test_gapskip.c src/kfold_gapskip.h | $(B)
+	$(CC) -O2 -Wall -Wextra -ffp-contract=off $< -o $@ -lm
 
 $(B)/test_api_edges: tests/c/test_api_edges.c src/kfold.c src/kfold.h | $(B)
 	$(CC) -g -O1 -fopenmp -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall $< src/kfold.c -o $@ -lm
@@ -110,6 +114,17 @@ gapfill-mex: | $(B)
 	cd $(B)/mex_gapfill && for m in fill_short_gaps gapfill_unit identify_astrophysical_events; do \
 	  CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o $$m.mex $(abspath src/mex/$$m.c) \
 	    $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas || exit 1; done
+
+# KBonus stretch goal (docs/background_stars.md): piecewise_robustfit_timeseries on the C port, in its own
+# directory, put on the path only by KR_EXTRA_PATH (tests/octave/pilot/stitch_dump.m). Same modes as gapfill-mex.
+kbonus-mex: | $(B)
+	@mkdir -p $(B)/mex_kbonus
+	sed 's/^\(\s*\)piecewise_robustfit_timeseries(timeSeries/\1piecewise_robustfit_timeseries_orig(timeSeries/' \
+	  $(KEPLER_PIPELINE)/source-code/matlab/common/mfiles/stat_dsp/piecewise_robustfit_timeseries.m \
+	  > $(B)/mex_kbonus/piecewise_robustfit_timeseries_orig.m
+	grep -q '^\s*piecewise_robustfit_timeseries_orig(timeSeries' $(B)/mex_kbonus/piecewise_robustfit_timeseries_orig.m
+	cd $(B)/mex_kbonus && CFLAGS="-O2 -ffp-contract=off -std=gnu11" mkoctfile --mex -o piecewise_robustfit_timeseries.mex \
+	  $(abspath src/mex/piecewise_robustfit_timeseries.c) $(addprefix $(abspath .)/,$(GAPFILL_SRC)) -lfftw3 -llapack -lblas
 
 # stitch_dump.m: NASA's list of trial durations under a new name, wrapped by
 # tests/octave/pilot/shims/compute_trial_transit_durations.m (first duration only on request)
