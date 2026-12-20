@@ -49,7 +49,7 @@ groups=[g for g,nn in Counter(ptg).most_common() if nn>=20]
 log('pointing groups with >=20 epochs:',[(g,Counter(ptg)[g]) for g in groups])
 def mag(f): return 31.4-2.5*np.log10(np.maximum(f,1e-3))
 SEGS=[]
-EBN=int(os.environ.get('TS_EBINJ','0')); EBP={}
+EBN=int(os.environ.get('TS_EBINJ','0')); EBP={}; EBLC={}
 CLIP=os.environ.get('TS_DETREND','')=='clip'
 SCANV=os.environ.get('TS_SCAN',''); SCAN2=SCANV in ('v2','v3')  # default: original unclipped projection
 srows=[]; dlist=[]; injall=[]
@@ -229,7 +229,8 @@ for gidx,g in enumerate(groups):
         return se
     se=se_scan(R[use][:,goodf],rms[use])
     if EBI is not None:
-        ii,oki,Ri,ri,Mi=EBI; sei=se_scan(Ri[:,goodf],np.where(oki,ri,1.0))[1]
+        ii,oki,Ri,ri,Mi=EBI; SEI=se_scan(Ri[:,goodf],np.where(oki,ri,1.0)); sei=SEI[1]
+        if os.environ.get('TS_EBLC'): EBLC[f'lc{gidx}']=Ri[:,goodf].astype(np.float32); EBLC[f't{gidx}']=tg.astype(np.float64); EBLC[f'fsnr{gidx}']=SEI[-1][:,0].astype(np.float32)
         ing=(Mi[:,goodf]<1-0.0001)
         lowi=Ri[:,goodf]<0.6; isoi=np.sum(lowi[:,1:-1]&~lowi[:,:-2]&~lowi[:,2:],1)/np.maximum(lowi.sum(1),1)
         # recovered dip must coincide with injected eclipse (primary or secondary)
@@ -327,6 +328,7 @@ json.dump(summary,open(f'{out}/summary.json','w'),indent=1)
 np.savez_compressed(f'{out}/stars.npz',cols=np.array(srows,dtype=np.float64),names=np.array(COLNAMES))
 json.dump(dlist,open(f'{out}/events.json','w'))
 if injall: json.dump(injall,open(f'{out}/inj.json','w'))
+if EBLC: np.savez_compressed(f'{out}/ebinj_lc.npz',**EBLC)
 if EBN and EBP: json.dump({k:(v.tolist() if hasattr(v,'tolist') else v) for k,v in EBP.items()},open(f'{out}/ebinj.json','w'))
 if os.environ.get('TS_ONLYINJ'): sys.exit(0)
 np.savez_compressed(f'{out}/lc_top.npz',**keep_lc)
