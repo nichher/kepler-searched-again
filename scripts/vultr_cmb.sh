@@ -211,6 +211,8 @@ cmd_create() {
   for i in $(seq 1 75); do
     read -r st ip < <(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status) \(.instance.main_ip)"')
     [ "${st%%/*}" = active ] && [ -n "$ip" ] && [ "$ip" != 0.0.0.0 ] && break
+    # Vultr removed the new VM itself (run 50642356233: 404 from the first poll on, nothing billed): stop after 3 x 404
+    if [ "$(lastcode)" = 404 ]; then n404=$(( ${n404:-0} + 1 )); [ "$n404" -ge 3 ] && die "VANISHED: Vultr removed instance $id right after creating it (HTTP 404 x3)"; else n404=0; fi
     sleep 20
   done
   [ "${st%%/*}" = active ] && [ "$ip" != 0.0.0.0 ] || die "instance not active after 25 min ($st)"
