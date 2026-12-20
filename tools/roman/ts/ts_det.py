@@ -247,9 +247,11 @@ for gidx,g in enumerate(groups):
                 dlist.append(dd)
     # keep light curves of the strongest events and the flipped-control top for inspection
     sn=np.array([max(r['n']['snr'] if r else 0,q['n']['snr']) for r,q in zip(res,SE)])
-    top=np.argsort(-sn)[:150]
+    top=list(np.argsort(-sn)[:150])
+    KS=os.environ.get('TS_KEEP_SNR')   # optional: also keep every star whose single-event SNR >= this (times as BJD-2461000)
+    if KS: top=sorted(set(top)|set(np.where(np.array([q['n']['snr'] for q in SE])>=float(KS))[0].tolist()))
     for k in top:
-        i=use[k]; keep_lc[f'{g[0]}_{g[1]}_{i}']=np.c_[tg,R[i,goodf],DX[i,goodf],DY[i,goodf]].astype(np.float32)
+        i=use[k]; keep_lc[f'{g[0]}_{g[1]}_{i}']=np.c_[tg-(2461000 if KS else 0),R[i,goodf],DX[i,goodf],DY[i,goodf]].astype(np.float32)
     gi['bls']=bool(dense); summary['groups'].append(gi)
     # precision table
     m_=mag(med[use]); prec=[]
