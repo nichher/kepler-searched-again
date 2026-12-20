@@ -139,6 +139,18 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
   # REGIONS (optional): preferred regions first, others after
   if [ -n "${REGIONS:-}" ]; then { for r in $REGIONS; do awk -v r="$r" '$2 == r' "$T/candidates.keep"; done
       [ "${REGIONS_ONLY:-0}" = 1 ] || awk -v rs=" $REGIONS " 'index(rs, " " $2 " ") == 0' "$T/candidates.keep"; } > "$T/c2" && mv "$T/c2" "$T/candidates.keep"; fi
+  # REGIONS_ONLY: if none of REGIONS has the plan in stock, wait for stock (STOCK_WAIT_MIN; 0 = no wait) instead of
+  # renting elsewhere: A16 VMs in ewr (twice) and sjc (vultrs3 run 50610250789) never answered ssh; ord always did
+  if [ "${REGIONS_ONLY:-0}" = 1 ] && [ ! -s "$T/candidates.keep" ]; then
+    local t0; t0=$(date +%s)
+    while [ ! -s "$T/candidates.keep" ] && [ $(( $(date +%s) - t0 )) -lt $(( ${STOCK_WAIT_MIN:-0} * 60 )) ]; do
+      echo "$(date -u +%T)Z none of REGIONS ($REGIONS) has ${PLANS} in stock; checking again in 2 min"; sleep 120
+      for p in $PLANS; do price=$(price_of "$p"); [ -n "$price" ] || continue
+        for r in $REGIONS; do api GET "regions/$r/availability" | jq -e --arg p "$p" '.available_plans | index($p)' > /dev/null 2>&1 &&
+          echo "$p $r $price" >> "$T/candidates.keep" || true; done; done
+    done
+    [ -s "$T/candidates.keep" ] || die "NO STOCK: ${PLANS} not in stock in REGIONS ($REGIONS) after ${STOCK_WAIT_MIN:-0} min: nothing rented"
+  fi
   echo "order:"; sed 's/^/  /' "$T/candidates.keep" | head -5
   setenv WATCHDOG_MIN "$WATCHDOG_MIN"; setenv SEARCH_MIN "$SEARCH_MIN"; setenv CREDIT_BEFORE "$left"
   echo "instances already labelled ${PREFIX}* (should be none):"; mine || die "could not list instances"
