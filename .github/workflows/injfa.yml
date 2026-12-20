@@ -1,5 +1,7 @@
 name: injfa injection-recovery through the search + vetter (free runners, CPU; outputs encrypted)
-# workflow_dispatch only (never from forks or pull requests). Each shard takes every SHARDS-th injection of LIST with id in
+# Started deliberately only: workflow_dispatch, or a push to branch injfa-run that changes data/injfa/run.conf (the same
+# inputs as KEY=VALUE lines; a workflow present only on a non-default branch cannot be dispatched until it is registered).
+# Never from forks or pull requests. Each shard takes every SHARDS-th injection of LIST with id in
 # [FIRST, FIRST + COUNT) and runs scripts/injfa_one.sh: the combined pass's real search (scripts/combined_star.sh, 14 DR25
 # durations, CPU build of kr_search) on the host's PDCSAP light curve with ONE limb-darkened transit injected
 # (tools/export_tps.py KR_INJ_LD), then the vet-live path with vetter v2.6.5 --siblings (tree: vet-live-run 765cb1a4) on
@@ -15,6 +17,9 @@ on:
       shards: {description: 'shards (jobs)', default: '2'}
       minutes: {description: 'stop starting injections after this many minutes', default: '300'}
       workers: {description: 'injections at a time per job', default: '2'}
+  push:
+    branches: [injfa-run]
+    paths: [data/injfa/run.conf]
 permissions:
   contents: read
 jobs:
@@ -22,12 +27,39 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       shards: ${{ steps.m.outputs.shards }}
+      list: ${{ steps.m.outputs.list }}
+      first: ${{ steps.m.outputs.first }}
+      count: ${{ steps.m.outputs.count }}
+      nshards: ${{ steps.m.outputs.nshards }}
+      minutes: ${{ steps.m.outputs.minutes }}
+      workers: ${{ steps.m.outputs.workers }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: data/injfa/run.conf
+          sparse-checkout-cone-mode: false
       - id: m
+        env:
+          I_LIST: ${{ github.event.inputs.list }}
+          I_FIRST: ${{ github.event.inputs.first }}
+          I_COUNT: ${{ github.event.inputs.count }}
+          I_SHARDS: ${{ github.event.inputs.shards }}
+          I_MINUTES: ${{ github.event.inputs.minutes }}
+          I_WORKERS: ${{ github.event.inputs.workers }}
         run: |
-          n=${{ github.event.inputs.shards }}
-          case "$n" in ''|*[!0-9]*) echo "bad shards"; exit 1;; esac
-          echo "shards=$(seq 0 $((n - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+          set -u
+          LIST=$I_LIST FIRST=$I_FIRST COUNT=$I_COUNT SHARDS=$I_SHARDS MINUTES=$I_MINUTES WORKERS=$I_WORKERS
+          if [ "${{ github.event_name }}" = push ]; then
+            v() { sed -n "s/^$1=\([A-Za-z0-9_./-]*\)\$/\1/p" data/injfa/run.conf | tail -1; }
+            LIST=$(v LIST); FIRST=$(v FIRST); COUNT=$(v COUNT); SHARDS=$(v SHARDS); MINUTES=$(v MINUTES); WORKERS=$(v WORKERS)
+          fi
+          for x in "$FIRST" "$COUNT" "$SHARDS" "$MINUTES" "$WORKERS"; do case "$x" in ''|*[!0-9]*) echo "bad input"; exit 1;; esac; done
+          case "$LIST" in data/injfa/*.txt) ;; *) echo "bad list"; exit 1;; esac
+          [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 40 ] || { echo "shards 1..40"; exit 1; }
+          { echo "list=$LIST"; echo "first=$FIRST"; echo "count=$COUNT"; echo "nshards=$SHARDS"; echo "minutes=$MINUTES"; echo "workers=$WORKERS"
+            echo "shards=$(seq 0 $((SHARDS - 1)) | jq -cs .)"; } >> "$GITHUB_OUTPUT"
+          echo "list $LIST ids $FIRST+$COUNT shards $SHARDS minutes $MINUTES workers $WORKERS"
   shard:
     needs: setup
     runs-on: ubuntu-24.04
@@ -90,12 +122,12 @@ jobs:
       - name: Inject, search, vet
         timeout-minutes: 330
         env:
-          LIST: ${{ github.event.inputs.list }}
-          FIRST: ${{ github.event.inputs.first }}
-          COUNT: ${{ github.event.inputs.count }}
-          SHARDS: ${{ github.event.inputs.shards }}
-          MINUTES: ${{ github.event.inputs.minutes }}
-          WORKERS: ${{ github.event.inputs.workers }}
+          LIST: ${{ needs.setup.outputs.list }}
+          FIRST: ${{ needs.setup.outputs.first }}
+          COUNT: ${{ needs.setup.outputs.count }}
+          SHARDS: ${{ needs.setup.outputs.nshards }}
+          MINUTES: ${{ needs.setup.outputs.minutes }}
+          WORKERS: ${{ needs.setup.outputs.workers }}
         run: |
           set -u
           for v in "$FIRST" "$COUNT" "$SHARDS" "$MINUTES" "$WORKERS"; do case "$v" in ''|*[!0-9]*) echo "bad input"; exit 1;; esac; done
