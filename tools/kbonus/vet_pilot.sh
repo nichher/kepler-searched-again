@@ -1,7 +1,7 @@
 #!/bin/bash
 # Vet one KBonus pilot run's candidates with the unchanged tools/analysis/vet_periodic.py.
 # Usage: vet_pilot.sh CANDS.csv OUTDIR [invert]   (CANDS from tools/kbonus/pilot_summary.py; vets class 'new',
-#   passes <= 3, P < 30 d). Light curves: KBonus file -> kbonus_to_llc.py (flat flux, PSFFRAC gate, and --invert
+#   passes <= 3, P < 30 d; each row with its source's earlier passes cut out, KB_VET_SIBLINGS=0: off). Light curves: KBonus file -> kbonus_to_llc.py (flat flux, PSFFRAC gate, and --invert
 #   for KR_INVERT runs) in OUTDIR/cache/<pid09>/, the layout vet_periodic.py's cache expects.
 # Outputs: OUTDIR/tovet.csv (rows vetted), OUTDIR/vet/ (PNGs + one merged metrics.csv), OUTDIR/vet.log,
 #   OUTDIR/fetch_failed.txt (sources that could not be fetched/converted; their rows are not vetted).
@@ -56,11 +56,19 @@ for i in range(n):
 PY
 rm -f "$O/tovet_all.csv" "$O/sources.txt"
 
+# Each row is vetted with its source's earlier search passes cut out (vet_periodic.py --siblings), as the search masked
+# them; the siblings come from the whole CANDS file (all classes), not only the rows vetted. KB_VET_SIBLINGS=0: off
+# (the behaviour before 2026-12-19). Needs CANDS's pass column.
+SIBS=""
+if [ "${KB_VET_SIBLINGS:-1}" != 0 ] && head -1 "$C" | tr -d '\r' | tr ',' '\n' | grep -qx pass; then
+  cp "$C" "$O/siblings.csv" || die "copy siblings"; SIBS=$O/siblings.csv
+fi
 NROWS=$(($(wc -l < "$O/tovet.csv") - 1)); RC=0
 if [ "$NROWS" -gt 0 ]; then
   pids=()
   for j in $(seq 0 $((J - 1))); do      # each worker gets its own outdir: vet_periodic.py writes one metrics.csv per outdir
-    python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet$j" --cache "$O/cache" --kbonus --top 1000000000 > "$O/vet$j.log" 2>&1 &
+    python3 tools/analysis/vet_periodic.py "$O/part$j.csv" --outdir "$O/vet$j" --cache "$O/cache" --kbonus --top 1000000000 \
+      ${SIBS:+--siblings "$SIBS"} > "$O/vet$j.log" 2>&1 &
     pids+=($!)
   done
   for j in "${!pids[@]}"; do wait "${pids[$j]}" || { echo "vet_pilot: worker $j failed (see vet$j.log)" >&2; RC=1; }; done
