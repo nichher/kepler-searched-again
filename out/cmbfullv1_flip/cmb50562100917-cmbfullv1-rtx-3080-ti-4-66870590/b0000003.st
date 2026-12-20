@@ -1,0 +1,1 @@
+key=cmbfullv1_flip/cmb50562100917-cmbfullv1-rtx-3080-ti-4-66870590/b0000003 rows=5 errors=0 secs=10 procs=4 worker=cf3-50590857930 code=abe823d41644 sha256=4149dae656493024471fa3f509c01a5e5d9884d5a6e0e3edc4180e0048af17a4 bytes=5778
