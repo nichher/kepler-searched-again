@@ -14,6 +14,11 @@ agree and >= 12 of 14 durations agree. Differences are classified automatically 
   nasa-veto            GPU MES > NASA MES and NASA candidate flag 0 at the GPU-best duration (NASA vetoes / refold)
   harmonic             periods differ by an integer ratio
   other                needs a manual look
+  single-event         (differing stars only) the GPU's pass-1 tce has MES >= 7.1 and max SES >= 7.1*sqrt(3) = 12.3 or MES without
+                       its largest single event < 7.1: the detection rests on one event. NASA TPS de-emphasises such an event
+                       (remove_feature, at SES >= 7.1*sqrt(minSesInMesCount=3)) or its veto loop rejects it; kr_search has neither
+                       (FREEZE.md, known differences). Counted as explained. The max-SES test is NASA's own trigger; the
+                       MES-without-max test alone is weak (any 3-transit detection near MES 9 passes it), see the header split.
 The output carries no candidate IDs: only stars from the lists in --lists (random comparison sample); stars listed in
 --private-skip (one KIC per line) are dropped before anything is written.
 """
@@ -21,6 +26,7 @@ import argparse, glob, io, os, re, subprocess, sys, tarfile
 
 GPU_STAGES = ["main01", "main0102r1"]
 THRESH = 7.1
+SINGLE_SES = THRESH * 3 ** 0.5   # NASA remove_feature threshold: searchTransitThreshold * sqrt(minSesInMesCount)
 
 
 def sh(args, cwd, **kw):
@@ -89,7 +95,7 @@ def read_gpu(repo, wanted, cache, extra=None):
                             open(os.path.join(cache, m.group(1) + ".txt"), "w").write("\n".join(keep) + "\n")
                             todo.discard(int(m.group(1)))
                 del data
-    out = {}
+    out, tces = {}, {}
     for k in wanted:
         p = os.path.join(cache, f"{k}.txt")
         if not os.path.exists(p):
@@ -99,8 +105,22 @@ def read_gpu(repo, wanted, cache, extra=None):
             f = l.split()
             if f[0] == "fold":
                 rows.append(dict(dur=float(f[2]), mes=float(f[3]), P=float(f[4]), ep=float(f[5])))
+            elif f[0] == "tce" and len(f) >= 10 and f[2] == "1":   # tce kic pass dur mes P epoch nev max_ses mes_without_max ...
+                tces[k] = dict(dur=float(f[3]), mes=float(f[4]), P=float(f[5]), nev=int(f[7]), maxses=float(f[8]), mes_wo=float(f[9]))
         out[k] = rows
-    return out
+    return out, tces
+
+
+def single_event(t):
+    """GPU pass-1 tce resting on one event (see the module doc); returns the reason text or ''"""
+    if not t or t["mes"] < THRESH:
+        return ""
+    why = []
+    if t["maxses"] >= SINGLE_SES:
+        why.append("max SES %.1f >= %.1f" % (t["maxses"], SINGLE_SES))
+    if t["mes_wo"] < THRESH:
+        why.append("MES without it %.1f < %.1f" % (t["mes_wo"], THRESH))
+    return ("single-event: GPU tce %.4f d MES %.2f at %g h, " % (t["P"], t["mes"], t["dur"]) + ", ".join(why)) if why else ""
 
 
 def quarter_edges(kic, cache):
@@ -211,10 +231,10 @@ def main():
                 expl[int(m.group(1))] = m.group(2)
     nasa = read_nasa(repo, a.nasa_extra)
     ks = sorted(k for k in nasa if k not in skip)
-    gpu = read_gpu(repo, ks, a.cache, a.gpu_extra)
+    gpu, tces = read_gpu(repo, ks, a.cache, a.gpu_extra)
     lines = ["| KIC | stage | NASA best (P d, MES, dur h) | GPU best (P d, MES, dur h) | durations matching | agree? | differences / reason |",
              "|---|---|---|---|---|---|---|"]
-    na = nd = ne = nm = 0
+    na = nd = ne = nm = nse = nses = 0
     for k in ks:
         stage, rows = nasa[k]
         if k not in gpu:
@@ -232,18 +252,26 @@ def main():
                     reason += "; GPU-best events within 2 d of a quarter edge: %d of %d" % fr
             except Exception:
                 pass
+        se = "" if c["agree"] else single_event(tces.get(k))
+        if se:
+            reason += " | AUTO " + se
         if k in expl:
             reason += " | EXPLAINED: " + expl[k]
         if c["agree"]:
             na += 1
         else:
             nd += 1
-            ne += (k in expl) and not expl[k].startswith("UNEXPLAINED")
+            manual = (k in expl) and not expl[k].startswith("UNEXPLAINED")
+            ne += manual or bool(se)
+            nse += bool(se)
+            nses += "max SES" in se
         lines.append(f"| {k} | {stage} | {n['P']:.4f}, {n['mes']:.2f}, {c['bn']['dur']:g} | "
                      f"{g['P']:.4f}, {g['mes']:.2f}, {c['bg']['dur']:g} | {c['nok']}/{c['nd']} | {'yes' if c['agree'] else 'no'} | {reason} |")
-    hdr = (f"# NASA TPS vs GPU search, {len(ks)} stars compared\n\nagree {na}, differ {nd} (explained {ne}), "
+    hdr = (f"# NASA TPS vs GPU search, {len(ks)} stars compared\n\nagree {na}, differ {nd} (explained {ne}; single-event class {nse}: max SES >= {SINGLE_SES:.1f} in {nses}, only MES without max < 7.1 in {nse - nses}), "
            f"no GPU result {nm}. Rule: a duration matches when the period agrees within 1e-3 and |dMES| <= 1 (or 15 %); "
            f"a star agrees when >= 12 of 14 durations match and neither side crosses MES 7.1 alone. "
+           f"single-event: a differing star whose GPU pass-1 tce (MES >= 7.1) has max SES >= {SINGLE_SES:.1f} or MES without "
+           f"its largest event < 7.1 (NASA removes/vetoes such events, kr_search does not). "
            f"Regenerate: `python3 scripts/n01_compare.py --repo . --out {a.out}`\n\n")
     open(os.path.join(repo, a.out), "w").write(hdr + "\n".join(lines) + "\n")
     print(hdr)
