@@ -30,7 +30,7 @@ one() {   # $1 = job number, $2.. = job line
       esac
       python3 -I $R/tools/tess/tess_dump.py $d/dump$b $tic $d/f/*.fits > $d/dump$b.txt 2>&1
       if grep -q ' ok$' $d/dump$b.txt; then
-        timeout ${TESS_STAR_TIMEOUT:-5400} $R/build/kr_search_cpu $d/dump$b 7.1 2> $d/err | grep -E '^(tce|star|veto) ' > $d/res$b \
+        timeout ${TESS_STAR_TIMEOUT:-5400} $R/build/kr_search_cpu $d/dump$b 7.1 2> $d/err | grep -E '^(tce|star|veto|vetoend) ' > $d/res$b \
           || echo "star $tic fail rc $? $(tail -c 150 $d/err | tr '\n' ' ')" >> $d/res$b
       fi
       cat $d/dump$b.txt $d/res$b 2>/dev/null | sed "s/\$/ band $b/"; rm -rf $d/dump$b $d/res$b $d/dump$b.txt ) >> $d/out
