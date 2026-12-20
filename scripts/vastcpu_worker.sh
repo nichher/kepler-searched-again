@@ -41,10 +41,16 @@ job() {   # ID TREE KIND SET KIC WEIGHT
   case "$kind" in
     tv)  SEARCH_TIMEOUT=18500 KR_VETO_MAX_S=600 WORK_ROOT=/root/w/tv-$set bash scripts/tps_veto_shard.sh "$set" "$kic" /root/out/tv-$set ;;
     n01) SEARCH_TIMEOUT=15000 WORK_ROOT=/root/w/n01 bash scripts/search_star.sh "$kic" /root/out/n01 ;;
-    ntps) # SET = dDUR (trial pulse duration in hours): NASA's TPS for that one duration only (KR_TPS_DURATIONS; durations are
-          # independent in TPS); env as scripts/nasa_run.sh (no KR_FAST_MEX / gapfill mex); result /root/out/ntps-dDUR/stars/KIC.txt
-          unset KR_FAST_MEX KR_GAPFILL_MEX KR_GAPFILL_MODE
-          LC_ALL=C KR_FAST_TPS=1 KR_MEX_LOG=1 KR_INVERT=0 FORCE=1 KR_TPS_DURATIONS="${set#d}" OCT_TIMEOUT=${NTPS_OCT_TIMEOUT:-19000} \
+    ntps) # SET = dDUR (trial pulse duration in hours): NASA's TPS searching that one duration only (KR_TPS_SEARCH_DURATIONS).
+          # Durations are NOT independent in TPS: the positive-outlier haircut is computed only at the first duration
+          # (kPulse==1) and its filled flux carries forward, and the dropout detection uses all durations. So the front
+          # end (stitching, CDPP, haircut, dropouts) runs the full 14-duration list exactly as a full run; only the search
+          # is restricted (tests/octave/gate3b/shims/get_min_search_period_days.m). Remaining difference from a full run:
+          # TPS searches 15 h -> 1.5 h and raises a star's threshold to the MES of a candidate found at a longer duration;
+          # a split job always uses 7.1 (only matters when a longer duration has a candidate; the merge keeps the best).
+          # Env as scripts/nasa_run.sh (no KR_FAST_MEX / gapfill mex); result /root/out/ntps-dDUR/stars/KIC.txt
+          unset KR_FAST_MEX KR_GAPFILL_MEX KR_GAPFILL_MODE KR_TPS_DURATIONS
+          LC_ALL=C KR_FAST_TPS=1 KR_MEX_LOG=1 KR_INVERT=0 FORCE=1 KR_TPS_SEARCH_DURATIONS="${set#d}" OCT_TIMEOUT=${NTPS_OCT_TIMEOUT:-19000} \
             WORK_ROOT=/root/w/ntps-$set bash scripts/nasa_star.sh "$kic" /root/out/ntps-$set ;;
     *)   echo "unknown kind $kind"; false ;;
   esac > $J/logs/$id.log 2>&1; rc=$?

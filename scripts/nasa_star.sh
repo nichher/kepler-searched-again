@@ -11,7 +11,12 @@
 # Status "ok" only when every expected duration has exactly one line with finite MES/period/epoch and the
 # Octave log has "TPS: done"; a run with a skipped duration (NASA's -1 sentinel) or a missing field is
 # "partial" (output kept, never counted as a clean search). Expected durations: the 14 of DR25, or the
-# list in KR_TPS_DURATIONS (diagnostics only: the status then says "durations-subset").
+# list in KR_TPS_DURATIONS (diagnostics only: the status then says "durations-subset"; NOT a full-run piece:
+# TPS computes its positive-outlier haircut only at the first duration of the list and carries the filled flux
+# forward, and the dropout detection uses all durations). Split-by-duration jobs use KR_TPS_SEARCH_DURATIONS
+# instead: the full 14-duration front end (stitching, CDPP, haircut, dropouts) and a search of only the listed
+# durations (tests/octave/gate3b/shims/get_min_search_period_days.m); only those get 'nasa' lines, status
+# "durations-split". Haircut lines of the Octave log go to the result as 'check Haircut: ...' lines.
 # First search pass only (DV's later-planet passes: to add). Usage: scripts/nasa_star.sh KIC OUTDIR
 KIC=$1; OUT=$2
 export LC_ALL=C   # decimal points everywhere (Octave, awk, bc, Python)
@@ -20,6 +25,7 @@ NASA=$(realpath "${KEPLER_PIPELINE:-third_party/kepler-pipeline}")
 # NASA bug #7 must be patched (scripts/get_nasa_code.sh does it); unpatched, every star dies after its first detection
 grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$NASA/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m" \
   || fail nasa-code-unpatched-run-get_nasa_code.sh
+[ -n "${KR_TPS_SEARCH_DURATIONS:-}" ] && [ -n "${KR_TPS_DURATIONS:-}" ] && fail split-and-subset-both-set
 t0=$(now)
 download
 t1=$(now)
@@ -40,9 +46,11 @@ s = make_tps_input('$W/table.txt', '$NASA/parameters/tps_dv/Q01-to-Q17_TPS_PID_1
 save('-binary', '$W/input.mat', 's');
 t = tic; out = run_nasa_tps('$W/input.mat'); ts = toc(t);
 r = out.tpsResults;
+sd = getenv('KR_TPS_SEARCH_DURATIONS'); sd = str2num(sd);   % split job: report only the searched durations
 fid = fopen('$W/fold.txt', 'w');
 best = 0; bmes = -Inf;
 for i = 1:numel(r)
+  if ~isempty(sd) && ~any(abs(sd - r(i).trialTransitPulseInHours) < 1e-6), continue, end
   fprintf(fid, 'nasa %d %.2f %.4f %.8f %.6f %g %.4f %.4f %.4f %g %.4f\n', $KIC, r(i).trialTransitPulseInHours, ...
     r(i).maxMultipleEventStatistic, r(i).detectedOrbitalPeriodInDays, r(i).timeOfFirstTransitInMjd, ...
     fieldnum(r(i), 'isPlanetACandidate'), fieldnum(r(i), 'robustStatistic'), fieldnum(r(i), 'chiSquare2'), ...
@@ -64,7 +72,9 @@ grep -q '^nasa ' "$W/fold.txt" 2>/dev/null || fail octave-output
 grep -q '^search_s ' "$W/fold.txt" || fail octave-output-truncated
 ss=$(awk '$1 == "search_s" { print $2 }' "$W/fold.txt"); sed -i '/^search_s /d' "$W/fold.txt"
 # Completeness: one line per expected duration, finite MES/period/epoch/candidate, no -1 sentinel.
-if [ -n "${KR_TPS_DURATIONS:-}" ]; then nexp=$(echo "$KR_TPS_DURATIONS" | tr ',;' '  ' | wc -w); why=durations-subset
+if [ -n "${KR_TPS_SEARCH_DURATIONS:-}" ]; then
+  nexp=$(echo "$KR_TPS_SEARCH_DURATIONS" | tr ',;' '  ' | wc -w); why=durations-split
+elif [ -n "${KR_TPS_DURATIONS:-}" ]; then nexp=$(echo "$KR_TPS_DURATIONS" | tr ',;' '  ' | wc -w); why=durations-subset
 else nexp=14; why=""; fi
 bad=$(awk -v n="$nexp" '$1 == "nasa" { d[$3]++; nd++
         for (i = 4; i <= 7; i++) if ($i !~ /^-?[0-9.eE+-]+$/) bad = "nonfinite-field"
@@ -77,6 +87,7 @@ state=ok; [ -n "$bad" ] && state=partial
 nf=$(grep -c 'fold_periods_gpu: n ' "$W/octave.log"); nfb=$(grep -c 'NASA fold_periods' "$W/octave.log")
 gs=$(grep -o 'fold [0-9.]* s rc' "$W/octave.log" | awk '{ s += $2 } END { printf "%.2f", s }')
 echo "star $KIC $state search_s ${ss:-?} folds $nf gpu_fold_s ${gs:-0} fallbacks $nfb" >> "$W/fold.txt"
-grep 'gapfill-check\|astro-check' "$W/octave.log" > "$W/check.txt"
+{ grep 'gapfill-check\|astro-check' "$W/octave.log"
+  grep -o 'Haircut: *removed [0-9]* outlier cadences in [0-9]* iterations' "$W/octave.log"; } > "$W/check.txt"
 finish "$(printf '%s download %.1f tps %.1f | folds %s fallbacks %s | files %s rss_mb octave %s%s' "$state" \
   "$(echo "$t1 - $t0" | bc)" "$(echo "$t2 - $t1" | bc)" "$nf" "$nfb" "$NFILES" "$(rss_mb "$W/octave.rss")" "${bad:+ | why $bad}")"
