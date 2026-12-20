@@ -20,7 +20,8 @@ SSHO=(-i "$KEYF" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKno
 setenv() { echo "$1=$2" >> "${GITHUB_ENV:-/dev/null}"; export "$1=$2"; }
 export -n VULTR_API_KEY 2>/dev/null || true
 die() { echo "ERROR: $*" >&2; exit 1; }
-[ -n "${VULTR_API_KEY:-}" ] || die "the GitHub secret VULTR_API_KEY is missing or empty in this repository: nothing was called"
+needkey() { [ -n "${VULTR_API_KEY:-}" ] || die "the GitHub secret VULTR_API_KEY is missing or empty in this repository: nothing was called"; }
+case "${1:-}" in start|poll|fetch) ;; *) needkey;; esac   # VM-side steps (ssh only) get no key
 
 api() {   # api METHOD PATH [JSON] -> body on stdout; failure: HTTP code + Vultr's error on stderr, return 1
   local m=$1 p=$2 d=${3:-} code try args
