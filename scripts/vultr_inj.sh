@@ -209,6 +209,16 @@ cmd_create() {
       [ $(( $(date +%s) - t0 )) -lt $(( ${CHAIN_WAIT_MIN:-60} * 60 )) ] || { echo "no active chain VM for ${CHAIN_WAIT_MIN:-60} min: nothing rented"; mkdir -p "res/results/$STAGE/$LABEL"; echo nochain > "res/results/$STAGE/$LABEL/NO_VM"; return 0; }
       echo "$(date -u +%T)Z no active chain VM; checking again in 2 min"; sleep 120
     done
+  else
+    # turn-taking (shared concurrency group vultr-cmb): the chain's VM must be gone (the fee limit allows one A16-12c);
+    # a chain VM still listed (its destroy is finishing) gets CHAIN_WAIT_MIN, then nothing is rented
+    t0=$(date +%s)
+    while :; do
+      ch=$(api GET "instances?per_page=500" | jq -r '.instances[]? | select(.label | test("^vultr[0-9]+-")) | "\(.label) \(.status)"') || ch="?"
+      [ -z "$ch" ] && { echo "no chain VM on the account: our turn"; break; }
+      [ $(( $(date +%s) - t0 )) -lt $(( ${CHAIN_WAIT_MIN:-20} * 60 )) ] || { echo "a chain VM is still listed after ${CHAIN_WAIT_MIN:-20} min: nothing rented"; mkdir -p "res/results/$STAGE/$LABEL"; echo chainbusy > "res/results/$STAGE/$LABEL/NO_VM"; return 0; }
+      echo "$(date -u +%T)Z chain VM still listed ($(echo "$ch" | awk '{ print $2 }' | tr '\n' ' ')); checking again in 2 min"; sleep 120
+    done
   fi
   rm -f "$KEYF" "$KEYF.pub"
   ssh-keygen -q -t ed25519 -N '' -C "$LABEL" -f "$KEYF" || die "ssh-keygen failed"
