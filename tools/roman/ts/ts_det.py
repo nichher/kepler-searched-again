@@ -50,6 +50,7 @@ log('pointing groups with >=20 epochs:',[(g,Counter(ptg)[g]) for g in groups])
 def mag(f): return 31.4-2.5*np.log10(np.maximum(f,1e-3))
 SEGS=[]
 EBN=int(os.environ.get('TS_EBINJ','0')); EBP={}
+CLIP=os.environ.get('TS_DETREND','')=='clip'  # default: original unclipped projection
 srows=[]; dlist=[]; injall=[]
 COLNAMES=['ra','dec','mag','cov','rms','snr','P','t0','D','dep','snr_f','P_f','t0_f','D_f','dep_f','oddeven_sig','sec_sig','n_in','n_tr','se_snr','se_t0','se_D','se_dep','se_snr_f','se_t0_f','se_D_f','se_dep_f','group','i','ap']
 summary=dict(prog=prog,det=det,filt=filt,ncat=len(ns),nfetched=len(cats),nfailed=len(bad),groups=[])
@@ -142,6 +143,11 @@ for gidx,g in enumerate(groups):
             if vb.sum()<10: continue
             u_,s_,vt=np.linalg.svd(Xb[vb]-Xb[vb].mean(1,keepdims=True),full_matrices=False); V=vt[:3]
             Xz=np.where(np.isfinite(X),X,0); coef=(Xz@V.T)/np.maximum((np.isfinite(X).astype(float)@(V.T**2)),1e-9)
+            if CLIP:  # iteratively clipped fit: points >3 sigma below (eclipses) or >5 sigma above the model do not set the coefficients
+                for _ in range(3):
+                    rr=X-coef@V; sg=1.4826*np.nanmedian(np.abs(rr-np.nanmedian(rr,1,keepdims=True)),1,keepdims=True)
+                    w=(np.isfinite(rr)&(rr>-3*sg)&(rr<5*sg)).astype(np.float32); del rr
+                    coef=((Xz*w)@V.T)/np.maximum((w@(V.T**2)),1e-9); del w
             R[:,cc]=(X-coef@V+1).astype(np.float32)
             R[:,cc]/=np.nanmedian(R[:,cc],1)[:,None]
         return R,1.4826*np.nanmedian(np.abs(R-np.nanmedian(R,1)[:,None]),1)
