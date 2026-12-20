@@ -132,9 +132,13 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
     done
   done
   [ "$n" -gt 0 ] || die "spend gate: no option in stock within MAX_USD=$MAX_USD and the credit: nothing rented"
-  os=$(api GET "os?per_page=500" | jq -r '[.os[] | select(.arch == "x64" and (.name | test("^Ubuntu 24\\.04")))][0].id // empty')
-  [ -n "$os" ] || die "Ubuntu 24.04 x64 not in Vultr's OS list"
-  echo "OS: Ubuntu 24.04 x64 (id $os)"; setenv OS_ID "$os"
+  os=$(api GET "os?per_page=500" | jq -r --arg v "${OS_VER:-24.04}" '[.os[] | select(.arch == "x64" and (.name | startswith("Ubuntu " + $v)))][0].id // empty')
+  [ -n "$os" ] || die "Ubuntu ${OS_VER:-24.04} x64 not in Vultr's OS list"
+  echo "OS: Ubuntu ${OS_VER:-24.04} x64 (id $os)"; setenv OS_ID "$os"
+  # REGIONS (optional): preferred regions first, others after
+  if [ -n "${REGIONS:-}" ]; then { for r in $REGIONS; do awk -v r="$r" '$2 == r' "$T/candidates.keep"; done
+      awk -v rs=" $REGIONS " 'index(rs, " " $2 " ") == 0' "$T/candidates.keep"; } > "$T/c2" && mv "$T/c2" "$T/candidates.keep"; fi
+  echo "order:"; sed 's/^/  /' "$T/candidates.keep" | head -5
   setenv WATCHDOG_MIN "$WATCHDOG_MIN"; setenv SEARCH_MIN "$SEARCH_MIN"; setenv CREDIT_BEFORE "$left"
   echo "instances already labelled ${PREFIX}* (should be none):"; mine || die "could not list instances"
 }
@@ -202,7 +206,11 @@ cmd_create() {
     ssh "${SSHO[@]}" "root@$ip" true 2> /dev/null && { echo "ssh answers after $(( $(date +%s) - VM_START )) s"; return 0; }
     if [ $((i % 6)) = 0 ]; then
       tcp=closed; timeout 8 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null && tcp=open
-      echo "  waiting for ssh ($(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status)"'); tcp/22 $tcp; ssh says: $(ssh "${SSHO[@]}" -o LogLevel=INFO "root@$ip" true 2>&1 | tail -1 | head -c 160))"
+      ps=$(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status)"')
+      echo "  waiting for ssh ($ps; tcp/22 $tcp; ssh says: $(ssh "${SSHO[@]}" -o LogLevel=INFO "root@$ip" true 2>&1 | tail -1 | head -c 160))"
+      # fail fast (credit): powered off, or port 22 still closed 16 min after creation
+      case "$ps" in */stopped/*) echo "  VM powered itself off: giving up"; break;; esac
+      [ "$tcp" = closed ] && [ $(( $(date +%s) - VM_START )) -gt 960 ] && { echo "  port 22 still closed after 16 min: giving up"; break; }
     fi
     sleep 20
   done
