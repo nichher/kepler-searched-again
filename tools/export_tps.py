@@ -129,6 +129,44 @@ if _os.environ.get('KR_INJECT_RANDOM') == '1' and kic is not None:
         _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.6f},{_dh:.4f},{_mes:.3f}')
     else:
         _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.1f},{_dh:.4f}')
+# KR_INJ_LD="P,t0_mjd,mes,dur_h,b,k0[,u1,u2]" (injection-recovery denominator for the false-alarm posterior,
+# scripts/injfa_one.sh): ONE limb-darkened, cadence-integrated transit (tools/inj_ld.py) instead of the trapezoid, its
+# depth set for the target MES exactly as KR_INJ_MES does (target_depth_ppm, here with the LD shape; k re-solved from
+# the depth twice). KR_INJ_SPEC_OUT=FILE gets "P t0 depth_ppm dur_h mes b k u1 u2". Off (unset): nothing changes.
+_ld = _os.environ.get('KR_INJ_LD')
+if _ld:
+    if _specs:
+        sys.exit('export_tps.py: KR_INJ_LD cannot be combined with KR_INJECT / KR_INJECT_RANDOM=1')
+    import inj_ld
+    import inj_depth as _idm
+    try:
+        _v = [float(x) for x in _ld.split(',')]
+        _P, _t0, _mes, _dh, _b, _k = _v[:6]
+        _u1, _u2 = (_v[6], _v[7]) if len(_v) >= 8 else (0.40, 0.25)
+        check_params(_P, _t0, _dh)
+        if not (0 <= _b < 1.5 and 0 < _k < 1 and _mes > 0):
+            raise ValueError('needs 0 <= b < 1.5, 0 < k0 < 1, mes > 0')
+    except (ValueError, TypeError) as e:
+        sys.exit(f'export_tps.py: bad KR_INJ_LD {_ld!r}: {e}')
+    _valid = search_valid(present, flux, mid, sig, qual)
+    _Kc = float(_os.environ.get('KR_CLIP_SINGLE', '0') or 0)
+    if _Kc > 0:
+        _valid &= ~clip_single(flux, cadgap, _Kc)
+    for _it in range(3):
+        def _ldshape(tm, P_, t0_, d_, _kk=_k):
+            return inj_ld.shape(tm, P_, t0_, d_, _b, _kk, _u1, _u2)
+        _idm.transit_shape = _ldshape       # expected_mes() and the injection loop below use this shape
+        transit_shape = _ldshape
+        try:
+            _dep = target_depth_ppm(flux, qtr, mid + bkjd2mjd, _P, _t0, _dh, _mes, valid=_valid)
+        except ValueError as e:
+            sys.exit(f'export_tps.py: KR_INJ_LD for KIC {kic}: {e}')
+        if _it < 2:
+            _k = inj_ld.k_from_depth(_dep, _b, _u1, _u2)
+    _specs.append(f'{_P:.6f},{_t0:.6f},{_dep:.6f},{_dh:.4f},{_mes:.3f}')
+    if _os.environ.get('KR_INJ_SPEC_OUT'):
+        with open(_os.environ['KR_INJ_SPEC_OUT'], 'w') as _f:
+            _f.write(f'{_P:.6f} {_t0:.6f} {_dep:.6f} {_dh:.4f} {_mes:.3f} {_b:.4f} {_k:.6f} {_u1:.3f} {_u2:.3f}\n')
 # every spec is checked before anything is written or any flux is touched
 for _spec in _specs:
     try:

@@ -1,0 +1,127 @@
+name: injfa injection-recovery through the search + vetter (free runners, CPU; outputs encrypted)
+# workflow_dispatch only (never from forks or pull requests). Each shard takes every SHARDS-th injection of LIST with id in
+# [FIRST, FIRST + COUNT) and runs scripts/injfa_one.sh: the combined pass's real search (scripts/combined_star.sh, 14 DR25
+# durations, CPU build of kr_search) on the host's PDCSAP light curve with ONE limb-darkened transit injected
+# (tools/export_tps.py KR_INJ_LD), then the vet-live path with vetter v2.6.5 --siblings (tree: vet-live-run 765cb1a4) on
+# the rows matching the injection. Hosts are drawn uniformly from the general target list (data/lists/cmbfull_all.txt).
+# Every star-level result is ENCRYPTED (keys/cmb_pub.pem, pinned fingerprint; same scheme as scripts/cmb_encrypt.sh)
+# before upload; the job log prints counters only. No secrets, no spend.
+on:
+  workflow_dispatch:
+    inputs:
+      list: {description: 'injection list', default: 'data/injfa/list.txt'}
+      first: {description: 'first id', default: '0'}
+      count: {description: 'number of ids', default: '40'}
+      shards: {description: 'shards (jobs)', default: '2'}
+      minutes: {description: 'stop starting injections after this many minutes', default: '300'}
+      workers: {description: 'injections at a time per job', default: '2'}
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.m.outputs.shards }}
+    steps:
+      - id: m
+        run: |
+          n=${{ github.event.inputs.shards }}
+          case "$n" in ''|*[!0-9]*) echo "bad shards"; exit 1;; esac
+          echo "shards=$(seq 0 $((n - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+  shard:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 10      # leave hosted-runner slots (20 per repo) for the other workflows
+      matrix:
+        shard: ${{ fromJson(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Vetter tree (vet-live-run 765cb1a4 = v2.6.5 + --siblings)
+        uses: actions/checkout@v4
+        with:
+          ref: 765cb1a442e3ce0c95a56be3699015e41ba98ee3
+          path: vet
+          persist-credentials: false
+          sparse-checkout: |
+            tools/analysis
+            data/known
+      - name: DR25 TCE / KOI lists (branch data)
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          path: databr
+          persist-credentials: false
+          sparse-checkout: |
+            data/dr25_tce.csv
+            data/dr25_koi.csv
+          sparse-checkout-cone-mode: false
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal libfftw3-dev liblapack-dev libblas-dev bc time
+          python3 -m pip install --quiet --break-system-packages numpy astropy scipy pandas matplotlib
+      - name: Cache NASA code
+        uses: actions/cache@v4
+        with:
+          path: third_party/kepler-pipeline
+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+      - name: Build (mex, gap-fill and stitch shims, CPU kr_search)
+        run: |
+          scripts/get_nasa_code.sh > /dev/null
+          FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+          grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+          make mex gapfill-mex prefold-shims kbonus-mex build/whiten.o > build.log 2>&1 || { tail -30 build.log; exit 1; }
+          gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
+          g++ -O3 -march=native -std=c++17 -fopenmp -DFOLD_CPU -x c++ tools/kr_search.cu -x none build/kfold.o build/whiten.o -o build/kr_search -lfftw3 -lm
+          ls build/mex build/mex_gapfill build/mex_kbonus | tr '\n' ' '
+      - name: DR25 stellar table for the vetter's density check
+        run: |
+          mkdir -p "$RUNNER_TEMP/st"
+          for i in 1 2 3 4 5; do
+            python3 -c "import sys; sys.path.insert(0, 'vet/tools/analysis'); import stellar_density as sd; print(sd.fetch_dr25_stellar('$RUNNER_TEMP/st/dr25_stellar.csv'))" && break
+            sleep $((i * 20))
+          done
+          test -s "$RUNNER_TEMP/st/dr25_stellar.csv" || echo "::warning::DR25 stellar table unavailable (density check off)"
+      - name: Inject, search, vet
+        timeout-minutes: 330
+        env:
+          LIST: ${{ github.event.inputs.list }}
+          FIRST: ${{ github.event.inputs.first }}
+          COUNT: ${{ github.event.inputs.count }}
+          SHARDS: ${{ github.event.inputs.shards }}
+          MINUTES: ${{ github.event.inputs.minutes }}
+          WORKERS: ${{ github.event.inputs.workers }}
+        run: |
+          set -u
+          for v in "$FIRST" "$COUNT" "$SHARDS" "$MINUTES" "$WORKERS"; do case "$v" in ''|*[!0-9]*) echo "bad input"; exit 1;; esac; done
+          case "$LIST" in data/injfa/*.txt) ;; *) echo "bad list"; exit 1;; esac
+          export R=$RUNNER_TEMP/injfa VETDIR=$PWD/vet TCE=$PWD/databr/data/dr25_tce.csv KOI=$PWD/databr/data/dr25_koi.csv
+          export VET_STELLAR=$RUNNER_TEMP/st/dr25_stellar.csv WORKERS
+          export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OMP_NUM_THREADS=$(( $(nproc) / WORKERS > 0 ? $(nproc) / WORKERS : 1 )) OPENBLAS_NUM_THREADS=1
+          export SEARCH_TIMEOUT=7200 OCT_TIMEOUT=2400 STAR_TIMEOUT=9000
+          bash scripts/injfa_shard.sh "$LIST" "$FIRST" "$COUNT" "$SHARDS" "${{ matrix.shard }}" $(( $(date +%s) + MINUTES * 60 ))
+      - name: Encrypt results
+        if: always()
+        run: |
+          set -u
+          R=$RUNNER_TEMP/injfa; E=$RUNNER_TEMP/enc; rm -rf "$E"; mkdir -p "$E"
+          FP=891c848ca55eca43f1e59c2cc7ef9e59901ab8e519322aafcc98c115bd98d7c6
+          [ "$(openssl pkey -pubin -in keys/cmb_pub.pem -outform DER | sha256sum | cut -c1-64)" = "$FP" ] || { echo "key fingerprint mismatch"; exit 1; }
+          n=$(cat "$R/results.jsonl" 2>/dev/null | wc -l)
+          tar czf "$RUNNER_TEMP/data.tgz" -C "$RUNNER_TEMP" injfa/results.jsonl $(cd "$RUNNER_TEMP" && ls -d injfa/s 2>/dev/null)
+          openssl rand -hex 32 > "$RUNNER_TEMP/k.txt"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/data.tgz" -out "$E/data.tgz.enc" -pass "file:$RUNNER_TEMP/k.txt"
+          openssl pkeyutl -encrypt -pubin -inkey keys/cmb_pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/k.txt" -out "$E/k.bin.enc"
+          rm -f "$RUNNER_TEMP/k.txt" "$RUNNER_TEMP/data.tgz"
+          echo "results $n" > "$E/count.txt"; cat "$E/count.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: injfa-${{ github.run_id }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/enc
+          retention-days: 30
