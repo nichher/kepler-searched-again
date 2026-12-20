@@ -87,6 +87,11 @@ if os.path.exists(cf) and rec['spec']:
                 if k in v:
                     row['vet_' + k] = v[k]
         rec['rows'].append(row)
+vf = os.path.join(d, 'vet', 'metrics.csv')
+if os.path.exists(vf):
+    keep = ('kic', 'period_d', 'duration_h', 'mes', 'pass', 'fails', 'warn', 'snr', 'snr_clip', 'depth_ppm', 'n_tr', 'dens_status', 'vet_cfg')
+    rec['vet'] = [{k: v.get(k) for k in keep} for v in csv.DictReader(open(vf))]
+rec['fast'] = os.environ.get('INJFA_FAST', '0') == '1'
 log = os.path.join(d, 'err.txt')
 if os.path.exists(log):
     rec['err'] = open(log).read()[-400:]

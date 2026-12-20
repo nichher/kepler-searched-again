@@ -14,11 +14,29 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/.." && pwd)
 O=$R/s/$ID; rm -rf "$O"; mkdir -p "$O"
 CACHE=$R/cache/$ID   # per injection: the same star may be drawn twice (concurrent workers)
 : > "$O/err.txt"
-KR_INJ_LD="$P,$T0,$MES,$DUR,$B,$K0,$U1,$U2" KR_INJ_SPEC_OUT=$O/spec.txt CMB_PASSES=real CMB_EXTRA_DURATIONS="" FORCE=1 \
+FX=(); [ "${INJFA_FAST:-0}" = 1 ] && FX=(KR_NO_FOLD=1)
+env "${FX[@]}" KR_INJ_LD="$P,$T0,$MES,$DUR,$B,$K0,$U1,$U2" KR_INJ_SPEC_OUT=$O/spec.txt CMB_PASSES=real CMB_EXTRA_DURATIONS="" FORCE=1 \
   WORK_ROOT=$R/work/$ID timeout -k 60 "${STAR_TIMEOUT:-5400}" bash "$ROOT/scripts/combined_star.sh" "$KIC" "$O/run" > "$O/search.log" 2>&1
 echo "search rc $?" >> "$O/err.txt"
 res=$O/run/p_real/stars/$KIC.txt
-if [ -s "$res" ] && head -1 "$res" | grep -q "^status $KIC ok" && [ -s "$O/spec.txt" ]; then
+if [ "${INJFA_FAST:-0}" = 1 ]; then
+  # FAST mode (KR_NO_FOLD=1: whitening only, no period search): kr_search's injmes line gives the MES measured at the
+  # injected ephemeris (meas, meas_dur). One row at the injected P / epoch with that duration and MES is vetted the same
+  # way (vetter v2.6.5, its own --siblings row only). The search step itself is calibrated by the full-search injections.
+  if [ -s "$res" ] && head -1 "$res" | grep -q "^status $KIC fallback no-fold" && [ -s "$O/spec.txt" ]; then
+    awk -v k="$KIC" -v t0="$T0" '$1 == "injmes" { for (i = 1; i < NF; i++) { if ($i == "meas") m = $(i + 1); if ($i == "meas_dur") d = $(i + 1) }
+        P = $4 }
+      END { if (m == "" || m == "nan" || m + 0 <= 0) exit 1
+            print "kic,pass_,period_d,epoch_mjd,duration_h,mes,events,max_ses,mes_without_max,mes_unmasked,robust,star_has_dr25,pass" > "/dev/stderr"
+            printf "%s,1,%s,%s,%s,%s,0,nan,%s,%s,1,0,1\n", k, P, t0, d, m, m, m }' "$res" 2> "$O/hdr.csv" > "$O/row.csv" \
+      && cat "$O/hdr.csv" "$O/row.csv" > "$O/vetin.csv" \
+      && { echo "kic,pass,period_d,epoch_mjd,duration_h"; awk -F, '{ print $1 ",1," $3 "," $4 "," $5 }' "$O/row.csv"; } > "$O/sib.csv" \
+      && python3 "$HERE/injfa_vetcache.py" "$VETDIR" "$CACHE" "$KIC" "$O/spec.txt" >> "$O/err.txt" 2>&1 \
+      && ( cd "$VETDIR" && OMP_NUM_THREADS=1 timeout 1800 python3 tools/analysis/vet_periodic.py "$O/vetin.csv" --outdir "$O/vet" --cache "$CACHE" \
+             --min-events 3 --known data/known/dr25_koi_ephem.csv --siblings "$O/sib.csv" > /dev/null 2>> "$O/vet.log" )
+    echo "fastvet rc $?" >> "$O/err.txt"; rm -f "$O"/vet/*.png
+  fi
+elif [ -s "$res" ] && head -1 "$res" | grep -q "^status $KIC ok" && [ -s "$O/spec.txt" ]; then
   mkdir -p "$O/st/pod/batches"
   tar czf "$O/st/pod/batches/b0000.tgz" -C "$O/run/p_real" stars $( [ -d "$O/run/p_real/fail" ] && echo fail )
   bash "$VETDIR/tools/analysis/unpack_results.sh" "$O/st" "$O/un" > /dev/null 2>> "$O/err.txt"
@@ -48,4 +66,4 @@ fi
 rm -rf "$CACHE" "$R/work/$ID"
 python3 "$HERE/injfa_rows.py" record "$VETDIR" "$ID" "$KIC" "$O" >> "$R/results.jsonl"
 # keep only small diagnostics of failures
-if grep -q "^status $KIC ok" "$res" 2>/dev/null; then rm -rf "$O"; else rm -rf "$O/run/p_real/stars" "$O/st" "$O/un"; fi
+if grep -q "^status $KIC \(ok\|fallback no-fold\)" "$res" 2>/dev/null; then rm -rf "$O"; else rm -rf "$O/run/p_real/stars" "$O/st" "$O/un"; fi
