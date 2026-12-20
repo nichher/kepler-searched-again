@@ -6,7 +6,13 @@
 # any number of other workers through branch vet-live (an orphan results branch):
 #   claims/<stage>/<pod>/bNNNN       "worker epoch time": being vetted; older than VL_STALE_MIN (90) minutes
 #                                    without a result counts as abandoned and may be taken over
-#   out/<stage>/<pod>/bNNNN.csv      vet_periodic.py metrics of the batch's robust candidates (header only if none)
+#   out/<stage>/<pod>/bNNNN.csv.enc  vet_periodic.py metrics of the batch's robust candidates (header only if none),
+#   out/<stage>/<pod>/bNNNN.csv.key  ENCRYPTED (from 2026-12-20): scripts/vl_encrypt.sh, keys/cmb_pub.pem, the re-vet /
+#                                    combined-pass scheme; decrypt locally with scripts/vl_collect.sh (private key)
+#   out/<stage>/<pod>/bNNNN.st       plain status only: rows vetted, errors, seconds, procs, worker, code, sha256
+#   (out/<stage>/<pod>/bNNNN.csv     plaintext results published before 2026-12-20 (main06-09, cov1/2 ...): left as they are)
+# Nothing star-level is published in plain any more: not in out/, commit messages (batch key, rows, errors, seconds)
+# or the job log (errors are printed with 5-9 digit numbers, i.e. KIC IDs, replaced by <id>).
 # A claim is a commit pushed to vet-live; a rejected push means someone else moved first, so we fetch and pick
 # again. Results are pushed the same way (fetch, reset to the remote tip, re-apply, push): paths are unique per
 # batch, so concurrent workers never conflict. Per batch: tools/analysis/batch_candidates.py (the rows
@@ -20,6 +26,11 @@
 #   VL_STATE    work dir (default ${RUNNER_TEMP:-/tmp}/vetlive)      VL_CACHE  light-curve cache (default $VL_STATE/lc)
 #   PY          python with numpy/scipy/astropy/matplotlib (python3) VL_NICE   nice level of the vetting (0)
 #   VL_IDLE_S   sleep when nothing is waiting (240)                  VL_STALE_MIN  claim timeout, minutes (90)
+#   VL_LIVE_BRANCH  claims/results branch (vet-live)                 VL_ENCRYPT  1 (default); 0 only with VL_LOCAL_OUT
+#   VL_RESULTS_DIR  read the batches from DIR/<stage>/<pod>/batches/bNNNN.tgz (+ batches.txt) instead of branch
+#               pilot-results: the combined pass, whose results exist only as encrypted artifacts (decrypt locally with
+#               /home/claude/cmb_collect.sh, then scripts/vl_cmb_prepare.sh; stages <STAGE>_<pass>, e.g. cmbfullv1_flip).
+#               Only the flip/flipx controls may be vetted on a public runner; real/ext passes on a private machine only.
 set -uo pipefail
 WORKER=$1; PROCS=$2; STOP=$3
 ROOT=$(cd "$(dirname "$0")/.." && pwd); cd "$ROOT"
@@ -30,27 +41,37 @@ VL_STAGES=${env_stages:-${VL_STAGES:-}}; [ "$env_args" = unset ] || VET_ARGS=$en
 VL_STATE=${VL_STATE:-${RUNNER_TEMP:-/tmp}/vetlive}; VL_CACHE=${VL_CACHE:-$VL_STATE/lc}
 PY=${PY:-python3}; VL_NICE=${VL_NICE:-0}; VL_IDLE_S=${VL_IDLE_S:-240}; VL_STALE_MIN=${VL_STALE_MIN:-90}
 VL_STAGES=${VL_STAGES:?no stages}; VET_ARGS=${VET_ARGS:-}
+VL_LIVE_BRANCH=${VL_LIVE_BRANCH:-vet-live}; VL_ENCRYPT=${VL_ENCRYPT:-1}; VL_RESULTS_DIR=${VL_RESULTS_DIR:-}
+if [ "$VL_ENCRYPT" = 0 ] && [ -z "${VL_LOCAL_OUT:-}" ]; then echo "vet_live.sh: VL_ENCRYPT=0 is for local mode only (results are published)" >&2; exit 1; fi
+[ -z "$VL_RESULTS_DIR" ] || VL_RESULTS_DIR=$(cd "$VL_RESULTS_DIR" && pwd) || exit 1
 LIVE=$VL_STATE/live                       # worktree of vet-live (shares this repo's remote and credentials)
 mkdir -p "$VL_STATE" "$VL_CACHE"
+VL_STATE=$(cd "$VL_STATE" && pwd); VL_CACHE=$(cd "$VL_CACHE" && pwd); LIVE=$VL_STATE/live
 # PROCS processes of one thread each: numpy's BLAS threads would only fight over the same cores
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 log() { echo "[$(date -u +%H:%M:%S) $WORKER] $*" >&2; }
+# redact: 5-9 digit numbers (KIC IDs) out of anything that goes to the job log or a commit message
+redact() { sed -E ':a; s/(^|[^0-9A-Za-z_])[0-9]{5,9}([^0-9]|$)/\1<id>\2/; ta'; }
 git config user.name >/dev/null || git config user.name "kepler-rewrite bot"
 git config user.email >/dev/null || git config user.email "actions@users.noreply.github.com"
 
 # --- git plumbing -------------------------------------------------------------------------------
 # pilot-results is ~1 GB of tarballs: fetch its tree only (blobs on demand, partial clone), newest commit only
-fetch_results() { git fetch -q --filter=blob:none --depth=1 origin +pilot-results:refs/vl/res; }
+fetch_results() { [ -n "$VL_RESULTS_DIR" ] && return 0; git fetch -q --filter=blob:none --depth=1 origin +pilot-results:refs/vl/res; }
+# res_list STAGE: batch paths "results/<stage>/<pod>/batches/bNNNN.tgz"; res_cat PATH: a file of the results tree
+res_list() { if [ -n "$VL_RESULTS_DIR" ]; then (cd "$VL_RESULTS_DIR" && find "$1" -path '*/batches/b*.tgz' 2>/dev/null | sed 's#^#results/#')
+             else git ls-tree -r --name-only refs/vl/res -- "results/$1/"; fi; }
+res_cat() { if [ -n "$VL_RESULTS_DIR" ]; then cat "$VL_RESULTS_DIR/${1#results/}"; else git cat-file blob "refs/vl/res:$1"; fi; }
 # vet-live: newest commit only; every write starts from the remote tip, so no history is needed
 fetch_live() {
-  if git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null; then return 0; fi
-  git ls-remote --exit-code -q origin refs/heads/vet-live >/dev/null 2>&1 && return 1    # a network error
+  if git fetch -q --depth=1 origin +$VL_LIVE_BRANCH:refs/vl/live 2>/dev/null; then return 0; fi
+  git ls-remote --exit-code -q origin "refs/heads/$VL_LIVE_BRANCH" >/dev/null 2>&1 && return 1    # a network error
   # first worker ever: create the orphan branch (a concurrent creator wins the push race, we retry)
-  local t; t=$(printf 'Live vetting of search batches (scripts/vet_live.sh): claims/ = in progress, out/ = vet_periodic.py metrics.\n' |
+  local t; t=$(printf 'Live vetting of search batches (scripts/vet_live.sh): claims/ = in progress, out/ = vet_periodic.py metrics (encrypted: scripts/vl_collect.sh).\n' |
                git hash-object -w --stdin)
   t=$(printf '100644 blob %s\tREADME.md\n' "$t" | git mktree)
-  git push -q origin "$(git commit-tree "$t" -m 'vet-live: start')":refs/heads/vet-live 2>/dev/null
-  git fetch -q --depth=1 origin +vet-live:refs/vl/live
+  git push -q origin "$(git commit-tree "$t" -m 'vet-live: start')":refs/heads/$VL_LIVE_BRANCH 2>/dev/null
+  git fetch -q --depth=1 origin +$VL_LIVE_BRANCH:refs/vl/live
 }
 # live_commit MSG CMD...: run CMD in the vet-live worktree reset to the remote tip, commit, push; retried on
 # rejection by redoing CMD on the new tip. CMD returns 3 when there is nothing to do any more (gives 3).
@@ -62,7 +83,7 @@ live_commit() {
     ( cd "$LIVE" && "$@" ); rc=$?
     [ $rc = 3 ] && return 3; [ $rc = 0 ] || return 1
     git -C "$LIVE" add -A . && git -C "$LIVE" commit -qm "$msg" || return 1
-    git -C "$LIVE" push -q origin HEAD:refs/heads/vet-live 2>/dev/null && return 0
+    git -C "$LIVE" push -q origin "HEAD:refs/heads/$VL_LIVE_BRANCH" 2>/dev/null && return 0
     sleep $((RANDOM % (3 * i) + 1))
   done
   return 1
@@ -70,12 +91,18 @@ live_commit() {
 
 # --- claims and results (run inside the vet-live worktree by live_commit) -----------------------------------
 do_claim() {   # KEY: claim it unless done or claimed (fresh) by someone else since we looked
-  [ -e "out/$1.csv" ] && return 3
+  [ -e "out/$1.csv" ] || [ -e "out/$1.csv.enc" ] && return 3
   if [ -e "claims/$1" ] && [ $(( $(date +%s) - $(awk '{print $2}' "claims/$1") )) -lt $((VL_STALE_MIN * 60)) ]; then return 3; fi
   mkdir -p "claims/$(dirname "$1")"; echo "$WORKER $(date +%s) $(date -u +%FT%TZ)" > "claims/$1"
 }
+put_result() { # KEY CSV: the result files (encrypted + plain status from $VL_STATE/enc.*; plaintext only if VL_ENCRYPT=0)
+  [ -e "out/$1.csv" ] || [ -e "out/$1.csv.enc" ] && return 0
+  mkdir -p "out/$(dirname "$1")"
+  if [ "$VL_ENCRYPT" = 0 ]; then cp "$2" "out/$1.csv"; return 0; fi
+  cp "$VL_STATE/enc.enc" "out/$1.csv.enc" && cp "$VL_STATE/enc.key" "out/$1.csv.key" && cp "$VL_STATE/enc.st" "out/$1.st"
+}
 do_result() { # KEY CSV: add the result (unless someone else's is there already) and drop the claim
-  [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }
+  put_result "$1" "$2" || return 1
   git rm -q --ignore-unmatch "claims/$1" >/dev/null
 }
 do_release() { # KEY: drop our claim after a failure, so another worker tries it
@@ -90,9 +117,9 @@ vet_batch() {
   stage=${key%%/*}; b=${key##*/}; pod=${key#*/}; pod=${pod%/*}
   rm -rf "$w"; mkdir -p "$w/stage/$pod/batches" "$w/vet"
   t0=$(date +%s)
-  git cat-file blob "refs/vl/res:results/$stage/$pod/batches/$b.tgz" > "$w/stage/$pod/batches/$b.tgz" || return 1
+  res_cat "results/$stage/$pod/batches/$b.tgz" > "$w/stage/$pod/batches/$b.tgz" || return 1
   # integrity: the pod's batches.txt lists each batch's sha256 (absent line: not listed yet, go on)
-  local want; want=$(git cat-file blob "refs/vl/res:results/$stage/$pod/batches.txt" 2>/dev/null | awk -v b="$b" '$1 == b {print $3}')
+  local want; want=$(res_cat "results/$stage/$pod/batches.txt" 2>/dev/null | awk -v b="$b" '$1 == b {print $3}')
   if [ -n "$want" ] && [ "$want" != "$(sha256sum < "$w/stage/$pod/batches/$b.tgz" | cut -d' ' -f1)" ]; then log "$key: sha256 mismatch"; return 1; fi
   bash tools/analysis/unpack_results.sh "$w/stage" "$w/un" > /dev/null || return 1
   $PY tools/analysis/batch_candidates.py "$w/un" --tce "$VL_STATE/tce.csv" --koi "$VL_STATE/koi.csv" --out "$w/cands.csv" || return 1
@@ -123,10 +150,11 @@ PYS
     END { print n + 0 > d "/n" }' "$w/cands.csv"
   n=$(cat "$w/vet/n")
   # false-alarm stages: vet the light curve the search saw (vet_periodic.py VET_TRANSFORM; FREEZE 2026-12-16)
-  case "$stage" in fainv*) export VET_TRANSFORM=invert ;; fascr*) export VET_TRANSFORM=scramble ;; *) unset VET_TRANSFORM ;; esac
+  # combined pass (VL_RESULTS_DIR, scripts/vl_cmb_prepare.sh): <STAGE>_flip / <STAGE>_flipx searched the inverted curve
+  case "$stage" in fainv*|*_flip|*_flipx) export VET_TRANSFORM=invert ;; fascr*) export VET_TRANSFORM=scramble ;; *) unset VET_TRANSFORM ;; esac
   if [ "$n" -gt 0 ]; then
     ls "$w"/vet/in*.csv | sed 's/.*in\([0-9]*\)\.csv/\1/' | nice -n "$VL_NICE" xargs -P "$PROCS" -I{} sh -c \
-      "$PY tools/analysis/vet_periodic.py '$w/vet/in{}.csv' --outdir '$w/vet/o{}' --cache '$VL_CACHE' $VET_ARGS $SIBARG > '$w/vet/log{}' 2>&1 || tail -3 '$w/vet/log{}'"
+      "$PY tools/analysis/vet_periodic.py '$w/vet/in{}.csv' --outdir '$w/vet/o{}' --cache '$VL_CACHE' $VET_ARGS $SIBARG > '$w/vet/log{}' 2>&1 || tail -3 '$w/vet/log{}' >&2"
   fi
   # merge the shards (union of columns; a fixed header when nothing was vetted) and refuse a batch where most rows
   # failed with an error (a MAST outage, a broken environment): that would publish noise as a result
@@ -143,7 +171,7 @@ if len(rows) != n or (n and err > n / 2):
     sys.exit(f'{len(rows)} of {n} rows vetted, {err} errors ({top[0][0] if top else "-"}): not published')
 with open(out, 'w', newline='') as f:
     w = csv.DictWriter(f, fieldnames=keys or ['kic', 'period_d', 'pass', 'fails', 'warn', 'vet_cfg']); w.writeheader(); w.writerows(rows)
-print(n, sum(r.get('pass') == '1' for r in rows))
+print(n, sum(r.get('pass') == '1' for r in rows), err)
 EOF
   # drop this batch's light curves: every star is searched (so vetted) in one batch only
   for i in $(awk '{print $1}' "$w/un/status.txt"); do rm -rf "$VL_CACHE/$(printf %09d "$i")"; done
@@ -156,16 +184,16 @@ EOF
 # workers on this machine under a lock; scripts/vet_push_local.sh (run where pushing is allowed) publishes DIR/out.
 if [ -n "${VL_LOCAL_OUT:-}" ]; then
   mkdir -p "$VL_LOCAL_OUT/out" "$VL_LOCAL_OUT/claims"
-  fetch_live() { git fetch -q --depth=1 origin +vet-live:refs/vl/live 2>/dev/null || git rev-parse -q --verify refs/vl/live >/dev/null || return 0; }
+  fetch_live() { git fetch -q --depth=1 origin +$VL_LIVE_BRANCH:refs/vl/live 2>/dev/null || git rev-parse -q --verify refs/vl/live >/dev/null || return 0; }
   live_commit() { local msg=$1; shift; ( flock 9; cd "$VL_LOCAL_OUT" && "$@" ) 9> "$VL_LOCAL_OUT/.lock"; }
-  do_result() { [ -e "out/$1.csv" ] || { mkdir -p "out/$(dirname "$1")"; cp "$2" "out/$1.csv"; }; rm -f "claims/$1"; }
+  do_result() { put_result "$1" "$2" || return 1; rm -f "claims/$1"; }
   do_release() { [ -e "claims/$1" ] && [ "$(awk '{print $1}' "claims/$1")" = "$WORKER" ] || return 3; rm -f "claims/$1"; }
   live_done() { { git rev-parse -q --verify refs/vl/live >/dev/null && git ls-tree -r --name-only refs/vl/live -- out/
-                  ( cd "$VL_LOCAL_OUT" && find out -name '*.csv' ); } | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
+                  ( cd "$VL_LOCAL_OUT" && find out -name '*.csv' -o -name '*.csv.enc' ); } | sed -nE 's#^out/(.+)\.csv(\.enc)?$#\1 done#p'
                 ( cd "$VL_LOCAL_OUT" && find claims -type f ) | while read -r p; do
                   t=$(awk '{print $2}' "$VL_LOCAL_OUT/$p"); [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done; }
 else
-  live_done() { git ls-tree -r --name-only refs/vl/live -- out/ | sed -nE 's#^out/(.+)\.csv$#\1 done#p'
+  live_done() { git ls-tree -r --name-only refs/vl/live -- out/ | sed -nE 's#^out/(.+)\.csv(\.enc)?$#\1 done#p'
                 git ls-tree -r refs/vl/live -- claims/ | while read -r _ _ sha p; do
                   t=$(git cat-file blob "$sha" | awk '{print $2}')
                   [ $((now - ${t:-0})) -lt $((VL_STALE_MIN * 60)) ] && echo "${p#claims/} claimed"; done; }
@@ -186,7 +214,7 @@ while [ "$(date +%s)" -lt "$STOP" ]; do
   fetch_results && fetch_live || { sleep 30; continue; }
   now=$(date +%s)
   waiting=$(
-    { for s in $VL_STAGES; do git ls-tree -r --name-only refs/vl/res -- "results/$s/"; done |
+    { for s in $VL_STAGES; do res_list "$s"; done |
         sed -nE 's#^results/(.+)/batches/(b[0-9]+)\.tgz$#\1/\2 all#p'
       live_done
     } | awk '{ s[$1] = s[$1] " " $2 } END { for (k in s) if (s[k] == " all") print k }')
@@ -197,14 +225,23 @@ while [ "$(date +%s)" -lt "$STOP" ]; do
   [ $rc = 0 ] || { [ $rc = 1 ] && log "claim $key: push failed"; continue; }
   log "vetting $key ($(wc -l <<< "$waiting") waiting)"
   res=$VL_STATE/result.csv; rm -f "$res"
-  np=$(vet_batch "$key" "$res" 2> "$VL_STATE/err" | tail -1); ok=$?; cat "$VL_STATE/err" >&2
+  np=$(vet_batch "$key" "$res" 2> "$VL_STATE/err" | tail -1); ok=$?; redact < "$VL_STATE/err" >&2
+  if [ $ok = 0 ] && [ -s "$res" ] && [ "$VL_ENCRYPT" != 0 ]; then
+    # encrypt before anything is published; a failure here publishes nothing (the batch is released)
+    rm -f "$VL_STATE"/enc.*
+    if es=$(bash scripts/vl_encrypt.sh "$res" "$VL_STATE/enc" 2> "$VL_STATE/err"); then
+      set -- $np; e3=${3:-0}; set -- $es
+      echo "key=$key rows=${np%% *} errors=$e3 secs=$(cat "$VL_STATE/work/secs") procs=$PROCS worker=$WORKER code=$(git rev-parse --short=12 HEAD) sha256=$1 bytes=$2" > "$VL_STATE/enc.st"
+    else ok=1; fi
+  fi
   if [ $ok = 0 ] && [ -s "$res" ]; then
     set -- $np; secs=$(cat "$VL_STATE/work/secs")
-    msg="vetted $key n=$1 pass=$2 s=$secs procs=$PROCS worker=$WORKER"
+    # no pass count in plain (a batch of one or two rows would give the rows' verdicts away)
+    msg="vetted $key n=$1 errors=${3:-0} s=$secs procs=$PROCS worker=$WORKER"
     if live_commit "$msg" do_result "$key" "$res"; then log "$msg"; else log "push of $key failed: claim goes stale"; fi
   else
     # the reason goes into the commit message: job logs are not readable until a job ends
-    why=$(grep -v '^ *$' "$VL_STATE/err" 2>/dev/null | tail -1 | tr -cd '[:print:]' | cut -c1-150)
+    why=$(grep -v '^ *$' "$VL_STATE/err" 2>/dev/null | tail -1 | tr -cd '[:print:]' | redact | cut -c1-150)
     failed[$key]=1; log "$key failed ($why); claim released"
     live_commit "release $key by $WORKER: $why" do_release "$key"
   fi

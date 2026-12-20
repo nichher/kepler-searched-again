@@ -1,0 +1,35 @@
+name: vet-live encryption test (combined-pass flip controls only, tiny)
+# push to branch vet-live-test-run: the combined-pass vetting path of scripts/vet_live.sh on a public runner, end to end,
+# on CONTROL data only: tests/fixtures/vl_cmb holds one combined-pass batch with the inverted-curve (p_flip) search output
+# of 3 stars and nothing else (no real pass). scripts/vl_cmb_prepare.sh -> vet_live.sh (VL_RESULTS_DIR, vetter v2.6.5
+# with --siblings, VET_TRANSFORM=invert) -> encrypted result pushed to branch vet-live-test (not vet-live).
+# Check locally: scripts/vl_collect.sh OUTDIR vet-live-test (private key). The job log carries counts only.
+on:
+  push:
+    branches: [vet-live-test-run]
+permissions:
+  contents: write          # pushes to branch vet-live-test
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/vet_live_env.sh
+      - name: Prepare (flip pass only)
+        run: bash scripts/vl_cmb_prepare.sh tests/fixtures/vl_cmb "$RUNNER_TEMP/prep" flip
+      - name: Vet (encrypted output)
+        run: |
+          stop=$(( $(date +%s) + 60 ))
+          VL_RESULTS_DIR=$RUNNER_TEMP/prep VL_STAGES=cmbtest_flip VL_LIVE_BRANCH=vet-live-test VL_STATE=$RUNNER_TEMP/vetlive VL_IDLE_S=10 \
+            scripts/vet_live.sh "test-${{ github.run_id }}" 4 "$stop"
+      - name: Check that nothing plain was published
+        run: |
+          git fetch -q --depth=1 origin +vet-live-test:refs/t/live
+          git ls-tree -r --name-only refs/t/live -- out/
+          k=out/cmbtest_flip/cmbtest-m0/b0000
+          for x in csv.enc csv.key st; do git cat-file -e "refs/t/live:$k.$x" || { echo "::error::missing $k.$x"; exit 1; }; done
+          ! git ls-tree -r --name-only refs/t/live -- out/ | grep -q '\.csv$' || { echo "::error::plaintext csv published"; exit 1; }
+          git cat-file blob "refs/t/live:$k.csv.enc" | head -c 8 | grep -q '^Salted__' || { echo "::error::not openssl-encrypted"; exit 1; }
+          git cat-file blob "refs/t/live:$k.st"
+          git log -3 --format=%s refs/t/live
