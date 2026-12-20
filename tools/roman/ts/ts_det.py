@@ -50,7 +50,8 @@ log('pointing groups with >=20 epochs:',[(g,Counter(ptg)[g]) for g in groups])
 def mag(f): return 31.4-2.5*np.log10(np.maximum(f,1e-3))
 SEGS=[]
 EBN=int(os.environ.get('TS_EBINJ','0')); EBP={}
-CLIP=os.environ.get('TS_DETREND','')=='clip'  # default: original unclipped projection
+CLIP=os.environ.get('TS_DETREND','')=='clip'
+SCAN2=os.environ.get('TS_SCAN','')=='v2'  # default: original unclipped projection
 srows=[]; dlist=[]; injall=[]
 COLNAMES=['ra','dec','mag','cov','rms','snr','P','t0','D','dep','snr_f','P_f','t0_f','D_f','dep_f','oddeven_sig','sec_sig','n_in','n_tr','se_snr','se_t0','se_D','se_dep','se_snr_f','se_t0_f','se_D_f','se_dep_f','group','i','ap']
 summary=dict(prog=prog,det=det,filt=filt,ncat=len(ns),nfetched=len(cats),nfailed=len(bad),groups=[])
@@ -201,16 +202,23 @@ for gidx,g in enumerate(groups):
         if len(rs)>chunk:
             parts=[se_scan(Rs[a:a+chunk],rs[a:a+chunk]) for a in range(0,len(rs),chunk)]
             return {k:np.concatenate([q[k] for q in parts]) for k in (1,-1)}
-        Fz=Rs.astype(float)-1; W=(np.isfinite(Fz)/np.maximum(rs,1e-6)[:,None]**2); Fz=np.where(np.isfinite(Fz),Fz,0)
+        if SCAN2:  # v2: baseline = 85th (dips) / 15th (flipped) percentile, noise = point-to-point scatter: long or high-duty-cycle eclipses keep their depth
+            Rf=Rs.astype(float); rs=np.maximum(1.4826*np.nanmedian(np.abs(np.diff(Rf,axis=1)),1)/np.sqrt(2),1e-5)
+            bh=np.nanpercentile(Rf,85,axis=1); bl=np.nanpercentile(Rf,15,axis=1)
+            FZ={1:Rf/bh[:,None]-1,-1:Rf/bl[:,None]-1}; del Rf
+        else: FZ={1:Rs.astype(float)-1}; FZ[-1]=FZ[1]
+        W=(np.isfinite(FZ[1])/np.maximum(rs,1e-6)[:,None]**2)
         se={1:np.zeros((len(rs),4)),-1:np.zeros((len(rs),4))}
-        cw=np.cumsum(np.c_[np.zeros(len(rs)),W],1); cf_=np.cumsum(np.c_[np.zeros(len(rs)),W*Fz],1)
+        cw=np.cumsum(np.c_[np.zeros(len(rs)),W],1)
+        CF={g_:np.cumsum(np.c_[np.zeros(len(rs)),W*np.where(np.isfinite(FZ[g_]),FZ[g_],0)],1) for g_ in (1,-1)}; del FZ
         for D in durs[:3]:
             j0=np.arange(len(tg)); j1=np.searchsorted(tg,tg+D,side='left')  # window = epochs in [t_j, t_j+D)
             npts=j1-j0; okw=npts>=3
-            ws=cw[:,j1]-cw[:,j0]; fs=cf_[:,j1]-cf_[:,j0]
+            ws=cw[:,j1]-cw[:,j0]
             valid=okw[None,:]&(ws>0)
-            dep=np.where(valid,-fs/np.maximum(ws,1e-30),0); sg=dep*np.sqrt(ws)
             for sgn in (1,-1):
+                fs=CF[sgn][:,j1]-CF[sgn][:,j0]
+                dep=np.where(valid,-fs/np.maximum(ws,1e-30),0); sg=dep*np.sqrt(ws)
                 x=np.where(valid,sgn*sg,-np.inf); j=np.argmax(x,1); v=x[np.arange(len(rs)),j]
                 B=se[sgn]; upd=v>B[:,0]
                 tc=0.5*(tg[j]+tg[np.maximum(j1[j]-1,j)])
