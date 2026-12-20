@@ -138,7 +138,7 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
   echo "OS: Ubuntu ${OS_VER:-24.04} x64 (id $os)"; setenv OS_ID "$os"
   # REGIONS (optional): preferred regions first, others after
   if [ -n "${REGIONS:-}" ]; then { for r in $REGIONS; do awk -v r="$r" '$2 == r' "$T/candidates.keep"; done
-      awk -v rs=" $REGIONS " 'index(rs, " " $2 " ") == 0' "$T/candidates.keep"; } > "$T/c2" && mv "$T/c2" "$T/candidates.keep"; fi
+      [ "${REGIONS_ONLY:-0}" = 1 ] || awk -v rs=" $REGIONS " 'index(rs, " " $2 " ") == 0' "$T/candidates.keep"; } > "$T/c2" && mv "$T/c2" "$T/candidates.keep"; fi
   echo "order:"; sed 's/^/  /' "$T/candidates.keep" | head -5
   setenv WATCHDOG_MIN "$WATCHDOG_MIN"; setenv SEARCH_MIN "$SEARCH_MIN"; setenv CREDIT_BEFORE "$left"
   echo "instances already labelled ${PREFIX}* (should be none):"; mine || die "could not list instances"
