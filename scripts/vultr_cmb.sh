@@ -12,7 +12,7 @@
 set -uo pipefail
 T=${RUNNER_TEMP:-/tmp}
 PREFIX=vultr${GITHUB_RUN_ID:-local}-
-LABEL=${PREFIX}${GITHUB_RUN_ATTEMPT:-1}
+LABEL=${PREFIX}${GITHUB_RUN_ATTEMPT:-1}${SHARD_I:+-s$SHARD_I}   # stage: one VM per shard
 TAG=kr-vultrcmb
 KEYF=$T/kr_vm_key
 SSHO=(-i "$KEYF" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$T/kr_known_hosts"
@@ -60,9 +60,19 @@ conf() {
   [ -f vultr-cmb.conf ] && source vultr-cmb.conf
   ACTION=${ACTION:-info}; PLANS=${PLANS:-"vcg-a40-24c-120g-48vram vcg-a100-12c-120g-80vram vcg-a16-12c-120g-32vram vcg-a16-6c-60g-16vram"}
   WATCHDOG_MIN=${WATCHDOG_MIN:-75}; SEARCH_MIN=${SEARCH_MIN:-60}; MAX_USD=${MAX_USD:-5}; MIN_CREDIT_AFTER=${MIN_CREDIT_AFTER:-20}
-  [[ "$WATCHDOG_MIN" =~ ^[0-9]+$ ]] && [ "$WATCHDOG_MIN" -ge 30 ] && [ "$WATCHDOG_MIN" -le 75 ] || die "WATCHDOG_MIN must be 30..75"
-  [[ "$SEARCH_MIN" =~ ^[0-9]+$ ]] && [ "$SEARCH_MIN" -le 60 ] && [ "$SEARCH_MIN" -lt "$WATCHDOG_MIN" ] || die "SEARCH_MIN must be <= 60 and < WATCHDOG_MIN"
-  awk -v m="$MAX_USD" 'BEGIN { exit !(m > 0 && m <= 5) }' || die "MAX_USD must be in (0, 5]"
+  if [ "$ACTION" = stage ]; then   # production stage: MACHINES VMs (one per shard), total worst case <= STAGE_CAP
+    MACHINES=${MACHINES:-1}; STAGE_CAP=${STAGE_CAP:-0}; MIN_CREDIT_AFTER=${MIN_CREDIT_AFTER:-10}
+    [[ "$MACHINES" =~ ^[0-9]+$ ]] && [ "$MACHINES" -ge 1 ] && [ "$MACHINES" -le 12 ] || die "MACHINES must be 1..12"
+    [[ "$WATCHDOG_MIN" =~ ^[0-9]+$ ]] && [ "$WATCHDOG_MIN" -ge 30 ] && [ "$WATCHDOG_MIN" -le 320 ] || die "WATCHDOG_MIN must be 30..320"
+    [[ "$SEARCH_MIN" =~ ^[0-9]+$ ]] && [ "$SEARCH_MIN" -le $((WATCHDOG_MIN - 20)) ] || die "SEARCH_MIN must be <= WATCHDOG_MIN - 20"
+    awk -v m="$STAGE_CAP" 'BEGIN { exit !(m > 0 && m <= 120) }' || die "STAGE_CAP must be in (0, 120]"
+    awk -v k="$MIN_CREDIT_AFTER" 'BEGIN { exit !(k >= 10) }' || die "MIN_CREDIT_AFTER must be >= 10 (never bill the card)"
+    MAX_USD=$(awk -v c="$STAGE_CAP" -v n="$MACHINES" 'BEGIN { printf "%.4f", c / n }')   # per machine
+  else
+    [[ "$WATCHDOG_MIN" =~ ^[0-9]+$ ]] && [ "$WATCHDOG_MIN" -ge 30 ] && [ "$WATCHDOG_MIN" -le 75 ] || die "WATCHDOG_MIN must be 30..75"
+    [[ "$SEARCH_MIN" =~ ^[0-9]+$ ]] && [ "$SEARCH_MIN" -le 60 ] && [ "$SEARCH_MIN" -lt "$WATCHDOG_MIN" ] || die "SEARCH_MIN must be <= 60 and < WATCHDOG_MIN"
+    awk -v m="$MAX_USD" 'BEGIN { exit !(m > 0 && m <= 5) }' || die "MAX_USD must be in (0, 5]"
+  fi
   for p in $PLANS; do [[ "$p" =~ ^[a-z0-9-]+$ ]] || die "bad plan $p"; done
 }
 price_of() { jq -r --arg p "$1" '[.plans[] | select(.id == $p)][0] | if (.hourly_cost // 0) > 0 then .hourly_cost elif (.monthly_cost // 0) > 0 then .monthly_cost / 730 else empty end' "$T/plans.json"; }
@@ -104,7 +114,7 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
   conf
   local p price est r os n=0 left hrs
   setenv LABEL "$LABEL"
-  [ "$ACTION" = bench ] || die "settings is for ACTION=bench"
+  [ "$ACTION" = bench ] || [ "$ACTION" = stage ] || die "settings is for ACTION=bench or stage"
   left=$(credit_left) || die "could not read the account"
   echo "credit remaining after pending charges: \$$left"
   hrs=$(( (WATCHDOG_MIN + 59) / 60 ))   # Vultr may bill a started hour in full: price the watchdog time rounded up
@@ -114,7 +124,7 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
     price=$(price_of "$p"); [ -n "$price" ] || { echo "plan $p: not listed"; continue; }
     est=$(awk -v h="$price" -v n="$hrs" 'BEGIN { printf "%.2f", h * n }')
     awk -v e="$est" -v m="$MAX_USD" 'BEGIN { exit !(e <= m) }' || { echo "plan $p: \$$price/h x $hrs h = \$$est > MAX_USD $MAX_USD: refused"; continue; }
-    awk -v l="$left" -v e="$est" -v k="$MIN_CREDIT_AFTER" 'BEGIN { exit !(l - e >= k) }' || { echo "plan $p: credit \$$left - \$$est < \$$MIN_CREDIT_AFTER: refused (would risk real money)"; continue; }
+    [ "$ACTION" = stage ] || awk -v l="$left" -v e="$est" -v k="$MIN_CREDIT_AFTER" 'BEGIN { exit !(l - e >= k) }' || { echo "plan $p: credit \$$left - \$$est < \$$MIN_CREDIT_AFTER: refused (would risk real money)"; continue; }
     for r in $(jq -r --arg p "$p" '[.plans[] | select(.id == $p)][0].locations[]' "$T/plans.json"); do
       api GET "regions/$r/availability" | jq -e --arg p "$p" '.available_plans | index($p)' > /dev/null 2>&1 || continue
       echo "$p $r $price" >> "$T/candidates.keep"; n=$((n + 1))
@@ -129,6 +139,22 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
   echo "instances already labelled ${PREFIX}* (should be none):"; mine || die "could not list instances"
 }
 
+cmd_gate() {   # stage: the WHOLE stage's worst case (MACHINES x dearest plan x watchdog hours rounded up) vs cap and credit
+  conf
+  [ "$ACTION" = stage ] || { echo "ACTION=$ACTION: no stage gate"; return 0; }
+  local left hrs pmax worst
+  left=$(credit_left) || die "could not read the account"
+  hrs=$(( (WATCHDOG_MIN + 59) / 60 ))
+  api GET "plans?type=all&per_page=500" > "$T/plans.json" || die "plan list failed"
+  pmax=$(for p in $PLANS; do price_of "$p"; done | sort -g | tail -1); [ -n "$pmax" ] || die "no plan of PLANS is listed"
+  worst=$(awk -v n="$MACHINES" -v p="$pmax" -v h="$hrs" 'BEGIN { printf "%.2f", n * p * h }')
+  echo "stage gate: $MACHINES machines x \$$pmax/h x $hrs h = \$$worst worst case; STAGE_CAP \$$STAGE_CAP; credit left \$$left; keep >= \$$MIN_CREDIT_AFTER"
+  awk -v w="$worst" -v c="$STAGE_CAP" 'BEGIN { exit !(w <= c) }' || die "worst case above STAGE_CAP: nothing rented"
+  awk -v l="$left" -v w="$worst" -v k="$MIN_CREDIT_AFTER" 'BEGIN { exit !(l - w >= k) }' || die "credit \$$left - worst \$$worst < \$$MIN_CREDIT_AFTER: nothing rented (never bill the card)"
+  echo "instances labelled ${PREFIX}* now (should be none):"; mine || die "could not list instances"
+  echo "stage gate passed"
+}
+
 cmd_create() {
   local key body id st ip i ids="" p r price
   rm -f "$KEYF" "$KEYF.pub"
@@ -140,9 +166,12 @@ cmd_create() {
   [ -n "$key" ] || die "could not register the ssh key"
   setenv KEY_ID "$key"; echo "ssh key registered"
   id=""
+  # the key also goes in by cloud-config (user_data), and port 22 is opened in ufw: on GPU plans the VM came up
+  # running/ok but never accepted our ssh (2026-12-16 and 2026-12-20 benches)
+  ud=$(printf '#cloud-config\nssh_authorized_keys:\n  - %s\nruncmd:\n  - [sh, -c, "ufw allow 22/tcp || true"]\n' "$(cat "$KEYF.pub")" | base64 -w0)
   while read -r p r price; do
-    body=$(jq -nc --arg r "$r" --arg p "$p" --argjson o "$OS_ID" --arg l "$LABEL" --arg t "$TAG" --arg k "$key" \
-      '{region: $r, plan: $p, os_id: $o, label: $l, hostname: $l, tags: [$t], sshkey_id: [$k], backups: "disabled", enable_ipv6: false}')
+    body=$(jq -nc --arg r "$r" --arg p "$p" --argjson o "$OS_ID" --arg l "$LABEL" --arg t "$TAG" --arg k "$key" --arg u "$ud" \
+      '{region: $r, plan: $p, os_id: $o, label: $l, hostname: $l, tags: [$t], sshkey_id: [$k], user_data: $u, backups: "disabled", enable_ipv6: false}')
     echo "create: $p in $r"
     id=$(api POST instances "$body" | jq -r '.instance.id // empty')
     if [ -z "$id" ] && [[ "$(lastcode)" != 4* ]]; then   # lost answer: it may exist; never POST twice
@@ -153,7 +182,10 @@ cmd_create() {
     [ -n "$id" ] && { setenv PLAN "$p"; setenv REGION "$r"; setenv PRICE "$price"; break; }
     echo "  refused (HTTP $(lastcode)); trying the next option"
   done < "$T/candidates.keep"
-  [ -n "$id" ] || die "every option was refused (Vultr's answers above)"
+  if [ -z "$id" ]; then
+    [ "${ACTION:-}" = stage ] && { echo "every option was refused: this shard gets no VM (its stars stay for a later stage)"; mkdir -p "res/results/$STAGE/$LABEL"; echo refused > "res/results/$STAGE/$LABEL/NO_VM"; return 0; }
+    die "every option was refused (Vultr's answers above)"
+  fi
   setenv VM_ID "$id"; setenv VM_START "$(date +%s)"
   setenv KILL_AT $(( VM_START + WATCHDOG_MIN * 60 ))
   # watchdog: survives this step (GitHub ends a job's processes only when the job ends); destroys at KILL_AT regardless
@@ -166,22 +198,29 @@ cmd_create() {
   done
   [ "${st%%/*}" = active ] && [ "$ip" != 0.0.0.0 ] || die "instance not active after 25 min ($st)"
   setenv VM_IP "$ip"; echo "active: $st after $(( $(date +%s) - VM_START )) s"
-  for i in $(seq 1 60); do
+  for i in $(seq 1 42); do
     ssh "${SSHO[@]}" "root@$ip" true 2> /dev/null && { echo "ssh answers after $(( $(date +%s) - VM_START )) s"; return 0; }
-    [ $((i % 6)) = 0 ] && echo "  waiting for ssh ($(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status)"'))"
+    if [ $((i % 6)) = 0 ]; then
+      tcp=closed; timeout 8 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null && tcp=open
+      echo "  waiting for ssh ($(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status)"'); tcp/22 $tcp; ssh says: $(ssh "${SSHO[@]}" -o LogLevel=INFO "root@$ip" true 2>&1 | tail -1 | head -c 160))"
+    fi
     sleep 20
   done
+  ssh "${SSHO[@]}" -v "root@$ip" true 2>&1 | grep -iE 'connect|auth|denied|offer|banner|refused|timed' | tail -12 | sed 's/^/  ssh -v: /'
   die "ssh does not answer"
 }
 
 cmd_start() {
-  [ -n "${VM_IP:-}" ] || die "no VM"
   conf
+  [ -n "${VM_ID:-}" ] || { [ "$ACTION" = stage ] && { echo "no VM for this shard"; return 0; }; die "no VM"; }
+  [ -n "${VM_IP:-}" ] || die "no VM address"
   local stg=$T/stg stop_new
   rm -rf "$stg"; mkdir -p "$stg"
   stop_new=$(( VM_START + SEARCH_MIN * 60 ))   # no star starts after this; the poll wraps up before the watchdog
   setenv STOP_NEW "$stop_new"
-  git archive --format=tar -o "$stg/src.tar" HEAD && cp "$LIST" "$stg/stars.txt" && tar rf "$stg/src.tar" -C "$stg" stars.txt \
+  if [ -n "${SHARD_I:-}" ]; then awk -v n="$MACHINES" -v i="$SHARD_I" '(NR - 1) % n == i' "$LIST" > "$stg/stars.txt"; else cp "$LIST" "$stg/stars.txt"; fi
+  echo "this VM's list: $(grep -c . "$stg/stars.txt") stars"
+  git archive --format=tar -o "$stg/src.tar" HEAD && tar rf "$stg/src.tar" -C "$stg" stars.txt \
     && printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > "$stg/pod.env" && tar rf "$stg/src.tar" -C "$stg" pod.env \
     && gzip -nf "$stg/src.tar" || die "staging failed"
   ssh "${SSHO[@]}" "root@$VM_IP" 'mkdir -p /root/kepler' && scp -q "${SSHO[@]}" "$stg/src.tar.gz" "root@$VM_IP:/root/src.tgz" \
@@ -200,7 +239,10 @@ pull() {   # result files so far -> $D/live (extract to scratch, merge only on s
   rm -rf "$D/live/.new"
 }
 
-cmd_poll() {   # until the run is done or the wrap-up time; a timeline of result counts every minute; pull every 5 min
+cmd_poll() {
+  [ -n "${VM_ID:-}" ] || { echo "no VM"; return 0; }
+  poll_; }
+poll_() {   # until the run is done or the wrap-up time; a timeline of result counts every minute; pull every 5 min
   conf
   local D=res/results/$STAGE/$LABEL wrap=$(( KILL_AT - 7 * 60 )) ph last="" miss=0 n lastpull=0
   mkdir -p "$D"; setenv RES_D "$D"
@@ -230,6 +272,7 @@ cmd_fetch() {
     [ "$(sha256sum < "$D/batches/$b.tgz" 2>/dev/null | cut -c1-64)" = "$sha" ] || { echo "BATCH $b CHECKSUM MISMATCH: removed"; rm -f "$D/batches/$b.tgz"; }
   done < "$D/batches.txt"
   for f in run.log vm.log build.log unit.log stars_canon.txt exit_status; do timeout 60 scp -q "${SSHO[@]}" "root@$VM_IP:/root/$f" "$D/$f" 2>/dev/null; done
+  cp "$D/stars_canon.txt" "$D/expected.txt" 2>/dev/null; cp "$D/exit_status" "$D/pod_exit.txt" 2>/dev/null   # Vast launcher names
   timeout 60 ssh "${SSHO[@]}" "root@$VM_IP" 'nvidia-smi; nproc; free -g; cat /root/searching_info 2>/dev/null' > "$D/machine.txt" 2>&1
   echo "plan ${PLAN:-?} region ${REGION:-?} price ${PRICE:-?}/h vm_start ${VM_START:-?} stop_new ${STOP_NEW:-?}" >> "$D/machine.txt"
   echo "== machine"; cat "$D/machine.txt"
@@ -282,7 +325,7 @@ cmd_watchdog() {
 }
 
 case "${1:-}" in
-  info|settings|create|start|poll|fetch|destroy|check) "cmd_$1";;
+  info|gate|settings|create|start|poll|fetch|destroy|check) "cmd_$1";;
   watchdog) shift; cmd_watchdog "$@";;
   *) die "usage: $0 info|settings|create|start|poll|fetch|destroy|check|watchdog";;
 esac
