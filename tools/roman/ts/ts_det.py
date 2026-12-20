@@ -49,6 +49,7 @@ groups=[g for g,nn in Counter(ptg).most_common() if nn>=20]
 log('pointing groups with >=20 epochs:',[(g,Counter(ptg)[g]) for g in groups])
 def mag(f): return 31.4-2.5*np.log10(np.maximum(f,1e-3))
 SEGS=[]
+EBN=int(os.environ.get('TS_EBINJ','0')); EBP={}
 srows=[]; dlist=[]; injall=[]
 COLNAMES=['ra','dec','mag','cov','rms','snr','P','t0','D','dep','snr_f','P_f','t0_f','D_f','dep_f','oddeven_sig','sec_sig','n_in','n_tr','se_snr','se_t0','se_D','se_dep','se_snr_f','se_t0_f','se_D_f','se_dep_f','group','i','ap']
 summary=dict(prog=prog,det=det,filt=filt,ncat=len(ns),nfetched=len(cats),nfailed=len(bad),groups=[])
@@ -129,7 +130,7 @@ for gidx,g in enumerate(groups):
     zr=np.abs(zp-np.nanmedian(zp))/(1.4826*np.nanmedian(np.abs(zp-np.nanmedian(zp)))+1e-9)
     goodf=(fm>0.7)&(zr<6)&np.isfinite(zp)
     blocks=np.cumsum(np.r_[0,np.diff(tt)>0.25])
-    def detrend(F):
+    def detrend(F,br=br):
         med=np.nanmedian(F,1); zp=np.nanmedian(F[br]/med[br,None],0)
         Fn=(F/zp[None,:]/med[:,None]).astype(np.float32); Fn[:,~goodf]=np.nan
         # common-mode detrend: 3 PCA components from bright well-covered stars, per contiguous block
@@ -144,6 +145,34 @@ for gidx,g in enumerate(groups):
             R[:,cc]=(X-coef@V+1).astype(np.float32)
             R[:,cc]/=np.nanmedian(R[:,cc],1)[:,None]
         return R,1.4826*np.nanmedian(np.abs(R-np.nanmedian(R,1)[:,None]),1)
+    EBI=None
+    if EBN:  # TS_EBINJ: eclipsing-binary injection into RAW fluxes (psf and aperture), same detrend/selection/search
+        if gidx==0:
+            rng=np.random.default_rng(1000+det); m0=mag(med); cand=np.where((cov>0.6)&np.isfinite(m0))[0]; pick=[]
+            for lo in np.arange(16,23,0.5):  # stratified in magnitude
+                cc=cand[(m0[cand]>=lo)&(m0[cand]<lo+0.5)]
+                if len(cc): pick+=list(rng.choice(cc,min(len(cc),EBN//14),replace=False))
+            pick=np.array(pick); n_=len(pick)
+            Pq=np.exp(rng.uniform(np.log(0.25),np.log(30),n_)); Dq=np.exp(rng.uniform(np.log(1/24),np.log(8/24),n_)); Dq=np.minimum(Dq,0.25*Pq)
+            EBP.update(ra=rra[pick],dec=rde[pick],P=Pq,D=Dq,t0=2461370+rng.uniform(0,1,n_)*Pq,dep=10**rng.uniform(np.log10(0.003),np.log10(0.6),n_),
+                       sec=rng.uniform(0,1,n_),ing=rng.uniform(0.15,0.5,n_),res={})
+            ii=pick; okm=np.ones(n_,bool)
+        else:
+            dd_,ii=tree.query(np.c_[EBP['ra']*cosd,EBP['dec']],distance_upper_bound=0.08/3600); okm=np.isfinite(dd_); ii=np.where(okm,ii,0)
+        def ebmod(t):
+            out=np.ones((len(ii),len(t)),np.float32)
+            for k in range(len(ii)):
+                P_,t0_,D_,a_=EBP['P'][k],EBP['t0'][k],EBP['D'][k],EBP['ing'][k]
+                for ph0,dp in ((0.0,EBP['dep'][k]),(0.5,EBP['dep'][k]*EBP['sec'][k])):
+                    x=np.abs(((t-t0_-ph0*P_+0.5*P_)%P_)-0.5*P_)/(D_/2)
+                    out[k]*=(1-dp*np.clip((1-x)/a_,0,1)).astype(np.float32)
+            return out
+        Mi=ebmod(tt); nbr=len(br); brl=np.arange(nbr)
+        Rpi,rpi=detrend(np.vstack([F[br],F[ii]*Mi]),brl); Rai,rai=detrend(np.vstack([A[br],A[ii]*Mi]),brl)
+        Rpi,rpi,Rai,rai=Rpi[nbr:],rpi[nbr:],Rai[nbr:],rai[nbr:]
+        ua=np.isfinite(rai)&((rai<rpi)|~np.isfinite(rpi)); Ri=np.where(ua[:,None],Rai,Rpi)
+        ri=1.4826*np.nanmedian(np.abs(Ri-np.nanmedian(Ri,1)[:,None]),1)
+        EBI=(ii,okm&(cov[ii]>0.6)&np.isfinite(ri)&(ri>0),Ri,ri,Mi); del Rpi,Rai
     Rp,rp=detrend(F); Ra,ra_=detrend(A); del A
     useap=np.isfinite(ra_)&((ra_<rp)|~np.isfinite(rp))
     R=np.where(useap[:,None],Ra,Rp); del Ra,Rp
@@ -182,6 +211,15 @@ for gidx,g in enumerate(groups):
                 B[upd]=np.c_[v[upd],sgn*dep[np.arange(len(rs)),j][upd],tc[upd],np.full(upd.sum(),D)]
         return se
     se=se_scan(R[use][:,goodf],rms[use])
+    if EBI is not None:
+        ii,oki,Ri,ri,Mi=EBI; sei=se_scan(Ri[:,goodf],np.where(oki,ri,1.0))[1]
+        ing=(Mi[:,goodf]<1-0.0001)
+        lowi=Ri[:,goodf]<0.6; isoi=np.sum(lowi[:,1:-1]&~lowi[:,:-2]&~lowi[:,2:],1)/np.maximum(lowi.sum(1),1)
+        # recovered dip must coincide with injected eclipse (primary or secondary)
+        tcs=sei[:,2]; hit=np.array([bool(ing[k][np.argmin(np.abs(tg-tcs[k]))]) if tcs[k]>0 else False for k in range(len(ii))])
+        EBP['res'][gidx]=dict(ok=oki.tolist(),mag=mag(med[ii]).tolist(),rms=ri.tolist(),se_snr=np.where(oki,sei[:,0],0).tolist(),se_dep=sei[:,1].tolist(),
+            hit=hit.tolist(),n_in=ing.sum(1).tolist(),n_lo=lowi.sum(1).tolist(),iso=isoi.tolist(),span=[float(tg.min()),float(tg.max())])
+        del EBI,Ri
     if os.environ.get('TS_INJ') and len(use)>50:
         rng=np.random.default_rng(det*100+gidx); ni=min(1500,len(use)); ii=rng.choice(use,ni,replace=False)
         dep_i=10**rng.uniform(-3.3,-1,ni); D_i=rng.choice([1/24,2/24],ni); P_i=rng.uniform(0.1,max(0.11,min(0.35,span/2)),ni); t0_i=tg.min()+rng.uniform(0,1,ni)*P_i
@@ -272,5 +310,7 @@ json.dump(summary,open(f'{out}/summary.json','w'),indent=1)
 np.savez_compressed(f'{out}/stars.npz',cols=np.array(srows,dtype=np.float64),names=np.array(COLNAMES))
 json.dump(dlist,open(f'{out}/events.json','w'))
 if injall: json.dump(injall,open(f'{out}/inj.json','w'))
+if EBN and EBP: json.dump({k:(v.tolist() if hasattr(v,'tolist') else v) for k,v in EBP.items()},open(f'{out}/ebinj.json','w'))
+if os.environ.get('TS_ONLYINJ'): sys.exit(0)
 np.savez_compressed(f'{out}/lc_top.npz',**keep_lc)
 log('done stars',len(srows),'events',len(dlist))
