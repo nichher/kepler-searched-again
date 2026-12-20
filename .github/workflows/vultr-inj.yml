@@ -1,0 +1,128 @@
+name: Vultr injection-recovery full searches (ONE VM beside the A16 chain; free credit; outputs encrypted)
+# Push to branch vultr-inj changing vultr-inj.conf starts one stage (scripts/vultr_inj.sh): a read-only gate (credit,
+# STAGE_CAP, the account's committed monthly fees and the fee-limit headroom), then ONE VM labelled vinj<run id>-<attempt>
+# (GPU A16 or CPU vx1-c, ord), created only while a combined-pass chain VM (vultr-cmb.yml, label vultr<digits>-) is
+# active, so the monthly fee limit that accepts ours also accepts the chain's next stage. A refused create rents nothing.
+# The VM runs scripts/injfa_one.sh (the injfa injection-recovery trial: full search + vetter) for the ids of IDS.
+# Star-level results leave the runner ENCRYPTED only (keys/cmb_pub.pem, pinned; same layout as injfa.yml); the job log
+# prints counters. The VM is destroyed by the destroy step, by a watchdog at WATCHDOG_MIN, and by the independent check
+# job. Only instances labelled vinj<this run id>-* are ever destroyed. The key reaches api.vultr.com on curl's stdin only.
+on:
+  push:
+    branches: [vultr-inj]
+    paths: [vultr-inj.conf, .github/workflows/vultr-inj.yml]
+permissions:
+  contents: read
+concurrency: {group: vultr-inj, cancel-in-progress: false}
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Spend gate + fee-limit headroom (read only)
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_inj.sh gate
+
+  stage:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Vetter tree (vet-live-run 765cb1a4 = v2.6.5 + --siblings)
+        uses: actions/checkout@v4
+        with:
+          ref: 765cb1a442e3ce0c95a56be3699015e41ba98ee3
+          path: vet
+          persist-credentials: false
+          sparse-checkout: |
+            tools/analysis
+            data/known
+      - name: DR25 TCE / KOI lists (branch data)
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          path: databr
+          persist-credentials: false
+          sparse-checkout: |
+            data/dr25_tce.csv
+            data/dr25_koi.csv
+          sparse-checkout-cone-mode: false
+      - name: Plans in stock (spend gate per machine)
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_inj.sh settings
+      - name: Create the VM beside an active chain VM (fresh ssh key; starts the watchdog)
+        timeout-minutes: 55
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_inj.sh create
+      - name: Start the injections
+        id: start
+        timeout-minutes: 10
+        run: bash scripts/vultr_inj.sh start
+      - name: Wait (timeline every minute, results pulled every 5 min)
+        timeout-minutes: 325
+        run: bash scripts/vultr_inj.sh poll
+      - name: Fetch results and logs; throughput
+        if: always() && steps.start.outcome == 'success'
+        timeout-minutes: 12
+        run: bash scripts/vultr_inj.sh fetch
+      - name: Destroy the VM and the ssh key, prove none is left
+        if: always()
+        timeout-minutes: 12
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_inj.sh destroy
+      - name: Encrypt results (injfa layout; artifacts are public)
+        if: always()
+        timeout-minutes: 6
+        run: |
+          set -u
+          E=$RUNNER_TEMP/enc; W=$RUNNER_TEMP/encw; rm -rf "$E" "$W"; mkdir -p "$E" "$W/injfa"
+          FP=891c848ca55eca43f1e59c2cc7ef9e59901ab8e519322aafcc98c115bd98d7c6
+          [ "$(openssl pkey -pubin -in keys/cmb_pub.pem -outform DER | sha256sum | cut -c1-64)" = "$FP" ] || { echo "key fingerprint mismatch"; exit 1; }
+          D=$(ls -d res/results/*/vinj* 2>/dev/null | head -1)
+          if [ -n "$D" ]; then
+            cat "$D"/live/injfa/*/results.jsonl > "$W/injfa/results.jsonl" 2>/dev/null || : > "$W/injfa/results.jsonl"
+            mkdir -p "$W/injfa/s" && for s in "$D"/live/injfa/*/s/*; do [ -d "$s" ] && cp -r "$s" "$W/injfa/s/"; done
+            cp -r "$D" "$W/stage"
+          else : > "$W/injfa/results.jsonl"; fi
+          cp "$RUNNER_TEMP/watchdog.log" "$W/" 2>/dev/null || true
+          n=$(wc -l < "$W/injfa/results.jsonl")
+          tar czf "$RUNNER_TEMP/data.tgz" -C "$W" .
+          openssl rand -hex 32 > "$RUNNER_TEMP/k.txt"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/data.tgz" -out "$E/data.tgz.enc" -pass "file:$RUNNER_TEMP/k.txt"
+          openssl pkeyutl -encrypt -pubin -inkey keys/cmb_pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/k.txt" -out "$E/k.bin.enc"
+          rm -f "$RUNNER_TEMP/k.txt" "$RUNNER_TEMP/data.tgz"; rm -rf "$W"
+          { echo "results $n"; [ -n "$D" ] && cat "$D/rate.txt" "$D/NO_VM" 2>/dev/null; } > "$E/count.txt"; cat "$E/count.txt"
+          rm -rf res/results
+      - name: Keep results
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: injfa-vultr-${{ github.run_id }}-0
+          path: ${{ runner.temp }}/enc
+          retention-days: 90
+          if-no-files-found: warn
+
+  check:
+    needs: [gate, stage]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Independent check - no instance labelled vinj<this run id>-* is left
+        env:
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+        run: bash scripts/vultr_inj.sh check
