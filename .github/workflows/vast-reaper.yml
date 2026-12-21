@@ -1,0 +1,35 @@
+name: Vast reaper (scheduled; destroys this repo's Vast machines that outlived their job)
+# Backstop for combined-vast.yml (labels cmb<run id>- and kr<run id>-), vast.yml (kr<run id>-) and kbonus-vast.yml
+# (kb<run id>-). Each machine already self-destroys at its priced time and the job destroys it at the end; GitHub kills
+# any job after 360 min. So a machine with one of these labels that started more than 7 h ago belongs to no running
+# job: destroy it. Lists every instance first; touches nothing without these labels. Costs nothing.
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+    steps:
+      - name: Destroy expired machines
+        run: |
+          set -uo pipefail
+          [ -n "${VAST_API_KEY:-}" ] || { echo "no VAST_API_KEY: nothing to do"; exit 0; }
+          pip install -q vastai==1.14.0
+          vastai set api-key "$VAST_API_KEY" > /dev/null
+          vastai show instances --raw > /tmp/i.json || { echo "list failed"; exit 1; }
+          cut=$(( $(date -u +%s) - 7*3600 )); rc=0
+          echo "all instances (id label status \$/h start):"
+          jq -r '.[] | "\(.id) \(.label // "-") \(.actual_status) \(.dph_total) \(.start_date // 0 | floor)"' /tmp/i.json
+          jq -r --argjson cut "$cut" '.[] | select((.label // "") | test("^(cmb|kr|kb)[0-9]+-")) | select(((.start_date // 0) | floor) > 0 and ((.start_date // 0) | floor) < $cut) | "\(.id) \(.label)"' /tmp/i.json > /tmp/exp
+          echo "== expired: $(grep -c . /tmp/exp)"
+          while read -r id label; do
+            echo "destroying $id ($label)"
+            vastai destroy instance "$id" -y || vastai destroy instance "$id" || rc=1
+          done < /tmp/exp
+          rm -f /tmp/i.json; exit $rc
