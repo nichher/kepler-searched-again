@@ -717,6 +717,18 @@ static int search_one(int argc, char **argv) {
     near_gap = (unsigned char *)xcalloc((size_t)n, 1);
     unsigned char *isf = (unsigned char *)xcalloc((size_t)n, 1);
     for (long j = 0; j < nfi; j++) { long c = (long)fill[j] - 1; if (c >= 0 && c < n) isf[c] = 1; }
+    /* KR_VETO_EDGE_MINGAP_D (days, default 0 = every fill cadence is a gap): only fill runs at least this long count
+       as gaps (orbit/sector edges), so isolated dropped bins inside an orbit do not make their neighbours edges. */
+    double mingap_d = getenv("KR_VETO_EDGE_MINGAP_D") ? atof(getenv("KR_VETO_EDGE_MINGAP_D")) : 0;
+    long mg = mingap_d > 0 ? (long)ceil(mingap_d * cpd) : 1;
+    if (mg > 1) {
+      for (long c = 0; c < n;) {
+        if (!isf[c]) { c++; continue; }
+        long e = c; while (e < n && isf[e]) e++;
+        if (e - c < mg) for (long q = c; q < e; q++) isf[q] = 0;
+        c = e;
+      }
+    }
     long last = -1000000000L;
     for (long c = 0; c < n; c++) { if (isf[c] || c == 0) last = c; if (c - last <= ec) near_gap[c] = 1; }
     last = 2000000000L;

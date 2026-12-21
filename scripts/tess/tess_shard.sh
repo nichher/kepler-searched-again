@@ -1,13 +1,14 @@
 #!/bin/bash
 # TESS FFI search of one shard of jobs on a CPU machine (free GitHub runner), run from the repo root after
 # build/kr_search_cpu is built. Job lines: "MODE TIC s1,s2,..." with MODE n (normal), f (flux flipped:
-# false-alarm control) or i:P:t0:depth:dur_h (injected box transit, BTJD t0); sectors are QLP sectors.
+# false-alarm control), i:P:t0:depth:dur_h (injected box transit, BTJD t0) or p (pack: keep each band's binned
+# dump as $PACKDIR/TIC.bB.tgz, no search); sectors are QLP sectors.
 # Per job: download the QLP light curves from the public STScI S3 bucket, tools/tess/tess_dump.py, then
 # build/kr_search_cpu; keep the tessdump/tce/star lines (prefixed by the job id), delete the inputs.
 # Usage: tess_shard.sh JOBS OUTFILE NPAR STOP_EPOCH
 set -u -o pipefail
 JOBS=$1; OUT=$2; NPAR=${3:-4}; STOP=${4:-0}
-export R=$PWD W=/tmp/tw STOP; mkdir -p $W; : > "$OUT"
+export R=$PWD W=/tmp/tw STOP PACKDIR=${PACKDIR:-/tmp/o/packs}; mkdir -p $W; : > "$OUT"
 export OMP_NUM_THREADS=1 KR_GPU_LOCK_DIR=none
 one() {   # $1 = job number, $2.. = job line
   local j=$1 mode=$2 tic=$3 secs=$4 d=$W/$1 T k s t0 t1 t2
@@ -29,7 +30,11 @@ one() {   # $1 = job number, $2.. = job line
         i:*) IFS=: read -r _ P E D H <<< "$mode"; export TESS_INJ="$P $E $D $H" ;;
       esac
       python3 -I $R/tools/tess/tess_dump.py $d/dump$b $tic $d/f/*.fits > $d/dump$b.txt 2>&1
-      if grep -q ' ok$' $d/dump$b.txt; then
+      if [ "$mode" = p ]; then   # pack only: keep the binned dump for a later (GPU) search, no search here
+        if grep -q ' ok$' $d/dump$b.txt; then mkdir -p "$PACKDIR"
+          tar czf "$PACKDIR/$tic.b$b.tgz" -C $d dump$b && echo "pack $tic ok bytes $(stat -c %s "$PACKDIR/$tic.b$b.tgz")" >> $d/res$b
+        fi
+      elif grep -q ' ok$' $d/dump$b.txt; then
         timeout ${TESS_STAR_TIMEOUT:-5400} $R/build/kr_search_cpu $d/dump$b 7.1 2> $d/err | grep -E '^(tce|star|veto|vetoend) ' > $d/res$b \
           || echo "star $tic fail rc $? $(tail -c 150 $d/err | tr '\n' ' ')" >> $d/res$b
       fi
