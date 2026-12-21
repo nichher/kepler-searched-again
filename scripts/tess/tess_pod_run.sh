@@ -38,16 +38,20 @@ grep -E '^[0-9]+$' "$LIST" | awk '!s[$0]++' > /root/stars_canon.txt
 awk 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $2 }' /root/stars_canon.txt data/tess/pack_index.txt | sort -u > /root/packs.txt
 echo "$(wc -l < /root/stars_canon.txt) stars in $(wc -l < /root/packs.txt) packs"
 umask 077
-for p in $(cat /root/packs.txt); do
-  k=$(awk -v p="$p" '$1 == p { print $2 }' tess_keys.txt); [ -n "$k" ] || { echo "no key for $p"; continue; }
+getpack() {   # download + decrypt + unpack one pack (key from tess_keys.txt; never printed)
+  local p=$1 k t
+  k=$(awk -v p="$p" '$1 == p { print $2 }' /root/kepler/tess_keys.txt); [ -n "$k" ] || { echo "no key for $p"; return 0; }
   printf '%s\n' "$k" > /root/k.$p
   for t in 1 2 3 4; do
-    curl -sfL --retry 3 --connect-timeout 20 --max-time 900 -o /root/$p.enc "https://github.com/${TESS_REPO:-nichher/kepler-searched-again}/releases/download/${TESS_TAG:-tess-ffi-packs-v1}/$p.tar.enc" \
-      && mkdir -p /root/packs/$p && openssl enc -d -aes-256-cbc -pbkdf2 -in /root/$p.enc -pass file:/root/k.$p | tar xf - -C /root/packs/$p && break
-    echo "pack $p download/decrypt failed (try $t)"; rm -rf /root/packs/$p; sleep 20
+    curl -sfL --retry 3 --connect-timeout 20 --max-time 1200 -o /root/$p.enc "https://github.com/${TESS_REPO:-nichher/kepler-searched-again}/releases/download/${TESS_TAG:-tess-ffi-packs-v1}/$p.tar.enc" \
+      && mkdir -p /root/packs/$p.tmp && openssl enc -d -aes-256-cbc -pbkdf2 -in /root/$p.enc -pass file:/root/k.$p | tar xf - -C /root/packs/$p.tmp \
+      && mv /root/packs/$p.tmp /root/packs/$p && break
+    echo "pack $p download/decrypt failed (try $t)"; rm -rf /root/packs/$p.tmp; sleep 20
   done
   rm -f /root/$p.enc /root/k.$p
-done
+}
+export -f getpack
+xargs -P 4 -I{} bash -c 'getpack "$1"' _ {} < /root/packs.txt
 rm -f tess_keys.txt
 umask 022
 echo "packs ready $(date -u): $(ls /root/packs/*/ 2>/dev/null | grep -c 'b1.tgz$') star dumps"
@@ -73,7 +77,8 @@ one() {
     env=BAND_$b; t0=$(date +%s)
     ( export ${!env}; timeout -k 30 $STAR_TIMEOUT /root/tessffi/build/kr_search $d/dump1 7.1 2> $d/err.$b ) | grep -E '^(tce|star|veto|vetoend) ' | sed "s/\$/ band $b/" >> $d/res
     rc=${PIPESTATUS[0]}; t1=$(date +%s)
-    grep -q "^star $tic ok .* band $b\$" $d/res || { st=fail; echo "bandfail $tic $b rc $rc $(tail -c 150 $d/err.$b | tr '\n' ' ')" >> $d/res; }
+    # any "star TIC <status>" line = searched (dropout-check / no-valid-durations are kr_search outcomes, as in the pilots)
+    grep -q "^star $tic [a-z-]* .* band $b\$" $d/res || { st=fail; echo "bandfail $tic $b rc $rc $(tail -c 150 $d/err.$b | tr '\n' ' ')" >> $d/res; }
     echo "time $tic band $b wall_s $((t1 - t0))" >> $d/res
   done
   { echo "status $tic $st bands $TESS_RUN_BANDS"; cat $d/res; } > $OUT/tmp/$tic.txt && mv $OUT/tmp/$tic.txt $OUT/stars/$tic.txt
@@ -85,7 +90,7 @@ xrc=$?
 n=$(ls $OUT/stars | wc -l); ok=$(grep -l '^status [0-9]* ok' $OUT/stars/*.txt 2>/dev/null | wc -l)
 echo "result files $n of $(wc -l < /root/stars_canon.txt) stars ($ok ok); end $(date -u)"
 # timing summary (no search content): mean wall and fold seconds per band
-cat $OUT/stars/*.txt 2>/dev/null | awk '$1 == "time" { w[$4] += $6; n[$4]++ } $1 == "star" && $3 == "ok" { f[$NF] += $7; g[$NF] += $(NF-2) }
+cat $OUT/stars/*.txt 2>/dev/null | awk '$1 == "time" { w[$4] += $6; n[$4]++ } $1 == "star" { f[$NF] += $7; g[$NF] += $(NF-2) }
   END { for (b in n) printf "band %s: %d stars, mean wall %.1f s, mean fold %.1f s, mean gpu wait %.1f s\n", b, n[b], w[b] / n[b], f[b] / n[b], g[b] / n[b] }'
 [ "$xrc" = 0 ] || exit 5
 exit 0
