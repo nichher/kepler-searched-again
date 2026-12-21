@@ -159,7 +159,7 @@ cmd_settings() {   # spend gate: every option must fit MAX_USD at WATCHDOG_MIN r
     [ -s "$T/candidates.keep" ] || die "NO STOCK: ${PLANS} not in stock in REGIONS ($REGIONS) after ${STOCK_WAIT_MIN:-0} min: nothing rented"
   fi
   echo "order:"; sed 's/^/  /' "$T/candidates.keep" | head -5
-  setenv WATCHDOG_MIN "$WATCHDOG_MIN"; setenv SEARCH_MIN "$SEARCH_MIN"; setenv CREDIT_BEFORE "$left"
+  setenv WATCHDOG_MIN "$WATCHDOG_MIN"; setenv SEARCH_MIN "$SEARCH_MIN"; setenv CREDIT_BEFORE "$left"; setenv REQUIRE_CHAIN "${REQUIRE_CHAIN:-0}"
   echo "instances already labelled ${PREFIX}* (should be none):"; mine || die "could not list instances"
 }
 
@@ -201,7 +201,7 @@ headroom() {   # read only: what the monthly fee limit (sum of monthly prices of
 cmd_create() {
   local key body id st ip i ids="" p r price t0 ch
   # only beside an active chain VM: if Vultr accepts ours now, the chain's next stage (same sum) is accepted too
-  if [ "${REQUIRE_CHAIN:-1}" = 1 ]; then
+  if [ "${REQUIRE_CHAIN:-0}" = 1 ]; then
     t0=$(date +%s)
     while :; do
       ch=$(chain_vms) || ch=""
