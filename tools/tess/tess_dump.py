@@ -42,6 +42,7 @@ HP_D = float(os.environ.get("TESS_HP_D", "0"))             # >0: own per-orbit h
 RED_FAC = float(os.environ.get("TESS_RED_FAC", "0"))       # >0: drop 0.5 d stretches with rms > RED_FAC x median
 TRIM_END_D = float(os.environ.get("TESS_TRIM_END_D", "0"))  # >0: also trim before gaps/sector end (d)
 MIN_FILL = float(os.environ.get("TESS_MIN_FILL", "0"))      # >0: drop bins with < MIN_FILL x median count
+EXC_EDGE_D = float(os.environ.get("TESS_EXC_EDGE_D", "1.0"))  # excursion mask: runs this close to an orbit edge cut to it
 GRID0 = 1325.0                     # BTJD origin of the shared grid (Sector 1 starts at 1325.3)
 BTJD_TO_MJD = 2457000.0 - 2400000.5
 
@@ -180,7 +181,7 @@ def read_sector(path, trim_d, inj, invert):
                 continue
             r[m] = f[m] - hp_baseline(t[m], f[m], HP_D)
             if RED_FAC > 0:
-                bm = excursion_mask(t[m], r[m])
+                bm = excursion_mask(t[m], r[m], edge_d=EXC_EDGE_D)
                 ok[m] = ~bm
                 mi = np.where(m)[0][~bm]
                 if len(mi) >= 30:
