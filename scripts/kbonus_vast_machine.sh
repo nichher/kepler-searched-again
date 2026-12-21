@@ -155,6 +155,7 @@ log "up at $S:$P after $((i * 10)) s"
 stg=$(mktemp -d) || { log "mktemp failed"; exit 3; }
 { git archive --format=tar -o "$stg/src.tar" HEAD && cp "$LIST" "$stg/stars.txt" && tar rf "$stg/src.tar" -C "$stg" stars.txt \
   && printf '%s\n' ${POD_ENV:-} "KR_COMMIT=${GITHUB_SHA:-unknown}" > "$stg/pod.env" && tar rf "$stg/src.tar" -C "$stg" pod.env \
+  && { [ -z "${STAGE_EXTRA:-}" ] || ( for x in $STAGE_EXTRA; do cp "$x" "$stg/" && tar rf "$stg/src.tar" -C "$stg" "$(basename "$x")" || exit 1; done ); } \
   && gzip -nf "$stg/src.tar"; } || { log "staging failed"; exit 3; }
 SSH 'mkdir -p /root/kepler' && SCPT "$(tl 600)" "$stg/src.tar.gz" "$S:/root/src.tgz" && SSH 'cd /root/kepler && tar xzf /root/src.tgz' \
   || { log "upload failed"; exit 3; }

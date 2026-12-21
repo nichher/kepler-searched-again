@@ -14,6 +14,7 @@
 # success or not (the pod's main process then releases the pod after a grace period).
 # Results: one file per star, /root/out/stars/KIC.txt, written whole (rename), first line
 # "status KIC ok|fail|fallback ...". scripts/pod_batch.sh packs them for the collector.
+[ "${3:-}" = tess ] && exec bash /root/kepler/scripts/tess/tess_pod_run.sh "$@"   # TESS FFI search (scripts/tess/tess_pod_run.sh)
 set -o pipefail
 trap 'rc=$?; echo "$rc" > /root/exit_status; echo "exit $rc $(date -u)"; touch /root/done' EXIT
 touch /root/started
