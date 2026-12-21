@@ -1,0 +1,59 @@
+name: TESS FFI pack (free runners; encrypted dumps to a prerelease)
+# Push to branch tess-pack changing tools/tess/pack.conf. Each shard packs PER stars (scripts/tess/pack_shard.sh) and
+# uploads ENCRYPTED assets to prerelease $TAG; shards already in the release are skipped (rerun = resume). No paid compute.
+# Logs carry only counts and timings.
+on:
+  push:
+    branches: [tess-pack]
+    paths: [tools/tess/pack.conf]
+permissions:
+  contents: write   # create the prerelease and upload its assets (GITHUB_TOKEN of this run only)
+concurrency:
+  group: tess-pack
+  cancel-in-progress: false
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.c.outputs.shards }}
+      rel: ${{ steps.c.outputs.rel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu; source tools/tess/pack.conf
+          [[ "$NSHARDS" =~ ^[0-9]+$ ]] && [ "$NSHARDS" -ge 1 ] && [ "$NSHARDS" -le 256 ]
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$JOBS" =~ ^[A-Za-z0-9_-]+$ ]]
+          R=$GITHUB_REPOSITORY
+          id=$(gh api "repos/$R/releases/tags/$TAG" --jq .id 2>/dev/null || true)
+          if [ -z "$id" ]; then
+            id=$(gh api "repos/$R/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="$TAG (encrypted TESS FFI dumps)" \
+                 -f body="Encrypted binned TESS QLP dumps for the TESS FFI search (scripts/tess/pack_shard.sh). Not usable without the key." -F prerelease=true --jq .id)
+          fi
+          echo "release id $id"
+          echo "rel=$id" >> "$GITHUB_OUTPUT"
+          echo "shards=$(python3 -c "import json;print(json.dumps(list(range($NSHARDS))))")" >> "$GITHUB_OUTPUT"
+  pack:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        shard: ${{ fromJSON(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: deps
+        run: sudo apt-get install -y -q --no-install-recommends python3-numpy python3-astropy > /dev/null
+      - name: pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_ID: ${{ needs.setup.outputs.rel }}
+        run: bash scripts/tess/pack_shard.sh ${{ matrix.shard }}
