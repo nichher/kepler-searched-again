@@ -9,7 +9,9 @@
 set -u -o pipefail
 S=$1; source tools/tess/pack.conf
 P=$(printf p%03d "$S"); R=$GITHUB_REPOSITORY
-if gh api --paginate "repos/$R/releases/$REL_ID/assets?per_page=100" --jq '.[].name' | grep -qx "$P.tar.enc"; then echo "$P already in the release: skipping"; exit 0; fi
+[[ "$REL_ID" =~ ^[0-9]+$ ]] || { echo "bad release id"; exit 1; }
+have=$(gh api --paginate "repos/$R/releases/$REL_ID/assets?per_page=100" --jq '.[].name') || { echo "could not list release assets"; exit 1; }
+if echo "$have" | grep -qx "$P.tar.enc"; then echo "$P already in the release: skipping"; exit 0; fi
 zcat tools/tess/$JOBS.txt.gz | awk -v a=$((S * PER + 1)) -v b=$(((S + 1) * PER)) 'NR >= a && NR <= b' > /tmp/jobs.txt
 echo "$P: $(wc -l < /tmp/jobs.txt) jobs"
 [ -s /tmp/jobs.txt ] || exit 0
