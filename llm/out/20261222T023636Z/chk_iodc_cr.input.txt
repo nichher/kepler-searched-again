@@ -1,0 +1,827 @@
+You are an independent senior reviewer (C, numerical optimisation, iodine-cell radial velocities). The listing is a C core that must reproduce the observation model and the least-squares fit of the Python package pyodine: stellar template times iodine atlas, convolved with a line-spread function, integrated over pixels, fitted by Levenberg-Marquardt in ~2 Angstrom chunks. It agrees with the Python model to 5e-13.
+Find real bugs: memory errors, undefined behaviour, race conditions, out-of-range reads at chunk edges, wrong Jacobian terms, convergence tests that stop early, missing NaN/singular-matrix handling, loss of precision, wrong or missing covariance scaling, bounds handling. For each: severity, function and line number, a concrete input that triggers it, the smallest fix. Then name physics or modelling choices copied from pyodine that would limit the accuracy (relativistic Doppler formula, pixel integration, LSF sampling, continuum model). Say "verified correct" briefly for parts you checked. Do not pad.
+
+
+===== FILE: llm/facts/chk/iodc.h (64 lines) =====
+     1	/* iodc: iodine-cell radial-velocity forward model and fitter (C11 + OpenMP).
+     2	 *
+     3	 * The physical model and its conventions follow pyodine (Heeren et al. 2023), MIT licence,
+     4	 * Copyright (c) 2021 Paul Heeren, Rene Tronsgaard-Rasmussen, Frank Grundahl. See NOTICE.
+     5	 */
+     6	#ifndef IODC_H
+     7	#define IODC_H
+     8	
+     9	/* parameter layout of one chunk: 9 common parameters, then the LSF parameters */
+    10	enum { P_VEL, P_TEM, P_IOD, P_W0, P_W1, P_W2, P_C0, P_C1, P_C2, P_LSF };
+    11	#define IODC_MAXLSF 24
+    12	#define IODC_MAXP (P_LSF + IODC_MAXLSF)
+    13	
+    14	/* LSF kinds */
+    15	enum {
+    16	    LSF_GAUSS = 0,      /* 1 param: FWHM in pixels, unit sum, not recentred                         */
+    17	    LSF_MULTIGAUSS = 1, /* ngauss Gaussians, amplitude[central]=1; clipped at 0, recentred, unit sum */
+    18	    LSF_TABLE = 2,      /* L = table[0] + sum_k p_k table[k]; tables given per chunk                 */
+    19	    LSF_HERMITE = 3     /* sigma, h3..; Gaussian x (1 + sum h_n He_n), recentred, unit sum           */
+    20	};
+    21	
+    22	typedef struct {
+    23	    int osample;               /* fine samples per pixel (even)                            */
+    24	    int halfwidth;             /* LSF half width in pixels                                 */
+    25	    int lsf_kind, nlsf;        /* kind and number of LSF parameters                        */
+    26	    int ngauss, central;       /* LSF_MULTIGAUSS set-up                                    */
+    27	    double gpos[IODC_MAXLSF + 1], gsig[IODC_MAXLSF + 1];
+    28	    int compat;                /* 1: atlas window follows the parameters, as pyodine does  */
+    29	    int hold;                  /* 1: template constant beyond its ends; 0: extrapolate (pyodine) */
+    30	    double soft;               /* >0: clip negative LSF values smoothly, y -> (y+sqrt(y^2+soft^2))/2 */
+    31	    int natlas;
+    32	    const double *awave, *aflux;
+    33	} iodc_cfg;
+    34	
+    35	typedef struct {
+    36	    int npix, pad;             /* pixels in the chunk and padding on either side           */
+    37	    double wlo, whi;           /* smooth mode: wavelengths the frozen atlas window must enclose (0,0: from the start) */
+    38	    int ntem;                  /* template samples; 0 = no template (hot star)             */
+    39	    const double *flux, *sw;   /* data and sqrt(weight), npix each                         */
+    40	    const double *twave, *tflux;
+    41	    const double *lsftab;      /* LSF_TABLE: (nlsf+1) x nk values, else NULL               */
+    42	} iodc_chunk;
+    43	
+    44	typedef struct {
+    45	    int maxiter;
+    46	    double ftol, lam0;         /* relative chi2 tolerance; initial damping */
+    47	} iodc_opt;
+    48	
+    49	/* status codes */
+    50	enum { IODC_OK = 0, IODC_MAXIT = 1, IODC_NOCOVER = 2, IODC_NAN = 3, IODC_SINGULAR = 4 };
+    51	
+    52	int iodc_lsf(const iodc_cfg *c, const double *plsf, const double *tab, double *L, double *dL);
+    53	int iodc_eval(const iodc_cfg *c, const iodc_chunk *k, const double *p, double *model, double *jac);
+    54	int iodc_fit(const iodc_cfg *c, const iodc_chunk *k, const iodc_opt *o, double *p, const unsigned char *vary,
+    55	             const double *lo, const double *hi, const double *pmean, const double *pisig,
+    56	             double *err, double *cov, double *chi2, int *neval, double *model);
+    57	/* arrays are [nchunk][np] etc.; model is [nchunk][stride]; any output may be NULL; returns failures */
+    58	int iodc_fit_many(const iodc_cfg *c, const iodc_chunk *k, int n, const iodc_opt *o, double *p,
+    59	                  const unsigned char *vary, const double *lo, const double *hi, const double *pmean,
+    60	                  const double *pisig, double *err, double *cov, double *chi2, int *neval, int *status, double *model,
+    61	                  int stride, int nthreads);
+    62	int iodc_eval_many(const iodc_cfg *c, const iodc_chunk *k, int n, const double *p, double *model, double *jac,
+    63	                   int stride, int *status, int nthreads);
+    64	#endif
+
+
+===== FILE: llm/facts/chk/iodc.c (755 lines) =====
+     1	/* See iodc.h. Model conventions after pyodine (MIT, see NOTICE); implementation written from scratch. */
+     2	#include "iodc.h"
+     3	#include <math.h>
+     4	#include <stdlib.h>
+     5	#include <string.h>
+     6	#ifdef _OPENMP
+     7	#include <omp.h>
+     8	#endif
+     9	
+    10	#define CLIGHT 299792458.0
+    11	#define LN2X4 2.77258872223978123768
+    12	
+    13	/* exp(-y), y >= 0, branch-free so that the compiler vectorises it; accurate to ~2 ulp, 0 beyond y = 700 */
+    14	static inline double expm(double y) {
+    15	    double z = y < 700 ? -y : -700;
+    16	    double n = floor(z * 1.4426950408889634074 + 0.5);
+    17	    double r = (z - n * 6.93147180369123816490e-01) - n * 1.90821492927058770002e-10;
+    18	    double q = 1.0 / 6227020800.0;
+    19	    q = q * r + 1.0 / 479001600; q = q * r + 1.0 / 39916800; q = q * r + 1.0 / 3628800; q = q * r + 1.0 / 362880;
+    20	    q = q * r + 1.0 / 40320; q = q * r + 1.0 / 5040; q = q * r + 1.0 / 720; q = q * r + 1.0 / 120;
+    21	    q = q * r + 1.0 / 24; q = q * r + 1.0 / 6; q = q * r + 0.5; q = q * r + 1; q = q * r + 1;
+    22	    union { long long i; double d; } u;
+    23	    u.i = ((long long)(int)n + 1023) << 52;
+    24	    return y < 700 ? q * u.d : 0;
+    25	}
+    26	
+    27	/* ---------- not-a-knot cubic spline in piecewise-polynomial form ---------- */
+    28	/* c is [4][n-1]: s(x) = c0 + d*(c1 + d*(c2 + d*c3)), d = x - x_i. work needs 3n. */
+    29	static int spline_build(int n, const double *x, const double *y, double *c, double *work) {
+    30	    if (n < 4) return -1;
+    31	    double *a = work, *b = work + n, *m = work + 2 * n; /* m: second derivatives / 2 -> "c2" */
+    32	    double *c0 = c, *c1 = c + (n - 1), *c2 = c + 2 * (n - 1), *c3 = c + 3 * (n - 1);
+    33	    /* unknown m_i for i = 1..n-2, with the not-a-knot relations substituted at both ends */
+    34	    double h0 = x[1] - x[0], h1 = x[2] - x[1];
+    35	    double hl = x[n - 1] - x[n - 2], hk = x[n - 2] - x[n - 3];
+    36	    /* row i: h_{i-1} m_{i-1} + 2(h_{i-1}+h_i) m_i + h_i m_{i+1} = 3(slope_i - slope_{i-1}) */
+    37	    double prev_b = 0, prev_a = 0;
+    38	    for (int i = 1; i <= n - 2; i++) {
+    39	        double hm = x[i] - x[i - 1], hp = x[i + 1] - x[i];
+    40	        double low = hm, dia = 2 * (hm + hp), up = hp;
+    41	        double rhs = 3 * ((y[i + 1] - y[i]) / hp - (y[i] - y[i - 1]) / hm);
+    42	        if (i == 1) { /* m0 = (1+h0/h1) m1 - (h0/h1) m2 */
+    43	            dia += hm * (1 + h0 / h1);
+    44	            up -= hm * h0 / h1;
+    45	            low = 0;
+    46	        }
+    47	        if (i == n - 2) { /* m_{n-1} = (1+hl/hk) m_{n-2} - (hl/hk) m_{n-3} */
+    48	            dia += hp * (1 + hl / hk);
+    49	            low -= hp * hl / hk;
+    50	            up = 0;
+    51	        }
+    52	        double den = dia - low * prev_a;
+    53	        prev_a = a[i] = up / den;
+    54	        prev_b = b[i] = (rhs - low * prev_b) / den;
+    55	    }
+    56	    m[n - 2] = b[n - 2];
+    57	    for (int i = n - 3; i >= 1; i--) m[i] = b[i] - a[i] * m[i + 1];
+    58	    m[0] = (1 + h0 / h1) * m[1] - (h0 / h1) * m[2];
+    59	    m[n - 1] = (1 + hl / hk) * m[n - 2] - (hl / hk) * m[n - 3];
+    60	    for (int i = 0; i < n - 1; i++) {
+    61	        double h = x[i + 1] - x[i];
+    62	        c0[i] = y[i];
+    63	        c1[i] = (y[i + 1] - y[i]) / h - h * (2 * m[i] + m[i + 1]) / 3;
+    64	        c2[i] = m[i];
+    65	        c3[i] = (m[i + 1] - m[i]) / (3 * h);
+    66	    }
+    67	    return 0;
+    68	}
+    69	
+    70	static int bracket(int n, const double *x, double v) { /* last i with x[i] <= v, clamped to 0..n-2 */
+    71	    int lo = 0, hi = n - 1;
+    72	    while (hi - lo > 1) {
+    73	        int mid = (lo + hi) / 2;
+    74	        if (x[mid] <= v) lo = mid; else hi = mid;
+    75	    }
+    76	    return lo;
+    77	}
+    78	
+    79	/* evaluate at ascending points; ends extrapolate with the end polynomials (hold=0) or stay constant */
+    80	static void spline_eval(int n, const double *x, const double *c, int m, const double *restrict v, double *restrict s,
+    81	                        double *restrict ds, int hold) {
+    82	    const double *c0 = c, *c1 = c + (n - 1), *c2 = c + 2 * (n - 1), *c3 = c + 3 * (n - 1);
+    83	    int ix[m], i = bracket(n, x, v[0]);
+    84	    double a = hold ? x[0] : -INFINITY, b = hold ? x[n - 1] : INFINITY;
+    85	    for (int j = 0; j < m; j++) {
+    86	        while (i < n - 2 && x[i + 1] <= v[j]) i++;
+    87	        ix[j] = i;
+    88	    }
+    89	#pragma omp simd
+    90	    for (int j = 0; j < m; j++) {
+    91	        double q = v[j] < a ? a : v[j] > b ? b : v[j];
+    92	        int k = ix[j];
+    93	        double d = q - x[k], e1 = c1[k], e2 = c2[k], e3 = c3[k];
+    94	        s[j] = c0[k] + d * (e1 + d * (e2 + d * e3));
+    95	        ds[j] = q == v[j] ? e1 + d * (2 * e2 + d * 3 * e3) : 0;
+    96	    }
+    97	}
+    98	
+    99	/* ---------- line-spread functions ---------- */
+   100	/* L[nk], dL[nlsf][nk] (may be NULL); nk = 2*halfwidth*osample + 1 */
+   101	static int lsf_recentred(int nk, const double *x, int ng, const double *g0, const double *gx, /* [ng][nk] at x and x+off */
+   102	                         const double *dfx, int central, const double *y1,
+   103	                         const double *k0, const double *k1, /* d(clipped)/d(raw) at both passes */
+   104	                         double sy0, double off, double *L, double *dL) {
+   105	    double sy = 0;
+   106	    for (int j = 0; j < nk; j++) sy += y1[j];
+   107	    if (!(sy > 0)) return -1;
+   108	    for (int j = 0; j < nk; j++) L[j] = y1[j] / sy;
+   109	    if (!dL) return 0;
+   110	    int q = 0;
+   111	    for (int g = 0; g < ng; g++) {
+   112	        if (g == central) continue;
+   113	        const double *a = g0 + (size_t)g * nk, *b = gx + (size_t)g * nk;
+   114	        double num = 0, den = 0, sd = 0, *d = dL + (size_t)q * nk;
+   115	#pragma omp simd reduction(+ : num, den)
+   116	        for (int j = 0; j < nk; j++)
+   117	            num += k0[j] * x[j] * a[j], den += k0[j] * a[j];
+   118	        double doff = (num - off * den) / sy0;
+   119	#pragma omp simd reduction(+ : sd)
+   120	        for (int j = 0; j < nk; j++) {
+   121	            d[j] = k1[j] * (b[j] + dfx[j] * doff);
+   122	            sd += d[j];
+   123	        }
+   124	        for (int j = 0; j < nk; j++) d[j] = (d[j] - L[j] * sd) / sy;
+   125	        q++;
+   126	    }
+   127	    return 0;
+   128	}
+   129	
+   130	static void mg_eval(int nk, const double *restrict x, double shift, double isig, double *restrict G) {
+   131	#pragma omp simd
+   132	    for (int j = 0; j < nk; j++) {
+   133	        double u = (x[j] + shift) * isig;
+   134	        G[j] = expm(0.5 * u * u);
+   135	    }
+   136	}
+   137	
+   138	/* mg0: Gaussians of LSF_MULTIGAUSS at zero offset, [ngauss][nk], or NULL to compute them here */
+   139	static int lsf_core(const iodc_cfg *c, const double *p, const double *tab, const double *mg0, double *L, double *dL) {
+   140	    int os = c->osample, nk = 2 * c->halfwidth * os + 1;
+   141	    double x[nk];
+   142	    for (int j = 0; j < nk; j++) x[j] = (double)(j - c->halfwidth * os) / os;
+   143	    if (c->lsf_kind == LSF_TABLE) {
+   144	        if (!tab) return -1;
+   145	        memcpy(L, tab, nk * sizeof(double));
+   146	        for (int k = 0; k < c->nlsf; k++)
+   147	            for (int j = 0; j < nk; j++) L[j] += p[k] * tab[(size_t)(k + 1) * nk + j];
+   148	        if (dL) memcpy(dL, tab + nk, (size_t)c->nlsf * nk * sizeof(double));
+   149	        return 0;
+   150	    }
+   151	    if (c->lsf_kind == LSF_GAUSS) {
+   152	        double w = p[0], s = 0, sd = 0;
+   153	        if (!(w > 0)) return -1;
+   154	        for (int j = 0; j < nk; j++) s += L[j] = exp(-LN2X4 * x[j] * x[j] / (w * w));
+   155	        for (int j = 0; j < nk; j++) L[j] /= s;
+   156	        if (dL) {
+   157	            for (int j = 0; j < nk; j++) sd += dL[j] = L[j] * 2 * LN2X4 * x[j] * x[j] / (w * w * w);
+   158	            for (int j = 0; j < nk; j++) dL[j] -= L[j] * sd;
+   159	        }
+   160	        return 0;
+   161	    }
+   162	    /* recentred kinds: y(x) = sum_g amp_g G_g(x), negative values clipped */
+   163	    int herm = c->lsf_kind == LSF_HERMITE;
+   164	    int ng = herm ? c->nlsf + 1 : c->ngauss; /* hermite: g=0 is "1" (fixed), g=1 stands for sigma, g>=2 are h3.. */
+   165	    int cen = herm ? 0 : c->central;
+   166	    double g0[ng * nk], g1[ng * nk], amp[ng], y0[nk], y1[nk], k0[nk], k1[nk], df[nk], e2 = c->soft * c->soft;
+   167	    if (herm) {
+   168	        if (!(p[0] > 0)) return -1;
+   169	    } else
+   170	        for (int g = 0, q = 0; g < ng; g++) amp[g] = g == cen ? 1.0 : p[q++];
+   171	    double off = 0, sy0 = 0;
+   172	    for (int pass = 0; pass < 2; pass++) {
+   173	        double *y = pass ? y1 : y0, *G = pass ? g1 : g0;
+   174	        memset(y, 0, nk * sizeof(double));
+   175	        if (pass) memset(df, 0, sizeof df);
+   176	        if (herm) {
+   177	            double s = p[0];
+   178	            for (int j = 0; j < nk; j++) {
+   179	                double u = (x[j] + off) / s, e = exp(-0.5 * u * u);
+   180	                double He[IODC_MAXLSF + 4];
+   181	                He[0] = 1; He[1] = u;
+   182	                for (int n = 2; n < c->nlsf + 3; n++) He[n] = u * He[n - 1] - (n - 1) * He[n - 2];
+   183	                double poly = 1, dpoly = 0; /* p[k], k>=1 multiplies He_{k+2} */
+   184	                for (int k = 1; k < c->nlsf; k++) {
+   185	                    poly += p[k] * He[k + 2];
+   186	                    dpoly += p[k] * (k + 2) * He[k + 1];
+   187	                    G[(size_t)(k + 1) * nk + j] = e * He[k + 2];
+   188	                }
+   189	                G[j] = e;
+   190	                double dfdu = e * (dpoly - u * poly);
+   191	                G[(size_t)nk + j] = -dfdu * u / s; /* d/dsigma */
+   192	                y[j] = e * poly;
+   193	                if (pass) df[j] = dfdu / s;
+   194	            }
+   195	        } else {
+   196	            for (int g = 0; g < ng; g++) {
+   197	                double *Gg = G + (size_t)g * nk, a = amp[g], is = 1 / c->gsig[g], sh = off - c->gpos[g];
+   198	                if (!pass) {
+   199	                    if (mg0) memcpy(Gg, mg0 + (size_t)g * nk, nk * sizeof(double));
+   200	                    else mg_eval(nk, x, sh, is, Gg);
+   201	                    for (int j = 0; j < nk; j++) y[j] += a * Gg[j];
+   202	                } else {
+   203	                    mg_eval(nk, x, sh, is, Gg);
+   204	                    for (int j = 0; j < nk; j++) y[j] += a * Gg[j], df[j] -= a * Gg[j] * (x[j] + sh) * is * is;
+   205	                }
+   206	            }
+   207	        }
+   208	        double sxy = 0, sy = 0;
+   209	        for (int j = 0; j < nk; j++) {
+   210	            if (e2 > 0) {
+   211	                double h = sqrt(y[j] * y[j] + e2);
+   212	                (pass ? k1 : k0)[j] = 0.5 * (1 + y[j] / h);
+   213	                y[j] = 0.5 * (y[j] + h);
+   214	            } else {
+   215	                (pass ? k1 : k0)[j] = y[j] > 0;
+   216	                if (y[j] < 0) y[j] = 0;
+   217	            }
+   218	            sxy += x[j] * y[j], sy += y[j];
+   219	        }
+   220	        if (!pass) {
+   221	            if (!(sy > 0)) return -1;
+   222	            off = sxy / sy, sy0 = sy;
+   223	        }
+   224	    }
+   225	    return lsf_recentred(nk, x, ng, g0, g1, df, cen, y1, k0, k1, sy0, off, L, dL);
+   226	}
+   227	
+   228	int iodc_lsf(const iodc_cfg *c, const double *p, const double *tab, double *L, double *dL) {
+   229	    return lsf_core(c, p, tab, NULL, L, dL);
+   230	}
+   231	
+   232	/* ---------- forward model ---------- */
+   233	/* Wavelength grid with plain (unfused) arithmetic. The deconvolved template is extrapolated by up to a pixel at the
+   234	 * chunk ends in pyodine's convention, and there a one-ulp wavelength change is amplified to ~1e-9 of the model, so
+   235	 * the rounding has to be the same as numpy's. */
+   236	__attribute__((noinline, optimize("fp-contract=off"))) static void wave_grid(int n, const double *x, const double *p,
+   237	                                                                             double *lam) {
+   238	    if (p[P_W2] == 0)
+   239	        for (int j = 0; j < n; j++) lam[j] = p[P_W0] + p[P_W1] * x[j];
+   240	    else
+   241	        for (int j = 0; j < n; j++) lam[j] = p[P_W0] + x[j] * (p[P_W1] + x[j] * p[P_W2]);
+   242	}
+   243	
+   244	typedef struct {
+   245	    double *buf;                       /* one block for everything below */
+   246	    int nk8, nfp;                      /* padded lengths */
+   247	    int nf, nk, mar;                   /* fine samples, LSF samples, margin */
+   248	    double *x, *lam, *q, *I, *dI, *T, *dT, *S, *Sb, *L, *dL, *R, *Rd, *Bq, *FI, *FT, *cont, *conv, *mg0;
+   249	    double *tc, *ac, *work;            /* template and atlas spline coefficients */
+   250	    int tn, afirst, alast, frozen;     /* atlas window */
+   251	    double tmean, amean, D, dD, wlo, whi;
+   252	} wspace;
+   253	
+   254	static int ws_alloc(wspace *w, const iodc_cfg *c, const iodc_chunk *k) {
+   255	    int os = c->osample;
+   256	    w->nk = 2 * c->halfwidth * os + 1;
+   257	    w->mar = os / 2;
+   258	    w->nf = (k->npix + 2 * k->pad - 1) * os + 1 + 2 * w->mar;
+   259	    w->nk8 = (w->nk + 7) / 8 * 8;
+   260	    w->nfp = (w->nf + 15) / 8 * 8;
+   261	    int nf = w->nfp, nk = w->nk8, nl = c->nlsf > 0 ? c->nlsf : 1;
+   262	    size_t natl = 8192, nt = k->ntem > 4 ? k->ntem : 4;
+   263	    size_t need = (size_t)nf * 20 + (size_t)nl * nk + 2 * (size_t)k->npix + (size_t)nk * (c->ngauss + 2) + (size_t)nl * nk + 4 * nt + 4 * natl + 3 * (natl + nt) + 64;
+   264	    w->buf = aligned_alloc(64, (need * sizeof(double) + 63) / 64 * 64);
+   265	    if (!w->buf) return -1;
+   266	    memset(w->buf, 0, (need * sizeof(double) + 63) / 64 * 64);
+   267	    double *b = w->buf;
+   268	    w->x = b; b += nf; w->lam = b; b += nf; w->q = b; b += nf;
+   269	    w->I = b; b += nf; w->dI = b; b += nf; w->T = b; b += nf; w->dT = b; b += nf;
+   270	    w->S = b; b += nf; w->Sb = b; b += nf; w->Bq = b; b += 6 * (size_t)nf; w->Rd = b; b += (size_t)nl * nk;
+   271	    w->L = b; b += nk; w->R = b; b += nk; w->dL = b; b += (size_t)nl * nk;
+   272	    w->FI = b; b += nf; w->FT = b; b += nf; w->cont = b; b += k->npix; w->conv = b; b += k->npix;
+   273	    w->mg0 = b; b += (size_t)nk * c->ngauss;
+   274	    if (c->lsf_kind == LSF_MULTIGAUSS) {
+   275	        double xk[nk];
+   276	        for (int j = 0; j < nk; j++) xk[j] = (double)(j - c->halfwidth * os) / os;
+   277	        for (int g = 0; g < c->ngauss; g++) mg_eval(w->nk, xk, -c->gpos[g], 1 / c->gsig[g], w->mg0 + (size_t)g * w->nk);
+   278	    }
+   279	    w->tc = b; b += 4 * nt; w->ac = b; b += 4 * natl; w->work = b;
+   280	    nf = w->nf;
+   281	    int half = (k->npix + 2 * k->pad) / 2;
+   282	    for (int j = 0; j < nf; j++) w->x[j] = (double)(j - w->mar) / os - half;
+   283	    w->afirst = w->alast = -1;
+   284	    w->frozen = 0;
+   285	    w->wlo = k->wlo, w->whi = k->whi;
+   286	    if (k->ntem) {
+   287	        double s = 0;
+   288	        for (int i = 0; i < k->ntem; i++) s += k->tflux[i];
+   289	        w->tmean = s / k->ntem;
+   290	        if (spline_build(k->ntem, k->twave, k->tflux, w->tc, w->work)) return -1;
+   291	        for (int i = 0; i < 4 * (k->ntem - 1); i++) w->tc[i] /= w->tmean;
+   292	    }
+   293	    return 0;
+   294	}
+   295	
+   296	static int atlas_window(const iodc_cfg *c, wspace *w, double a, double b) {
+   297	    const double *aw = c->awave;
+   298	    if (w->frozen) return a < aw[w->afirst] || b > aw[w->alast] ? -1 : 0;
+   299	    int n = c->natlas;
+   300	    if (!(a < b) || b < aw[0] || a > aw[n - 1]) return -1;
+   301	    int first, last;
+   302	    if (c->compat) { /* pyodine's window: samples enclosing [a,b] */
+   303	        first = a >= aw[0] ? bracket(n, aw, a) : 0;
+   304	        int j = b <= aw[n - 1] ? bracket(n, aw, b) : n - 1;
+   305	        last = (j < n - 1 && aw[j] < b) ? j + 1 : j;
+   306	        if (j == n - 2 && aw[n - 1] <= b) last = n - 1;
+   307	    } else { /* frozen window with room for the fit to move */
+   308	        if (a < aw[0] || b > aw[n - 1]) return -1;
+   309	        if (w->whi > 0) a = w->wlo, b = w->whi;
+   310	        first = bracket(n, aw, a - 0.15); /* +-0.15 A is 8 km/s: ample for the wavelength solution to move */
+   311	        last = bracket(n, aw, b + 0.15) + 1;
+   312	        w->frozen = 1;
+   313	    }
+   314	    if (first == w->afirst && last == w->alast) return 0;
+   315	    int m = last - first + 1;
+   316	    if (m > 8192 || m < 4) return -1;
+   317	    double s = 0;
+   318	    for (int i = first; i <= last; i++) s += c->aflux[i];
+   319	    w->amean = s / m;
+   320	    if (spline_build(m, aw + first, c->aflux + first, w->ac, w->work)) return -1;
+   321	    for (int i = 0; i < 4 * (m - 1); i++) w->ac[i] /= w->amean;
+   322	    w->afirst = first, w->alast = last;
+   323	    return 0;
+   324	}
+   325	
+   326	/* pyodine's pixel integration, operation by operation (compat mode only): convolve on the fine grid, then average
+   327	 * os linear interpolations per pixel at sub-pixel wavelengths. Algebraically this equals pixbin() followed by the
+   328	 * dot product used below; the rounding differs, which matters only where the model passes through zero. */
+   329	__attribute__((noinline, optimize("fp-contract=off"))) static int rebin_compat(int os, int nf, int nk, const double *S,
+   330	        const double *L, const double *lam, int n, int pad, double *out) {
+   331	    double conv[nf], wn[n], dw[n];
+   332	    int h = nk / 2;
+   333	    for (int j = 0; j < nf; j++) {
+   334	        double s = 0;
+   335	        for (int k = 0; k < nk; k++) {
+   336	            int q = j + h - k;
+   337	            if (q >= 0 && q < nf) s += S[q] * L[k];
+   338	        }
+   339	        conv[j] = s;
+   340	    }
+   341	    for (int i = 0; i < n; i++) wn[i] = lam[(pad + i) * os];
+   342	    for (int i = 1; i < n - 1; i++) dw[i] = 0.5 * (wn[i + 1] - wn[i - 1]);
+   343	    dw[0] = 2.0 * dw[1] - dw[2];
+   344	    dw[n - 1] = 2.0 * dw[n - 2] - dw[n - 3];
+   345	    int j = 0;
+   346	    for (int i = 0; i < n; i++) {
+   347	        double s = 0;
+   348	        for (int k = 0; k < os; k++) {
+   349	            double w = wn[i] + dw[i] * ((double)(2 * k + 1) / (2 * os) - 0.5);
+   350	            while (j < nf - 2 && lam[j + 1] <= w) j++;
+   351	            while (j > 0 && lam[j] > w) j--;
+   352	            double slope = (conv[j + 1] - conv[j]) / (lam[j + 1] - lam[j]);
+   353	            s += slope * (w - lam[j]) + conv[j];
+   354	        }
+   355	        out[i] = s / os;
+   356	    }
+   357	    return 0;
+   358	}
+   359	
+   360	/* pixel-bin src on the fine grid (trapezoid over one pixel), into Sb with zero margins handled by caller */
+   361	static void pixbin(const wspace *w, int os, const double *restrict src, double *restrict out) {
+   362	    int h = os / 2, nf = w->nf;
+   363	    double f = 1.0 / os;
+   364	    memset(out, 0, nf * sizeof(double));
+   365	    if (os == 4) {
+   366	#pragma omp simd
+   367	        for (int j = 2; j < nf - 2; j++) out[j] = 0.25 * (0.5 * (src[j - 2] + src[j + 2]) + src[j - 1] + src[j] + src[j + 1]);
+   368	        return;
+   369	    }
+   370	    for (int j = h; j < nf - h; j++) {
+   371	        double s = 0.5 * (src[j - h] + src[j + h]);
+   372	        for (int i = 1 - h; i < h; i++) s += src[j + i];
+   373	        out[j] = s * f;
+   374	    }
+   375	}
+   376	
+   377	static inline double dot(int n, const double *restrict a, const double *restrict b) {
+   378	    double s = 0;
+   379	#pragma omp simd reduction(+ : s)
+   380	    for (int i = 0; i < n; i++) s += a[i] * b[i];
+   381	    return s;
+   382	}
+   383	
+   384	/* out[q][i] = sum_j src[q][i*os + j] * ker[q][j] for nq pairs at once; every ker is padded with zeros to nk8 = 8*blocks.
+   385	 * Several accumulators run side by side, which keeps both FMA units busy. */
+   386	typedef double v8d __attribute__((vector_size(64), aligned(8), may_alias));
+   387	static void corr_many(int nq, int n, int os, int nk8, const double *const *src, const double *const *ker, double *const *out) {
+   388	    for (int q0 = 0; q0 < nq; q0 += 5) {
+   389	        int m = nq - q0 < 5 ? nq - q0 : 5;
+   390	        const double *s[5], *k[5];
+   391	        for (int q = 0; q < 5; q++) s[q] = src[q0 + (q < m ? q : 0)], k[q] = ker[q0 + (q < m ? q : 0)];
+   392	        int i = 0;
+   393	        for (; i + 1 < n; i += 2) {
+   394	            v8d a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0}, a4 = {0}, b0 = {0}, b1 = {0}, b2 = {0}, b3 = {0}, b4 = {0};
+   395	            int o = i * os, p = o + os;
+   396	#define STEP(z) { v8d kk = *(const v8d *)(k[z] + j); a##z += *(const v8d *)(s[z] + o + j) * kk; b##z += *(const v8d *)(s[z] + p + j) * kk; }
+   397	            for (int j = 0; j < nk8; j += 8) { STEP(0) STEP(1) STEP(2) STEP(3) STEP(4) }
+   398	#undef STEP
+   399	            v8d *A[5] = {&a0, &a1, &a2, &a3, &a4}, *B[5] = {&b0, &b1, &b2, &b3, &b4};
+   400	            for (int q = 0; q < m; q++) {
+   401	                v8d a = *A[q], b = *B[q];
+   402	                out[q0 + q][i] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+   403	                out[q0 + q][i + 1] = ((b[0] + b[1]) + (b[2] + b[3])) + ((b[4] + b[5]) + (b[6] + b[7]));
+   404	            }
+   405	        }
+   406	        for (; i < n; i++)
+   407	            for (int q = 0; q < m; q++) out[q0 + q][i] = dot(nk8, s[q] + i * os, k[q]);
+   408	    }
+   409	}
+   410	
+   411	static int fill_model(const iodc_cfg *c, const iodc_chunk *k, wspace *w, const double *p, double *model) {
+   412	    int os = c->osample, nf = w->nf, nk = w->nk, n = k->npix, mar = w->mar;
+   413	    int lo = c->compat ? mar : 0, hi = c->compat ? nf - mar : nf; /* compat: zeros beyond the padded chunk */
+   414	    wave_grid(nf, w->x, p, w->lam);
+   415	    if (!(w->lam[lo] < w->lam[hi - 1])) return IODC_NAN;
+   416	    if (atlas_window(c, w, w->lam[lo], w->lam[hi - 1])) return IODC_NOCOVER;
+   417	    spline_eval(w->alast - w->afirst + 1, c->awave + w->afirst, w->ac, hi - lo, w->lam + lo, w->I + lo, w->dI + lo, 0);
+   418	    double beta = p[P_VEL] / CLIGHT;
+   419	    if (!(fabs(beta) < 0.5)) return IODC_NAN;
+   420	    double D = w->D = sqrt((1 + beta) / (1 - beta));
+   421	    w->dD = D / ((1 - beta) * (1 + beta)) / CLIGHT;
+   422	    if (k->ntem) {
+   423	        for (int j = 0; j < nf; j++) w->q[j] = w->lam[j] / D;
+   424	        spline_eval(k->ntem, k->twave, w->tc, hi - lo, w->q + lo, w->T + lo, w->dT + lo, c->hold);
+   425	    } else
+   426	        for (int j = 0; j < nf; j++) w->T[j] = 1, w->dT[j] = 0;
+   427	    if (lsf_core(c, p + P_LSF, k->lsftab, c->lsf_kind == LSF_MULTIGAUSS ? w->mg0 : NULL, w->L, w->dL)) return IODC_NAN;
+   428	    for (int j = 0; j < nk; j++) w->R[j] = w->L[nk - 1 - j];
+   429	    double id = p[P_IOD], td = p[P_TEM];
+   430	    memset(w->S, 0, nf * sizeof(double));
+   431	    for (int j = lo; j < hi; j++) {
+   432	        w->FI[j] = id * (w->I[j] - 1) + 1;
+   433	        w->FT[j] = td * (w->T[j] - 1) + 1;
+   434	        w->S[j] = w->FI[j] * w->FT[j];
+   435	    }
+   436	    double cm[n];
+   437	    if (c->compat) rebin_compat(os, hi - lo, nk, w->S + lo, w->L, w->lam + lo, n, k->pad, cm);
+   438	    pixbin(w, os, w->S, w->Sb);
+   439	    int base = mar + k->pad * os - c->halfwidth * os; /* first fine sample under pixel 0's LSF */
+   440	    double x0 = -(double)(n / 2);
+   441	    if (c->compat)
+   442	        memcpy(w->conv, cm, n * sizeof(double));
+   443	    else {
+   444	        const double *src = w->Sb + base, *ker = w->R;
+   445	        corr_many(1, n, os, w->nk8, &src, &ker, &w->conv);
+   446	    }
+   447	    for (int i = 0; i < n; i++) {
+   448	        double xp = x0 + i;
+   449	        w->cont[i] = p[P_C0] + xp * (p[P_C1] + xp * p[P_C2]);
+   450	        model[i] = w->conv[i] * w->cont[i];
+   451	    }
+   452	    return IODC_OK;
+   453	}
+   454	
+   455	/* derivatives at the point last given to fill_model(); J is [np][npix]; only columns with vary[] are filled */
+   456	static void fill_jac(const iodc_cfg *c, const iodc_chunk *k, wspace *w, const double *p, const unsigned char *vary, double *J) {
+   457	    int os = c->osample, nf = w->nf, nk = w->nk, n = k->npix, mar = w->mar;
+   458	    int lo = c->compat ? mar : 0, hi = c->compat ? nf - mar : nf;
+   459	    int base = mar + k->pad * os - c->halfwidth * os;
+   460	    double x0 = -(double)(n / 2), id = p[P_IOD], td = p[P_TEM], D = w->D;
+   461	    const double *restrict I = w->I, *restrict T = w->T, *restrict dI = w->dI, *restrict dT = w->dT, *restrict lam = w->lam,
+   462	                 *restrict x = w->x, *restrict FI = w->FI, *restrict FT = w->FT;
+   463	    const double *src[IODC_MAXP], *ker[IODC_MAXP];
+   464	    double *out[IODC_MAXP], *restrict S = w->S;
+   465	    int nq = 0;
+   466	    for (int g = 0; g < c->nlsf; g++) { /* these use the binned model spectrum left by fill_model */
+   467	        if (!vary[P_LSF + g]) continue;
+   468	        const double *d = w->dL + (size_t)g * nk;
+   469	        double *r = w->Rd + (size_t)g * w->nk8;
+   470	        for (int j = 0; j < nk; j++) r[j] = d[nk - 1 - j];
+   471	        src[nq] = w->Sb + base, ker[nq] = r, out[nq++] = J + (size_t)(P_LSF + g) * n;
+   472	    }
+   473	    for (int i = 0; i < n; i++) {
+   474	        double xp = x0 + i;
+   475	        J[(size_t)P_C0 * n + i] = w->conv[i];
+   476	        J[(size_t)P_C1 * n + i] = w->conv[i] * xp;
+   477	        J[(size_t)P_C2 * n + i] = w->conv[i] * xp * xp;
+   478	    }
+   479	    for (int q = P_VEL; q <= P_W2; q++) {
+   480	        if (!vary[q]) continue;
+   481	        double f = -td * w->dD / (D * D), h = td / D;
+   482	        switch (q) {
+   483	        case P_VEL: for (int j = lo; j < hi; j++) S[j] = f * FI[j] * dT[j] * lam[j]; break;
+   484	        case P_TEM: for (int j = lo; j < hi; j++) S[j] = FI[j] * (T[j] - 1); break;
+   485	        case P_IOD: for (int j = lo; j < hi; j++) S[j] = FT[j] * (I[j] - 1); break;
+   486	        case P_W0: for (int j = lo; j < hi; j++) S[j] = id * dI[j] * FT[j] + h * FI[j] * dT[j]; break;
+   487	        case P_W1: for (int j = lo; j < hi; j++) S[j] = x[j] * (id * dI[j] * FT[j] + h * FI[j] * dT[j]); break;
+   488	        case P_W2: for (int j = lo; j < hi; j++) S[j] = x[j] * x[j] * (id * dI[j] * FT[j] + h * FI[j] * dT[j]); break;
+   489	        }
+   490	        double *B = w->Bq + (size_t)q * w->nfp;
+   491	        pixbin(w, os, S, B);
+   492	        src[nq] = B + base, ker[nq] = w->R, out[nq++] = J + (size_t)q * n;
+   493	    }
+   494	    corr_many(nq, n, os, w->nk8, src, ker, out);
+   495	    for (int q = 0; q < nq; q++)
+   496	        for (int i = 0; i < n; i++) out[q][i] *= w->cont[i];
+   497	}
+   498	
+   499	int iodc_eval(const iodc_cfg *c, const iodc_chunk *k, const double *p, double *model, double *jac) {
+   500	    wspace w;
+   501	    int np = P_LSF + c->nlsf, n = k->npix;
+   502	    if (ws_alloc(&w, c, k)) return IODC_NAN;
+   503	    int s = fill_model(c, k, &w, p, model);
+   504	    if (!s && jac) {
+   505	        double *J = malloc((size_t)np * n * sizeof(double));
+   506	        unsigned char v[IODC_MAXP];
+   507	        memset(v, 1, sizeof v);
+   508	        fill_jac(c, k, &w, p, v, J);
+   509	        for (int i = 0; i < n; i++)
+   510	            for (int j = 0; j < np; j++) jac[(size_t)i * np + j] = J[(size_t)j * n + i];
+   511	        free(J);
+   512	    }
+   513	    free(w.buf);
+   514	    return s;
+   515	}
+   516	
+   517	/* ---------- Levenberg-Marquardt with box bounds and Gaussian priors ---------- */
+   518	static int cholesky(int n, double *A) { /* lower, in place, row-major n x n */
+   519	    for (int j = 0; j < n; j++) {
+   520	        double d = A[j * n + j];
+   521	        for (int k = 0; k < j; k++) d -= A[j * n + k] * A[j * n + k];
+   522	        if (!(d > 0)) return -1;
+   523	        d = sqrt(d);
+   524	        A[j * n + j] = d;
+   525	        for (int i = j + 1; i < n; i++) {
+   526	            double s = A[i * n + j];
+   527	            for (int k = 0; k < j; k++) s -= A[i * n + k] * A[j * n + k];
+   528	            A[i * n + j] = s / d;
+   529	        }
+   530	    }
+   531	    return 0;
+   532	}
+   533	static void chol_solve(int n, const double *A, double *b) {
+   534	    for (int i = 0; i < n; i++) {
+   535	        for (int k = 0; k < i; k++) b[i] -= A[i * n + k] * b[k];
+   536	        b[i] /= A[i * n + i];
+   537	    }
+   538	    for (int i = n - 1; i >= 0; i--) {
+   539	        for (int k = i + 1; k < n; k++) b[i] -= A[k * n + i] * b[k];
+   540	        b[i] /= A[i * n + i];
+   541	    }
+   542	}
+   543	
+   544	static double cost(const iodc_chunk *k, int np, const double *m, const double *p, const double *pm, const double *ps) {
+   545	    double s = 0;
+   546	    for (int i = 0; i < k->npix; i++) {
+   547	        double r = (m[i] - k->flux[i]) * k->sw[i];
+   548	        s += r * r;
+   549	    }
+   550	    if (ps)
+   551	        for (int j = 0; j < np; j++) {
+   552	            double r = (p[j] - pm[j]) * ps[j];
+   553	            s += r * r;
+   554	        }
+   555	    return s;
+   556	}
+   557	
+   558	int iodc_fit(const iodc_cfg *c, const iodc_chunk *k, const iodc_opt *o, double *p, const unsigned char *vary,
+   559	             const double *lo, const double *hi, const double *pm, const double *ps, double *err, double *cov,
+   560	             double *chi2, int *neval, double *model) {
+   561	    int np = P_LSF + c->nlsf, n = k->npix, nv = 0, idx[IODC_MAXP], st = IODC_MAXIT, ne = 0;
+   562	    for (int j = 0; j < np; j++) {
+   563	        if (vary[j]) idx[nv++] = j;
+   564	        if (lo && p[j] < lo[j]) p[j] = lo[j];
+   565	        if (hi && p[j] > hi[j]) p[j] = hi[j];
+   566	    }
+   567	    wspace w;
+   568	    if (ws_alloc(&w, c, k)) return IODC_NAN;
+   569	    double *J = malloc(((size_t)n * np + 3 * (size_t)n) * sizeof(double));
+   570	    double *m0 = J + (size_t)n * np, *m1 = m0 + n, *res = m1 + n;
+   571	    double H[IODC_MAXP * IODC_MAXP], A[IODC_MAXP * IODC_MAXP], g[IODC_MAXP], d[IODC_MAXP], t[IODC_MAXP], sc[IODC_MAXP] = {0};
+   572	    double lam = o->lam0 > 0 ? o->lam0 : 1e-3, nu = 2, f0;
+   573	    int bad = fill_model(c, k, &w, p, m0);
+   574	    if (!bad) fill_jac(c, k, &w, p, vary, J);
+   575	    ne++;
+   576	    f0 = bad ? NAN : cost(k, np, m0, p, pm, ps);
+   577	    if (bad || !isfinite(f0)) {
+   578	        st = bad ? bad : IODC_NAN;
+   579	        goto done;
+   580	    }
+   581	    int small = 0;
+   582	    for (int it = 0; it <= o->maxiter; it++) {
+   583	        memset(H, 0, sizeof(double) * nv * nv);
+   584	        memset(g, 0, sizeof(double) * nv);
+   585	        for (int i = 0; i < n; i++) res[i] = (m0[i] - k->flux[i]) * k->sw[i];
+   586	        for (int a = 0; a < nv; a++) {
+   587	            double *ja = J + (size_t)idx[a] * n;
+   588	            for (int i = 0; i < n; i++) ja[i] *= k->sw[i];
+   589	            g[a] = dot(n, ja, res);
+   590	            for (int b = 0; b <= a; b++) H[a * nv + b] = dot(n, ja, J + (size_t)idx[b] * n);
+   591	        }
+   592	        if (ps)
+   593	            for (int a = 0; a < nv; a++) {
+   594	                double q = ps[idx[a]];
+   595	                H[a * nv + a] += q * q;
+   596	                g[a] += q * q * (p[idx[a]] - pm[idx[a]]);
+   597	            }
+   598	        for (int a = 0; a < nv; a++)
+   599	            if (H[a * nv + a] > sc[a]) sc[a] = H[a * nv + a];
+   600	        if (small >= 2) { st = IODC_OK; break; }
+   601	        if (it == o->maxiter) break;
+   602	        int accepted = 0;
+   603	        for (int tries = 0; tries < 40; tries++) {
+   604	            /* parameters sitting on a bound with the gradient pointing outwards are held */
+   605	            int act[IODC_MAXP], na = 0;
+   606	            for (int a = 0; a < nv; a++) {
+   607	                int j = idx[a];
+   608	                if (lo && p[j] <= lo[j] && g[a] > 0) continue;
+   609	                if (hi && p[j] >= hi[j] && g[a] < 0) continue;
+   610	                act[na++] = a;
+   611	            }
+   612	            /* damped step; a parameter that would cross a bound is put on it and the others are solved again */
+   613	            double fix[IODC_MAXP];
+   614	            unsigned char atb[IODC_MAXP] = {0};
+   615	            int solved = 0;
+   616	            for (int pass = 0; pass < IODC_MAXP; pass++) {
+   617	                int fr[IODC_MAXP], nf = 0, hit = 0;
+   618	                for (int a = 0; a < na; a++) if (!atb[a]) fr[nf++] = a;
+   619	                solved = 1;
+   620	                if (!nf) break;
+   621	                for (int a = 0; a < nf; a++) {
+   622	                    int ra = act[fr[a]];
+   623	                    double rhs = -g[ra];
+   624	                    for (int b = 0; b < na; b++) if (atb[b]) {
+   625	                        int rb = act[b];
+   626	                        rhs -= (ra > rb ? H[ra * nv + rb] : H[rb * nv + ra]) * fix[b];
+   627	                    }
+   628	                    t[a] = rhs;
+   629	                    for (int b = 0; b <= a; b++) A[a * nf + b] = H[ra * nv + act[fr[b]]];
+   630	                    A[a * nf + a] += lam * sc[ra] + 1e-300;
+   631	                }
+   632	                if (cholesky(nf, A)) { solved = 0; break; }
+   633	                chol_solve(nf, A, t);
+   634	                for (int a = 0; a < nf; a++) {
+   635	                    int j = idx[act[fr[a]]];
+   636	                    d[fr[a]] = t[a];
+   637	                    if (lo && p[j] + t[a] < lo[j]) atb[fr[a]] = hit = 1, fix[fr[a]] = lo[j] - p[j];
+   638	                    if (hi && p[j] + t[a] > hi[j]) atb[fr[a]] = hit = 1, fix[fr[a]] = hi[j] - p[j];
+   639	                }
+   640	                if (!hit) break;
+   641	            }
+   642	            for (int a = 0; a < na; a++) if (atb[a]) d[a] = fix[a];
+   643	            if (!solved) { lam = lam > 1e-12 ? lam * 10 : 1e-12; if (lam > 1e12) break; continue; }
+   644	            memcpy(t, p, np * sizeof(double));
+   645	            double step = 0;
+   646	            int nanstep = 0;
+   647	            for (int a = 0; a < na; a++) {
+   648	                int j = idx[act[a]];
+   649	                double v = p[j] + d[a];
+   650	                if (!isfinite(v)) nanstep = 1;
+   651	                if (lo && v < lo[j]) v = lo[j];
+   652	                if (hi && v > hi[j]) v = hi[j];
+   653	                t[j] = v;
+   654	                double u = (v - p[j]) * sqrt(sc[act[a]]);
+   655	                step += u * u;
+   656	            }
+   657	            double f1 = NAN;
+   658	            if (!nanstep && !fill_model(c, k, &w, t, m1)) f1 = cost(k, np, m1, t, pm, ps);
+   659	            ne++;
+   660	            if (isfinite(f1) && f1 <= f0) {
+   661	                /* gain ratio for the damping update */
+   662	                double pred = 0;
+   663	                for (int a = 0; a < na; a++) {
+   664	                    double da = t[idx[act[a]]] - p[idx[act[a]]], h = 0;
+   665	                    for (int b = 0; b < na; b++) {
+   666	                        int r = act[a] > act[b] ? act[a] : act[b], s = act[a] > act[b] ? act[b] : act[a];
+   667	                        h += H[r * nv + s] * (t[idx[act[b]]] - p[idx[act[b]]]);
+   668	                    }
+   669	                    pred -= da * (2 * g[act[a]] + h);
+   670	                }
+   671	                double rho = pred > 0 ? (f0 - f1) / pred : 0.5, z = 2 * rho - 1;
+   672	                double fac = 1 - z * z * z;
+   673	                lam *= rho > 0.75 ? 0.05 : fac > 1.0 / 3 ? fac : 1.0 / 3;
+   674	                if (lam < 1e-14) lam = 1e-14;
+   675	                nu = 2;
+   676	                small = f0 - f1 <= o->ftol * f0 && pred <= o->ftol * f0 ? small + 1 : 0;
+   677	                memcpy(p, t, np * sizeof(double));
+   678	                f0 = f1;
+   679	                accepted = 1;
+   680	                break;
+   681	            }
+   682	            lam *= nu, nu *= 2;
+   683	            if (lam > 1e12) break;
+   684	        }
+   685	        if (!accepted) { st = IODC_OK; break; } /* no downhill step left at machine precision */
+   686	        memcpy(m0, m1, n * sizeof(double));
+   687	        fill_jac(c, k, &w, p, vary, J); /* the accepted point is the one evaluated last */
+   688	    }
+   689	    {
+   690	        int nu_ = 0;
+   691	        double fd = 0;
+   692	        for (int i = 0; i < n; i++) {
+   693	            double r = (m0[i] - k->flux[i]) * k->sw[i];
+   694	            fd += r * r, nu_ += k->sw[i] > 0;
+   695	        }
+   696	        if (chi2) *chi2 = fd;
+   697	        if (err || cov) { /* like lmfit: covariance scaled by the reduced chi2 */
+   698	            double red = nu_ > nv ? fd / (nu_ - nv) : NAN;
+   699	            if (err) for (int j = 0; j < np; j++) err[j] = 0;
+   700	            if (cov) memset(cov, 0, sizeof(double) * np * np);
+   701	            for (int a = 0; a < nv; a++)
+   702	                for (int b = 0; b <= a; b++) A[a * nv + b] = H[a * nv + b];
+   703	            for (int a = 0; a < nv; a++) A[a * nv + a] *= 1 + 1e-14;
+   704	            if (cholesky(nv, A)) {
+   705	                if (err) for (int a = 0; a < nv; a++) err[idx[a]] = NAN;
+   706	            } else
+   707	                for (int a = 0; a < nv; a++) {
+   708	                    double e[IODC_MAXP] = {0};
+   709	                    e[a] = 1;
+   710	                    chol_solve(nv, A, e);
+   711	                    if (err) err[idx[a]] = sqrt(e[a] * red);
+   712	                    if (cov) for (int b = 0; b < nv; b++) cov[idx[a] * np + idx[b]] = e[b] * red;
+   713	                }
+   714	        }
+   715	    }
+   716	done:
+   717	    if (st >= IODC_NOCOVER) {
+   718	        if (chi2) *chi2 = NAN;
+   719	        if (err) for (int j = 0; j < np; j++) err[j] = NAN;
+   720	        for (int i = 0; i < n; i++) m0[i] = NAN;
+   721	    }
+   722	    if (model) memcpy(model, m0, n * sizeof(double));
+   723	    if (neval) *neval = ne;
+   724	    free(J);
+   725	    free(w.buf);
+   726	    return st;
+   727	}
+   728	
+   729	#define ROW(a, s) ((a) ? (a) + (size_t)i * (s) : NULL)
+   730	int iodc_fit_many(const iodc_cfg *c, const iodc_chunk *k, int n, const iodc_opt *o, double *p, const unsigned char *vary,
+   731	                  const double *lo, const double *hi, const double *pm, const double *ps, double *err, double *cov,
+   732	                  double *chi2, int *neval, int *status, double *model, int stride, int nth) {
+   733	    int np = P_LSF + c->nlsf, bad = 0;
+   734	    (void)nth;
+   735	#pragma omp parallel for schedule(dynamic, 8) num_threads(nth > 0 ? nth : omp_get_max_threads()) reduction(+ : bad)
+   736	    for (int i = 0; i < n; i++) {
+   737	        int s = iodc_fit(c, k + i, o, p + (size_t)i * np, vary + (size_t)i * np, ROW(lo, np), ROW(hi, np), ROW(pm, np),
+   738	                         ROW(ps, np), ROW(err, np), ROW(cov, (size_t)np * np), ROW(chi2, 1), ROW(neval, 1), ROW(model, stride));
+   739	        if (status) status[i] = s;
+   740	        bad += s >= IODC_NOCOVER;
+   741	    }
+   742	    return bad;
+   743	}
+   744	int iodc_eval_many(const iodc_cfg *c, const iodc_chunk *k, int n, const double *p, double *model, double *jac, int stride,
+   745	                   int *status, int nth) {
+   746	    int np = P_LSF + c->nlsf, bad = 0;
+   747	    (void)nth;
+   748	#pragma omp parallel for schedule(dynamic, 8) num_threads(nth > 0 ? nth : omp_get_max_threads()) reduction(+ : bad)
+   749	    for (int i = 0; i < n; i++) {
+   750	        int s = iodc_eval(c, k + i, p + (size_t)i * np, model + (size_t)i * stride, ROW(jac, (size_t)stride * np));
+   751	        if (status) status[i] = s;
+   752	        bad += s != 0;
+   753	    }
+   754	    return bad;
+   755	}

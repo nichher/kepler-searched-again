@@ -1,0 +1,88 @@
+You are a hostile but fair referee. A colleague claims the following about a public list of 107,875 "vanished" point sources from 1950s Palomar plates (POSS-I):
+(1) about 2.5% are ordinary Gaia stars that moved since the plate was taken; (2) the cause is that the list's proper-motion correction left out the cos(Dec) factor in right ascension.
+You get the two scripts and the result tables. Your job is to break the claims.
+1. Check the geometry and the code line by line: pmRA convention in Gaia (does it already include cos Dec?), epochs and time step, chord-to-angle conversions, the radii, the controls, the bootstrap. Give line numbers.
+2. List every alternative cause of the declination pattern and of the step near 5 arcsec, and say which of them the tables already rule out and which they do not. Consider selection effects (G range, >6 arcsec motion), a different epoch, a missing correction, a search radius in raw RA degrees, plate-scale or astrometric errors near the pole.
+3. Give the two or three cheapest decisive tests that are still missing, with the numbers each hypothesis predicts.
+4. Verdict for each claim: proven / well supported / plausible / wrong, in one line each, and the most careful sentence that is justified in public.
+Do not be polite and do not pad. If a point is correct, say so in a few words.
+
+
+===== FILE: llm/facts/chk/svo_check.py (33 lines) =====
+     1	#!/usr/bin/env python3
+     2	"""How many of the 107,875 public transients (SVO vanish-bruehl26) are ordinary stars that moved since the plate was taken?
+     3	Gaia DR3 stars, PM>45 mas/yr, G<20.5, moved back to each plate's date, matched to the listed positions. Controls: PM reversed; list positions shifted."""
+     4	import glob,numpy as np,pandas as pd
+     5	from scipy.spatial import cKDTree
+     6	W='/home/claude/vasco/extra_plates/svo_pm/'; uv=lambda r,d:np.c_[np.cos(np.radians(d))*np.cos(np.radians(r)),np.cos(np.radians(d))*np.sin(np.radians(r)),np.sin(np.radians(d))]
+     7	T=pd.read_csv("/home/claude/poss1-plate-dates/downloads/svo_full/vanish-bruehl26.csv"); T.columns=[c.lstrip('#') for c in T.columns]
+     8	G=np.vstack([np.loadtxt(f,delimiter=',',skiprows=1) for f in sorted(glob.glob(W+'dl/g_*.csv'))]); print('Gaia stars',len(G),'dec',G[:,1].min(),G[:,1].max())
+     9	T=T[T.DEC>-3.9]; pt=T.groupby('name').ut_observation.first(); U0=uv(G[:,0],G[:,1]); KG=cKDTree(U0); L=pd.read_csv('/home/claude/vasco/extra_plates/tables/plate_list.csv').set_index('plate')
+    10	rad=(2,3,4,5); out=[]; off=[]; T['star']=False; T['sep']=np.nan
+    11	for p,X in T.groupby('name'):
+    12	    t=pd.Timestamp(pt[p]); dt=t.year+t.dayofyear/365.25-2016; k=KG.query_ball_point(uv([L.ra0[p]],[L.de0[p]])[0],2*np.sin(np.radians(5.2)/2)); g=G[k]; cg=np.cos(np.radians(g[:,1])); ra,de=X.RA.values,X.DEC.values; cd=np.cos(np.radians(de))
+    13	    q=lambda sgn,dx=0,dy=0:np.degrees(cKDTree(uv(g[:,0]+sgn*g[:,2]*dt/3.6e6/cg,g[:,1]+sgn*g[:,3]*dt/3.6e6)).query(uv(ra+dx/3600/cd,de+dy/3600))[0])*3600
+    14	    s=q(1); T.loc[X.index,'sep']=s; r=dict(plate=p,n=len(X))
+    15	    rv=q(-1); sh=[q(1,a,b) for a,b in((40,0),(-40,0),(0,40),(0,-40))]
+    16	    for x in rad: r[f'm{x}']=int((s<x).sum()); r[f'rev{x}']=int((rv<x).sum()); r[f'shift{x}']=np.mean([(z<x).sum() for z in sh])
+    17	    out.append(r)
+    18	O=pd.DataFrame(out); O.to_csv(W+'svo_moving_stars_per_plate.csv',index=False); N=O.n.sum(); print('transients',N,'plates',len(O)); rng=np.random.default_rng(1)
+    19	for x in rad:
+    20	    f=lambda D:100*(D[f'm{x}'].sum()-D[f'rev{x}'].sum())/D.n.sum(); b=[f(O.iloc[rng.integers(0,len(O),len(O))]) for _ in range(1000)]
+    21	    print(f'<{x}": matched {O[f"m{x}"].sum()} ({100*O[f"m{x}"].sum()/N:.2f}%) reversed {O[f"rev{x}"].sum()} ({100*O[f"rev{x}"].sum()/N:.2f}%) shifted {O[f"shift{x}"].sum():.0f} ({100*O[f"shift{x}"].sum()/N:.2f}%)  net {f(O):.2f}% (plate bootstrap 95% {np.percentile(b,2.5):.2f}-{np.percentile(b,97.5):.2f})')
+    22	T['pb']=pd.cut(T.prob,[-1,.2,.4,.6,.8,1.01]); print(T.assign(s3=T.sep<3).groupby('pb',observed=True).s3.agg(['size','sum','mean']))
+    23	O['f']=O.m3/O.n; print(O[O.n>=30].sort_values('f').tail(12)[['plate','n','m3','rev3','f']].to_string())
+    24	# where they are, and how they move
+    25	T['m3']=T.sep<3; T['band']=pd.cut(T.DEC,[-4,15,30,45,55,65,75,91]); b=T.groupby('band',observed=True).m3.agg(['size','sum','mean']); print(b); b.to_csv(W+'svo_moving_stars_by_dec.csv')
+    26	T[T.m3][['id','name','RA','DEC','ut_observation','prob','sep']].to_csv(W+'svo_moving_stars.csv',index=False,float_format='%.6f')
+    27	x=T[T.m3&(T.DEC>55)]; g=[]
+    28	for p,X in T[T.m3].groupby('name'):
+    29	    t=pd.Timestamp(pt[p]); dt=t.year+t.dayofyear/365.25-2016; k=np.array(KG.query_ball_point(uv([L.ra0[p]],[L.de0[p]])[0],2*np.sin(np.radians(5.2)/2))); q=G[k]; i=cKDTree(uv(q[:,0]+q[:,2]*dt/3.6e6/np.cos(np.radians(q[:,1])),q[:,1]+q[:,3]*dt/3.6e6)).query(uv(X.RA.values,X.DEC.values))[1]; g.append(pd.DataFrame(dict(dec=X.DEC.values,pmra=q[i,2],pmde=q[i,3],G=q[i,4],mv=np.hypot(q[i,2],q[i,3])*abs(dt)/1000)))
+    30	g=pd.concat(g); g['band']=pd.cut(g.dec,[-4,15,30,45,55,65,75,91]); g['ra_share']=np.abs(g.pmra)/np.hypot(g.pmra,g.pmde); print(g.groupby('band',observed=True).agg(n=('G','size'),ra_share=('ra_share','median'),moved_arcsec=('mv','median'),G=('G','median')))
+    31	# what a missing cos(Dec) in the RA correction would leave behind: residual if RA motion were applied without dividing by cos(Dec)
+    32	g['resid_no_cosdec']=np.abs(g.pmra)*60.6/1000*(1-np.cos(np.radians(g.dec))); print('residual>5" if cos(Dec) were ignored, by band:',g.assign(z=g.resid_no_cosdec>5).groupby('band',observed=True).z.mean().round(2).to_dict())
+    33	print(O.set_index('plate').loc[['XE369','XE415','XE422','XE472','XE532'],['n','m3','rev3']])
+
+
+===== FILE: llm/facts/chk/cosdec_test.py (14 lines) =====
+     1	"""Do moved stars survive in the public list exactly when a proper-motion correction WITHOUT cos(Dec) would miss them by more than 5 arcsec?
+     2	All Gaia stars (G 13.5-17.5, moved >6 arcsec) within 2.8 deg of the centre of the plates at Dec>30: share present in the list, by the residual such a correction leaves."""
+     3	import glob,numpy as np,pandas as pd
+     4	from scipy.spatial import cKDTree
+     5	W='/home/claude/vasco/extra_plates/svo_pm/'; uv=lambda r,d:np.c_[np.cos(np.radians(d))*np.cos(np.radians(r)),np.cos(np.radians(d))*np.sin(np.radians(r)),np.sin(np.radians(d))]
+     6	T=pd.read_csv("/home/claude/poss1-plate-dates/downloads/svo_full/vanish-bruehl26.csv"); T.columns=[c.lstrip('#') for c in T.columns]
+     7	G=np.vstack([np.loadtxt(f,delimiter=',',skiprows=1) for f in sorted(glob.glob(W+'dl/g_*.csv')) if float(f.split('_')[-2])>=26]); KG=cKDTree(uv(G[:,0],G[:,1])); L=pd.read_csv('/home/claude/vasco/extra_plates/tables/plate_list.csv').set_index('plate'); A=[]
+     8	for p,X in T.groupby('name'):
+     9	    if L.de0[p]<30: continue
+    10	    t=pd.Timestamp(X.ut_observation.iloc[0]); dt=t.year+t.dayofyear/365.25-2016; q=G[KG.query_ball_point(uv([L.ra0[p]],[L.de0[p]])[0],2*np.sin(np.radians(2.8)/2))]; c=np.cos(np.radians(q[:,1])); mv=np.hypot(q[:,2],q[:,3])*abs(dt)/1000
+    11	    k=(q[:,4]>13.5)&(q[:,4]<17.5)&(mv>6); q,c,mv=q[k],c[k],mv[k]; U=uv(q[:,0]+q[:,2]*dt/3.6e6/c,q[:,1]+q[:,3]*dt/3.6e6); inl=np.degrees(cKDTree(uv(X.RA.values,X.DEC.values)).query(U)[0])*3600<3
+    12	    A.append(pd.DataFrame(dict(plate=p,res=np.abs(q[:,2]*dt/1000)*(1-c),mv=mv,inl=inl)))
+    13	A=pd.concat(A); A['resid_arcsec']=pd.cut(A.res,[-1,2,4,4.5,5,5.5,6,8,12,1e4]); R=A.groupby('resid_arcsec',observed=True).inl.agg(['size','sum','mean']); print(R); R.to_csv(W+'cosdec_test.csv')
+    14	B=A[A.mv.between(12,20)]; print('stars that all moved 12-20":'); print(B.groupby('resid_arcsec',observed=True).inl.agg(['size','sum','mean']))
+
+
+===== FILE: llm/facts/chk/pm_tables.txt (24 lines) =====
+     1	By declination band (transients, matches <3 arcsec, share)
+     2	band,size,sum,mean
+     3	"(-4, 15]",32087,1,3.116526942375417e-05
+     4	"(15, 30]",26359,8,0.00030350165029022344
+     5	"(30, 45]",19636,130,0.006620492972092076
+     6	"(45, 55]",9612,298,0.031002913025384937
+     7	"(55, 65]",9922,521,0.05250957468252369
+     8	"(65, 75]",6315,852,0.134916864608076
+     9	"(75, 91]",3944,885,0.22439148073022314
+    10	
+    11	Gaia stars that moved >6 arcsec, G 13.5-17.5, plates with Dec>30: share present in the list, by the residual that a proper-motion step without cos(Dec) would leave
+    12	resid_arcsec,size,sum,mean
+    13	"(-1.0, 2.0]",24731,0,0.0
+    14	"(2.0, 4.0]",12134,0,0.0
+    15	"(4.0, 4.5]",1577,2,0.0012682308180088776
+    16	"(4.5, 5.0]",1284,57,0.04439252336448598
+    17	"(5.0, 5.5]",967,185,0.19131334022750776
+    18	"(5.5, 6.0]",716,255,0.35614525139664804
+    19	"(6.0, 8.0]",1508,685,0.4542440318302387
+    20	"(8.0, 12.0]",840,346,0.4119047619047619
+    21	"(12.0, 10000.0]",324,156,0.48148148148148145
+    22	
+    23	Whole list: 107,875 entries; matched <3 arcsec 2,695; proper motions reversed 7; positions shifted 40 arcsec 20 (mean of four directions).
+    24	The list was described by its authors as cleaned by cross-match with Gaia and other catalogues at 5 arcsec, with proper motion taken into account.

@@ -1,0 +1,174 @@
+You are a hostile but fair referee and an expert in iodine-cell radial velocities. A colleague re-solves the stellar template jointly from all epochs (scripts below) and reports:
+- synthetic data with 2% template noise: night scatter 8.9 -> 3.4 m/s after 4 iterations, recovered slope 0.994 +- 0.008 for injected velocities up to +-200 m/s;
+- 55 Cnc, co-added per night: rms difference from published velocities 18.5 -> 7.7, 8.3, 9.4, 8.9 m/s at iterations 1-4; slope against published 0.90 +- 0.13 -> 0.98-1.00 (+- 0.06);
+- HD 9407 (steady star): residual 0.91 -> 0.66%, but night-to-night scatter unchanged (4.2, 4.3, 4.0, 3.8, 4.3 m/s).
+Try to break this. 1. Read the code: can the joint template absorb or mimic a velocity signal, does the zero point or the slope have a degeneracy, is any epoch used to correct itself (self-inclusion with few epochs), are the iodine residuals leaking into the template, is regularisation doing hidden work, are units and signs right? Line numbers please. 2. Is the 55 Cnc improvement evidence that the template was the main error, or could something else explain it (stopping at the best iteration, few nights, shared systematics)? 3. What does the unchanged scatter of HD 9407 say about the remaining error? List likely causes in order, each with a cheap decisive test. 4. Give the minimum set of tests that must pass before these velocities may be used for a science claim. Be concrete; do not pad; say "verified correct" for parts you checked.
+
+
+===== FILE: llm/facts/chk/tsolve.py (71 lines) =====
+     1	"""Joint multi-epoch template refinement (iterated residual feedback = van Cittert deconvolution with the full forward model).
+     2	
+     3	For every epoch n and chunk c the fit leaves residuals r = data - model.  A template error dT gives
+     4	    r(pix) ~ cont(pix) * [LSF (*) (I2^d * td * dT/tmean)](pix),
+     5	so q = r / M_I2, with M_I2 the same model evaluated with a flat template, estimates the LSF-smoothed dT/tmean in the stellar
+     6	frame lam/D(v).  q of all epochs is stacked per order on a fine stellar-frame grid (weights M_I2^2/variance, clipped), and added
+     7	to the template; then all epochs are refit.  The correction is common to all epochs, and each epoch's residual is orthogonal
+     8	to dModel/dv at its own fitted velocity, so an epoch-dependent Doppler signal is not absorbed (tested by injection)."""
+     9	import numpy as np
+    10	from iodc import core, data, pipeline
+    11	CL = 299792458.0
+    12	
+    13	
+    14	def flat_model(model, tem, r, g):
+    15	    """Model of the chunks g with a flat template (iodine x continuum only)."""
+    16	    p = r['p'][g].copy(); cs = core.ChunkSet(model, r['flux'][g].astype(float), None, tem.wave[g], tem.flux[g]); cs._freeze(r['p'][g])
+    17	    p[:, core.TEM] = 0.0
+    18	    return cs.eval(p)[0]
+    19	
+    20	
+    21	def correction(atlas, tem, R, lsf=None, good=None, osamp=4, clip=5.0, vmax=1500.0, exclude=None):
+    22	    """Stacked stellar-frame correction; returns dT [nchunk, ntem] in template units, and diagnostics."""
+    23	    model = core.Model(*atlas, tuple(lsf or pipeline.DEFAULT['lsf'])); N = len(R); nc, npx = R[0]['flux'].shape
+    24	    pix = np.arange(-(npx // 2), npx - npx // 2).astype(float); order = R[0]['order']
+    25	    V = np.array([r['vel'] - r['dv'] for r in R]); rvn = np.nanmedian(V, 1); off = np.nanmedian(V - rvn[:, None], 0)
+    26	    dT = np.zeros_like(tem.flux); tmean = np.nanmean(tem.flux, 1); rms = []
+    27	    Q = np.full((N, nc, npx), np.nan); Wt = np.zeros((N, nc, npx)); LS = np.full((N, nc, npx), np.nan)
+    28	    for n, r in enumerate(R):
+    29	        if exclude is not None and n in exclude: continue
+    30	        p = r['p']; ok = np.isfinite(p[:, 0]) & (np.abs(V[n] - rvn[n] - off) < vmax) & (np.abs(p[:, core.IOD] - 1) < .3) & (np.abs(p[:, core.TEM] - 1) < .4)
+    31	        if good is not None: ok &= good
+    32	        g = np.flatnonzero(ok)
+    33	        MI = flat_model(model, tem, r, g); fl = r['flux'][g].astype(float); res = fl - r['model'][g]
+    34	        td = np.clip(p[g, core.TEM], .7, 1.3)[:, None]
+    35	        with np.errstate(all='ignore'):
+    36	            Q[n, g] = res / MI / td; Wt[n, g] = np.where((r['sw'][g] > 0) & np.isfinite(MI) & (MI > 0), MI ** 2 / np.clip(fl, 1, None) * td ** 2, 0)
+    37	        lam = p[g, core.W0, None] + pix * (p[g, core.W1, None] + pix * p[g, core.W2, None]); b = p[g, core.VEL, None] / CL
+    38	        LS[n, g] = lam / np.sqrt((1 + b) / (1 - b))
+    39	    Wt[~np.isfinite(Q)] = 0
+    40	    for o in np.unique(order):
+    41	        s = np.flatnonzero(order == o); d = np.nanmedian(tem.w1[s]) / osamp
+    42	        lo, hi = np.nanmin(tem.wave[s]), np.nanmax(tem.wave[s]); G = np.arange(lo, hi + d, d)
+    43	        A = np.full((N, len(G)), np.nan, np.float32); W = np.zeros((N, len(G)), np.float32)
+    44	        for n in range(N):
+    45	            for c in s:
+    46	                if not Wt[n, c].any(): continue
+    47	                x = LS[n, c]; i0, i1 = np.searchsorted(G, [x[0], x[-1]]); gg = G[i0:i1]
+    48	                A[n, i0:i1] = np.interp(gg, x, np.nan_to_num(Q[n, c])); W[n, i0:i1] = np.interp(gg, x, Wt[n, c])
+    49	        W[~np.isfinite(A)] = 0; Am = np.where(W > 0, A, np.nan)
+    50	        with np.errstate(all='ignore'):
+    51	            import warnings
+    52	            with warnings.catch_warnings():
+    53	                warnings.simplefilter('ignore')
+    54	                med = np.nanmedian(Am, 0); mad = 1.4826 * np.nanmedian(np.abs(Am - med), 0)
+    55	            W[np.abs(A - med) > clip * np.maximum(mad, 1e-4)] = 0
+    56	            sw = W.sum(0); m = np.where(sw > 0, (W * np.nan_to_num(A)).sum(0) / sw, 0.0)
+    57	        cnt = (W > 0).sum(0); m[cnt < max(2, 0.3 * N)] = 0
+    58	        rms.append(np.sqrt(np.mean(m[cnt > 0] ** 2)) if (cnt > 0).any() else 0)
+    59	        for c in s:
+    60	            if np.isfinite(tem.flux[c]).all(): dT[c] = np.interp(tem.wave[c], G, m, left=0, right=0) * tmean[c]
+    61	    return dT, float(np.sqrt(np.mean(np.square(rms))))
+    62	
+    63	
+    64	def refine(atlas, tem, fitfn, R=None, niter=3, gain=1.0, log=print, cb=None, **k):
+    65	    """fitfn(tem) -> R. Returns the refined template and the last fits."""
+    66	    R = fitfn(tem) if R is None else R
+    67	    for it in range(niter):
+    68	        dT, rms = correction(atlas, tem, R, **k); tem = tem.copy(flux=tem.flux + gain * dT); R = fitfn(tem)
+    69	        log(f'   template iteration {it + 1}: stacked stellar-frame correction rms {100 * rms:.3f}%')
+    70	        if cb: cb(it, tem, R)
+    71	    return tem, R
+
+
+===== FILE: llm/facts/chk/isolve.py (37 lines) =====
+     1	"""Joint empirical correction of the iodine atlas from all epochs of all stars (same idea as tsolve, in the observatory frame).
+     2	q = r / M_T / depth, with M_T the model evaluated with no iodine (p[IOD]=0), stacked on a global wavelength grid."""
+     3	import numpy as np
+     4	from iodc import core, pipeline
+     5	
+     6	
+     7	def correction(atlas, sets, d=0.006, clip=5.0, vmax=1500.0):
+     8	    """sets: list of (template, R). Returns the new atlas flux and the rms of the stacked correction."""
+     9	    model = core.Model(*atlas, tuple(pipeline.DEFAULT['lsf'])); aw, af = atlas
+    10	    G = np.arange(4950.0, 6450.0, d); N = sum(len(R) for _, R in sets)
+    11	    A = np.full((N, len(G)), np.nan, np.float32); W = np.zeros((N, len(G)), np.float32); n = -1
+    12	    for tem, R in sets:
+    13	        npx = R[0]['flux'].shape[1]; pix = np.arange(-(npx // 2), npx - npx // 2).astype(float)
+    14	        V = np.array([r['vel'] - r['dv'] for r in R]); rvn = np.nanmedian(V, 1); off = np.nanmedian(V - rvn[:, None], 0)
+    15	        for i, r in enumerate(R):
+    16	            n += 1; p = r['p']
+    17	            ok = np.isfinite(p[:, 0]) & (np.abs(V[i] - rvn[i] - off) < vmax) & (np.abs(p[:, core.IOD] - 1) < .3) & (np.abs(p[:, core.TEM] - 1) < .4)
+    18	            g = np.flatnonzero(ok); q = p[g].copy(); fl = r['flux'][g].astype(float)
+    19	            cs = core.ChunkSet(model, fl, None, tem.wave[g], tem.flux[g]); cs._freeze(p[g]); q[:, core.IOD] = 0.0; MT = cs.eval(q)[0]
+    20	            idp = np.clip(p[g, core.IOD], .7, 1.3)[:, None]
+    21	            with np.errstate(all='ignore'):
+    22	                Q = (fl - r['model'][g]) / MT / idp; Wt = np.where((r['sw'][g] > 0) & np.isfinite(Q) & (MT > 0), MT ** 2 / np.clip(fl, 1, None), 0)
+    23	            lam = p[g, core.W0, None] + pix * (p[g, core.W1, None] + pix * p[g, core.W2, None])
+    24	            for k in range(len(g)):
+    25	                if not Wt[k].any(): continue
+    26	                i0, i1 = np.searchsorted(G, [lam[k, 0], lam[k, -1]]); gg = G[i0:i1]
+    27	                a = np.interp(gg, lam[k], np.nan_to_num(Q[k])); w = np.interp(gg, lam[k], Wt[k])
+    28	                new = w > W[n, i0:i1]; A[n, i0:i1][new] = a[new]; W[n, i0:i1][new] = w[new]
+    29	    import warnings
+    30	    with warnings.catch_warnings(), np.errstate(all='ignore'):
+    31	        warnings.simplefilter('ignore'); m = np.zeros(len(G)); cnt = np.zeros(len(G))
+    32	        for s in range(0, len(G), 20000):
+    33	            a, w = A[:, s:s + 20000], W[:, s:s + 20000].copy(); am = np.where(w > 0, a, np.nan)
+    34	            med = np.nanmedian(am, 0); mad = 1.4826 * np.nanmedian(np.abs(am - med), 0); w[~(np.abs(a - med) <= clip * np.maximum(mad, 1e-4))] = 0
+    35	            sw = w.sum(0); m[s:s + 20000] = np.where(sw > 0, (w * np.nan_to_num(a)).sum(0) / np.maximum(sw, 1e-30), 0); cnt[s:s + 20000] = (w > 0).sum(0)
+    36	    m[cnt < 0.3 * N] = 0
+    37	    return af + np.interp(aw, G, m, left=0, right=0), float(np.sqrt(np.mean(m[cnt >= 0.3 * N] ** 2)))
+
+
+===== FILE: llm/facts/chk/lib.py (52 lines) =====
+     1	"""Helpers for the diagnosis: per-exposure observations, fits, scoring against the published velocities of the same frames."""
+     2	import json, os, pickle, sys
+     3	import numpy as np
+     4	ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+     5	sys.path.insert(0, ROOT)
+     6	from iodc import harness, pipeline, core, data, combine, evaluate, published
+     7	CL = 299792458.0
+     8	_idx = json.load(open(ROOT + '/work/ext_index.json')) if os.path.exists(ROOT + '/work/ext_index.json') else {}
+     9	_obs = {}
+    10	
+    11	
+    12	def exposures(star):
+    13	    """Single exposures (not co-adds) with the published velocity of each frame."""
+    14	    if star not in _obs:
+    15	        r = published.rvs('HD' + star); pub = {k.replace('.fits', ''): v for k, v in zip(r['koaid'], r['rvcor'])}
+    16	        O = []
+    17	        for d in _idx[star]:
+    18	            o = data.Obs(d['path']); o.id = d['id']; o.night = d['id'].split('.')[1]; o.truth = pub.get(d['id'], np.nan); O.append(o)
+    19	        _obs[star] = O
+    20	    return _obs[star]
+    21	
+    22	
+    23	def fit(star, obs, tem=None, vguess=None, **opt):
+    24	    tem = tem or harness.template(star); F = pipeline.Fitter(harness.atlas(), tem, nthreads=opt.pop('nthreads', 1), **opt)
+    25	    return [F(o) for o in obs]
+    26	
+    27	
+    28	def night_stats(d, nights):
+    29	    """rms of d about its mean; rms within nights (per exposure); rms of the night means."""
+    30	    ok = np.isfinite(d); d = d - d[ok].mean(); un = sorted(set(np.array(nights)[ok])); nm = []; w = []
+    31	    for n in un:
+    32	        m = ok & (np.array(nights) == n); nm.append(d[m].mean())
+    33	        if m.sum() > 1: w += list((d[m] - d[m].mean()) * np.sqrt(m.sum() / (m.sum() - 1.0)))
+    34	    return float(np.std(d[ok])), float(np.sqrt(np.mean(np.square(w)))) if w else np.nan, float(np.std(nm)), len(un)
+    35	
+    36	
+    37	def score(star, obs, R, tem=None, good=None, comb=None, V=None):
+    38	    tem = tem or harness.template(star)
+    39	    V = np.array([r['vel'] - r['dv'] for r in R]) if V is None else V; dv = np.array([r['dv'] for r in R])
+    40	    rv, err, off, sig, W = combine.chunk_series(V, None, good=good, **(comb or {}))
+    41	    jd = np.array([o.jd for o in obs]); bc, bjd = combine.bary(jd, rv + dv, tem.voff, combine.load_stars()[star])
+    42	    tr = np.array([o.truth for o in obs]); nights = [o.night for o in obs]
+    43	    s = evaluate.score(bc, tr); a, w, n, nn = night_stats(bc - tr, nights)
+    44	    s.update(all=a, within=w, nightly=n, nnights=nn, rv=bc, truth=tr, err=err, V=V, off=off, sig=sig, W=W, bjd=bjd, med_err=float(np.median(err)),
+    45	             sigchunk=float(np.nanmedian(sig)), nights=nights, chi=float(np.nanmedian([np.nanmedian(np.sqrt(r['chi2'] / r['nused']) / r['med']) for r in R])))
+    46	    return s
+    47	
+    48	
+    49	def line(star, s):
+    50	    x = f"{star:6s} n={s['n']:3d} diff: all {s['all']:5.2f} within-night {s['within']:5.2f} night-means {s['nightly']:5.2f} | formal {s['med_err']:4.2f} chunk-sig {s['sigchunk']:4.0f} resid {100 * s['chi']:.2f}%"
+    51	    if star == '75732': x += f" | slope {s['slope']:.3f}+-{s['slope_err']:.3f}"
+    52	    return x
