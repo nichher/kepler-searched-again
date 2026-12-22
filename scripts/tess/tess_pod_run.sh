@@ -35,7 +35,7 @@ echo "build + GPU fold check ok"
 cd /root/kepler
 # packs this machine needs
 grep -E '^[0-9]+$' "$LIST" | awk '!s[$0]++' > /root/stars_canon.txt
-awk 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $2 }' /root/stars_canon.txt data/tess/pack_index.txt | sort -u > /root/packs.txt
+awk 'NR == FNR { w[$1] = 1; next } ($1 in w) { print $2 }' /root/stars_canon.txt "${TESS_INDEX:-data/tess/pack_index.txt}" | sort -u > /root/packs.txt
 echo "$(wc -l < /root/stars_canon.txt) stars in $(wc -l < /root/packs.txt) packs"
 umask 077
 getpack() {   # download + decrypt + unpack one pack (key from tess_keys.txt; never printed)
