@@ -30,6 +30,7 @@ cd $T && mkdir -p build
   && nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/kr_search.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o build/whiten.o -o build/kr_search -lgomp -lfftw3 \
   && nvcc -O3 -std=c++17 -arch=native -Xcompiler -fopenmp tools/fold_gpu_check.cu src/kfold_cuda.cu src/kfold_cuda_screen.cu build/kfold.o -o build/fold_gpu_check -lgomp; } > /root/build.log 2>&1 \
   || { echo "build failed"; tail -20 /root/build.log; exit 1; }
+[ "${FLIP:-0}" != 1 ] || gcc -O2 -o /root/flip_dump tools/tess/flip_dump.c -lm || { echo "flip_dump build failed"; exit 1; }
 OMP_NUM_THREADS=4 ./build/fold_gpu_check > /root/gpucheck.log 2>&1 || { echo "GPU fold differs from the CPU reference on this machine"; tail -5 /root/gpucheck.log; exit 3; }
 echo "build + GPU fold check ok"
 cd /root/kepler
@@ -60,7 +61,7 @@ Q=$(awk '{ if ($1 == "max") print 0; else print int($1 / $2) }' /sys/fs/cgroup/c
 [ "${Q:-0}" -ge 1 ] 2>/dev/null || Q=$(OMP_NUM_THREADS= nproc)
 [ "$VCPU" -ge 1 ] 2>/dev/null && [ "$VCPU" -lt "$Q" ] && Q=$VCPU
 NJOBS=${NJOBS:-$Q}
-export OUT STOP_NEW TESS_RUN_BANDS=${TESS_RUN_BANDS:-A} STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
+export FLIP=${FLIP:-0} OUT STOP_NEW TESS_RUN_BANDS=${TESS_RUN_BANDS:-A} STAR_TIMEOUT=${STAR_TIMEOUT:-3600}
 echo "$NJOBS parallel stars, bands $TESS_RUN_BANDS, GPU slots $KR_GPU_SLOTS"
 # band settings (pilot5 = 30-100 d, pilot6 = 100-400 d; tess-ffi plan.md 4d/4e)
 COMMON="KR_PASSES=3 KR_VETO_WO=7 KR_VETO_WO3=7 KR_VETO_NEV_P=150 KR_VETO_MAX=30 KR_VETO_CHI=7 KR_VETO_CHI_MINEV=9 KR_VETO_DEPTH=4 KR_VETO_CANDS=20 KR_VETO_REFOLDS=2"
@@ -72,6 +73,7 @@ one() {
   f=$(ls /root/packs/*/$tic.b1.tgz 2>/dev/null | head -1)
   if [ -z "$f" ]; then echo "status $tic fail no-pack" > $OUT/tmp/$tic.txt; mv $OUT/tmp/$tic.txt $OUT/stars/$tic.txt; return 0; fi
   mkdir -p $d && tar xzf "$f" -C $d || { echo "status $tic fail untar" > $OUT/tmp/$tic.txt; mv $OUT/tmp/$tic.txt $OUT/stars/$tic.txt; rm -rf $d; return 0; }
+  if [ "${FLIP:-0}" = 1 ]; then /root/flip_dump $d/dump1 || { echo "status $tic fail flip" > $OUT/tmp/$tic.txt; mv $OUT/tmp/$tic.txt $OUT/stars/$tic.txt; rm -rf $d; return 0; }; fi   # flux-flipped control
   : > $d/res
   for b in ${TESS_RUN_BANDS//,/ }; do
     env=BAND_$b; t0=$(date +%s)
