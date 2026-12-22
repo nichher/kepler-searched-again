@@ -1,0 +1,61 @@
+name: iodine-c v3 on the home machines
+# Runs only on pushes to the branch iodine-pilot (never on pull requests). Public archive spectra; no secrets, read-only token.
+# Results per star leave the machine only encrypted.
+on:
+  push:
+    branches: [iodine-pilot]
+permissions:
+  contents: read
+concurrency: iodine-pilot
+env:
+  COMMIT: 9ace7da1fd5d27b92bb299588e79c99908a933df
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [laptop, rockpro64]
+    runs-on: [self-hosted, "${{ matrix.host }}"]
+    timeout-minutes: 90
+    steps:
+      - name: Install and test the frozen code
+        run: |
+          D=$HOME/.cache/iodine-v3-src; rm -rf "$D"; git clone -q -b v3-tools https://github.com/nichher/iodine-c "$D"; cd "$D"; git checkout -q "$COMMIT"
+          V=$HOME/.cache/iodine-v3-venv
+          if [ "$(cat "$V/ok" 2>/dev/null)" != "$COMMIT" ]; then
+            rm -rf "$V"; python3 -m virtualenv -q "$V"; "$V/bin/pip" install -q . ; echo "$COMMIT" > "$V/ok"
+          fi
+          make -s all PY="$V/bin/python" 2>&1 | grep -i error || true
+          nice make -s check-sync PY="$V/bin/python" BACKENDS=cpu | tail -3
+          nice make -s test PY="$V/bin/python" > "$RUNNER_TEMP/t.log" 2>&1; r=$?; tail -12 "$RUNNER_TEMP/t.log"; exit $r
+        shell: bash {0}
+  pilot:
+    needs: check
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 1200
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Only go on if the laptop's own test passed
+        run: test "$(cat "$HOME/.cache/iodine-v3-venv/ok")" = "$COMMIT"
+      - name: Run (restartable; prints counts only)
+        run: |
+          O=$HOME/iodine-pilot; mkdir -p "$O"; df -h /mnt/c | tail -1
+          nice "$HOME/.cache/iodine-v3-venv/bin/iodine-c" batch pilot/stars.txt --nights all --jobs 10 --memory 8 --raw "$HOME/.cache/iodine-raw" --max-raw-gb 2 --cache "$HOME/.cache/iodine-c-pilot" --out "$O" --quiet > "$O/screen.log" 2>&1; r=$?
+          echo "exit $r"; grep -c -i -E "star [0-9]+ of [0-9]+: *done" "$O/screen.log"; wc -l < "$O/batch.csv"; exit $r
+        shell: bash {0}
+      - name: Encrypt
+        if: always()
+        run: |
+          cd "$HOME"; find iodine-pilot -type f -size +60M -printf 'large file %s\n'
+          tar cz iodine-pilot | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out "$RUNNER_TEMP/pilot.tgz.cms" "$GITHUB_WORKSPACE/pilot/cert.pem"
+          ls -l "$RUNNER_TEMP/pilot.tgz.cms" | cut -d' ' -f5-; df -h /mnt/c | tail -1
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pilot
+          path: ${{ runner.temp }}/pilot.tgz.cms
+          retention-days: 14
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/pilot.tgz.cms" "$RUNNER_TEMP/t.log"
