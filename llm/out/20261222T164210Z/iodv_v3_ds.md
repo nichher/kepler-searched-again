@@ -1,0 +1,38 @@
+## Findings
+
+**1. `hires.py:104-107` — silent zero-shift wavelength solution when no 80-pixel segment passes the correlation cut.**  
+**CONFIRMED.** `good = c > 0.1`; if every segment fails, `np.median(s[good])` is NaN, `good` stays all False, and `np.linalg.lstsq(A[good]..., ...)` is called with zero rows. NumPy returns a zero solution, so `q = 0`, `sd = NaN`, and `identify` returns a wavelength scale with no shift correction instead of raising. This can happen for a low-SNR iodine frame, a frame with strong stellar lines, or a slight set-up mismatch where the full-trace median correlation is above 0.15 but the 80-pixel segments are below 0.1. The uncorrected shift can be several pixels; at HIRES dispersion of order \(10^3\) m/s per pixel this is thousands of m/s or more. Exact velocity error: not estimated.  
+
+**2. `hires.py:89-92, 101-103` — iodine wavelength zero point is measured from the star+iodine spectrum, not from iodine lines alone.**  
+**CONFIRMED.** `S = [_highpass(y) for y in spec]` high-passes the full extracted stellar spectrum, and `C[i,k]` cross-correlates it with the iodine atlas `X[k]`. There is no stellar-line mask and no iodine-only fit. A cool, metal-rich star with many narrow lines will contribute power to the correlation; changing the star’s RV moves those lines relative to the iodine lines and can pull the fitted lag. A hot fast rotator is fine; a line-rich G/K star is not guaranteed to be. Velocity error scales with the stellar high-pass variance relative to the iodine variance and with the star’s RV change; not estimated, but it is a real star-velocity-dependent term in the wavelength scale.  
+
+**3. `hires.py:93-97` — one wrongly matched order is hidden by the median correlation.**  
+**CONFIRMED.** `best` is chosen from the mean over `strong`, then only `len(used) < 4` and `np.median(corr) < min_corr` are checked. There is no per-order correlation check. Concrete case: one real order trace is missing and an extra trace (cosmic ray, stray light, or an edge order) appears, keeping `nt = 16`. A contiguous `best` can include the bad trace; 15 good orders give a median correlation well above 0.15, so `identify` returns `idx` with the bad trace assigned to a reference order without warning. If that order is used in the velocity fit, its contribution is arbitrary; velocity error not estimated.  
+
+**4. `hires.py:161` with `hires.py:173-176` — `spatial_shift` appears to compare trace positions at different rows.**  
+**SUSPECTED.** `tr[:, 2038] - reference()['trace'][:, 1]` subtracts the reference trace at row index 1 from the current trace at row 2038. If `reference()['trace']` is the per-row trace array implied by the docstring at line 49, this includes the trace curvature/tilt between rows 1 and 2038. That value is passed to `activity_orders(..., dspat)` and added to the activity traces at line 173; the self-correction at line 176 is clipped to ±2 pixels, so a larger mismatch cannot be repaired. Concrete input: any frame where the trace moves by more than ~2 pixels between row 1 and row 2038. Activity traces are then miscentred and Ca II/H-alpha fluxes and velocities are wrong. Velocity error: not estimated. If `reference()['trace']` is not a per-row array, this finding is void.  
+
+**5. `hires.py:113, 177` — activity-order wavelengths use only the green-CCD shift polynomial and drop the order-dependent terms.**  
+**CONFIRMED.** `identify` returns `coef = q` with five terms (line 113), fit on the green CCD. `activity_orders` then writes  
+`coef[0] + coef[1]*u + coef[2]*u*u`  
+for orders 91, 90, 89 (blue CCD) and 54 (red CCD), omitting `q[3] + q[4]*u*v`. It also applies the green-CCD zero point to different CCDs. Concrete input: any frame where `q[3]` or `q[4]` is nonzero. The activity wavelengths are shifted by the missing order term; for a pixel-level missing term this is of order \(10^3\) m/s per pixel at those wavelengths. Exact error: not estimated.  
+
+**6. `hires.py:39` — overscan slice is off by one column.**  
+**CONFIRMED.** `DATASEC` is parsed as inclusive 1-based `x0:x1`; `im = raw[:, x0-1:x1]` is correct for the active columns. The overscan should then start at 0-based `x1`, but the code uses `raw[:, x1+1:]`, skipping the first overscan column. Concrete input: `DATASEC = [1:2048,1:4076]`; active is columns 1–2048, overscan starts at column 2049, but the code starts at column 2050. If the overscan region has many columns this is a small bias; if it has one column, `np.median` is empty and the whole image becomes NaN. Velocity error: not estimated; negligible for many overscan columns, catastrophic for a one-column overscan.  
+
+**7. `hires.py:38-40` — only the column orientation from `DETSEC` is handled; row orientation is ignored.**  
+**SUSPECTED.** `d0,d1` come from the first `DETSEC` section and the code reverses columns when `d0 > d1`. The second `DETSEC` section, which can reverse the row/wavelength axis, is never inspected. Concrete input: a CCD extension with `DETSEC = [1:...,4076:1]`; `read` returns rows in detector order, i.e. wavelength decreasing with row. For the green CCD `identify` would likely fail loudly because the iodine pattern is reversed; for the blue/red CCDs read by `activity_orders`, it can return silently mismatched activity spectra. Velocity error: not estimated; catastrophic for that CCD.  
+
+**8. `newtemplate.py:32, 65-66` — final template wavelength grid uses order-smoothed `W0/W1` from the hot-star fit.**  
+**CONFIRMED.** `hot_star_fit` smooths `W0` and `W1` over neighbouring orders with `smooth_over_orders(..., 3)` at line 32. `make` then takes `w0,w1 = fit['wave'].T` and writes the template wavelength array as `w0[:,None] + fine*w1[:,None]` at line 66. Any real order-dependent wavelength/velocity structure in the hot-star iodine fit is smoothed before it is baked into the template. Concrete input: a hot-star frame with a real 1-pixel order-to-order shift; the template stellar lines are placed at a partially smoothed wavelength grid. Velocity error: up to a fraction of a pixel, i.e. hundreds of m/s; not estimated. This does not explain a global 10 m/s signal at the 1.3% level, because a common shift across all orders survives order smoothing. I do not find a step in these two files that clearly absorbs a global 1.3% velocity signal; that is more likely in the later template-improvement rounds not shown here, or in LSF/deconvolution systematics.  
+
+## Three findings I would fix first
+
+1. **`hires.py:104-107`** — raise `FrameError` when too few segment fits survive, and check per-order correlations before returning a wavelength solution.  
+   **Test:** synthesize a 16-order spectrum with iodine lines such that the full-trace median correlation is >0.15 but every 80-pixel segment correlation is <0.1; call `identify` and assert it raises rather than returning `shift_px = 0`.
+
+2. **`hires.py:89-103`** — remove or mask stellar continuum/line power before the iodine correlation, or fit the iodine lines only; at minimum verify that changing only the star’s RV leaves the iodine lag unchanged.  
+   **Test:** generate two synthetic spectra with identical iodine lines and a cool-star stellar spectrum shifted by ±30 km/s; run `identify` on both and require the fitted `shift_px` to agree to <0.05 pixel.
+
+3. **`hires.py:161, 173-177`** — fix `spatial_shift` to compare the same row and compute activity wavelengths with the correct CCD/order-dependent polynomial, not just the green `q[0:3]`.  
+   **Test:** take a frame with a known injected pixel shift in the green `q[3]/q[4]` terms; compare the returned activity wavelengths for orders 91, 90, 89 and 54 against a known arc/iodine line list and require <0.1 pixel error.

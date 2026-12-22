@@ -1,0 +1,265 @@
+You are an expert in Keck HIRES data reduction and precision radial velocities. Below are two new modules for iodine-c 3. hires.py reads raw HIRES frames without PypeIt and finds the spectral orders and starting wavelengths from the iodine lines of the frame itself. newtemplate.py builds the star's iodine-free template spectrum. Measured so far: extraction within 6 electrons per row of PypeIt; starting wavelengths scatter 0.12 pixel; an injected 10 m/s signal is recovered at 0.987 +- 0.006 of its size after two template improvement rounds.
+Look for: overscan, gain, amplifier or CCD gap mistakes; an order identified wrongly without any warning; wavelength scale errors that depend on the star's velocity or on signal to noise; failures on other set-ups (slit, binning, cross-disperser angle, detector before 2004); template steps that absorb real velocity signal and explain the 0.987; cases that fail silently.
+Rules: cite file and line number for every finding. For each, give a concrete input or case that goes wrong and how large the velocity error (m/s) would be, or say "not estimated". Mark each finding CONFIRMED (you traced it through the code) or SUSPECTED. Do not pad the list, do not report style, and say plainly if you find nothing serious. Finish with the three findings you would fix first and one test for each that would prove or disprove it.
+
+
+===== FILE: llm/facts/iodv/hires.py (179 lines) =====
+     1	"""Keck/HIRES raw frames (three-CCD mosaic, August 2004 onwards) to one-dimensional spectra, without PypeIt.
+     2	
+     3	  read()       raw FITS -> image in electrons (overscan, trim, orientation, gain); same numbers as PypeIt (tests/test_hires.py)
+     4	  identify()   which echelle order each trace is, and the wavelength scale, from the iodine lines of the frame itself
+     5	The extraction is the version 2 one (hires2/extract2.py), unchanged.
+     6	
+     7	Why no arc lamps: the velocity fit re-derives the wavelengths of every 80-pixel piece from the iodine lines and needs only a
+     8	starting value good to a fraction of a pixel. The iodine lines give that directly, so the 15 minutes and 2.5 GB per night
+     9	that a full arc and flat calibration costs are not needed. The dispersion curve comes from one reference night
+    10	(iodc/ref/hires_wave.npz) and is moved to the frame with a low-order polynomial."""
+    11	import os
+    12	import numpy as np
+    13	
+    14	HERE = os.path.dirname(os.path.abspath(__file__))
+    15	GAIN = {'low': (1.9, 2.1, 2.1), 'high': (0.78, 0.86, 0.84)}      # e-/ADU of CCD 1 (blue), 2 (green), 3 (red); Keck's HIRES page, as in PypeIt
+    16	LINEAR_ADU = 0.7 * 65535      # above this the CCD response is no longer linear (PypeIt's limit)
+    17	SIGMA_PX = 1.7                # Gaussian width of the instrument profile, for matching only
+    18	
+    19	
+    20	class FrameError(RuntimeError):
+    21	    """A raw frame that this code cannot use; the message says why."""
+    22	
+    23	
+    24	def check(h0):
+    25	    """Raise FrameError unless the primary header belongs to the supported set-up."""
+    26	    if 'CCDGAIN' not in h0 or 'DETLSIZE' not in h0:
+    27	        raise FrameError('not a HIRES mosaic frame (frames before August 2004 come from another detector and are not supported)')
+    28	    if str(h0.get('BINNING', '')).replace(' ', '') != '3,1':
+    29	        raise FrameError(f"binning {h0.get('BINNING')} is not supported (only 3,1)")
+    30	
+    31	
+    32	def read(path, det=2):
+    33	    """One CCD of a raw frame. Returns image [row, column] in e- (wavelength increases with the row), its variance,
+    34	    good-pixel mask, and the mask of pixels above the linear range."""
+    35	    from astropy.io import fits
+    36	    with fits.open(path) as h:
+    37	        check(h[0].header); raw = np.asarray(h[det].data, float); gain = GAIN[h[0].header['CCDGAIN'].strip()][det - 1]
+    38	        x0, x1 = (int(v) for v in h[det].header['DATASEC'].strip('[]').split(',')[0].split(':')); d0, d1 = (int(v) for v in h[det].header['DETSEC'].strip('[]').split(',')[0].split(':'))
+    39	    raw = raw[:4076]; im = raw[:, x0 - 1:x1]; over = np.median(raw[:, x1 + 1:], 1, keepdims=True); sat = im > LINEAR_ADU; im = (im - over) * gain
+    40	    if d0 > d1: im, sat = im[:, ::-1], sat[:, ::-1]
+    41	    return im, np.clip(im, 0, None) + 3.1 ** 2, np.isfinite(im), sat
+    42	
+    43	
+    44	# ---------------------------------------------------------------- orders and wavelengths from the iodine lines
+    45	_ref = {}
+    46	
+    47	
+    48	def reference():
+    49	    """Dispersion curve of the reference night: wavelength (air, A) of 16 orders by 4076 rows, echelle order numbers, trace positions."""
+    50	    if not _ref:
+    51	        z = np.load(os.path.join(HERE, 'ref', 'hires_wave.npz')); x = np.linspace(-1, 1, int(z['nrow']))
+    52	        _ref.update(wave=np.array([np.polynomial.legendre.legval(x, c) for c in z['coef']]), order=z['order'], trace=z['trace'])
+    53	    return _ref
+    54	
+    55	
+    56	def _highpass(y, win=151):
+    57	    from scipy.ndimage import median_filter
+    58	    y = np.nan_to_num(np.asarray(y, float)); c = median_filter(y, win, mode='nearest'); z = np.where(c > 0, y / np.where(c > 0, c, 1) - 1, 0.0)
+    59	    z = np.clip(z, -0.8, 0.8); z -= z.mean(); return z
+    60	
+    61	
+    62	def iodine_expected(atlas):
+    63	    """The iodine absorption as this instrument would see it, high-passed, on the reference grid; rows without iodine are zero."""
+    64	    from scipy.ndimage import gaussian_filter1d
+    65	    aw, af = atlas; R = reference(); out = []
+    66	    cum = np.concatenate([[0], np.cumsum(0.5 * (af[1:] + af[:-1]) * np.diff(aw))])
+    67	    for w in R['wave']:
+    68	        e = np.concatenate([[w[0] - (w[1] - w[0]) / 2], 0.5 * (w[1:] + w[:-1]), [w[-1] + (w[-1] - w[-2]) / 2]]); inside = (e[:-1] > aw[0]) & (e[1:] < aw[-1])
+    69	        f = np.where(inside, np.diff(np.interp(e, aw, cum)) / np.diff(e), 1.0); out.append(np.where(inside, _highpass(gaussian_filter1d(f, SIGMA_PX)), 0.0))
+    70	    return np.array(out)
+    71	
+    72	
+    73	def _xcorr(a, b, lag):
+    74	    """Normalised correlation of a(x) with b(x - s) for s in -lag..lag."""
+    75	    n = len(a); F = np.fft.rfft(a, 2 * n) * np.conj(np.fft.rfft(b, 2 * n)); c = np.fft.irfft(F, 2 * n)
+    76	    return np.concatenate([c[-lag:], c[:lag + 1]]) / np.sqrt((a @ a) * (b @ b) + 1e-30)
+    77	
+    78	
+    79	def _peak(c):
+    80	    k = int(np.argmax(c))
+    81	    if not 0 < k < len(c) - 1: return float(k), float(c[k])
+    82	    d = c[k - 1] - 2 * c[k] + c[k + 1]; return k + 0.5 * (c[k - 1] - c[k + 1]) / d, float(c[k])
+    83	
+    84	
+    85	def identify(spec, atlas, lag=60, nseg=6, min_corr=0.15):
+    86	    """spec: [ntrace, nrow] extracted spectra in detector order, taken through the iodine cell.
+    87	    Returns index of the trace that is reference order k (k = 0..15), wavelength [16, nrow], and a dict of quality numbers.
+    88	    Raises FrameError when the iodine lines are not found (no cell in the beam, too faint, or another set-up)."""
+    89	    R = reference(); X = iodine_expected(atlas); S = np.array([_highpass(y) for y in spec]); nt, no = len(S), len(X); strong = [k for k in range(no) if X[k].std() > 0.02]
+    90	    C = np.full((nt, no), np.nan)
+    91	    for i in range(nt):
+    92	        for k in strong: C[i, k] = _peak(_xcorr(S[i], X[k], lag))[1]
+    93	    best = max(range(-3, nt - no + 4), key=lambda s: np.nanmean([C[k + s, k] if 0 <= k + s < nt else 0 for k in strong])); used = [k for k in strong if 0 <= k + best < nt]
+    94	    corr = np.array([C[k + best, k] for k in used])
+    95	    if len(used) < 4 or np.median(corr) < min_corr:
+    96	        raise FrameError(f'iodine lines not recognised (median correlation {np.median(corr) if len(used) else 0:.2f}): cell out, too little light, or another grating angle')
+    97	    if best < 0 or best + no > nt: raise FrameError(f'only part of the 16 orders is on the detector or traced ({nt} traces, first wanted order at trace {best})')
+    98	    n = S.shape[1]; L = n // nseg; P = []
+    99	    for k in used:
+   100	        for j in range(nseg):
+   101	            a, b = j * L, (j + 1) * L; x = X[k, a:b]
+   102	            if x.std() < 0.02: continue
+   103	            s, c = _peak(_xcorr(S[k + best, a:b], x, lag)); P.append(((a + b) / n - 1, (k - 7.5) / 7.5, s - lag, c))
+   104	    P = np.array(P); u, v, s, c = P.T; good = c > 0.1; A = np.stack([np.ones_like(u), u, u ** 2, v, u * v], 1)
+   105	    good &= np.abs(s - np.median(s[good])) < 15
+   106	    for _ in range(6):
+   107	        q = np.linalg.lstsq(A[good] * c[good, None], s[good] * c[good], rcond=None)[0]; r = s - A @ q; sd = 1.4826 * np.median(np.abs(r[good])) + 0.02; good = np.abs(r) < 4 * sd
+   108	    x = np.arange(n); wave = []
+   109	    for k in range(no):
+   110	        uu = 2 * x / n - 1; vv = (k - 7.5) / 7.5; sh = q[0] + q[1] * uu + q[2] * uu ** 2 + q[3] * vv + q[4] * uu * vv
+   111	        co = np.polynomial.legendre.legfit(np.linspace(-1, 1, n), R['wave'][k], 7); wave.append(np.polynomial.legendre.legval(2 * (x - sh) / (n - 1) - 1, co))
+   112	        if k in used: y = np.interp(x - sh, x, X[k]); corr[used.index(k)] = S[k + best] @ y / np.sqrt((S[k + best] @ S[k + best]) * (y @ y))      # correlation with the shifts removed
+   113	    return np.arange(no) + best, np.array(wave), dict(corr=float(np.median(corr)), shift_px=float(q[0]), shift_scatter_px=float(sd), n_segments=int(good.sum()), coef=q)
+   114	
+   115	
+   116	# ---------------------------------------------------------------- one frame
+   117	def _side_background(im, cen, lo=5.5, hi=8.5):
+   118	    """Median background (e- per pixel) beside a trace."""
+   119	    r = np.arange(len(cen)); a = [im[r, np.clip(np.round(cen + s).astype(int), 0, im.shape[1] - 1)] for s in (-hi + .5, -7, -lo - .5, lo + .5, 7, hi - .5)]; return float(np.median(a))
+   120	
+   121	
+   122	def times(h0, star):
+   123	    """Mid-exposure JD (UTC) and an approximate barycentric correction (m/s, only for placing the pieces of spectrum)."""
+   124	    from astropy.time import Time, TimeDelta
+   125	    from astropy.coordinates import SkyCoord, EarthLocation
+   126	    import astropy.units as u
+   127	    t = Time(h0['DATE_BEG'] if 'DATE_BEG' in h0 else h0['DATE-OBS'] + 'T' + h0['UTC'], format='isot', scale='utc') + TimeDelta(0.5 * float(h0['EXPTIME']), format='sec')
+   128	    c = SkyCoord(star['ra'] * u.deg, star['dec'] * u.deg); keck = EarthLocation.from_geodetic(-155.4717 * u.deg, 19.8263 * u.deg, 4145 * u.m)
+   129	    return t.jd, float(c.radial_velocity_correction('barycentric', obstime=t, location=keck).to(u.m / u.s).value)
+   130	
+   131	
+   132	def sky(jd, star):
+   133	    """Sun altitude, Moon distance (degrees) and lit fraction of the Moon at Keck."""
+   134	    from astropy.time import Time
+   135	    from astropy.coordinates import SkyCoord, EarthLocation, AltAz, get_body, get_sun
+   136	    import astropy.units as u
+   137	    t = Time(jd, format='jd'); k = EarthLocation.from_geodetic(-155.4717 * u.deg, 19.8263 * u.deg, 4145 * u.m); m = get_body('moon', t, k); s = get_sun(t); aa = AltAz(obstime=t, location=k)
+   138	    alt = float(m.transform_to(aa).alt.deg); el = m.separation(s, origin_mismatch='ignore').rad
+   139	    return dict(sun_alt=float(s.transform_to(aa).alt.deg), moon_alt=alt, moon_dist=float(SkyCoord(star['ra'] * u.deg, star['dec'] * u.deg).separation(SkyCoord(m.ra, m.dec)).deg), moon_lit=float((1 - np.cos(el)) / 2))
+   140	
+   141	
+   142	def extract(path, pixel_flat, atlas=None, like=None, activity=True):
+   143	    """All that is needed from one raw frame. Give `atlas` for a frame taken through the iodine cell; for a frame without iodine give
+   144	    `like`, the result of an iodine frame of the same night with the same grating angles.
+   145	    Returns dict: flux, err, wave [16, 4076] (green CCD), quality numbers, and with activity=True the four orders of H-alpha and Ca II H & K."""
+   146	    from hires2 import extract2 as E
+   147	    im, var, gpm, sat = read(path); pf = 1.0 if pixel_flat is None else pixel_flat; im = im / pf; var = var / pf ** 2; tr = E.trace_orders(im)
+   148	    if len(tr) < 10: raise FrameError(f'only {len(tr)} spectral orders found: no star, or far too little light')
+   149	    X = [E.extract_order(im, var, gpm, c) for c in tr]; F = np.array([a[0] for a in X]); S = np.array([a[1] for a in X]); rep = np.array([a[2] for a in X])
+   150	    if atlas is not None: idx, wave, q = identify(F, atlas)
+   151	    else:      # no iodine: the orders lie where they lay in the iodine frame, apart from a common shift along the slit
+   152	        mid = tr.shape[1] // 2; d = tr[:, mid][:, None] - like['trace'][:, mid][None]; idx = np.abs(d).argmin(0); off = d[idx, np.arange(16)]
+   153	        if np.ptp(off) > 2 or np.abs(np.median(off)) > 6: raise FrameError('orders do not line up with the iodine frame of the night')
+   154	        wave = like['wave'].copy(); q = dict(corr=np.nan, shift_px=like['shift_px'], shift_scatter_px=np.nan, n_segments=0, coef=like['coef'])
+   155	    f, e, tr = F[idx], S[idx], tr[idx]; r = np.arange(im.shape[0])[:, None]
+   156	    near = np.clip(np.round(tr[:, :, None]).astype(int) + np.arange(-2, 3), 0, im.shape[1] - 1); hit = sat[r, near].any(2)
+   157	    f = np.where(hit, np.nan, f); e = np.where(hit, np.nan, e)      # pixels above the linear range are not used
+   158	    with np.errstate(all='ignore'): snr = np.nanmedian(f / e, 1)
+   159	    out = dict(flux=f.astype(np.float32), err=e.astype(np.float32), wave=wave, trace=tr, coef=q['coef'], corr=q['corr'], shift_px=q['shift_px'], shift_scatter_px=q['shift_scatter_px'],
+   160	               snr=float(np.median(snr)), saturated=float(hit.mean()), repaired=int(rep[idx].sum()), background=float(np.median([_side_background(im, c) for c in tr]) * 9 / max(np.nanmedian(f), 1.0)),
+   161	               spatial_shift=float(np.median(tr[:, 2038] - reference()['trace'][:, 1])))
+   162	    if activity: out['activity'] = activity_orders(path, out['spatial_shift'], q['coef'])
+   163	    return out
+   164	
+   165	
+   166	def activity_orders(path, dspat, coef):
+   167	    """Orders 91, 90, 89 (Ca II K and H and the S-index side bands, blue CCD) and 54 (H-alpha, red CCD): flux, err, wave [4, 4076].
+   168	    No pixel flat is applied (the quartz lamp has too little blue light)."""
+   169	    from hires2 import extract2 as E
+   170	    z = np.load(os.path.join(HERE, 'ref', 'hires_activity.npz')); leg = np.polynomial.legendre; x = np.arange(4076.); u = 2 * x / 4075 - 1; F = []; S = []; W = []; ims = {}; sats = []
+   171	    for m, ccd, tc, wc in zip(z['order'], z['ccd'], z['trace'], z['wave']):
+   172	        if ccd not in ims: ims[ccd] = read(path, int(ccd))
+   173	        im, var, gpm, sat = ims[ccd]; cen = leg.legval(u, tc) + dspat
+   174	        for _ in range(2):      # small common correction of the trace from the light itself
+   175	            J = np.round(cen).astype(int)[:, None] + np.arange(-4, 5); D = im[np.arange(4076)[:, None], np.clip(J, 0, im.shape[1] - 1)]; b = np.median(D[:, [0, -1]]); P = np.clip(D - b, 0, None).sum(0)
+   176	            cen = cen + np.clip((P * np.arange(-4, 5)).sum() / max(P.sum(), 1) - np.mean(cen - np.round(cen)), -2, 2)
+   177	        f, e, _ = E.extract_order(im, var, gpm, cen); F.append(f); S.append(e); W.append(leg.legval(2 * (x - coef[0] - coef[1] * u - coef[2] * u * u) / 4075 - 1, wc))
+   178	        sats.append(float(sat[np.arange(4076)[:, None], np.clip(np.round(cen).astype(int)[:, None] + np.arange(-2, 3), 0, im.shape[1] - 1)].any(1).mean()))
+   179	    return dict(order=z['order'], flux=np.array(F, np.float32), err=np.array(S, np.float32), wave=np.array(W), saturated=np.array(sats))
+
+
+===== FILE: llm/facts/iodv/newtemplate.py (77 lines) =====
+     1	"""The star's own spectrum without the instrument blur ("template"), from exposures without iodine.
+     2	
+     3	Usual recipe of the iodine method (Butler et al. 1996; pyodine, Heeren et al. 2023):
+     4	 1. a hot, fast-rotating star seen through the iodine cell the same night has no sharp lines of its own, so the fit gives the
+     5	    instrument profile (LSF) and the wavelengths of every piece of spectrum;
+     6	 2. the star's exposure without iodine is sharpened with that profile (Jansson's method, with pyodine's settings).
+     7	The template is improved later from the star's own iodine nights (iodc/template.py)."""
+     8	import numpy as np
+     9	from . import core, data, pipeline
+    10	
+    11	ORDERS, WIDTH, NCHUNK, FIRST, OS, HALF = range(1, 14), 80, 48, 118, 10, 10      # 13 orders of 48 pieces; 10 template points per pixel; LSF half-width 10 px
+    12	
+    13	
+    14	def layout(wave, bvc, voff):
+    15	    """An empty (flux = 1) template on the pixel grid of an exposure."""
+    16	    o = np.repeat(np.array(list(ORDERS)), NCHUNK); p0 = np.tile(FIRST + WIDTH * np.arange(NCHUNK), len(ORDERS)); fine = np.arange(-(WIDTH // 2 + 9.5), WIDTH // 2 + 9.5 + .05, 1 / OS)
+    17	    x = p0[:, None] + WIDTH // 2 + fine; px = np.arange(wave.shape[1]); w = np.array([np.interp(a, px, wave[k]) for a, k in zip(x, o)]); mid = p0 + WIDTH // 2
+    18	    return data.Template(w0=wave[o, mid], w1=wave[o, mid + 1] - wave[o, mid], order=o, pix0=p0, bvc=float(bvc), voff=float(voff), wave=w, flux=np.ones_like(w)), x, fine
+    19	
+    20	
+    21	def hot_star_fit(obs, atlas, opt=None):
+    22	    """LSF parameters and wavelength line of every piece from a hot star seen through iodine. Uses the same model and limits as the velocity fit."""
+    23	    o = {**pipeline.DEFAULT, **(opt or {})}; tem = layout(obs.wave, 0, 0)[0]; ch = data.Chunks(obs, tem, dv=0.0); flux = ch.flux; med = np.median(flux, 1); cp = data.polyfit_rows(ch.pix, ch.cont); out = None
+    24	    m0, m1 = core.Model(*atlas, ('gauss',), osample=o['osample']), core.Model(*atlas, tuple(o['lsf']), osample=o['osample']); wv = data.polyfit_rows(ch.pix, ch.wave); fw = 4.0
+    25	    for m in (m0, m1):
+    26	        n = len(flux); p = np.zeros((n, m.np)); p[:, core.TEM] = 0; p[:, core.IOD] = 1; p[:, core.W0:core.W2] = wv; p[:, core.C0] = med; p[:, core.C1] = cp[:, 1] / cp[:, 0] * med
+    27	        ls = np.array([fw]) if m is m0 else pipeline.lsf_start(m, fw); p[:, core.LSF:] = ls; vary = np.ones(p.shape, bool); vary[:, [core.VEL, core.TEM, core.W2, core.C2]] = False
+    28	        lo, hi = np.full(p.shape, -np.inf), np.full(p.shape, np.inf); lo[:, core.IOD] = .1
+    29	        if m is m0: lo[:, core.LSF], hi[:, core.LSF] = 1.5, 8
+    30	        else: lo[:, core.LSF:], hi[:, core.LSF:] = ls - abs(ls) - .3, ls + abs(ls) + .3
+    31	        cs = core.ChunkSet(m, flux, np.sqrt(ch.good.astype(float)), tem.wave, tem.flux); r = pipeline._fit(cs, p, vary, lo, hi, flux, True, maxiter=200, ftol=1e-9)
+    32	        wv = np.stack([data.smooth_over_orders(r['p'][:, j], ch.order, ch.mid, 3) for j in (core.W0, core.W1)], 1); fw = float(np.nanmedian(r['p'][:, core.LSF])) if m is m0 else fw
+    33	    return dict(p=r['p'], wave=wv, model=m1, rms=np.nanstd(np.where(cs.sw > 0, r['model'] / flux - 1, np.nan), 1), iod=r['p'][:, core.IOD], fwhm=fw)
+    34	
+    35	
+    36	def lsf_curves(fit, x, smooth=5):
+    37	    """Normalised LSF of every piece on the grid x (pixels), averaged over neighbouring pieces of the order (running median, then mean)."""
+    38	    m = fit['model']; L = np.array([np.interp(x, m.x, m.lsf_eval(q[core.LSF:])) if np.isfinite(q).all() else np.full(len(x), np.nan) for q in fit['p']]); out = np.empty_like(L); n = NCHUNK
+    39	    for a in range(0, len(L), n):
+    40	        B = L[a:a + n]
+    41	        for i in range(n):
+    42	            s = B[max(0, i - smooth):i + smooth + 1]; out[a + i] = np.nanmedian(s, 0)
+    43	    out = np.clip(out, 0, None); return out / out.sum(1, keepdims=True)
+    44	
+    45	
+    46	def jansson(y, L, niter=1200, a=0.0, b=1.02, delta=0.2, tol=1e-6):
+    47	    """Row-by-row Jansson deconvolution with the re-blurred form and step used by pyodine."""
+    48	    n = y.shape[1]; h = L.shape[1] // 2; N = int(2 ** np.ceil(np.log2(n + 2 * h + 1))); K = np.fft.rfft(np.pad(L, ((0, 0), (0, N - L.shape[1]))), axis=1)
+    49	    conv = lambda z: np.fft.irfft(np.fft.rfft(z, N, axis=1) * K, N, axis=1)[:, h:h + n]
+    50	    y1 = conv(y); T = y1.copy(); live = np.arange(len(y)); chi = np.ones(len(y))
+    51	    for _ in range(niter):
+    52	        t = T + delta * (1 - np.abs(T - (a + b) / 2) * 2 / (b - a)) * (y1 - conv(conv(T))); c = np.std((y - t) ** 2, axis=1); T = t
+    53	        if (np.abs(chi / c - 1) < tol).all(): break
+    54	        chi = c
+    55	    return T
+    56	
+    57	
+    58	def make(hot, star, atlas, voff, opt=None):
+    59	    """hot: Obs of the hot star through iodine; star: Obs of the star without iodine, same night and set-up. Returns template, diagnostics."""
+    60	    fit = hot_star_fit(hot, atlas, opt); T, x, fine = layout(hot.wave, star.bvc, voff); pad = np.arange(-(HALF + 0.0), HALF + .05, 1 / OS)
+    61	    X = np.concatenate([x[:, :1] + np.arange(-HALF * OS, 0) / OS, x, x[:, -1:] + np.arange(1, HALF * OS + 1) / OS], 1); norm = star.flux / star.cont; px = np.arange(norm.shape[1])
+    62	    from scipy.interpolate import CubicSpline
+    63	    S = {k: CubicSpline(px, np.where(star.good[k], norm[k], np.interp(px, px[star.good[k]], norm[k][star.good[k]]))) for k in ORDERS}
+    64	    Y = np.array([S[k](np.clip(a, 0, px[-1])) for a, k in zip(X, T.order)]); L = lsf_curves(fit, pad); D = jansson(Y, L)[:, HALF * OS:-HALF * OS]
+    65	    w0, w1 = fit['wave'].T; bad = ~np.isfinite(D).all(1) | ~np.isfinite(w0); D[bad] = np.nan
+    66	    T = data.Template(w0=w0, w1=w1, order=T.order, pix0=T.pix0, bvc=T.bvc, voff=T.voff, wave=w0[:, None] + fine * w1[:, None], flux=np.clip(D, 0, 1.02))
+    67	    return T, dict(hot_rms=float(np.nanmedian(fit['rms'])), lsf_fwhm_px=fit['fwhm'], iodine_depth=float(np.nanmedian(fit['iod'])), unusable=int(bad.sum()))
+    68	
+    69	
+    70	def save(path, T, **meta):
+    71	    import json, os
+    72	    np.savez_compressed(path + '.tmp.npz', meta=json.dumps(meta), **{k: getattr(T, k) for k in ('w0', 'w1', 'order', 'pix0', 'bvc', 'voff', 'wave')}, flux=T.flux.astype(np.float32)); os.replace(path + '.tmp.npz', path)
+    73	
+    74	
+    75	def load(path):
+    76	    import json
+    77	    z = np.load(path); T = data.Template(**{k: (z[k].astype(float) if z[k].ndim else float(z[k])) for k in ('w0', 'w1', 'bvc', 'voff', 'wave', 'flux')}, order=z['order'], pix0=z['pix0']); return T, json.loads(str(z['meta']))
