@@ -1,0 +1,74 @@
+name: K2 false-alarm rate (free runners, no spend)
+# Push to the orphan branch k2fa-run only. Reads public K2SFF/EVEREST files from MAST at no more than 4 requests/s
+# per shard, 3 shards at a time. Star-level output is encrypted to tools/k2fa_pub.pem; logs hold counts only.
+on:
+  push:
+    branches: [k2fa-run]
+permissions:
+  contents: read
+concurrency:
+  group: k2fa
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: python3 -m pip install --quiet numpy==2.2.6 scipy==1.15.3 astropy==7.1.0 requests
+      - run: LIMIT=25 WORKERS=4 python3 tools/k2fa.py 15 0 24 /tmp/o && test "$(tail -1 /tmp/o/search.csv)" = END
+  run:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        campaign: [15, 14, 6]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: python3 -m pip install --quiet numpy==2.2.6 scipy==1.15.3 astropy==7.1.0 requests
+      - name: search and vet
+        run: WORKERS=4 timeout 310m python3 tools/k2fa.py ${{ matrix.campaign }} ${{ matrix.shard }} 12 /tmp/o
+      - name: encrypt
+        if: always()
+        run: |
+          set -eu
+          mkdir -p /tmp/o /tmp/up; cd /tmp/o
+          T="c${{ matrix.campaign }}_${{ matrix.shard }}"
+          python3 - "$T" <<'P'
+          import json, os, sys
+          end = lambda f, s: os.path.exists(f) and open(f).read().rstrip().endswith(s)
+          c = json.load(open('counts.json')) if os.path.exists('counts.json') else None
+          if c:
+              for k in ('hits', 'vetted', 'notvettable'): c.pop(k, None)
+              c['complete'] = end('search.csv', 'END') and end('vet.jsonl', '{"END": true}')
+              json.dump(c, open(f'/tmp/up/counts_{sys.argv[1]}.json', 'w'))
+          P
+          tar czf /tmp/data.tgz -C /tmp o
+          openssl rand -hex 32 > /tmp/k.bin
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/data.tgz -out /tmp/up/$T.tgz.enc -pass file:/tmp/k.bin
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/tools/k2fa_pub.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /tmp/k.bin -out /tmp/up/$T.key.enc
+          rm -rf /tmp/k.bin /tmp/data.tgz /tmp/o
+          ls -l /tmp/up
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k2fa-c${{ matrix.campaign }}-${{ matrix.shard }}
+          path: /tmp/up/
+          retention-days: 7
+          overwrite: true
+  check:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {path: /tmp/a, pattern: k2fa-*}
+      - run: python3 tools/check_counts.py /tmp/a '[15,14,6]' 12
