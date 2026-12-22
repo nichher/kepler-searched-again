@@ -1,0 +1,11 @@
+You are a hostile but fair referee for a paper that searches two short time series (0.88 d and 0.29 d, 12 d apart, about 2-minute cadence, public catalogue photometry of a space telescope in a very crowded field) for faint eclipsing binaries. You get the code of the light-curve builder and search. The method in words:
+- a star is detected if a box search (boxes 0.5, 1, 2 h) finds a dip with SNR >= 15 independently in both windows; baseline and noise come from the upper tail of the flux distribution (sigma = (P95-P80)/0.8035, baseline = P80 - 0.84 sigma); a three-component common-mode trend with iterative clipping is removed first;
+- the null is the same search on flipped light curves; catalogue artefacts make dips without brightenings, so cuts were tuned on 114 known eclipsing binaries: a 5-point running median must show the dip in both windows, a point-to-point noise test, no neighbour within 3" owning the dip, then a shape cut (skewness < -0.75 in window A, flipped/real SNR < 0.8);
+- purity: 50 random candidates checked in difference images; 43 show a point-like dip at the target in at least one window (fixed automated criteria), 25 of 50 in window B, 23 of 50 in both; 13 of 18 at the faint end;
+- completeness: 72,820 injected eclipses into raw fluxes before detrending; 0.68 detected and 0.40 kept for deep, half-covered eclipses;
+- periods by phase-dispersion minimisation on the two windows, quoted as P or 2P when a contrast threshold (set on 600 injections) is passed: 94% right on injections, 7 of 9 on known binaries.
+1. Review the code line by line for real bugs: selection on the dip itself in detrending or clipping, cross-match drift, frame rejection, sigma estimate for variable stars, off-by-one in windows, box SNR normalisation, duplicate handling. Severity, line number, concrete failure, smallest fix.
+2. Which of the statistical claims are not supported by the method as described? Consider tuning and testing on the same 114 binaries, "at least one window" as the purity criterion when the selection requires both windows, circularity of the flipped/real cut, look-elsewhere in the periods, and the size of the validation sample.
+3. The three cheapest checks that would most change a reader's confidence, with the numbers each outcome would give.
+4. One line: publish as is, after changes, or not.
+Show arithmetic. Do not pad.
