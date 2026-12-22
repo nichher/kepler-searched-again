@@ -1,0 +1,395 @@
+You are a hostile but fair referee for a paper that searches two short time series (0.88 d and 0.29 d, 12 d apart, about 2-minute cadence, public catalogue photometry of a space telescope in a very crowded field) for faint eclipsing binaries. You get the code of the light-curve builder and search. The method in words:
+- a star is detected if a box search (boxes 0.5, 1, 2 h) finds a dip with SNR >= 15 independently in both windows; baseline and noise come from the upper tail of the flux distribution (sigma = (P95-P80)/0.8035, baseline = P80 - 0.84 sigma); a three-component common-mode trend with iterative clipping is removed first;
+- the null is the same search on flipped light curves; catalogue artefacts make dips without brightenings, so cuts were tuned on 114 known eclipsing binaries: a 5-point running median must show the dip in both windows, a point-to-point noise test, no neighbour within 3" owning the dip, then a shape cut (skewness < -0.75 in window A, flipped/real SNR < 0.8);
+- purity: 50 random candidates checked in difference images; 43 show a point-like dip at the target in at least one window (fixed automated criteria), 25 of 50 in window B, 23 of 50 in both; 13 of 18 at the faint end;
+- completeness: 72,820 injected eclipses into raw fluxes before detrending; 0.68 detected and 0.40 kept for deep, half-covered eclipses;
+- periods by phase-dispersion minimisation on the two windows, quoted as P or 2P when a contrast threshold (set on 600 injections) is passed: 94% right on injections, 7 of 9 on known binaries.
+1. Review the code line by line for real bugs: selection on the dip itself in detrending or clipping, cross-match drift, frame rejection, sigma estimate for variable stars, off-by-one in windows, box SNR normalisation, duplicate handling. Severity, line number, concrete failure, smallest fix.
+2. Which of the statistical claims are not supported by the method as described? Consider tuning and testing on the same 114 binaries, "at least one window" as the purity criterion when the selection requires both windows, circularity of the flipped/real cut, look-elsewhere in the periods, and the size of the validation sample.
+3. The three cheapest checks that would most change a reader's confidence, with the numbers each outcome would give.
+4. One line: publish as is, after changes, or not.
+Show arithmetic. Do not pad.
+
+
+===== FILE: llm/facts/roman/ts_det.py (335 lines) =====
+     1	"""Roman commissioning time series, one detector: L4 per-exposure catalogs -> cross-matched light curves ->
+     2	frame rejection, ensemble zero point + common-mode detrend -> box search (BLS where the cadence allows, single-event
+     3	box scan otherwise) on the light curves and on flipped copies (false-alarm control) -> per-star diagnostics.
+     4	usage: ts_det.py PROG DET NAMES.txt OUTDIR [FILT]     (NAMES.txt: one L4 catalog name per line)
+     5	env: TS_WORKERS (BLS processes, default nproc), TS_MAXSTARS (debug), TS_INJ=1 (also inject-and-recover)"""
+     6	import sys,os,json,time,re,concurrent.futures as cf,multiprocessing as mp
+     7	import numpy as np
+     8	from datetime import datetime,timezone
+     9	from scipy.spatial import cKDTree
+    10	sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+    11	from rcat import fetch
+    12	prog,det,names,out=sys.argv[1],int(sys.argv[2]),sys.argv[3],sys.argv[4]; filt=sys.argv[5] if len(sys.argv)>5 else 'f146'
+    13	os.makedirs(out,exist_ok=True); T0=time.time()
+    14	def log(*a):
+    15	    print(f'[{time.time()-T0:7.0f}s]',*a,flush=True)
+    16	ns=[l.strip() for l in open(names) if re.search(rf'_wfi{det:02d}_{filt}_cat\.parquet$',l.strip())]
+    17	log(prog,det,filt,'catalogs',len(ns))
+    18	COLS=['ra_psf','dec_psf','psf_flux','psf_flux_err','aper04_flux','psf_flags']
+    19	FMIN=10**((31.4-float(os.environ.get('TS_MAGMAX','25.5')))/2.5)  # drop sources fainter than TS_MAGMAX (AB) to save memory
+    20	def get(n):
+    21	    try:
+    22	        d=fetch(prog,n,COLS)
+    23	        ok=np.isfinite(d['ra_psf'])&np.isfinite(d['dec_psf'])&np.isfinite(d['psf_flux'])&(d['psf_flux']>FMIN)
+    24	        r={k:d[k][ok].astype(np.float64 if k in('ra_psf','dec_psf') else np.int8 if k=='psf_flags' else np.float32) for k in COLS}
+    25	        r['psf_flags']=(d['psf_flags'][ok]!=0).astype(np.int8)
+    26	        r['meta']=d['meta']; r['n']=n; return r
+    27	    except Exception as e: return {'n':n,'err':str(e)[:80]}
+    28	cache=os.environ.get('TS_CACHE')
+    29	if cache and os.path.exists(cache): cats=list(np.load(cache,allow_pickle=True))
+    30	else:
+    31	    with cf.ThreadPoolExecutor(int(os.environ.get('TS_THREADS','32'))) as ex: cats=list(ex.map(get,ns))
+    32	    if cache: np.save(cache,np.array(cats,dtype=object),allow_pickle=True)
+    33	bad=[c['n'] for c in cats if 'err' in c]; cats=[c for c in cats if 'err' not in c]
+    34	log('fetched',len(cats),'failed',len(bad))
+    35	# ---- times: mid-exposure, BJD_TDB at the detector centre
+    36	from astropy.time import Time
+    37	import astropy.units as u
+    38	from astropy.coordinates import SkyCoord
+    39	from astropy.coordinates import EarthLocation
+    40	geo=EarthLocation.from_geocentric(0,0,0,unit=u.m)
+    41	tutc=Time([c['meta']['start_time'] for c in cats],format='isot',scale='utc',location=geo)+np.array([float(c['meta']['exposure_time']) for c in cats])/2*u.s
+    42	cen=SkyCoord(np.nanmedian(cats[0]['ra_psf'])*u.deg,np.nanmedian(cats[0]['dec_psf'])*u.deg)
+    43	bjd=(tutc.tdb+tutc.light_travel_time(cen)).jd  # Earth-centred (Roman at L2: <=5 s error)
+    44	o=np.argsort(bjd); cats=[cats[i] for i in o]; bjd=bjd[o]
+    45	qual=np.array([c['meta'].get('engineering_quality','OK')=='OK' for c in cats])
+    46	ptg=[(round(float(c['meta']['p_target_ra'])/0.02),round(float(c['meta']['p_target_dec'])/0.02),round(float(c['meta']['p_pa_v3'])/2)) for c in cats]
+    47	from collections import Counter
+    48	groups=[g for g,nn in Counter(ptg).most_common() if nn>=20]
+    49	log('pointing groups with >=20 epochs:',[(g,Counter(ptg)[g]) for g in groups])
+    50	def mag(f): return 31.4-2.5*np.log10(np.maximum(f,1e-3))
+    51	SEGS=[]
+    52	EBN=int(os.environ.get('TS_EBINJ','0')); EBP={}; EBLC={}
+    53	CLIP=os.environ.get('TS_DETREND','')=='clip'
+    54	SCANV=os.environ.get('TS_SCAN',''); SCAN2=SCANV in ('v2','v3')  # default: original unclipped projection
+    55	srows=[]; dlist=[]; injall=[]
+    56	COLNAMES=['ra','dec','mag','cov','rms','snr','P','t0','D','dep','snr_f','P_f','t0_f','D_f','dep_f','oddeven_sig','sec_sig','n_in','n_tr','se_snr','se_t0','se_D','se_dep','se_snr_f','se_t0_f','se_D_f','se_dep_f','group','i','ap']
+    57	summary=dict(prog=prog,det=det,filt=filt,ncat=len(ns),nfetched=len(cats),nfailed=len(bad),groups=[])
+    58	star_rows=[]; keep_lc={}
+    59	def box_scan(t,f,w,durs):
+    60	    """single-event box scan: max over centres and durations of the in-box mean deficit / its error."""
+    61	    best=(0,0,0,0)
+    62	    for D in durs:
+    63	        for tc in t:
+    64	            m=np.abs(t-tc)<D/2
+    65	            if m.sum()<3: continue
+    66	            dep=-np.average(f[m],weights=w[m]); err=1/np.sqrt(w[m].sum()); s=dep/err
+    67	            if s>best[0]: best=(s,dep,tc,D)
+    68	    return best
+    69	def pgrid(pmin,pmax,dmin,base):
+    70	    r=1+dmin/(3*base); n=int(np.log(pmax/pmin)/np.log(r))+1
+    71	    return pmin*r**np.arange(n)
+    72	BLS_G={}
+    73	def bls_idx(k):
+    74	    g=BLS_G; f=g['R'][k]; return bls_one((g['t'],f.astype(float),g['rms'][k]*np.ones(len(f))))
+    75	def bls_one(args):
+    76	    t,f,e=args
+    77	    from astropy.timeseries import BoxLeastSquares
+    78	    ok=np.isfinite(f)&np.isfinite(e)&(e>0)
+    79	    t,f,e=t[ok],f[ok],e[ok]
+    80	    if len(t)<50: return None
+    81	    base=t.max()-t.min(); res={}
+    82	    for sgn,key in ((1,'n'),(-1,'f')):
+    83	        y=1+sgn*(f-1); b=BoxLeastSquares(t,y,e); best=None
+    84	        for (p0,p1,durs) in SEGS:
+    85	            p0=max(p0,1.05*durs.max())
+    86	            if p1<=p0: continue
+    87	            r=b.power(pgrid(p0,p1,durs[0],base),durs,objective='snr')
+    88	            i=int(np.nanargmax(r.depth_snr))
+    89	            if best is None or r.depth_snr[i]>best[0]: best=(float(r.depth_snr[i]),float(r.period[i]),float(r.transit_time[i]),float(r.duration[i]),float(r.depth[i]))
+    90	        if best is None: return None
+    91	        snr,P,t0,D,dep=best; res[key]=dict(snr=snr,P=P,t0=t0,D=D,dep=dep)
+    92	        try:
+    93	            if True:  # same diagnostics for the real and the flipped light curve
+    94	                st=b.compute_stats(P,D,t0)
+    95	                de=np.array(st['depth_odd']); dv=np.array(st['depth_even'])
+    96	                res[key]['oddeven_sig']=float(abs(de[0]-dv[0])/np.hypot(de[1],dv[1])) if np.all(np.isfinite([de[1],dv[1]])) and de[1]>0 and dv[1]>0 else np.nan
+    97	                ph=np.array(st['depth_phased']); res[key]['sec_sig']=float(ph[0]/ph[1]) if np.isfinite(ph[1]) and ph[1]>0 else np.nan
+    98	                intr=np.abs(((t-t0+0.5*P)%P)-0.5*P)<D/2
+    99	                res[key]['n_in']=int(intr.sum()); res[key]['n_tr']=int(len(np.unique(np.round((t[intr]-t0)/P)))) if intr.any() else 0
+   100	
+   101	        except ValueError:
+   102	            res[key].update(oddeven_sig=np.nan,sec_sig=np.nan,n_in=-1,n_tr=-1)
+   103	    return res
+   104	for gidx,g in enumerate(groups):
+   105	    idx=[i for i,p in enumerate(ptg) if p==g and qual[i]]
+   106	    sub=[cats[i] for i in idx]; tt=bjd[idx]
+   107	    nrows=np.array([len(c['psf_flux']) for c in sub])
+   108	    r0=sub[int(np.argsort(nrows)[len(nrows)//2])]
+   109	    sel=(r0['psf_flags']==0)
+   110	    rra,rde=r0['ra_psf'][sel],r0['dec_psf'][sel]; cosd=np.cos(np.radians(np.median(rde)))
+   111	    tree=cKDTree(np.c_[rra*cosd,rde]); ns_=len(rra); ne=len(sub)
+   112	    F=np.full((ns_,ne),np.nan,np.float32); A=F.copy(); DX=F.copy(); DY=F.copy(); FL=np.zeros((ns_,ne),np.int8)
+   113	    for j,c in enumerate(sub):
+   114	        dist,ii=tree.query(np.c_[c['ra_psf']*cosd,c['dec_psf']],distance_upper_bound=0.08/3600)
+   115	        m=np.isfinite(dist)
+   116	        # keep closest match per reference star
+   117	        oo=np.argsort(dist[m])[::-1]; src=np.where(m)[0][oo]; tgt=ii[m][oo]
+   118	        F[tgt,j]=c['psf_flux'][src]; A[tgt,j]=c['aper04_flux'][src]
+   119	        DX[tgt,j]=((c['ra_psf'][src]-rra[tgt])*cosd*3.6e6).astype(np.float32); DY[tgt,j]=((c['dec_psf'][src]-rde[tgt])*3.6e6).astype(np.float32)
+   120	        FL[tgt,j]=(c['psf_flags'][src]!=0)
+   121	    for i_ in idx: cats[i_]=None
+   122	    del sub
+   123	    F[FL==1]=np.nan; A[FL==1]=np.nan; A[~(A>0)]=np.nan
+   124	    cov=np.isfinite(F).mean(1); med=np.nanmedian(F,1)
+   125	    well=np.where(cov>0.8)[0]
+   126	    if len(well)<20: log('group',g,'too few stars'); continue
+   127	    br=well[np.argsort(-med[well])][:max(20,len(well)//4)]
+   128	    br=br[5:] if len(br)>40 else br  # skip the very brightest (saturation)
+   129	    zp=np.nanmedian(F[br]/med[br,None],0)
+   130	    # frame rejection: zero point outliers and frames with few matches
+   131	    fm=np.isfinite(F[well]).mean(0)
+   132	    zr=np.abs(zp-np.nanmedian(zp))/(1.4826*np.nanmedian(np.abs(zp-np.nanmedian(zp)))+1e-9)
+   133	    goodf=(fm>0.7)&(zr<6)&np.isfinite(zp)
+   134	    blocks=np.cumsum(np.r_[0,np.diff(tt)>0.25])
+   135	    def detrend(F,br=br):
+   136	        med=np.nanmedian(F,1); zp=np.nanmedian(F[br]/med[br,None],0)
+   137	        Fn=(F/zp[None,:]/med[:,None]).astype(np.float32); Fn[:,~goodf]=np.nan
+   138	        # common-mode detrend: 3 PCA components from bright well-covered stars, per contiguous block
+   139	        R=Fn.copy()
+   140	        for bkk in np.unique(blocks):
+   141	            cc=np.where((blocks==bkk)&goodf)[0]
+   142	            if len(cc)<15: continue
+   143	            X=Fn[:,cc]-1; Xb=X[br]; vb=np.isfinite(Xb).all(1)
+   144	            if vb.sum()<10: continue
+   145	            u_,s_,vt=np.linalg.svd(Xb[vb]-Xb[vb].mean(1,keepdims=True),full_matrices=False); V=vt[:3]
+   146	            Xz=np.where(np.isfinite(X),X,0); coef=(Xz@V.T)/np.maximum((np.isfinite(X).astype(float)@(V.T**2)),1e-9)
+   147	            if CLIP:  # iteratively clipped fit: points >3 sigma below (eclipses) or >5 sigma above the model do not set the coefficients
+   148	                for _ in range(3):
+   149	                    rr=X-coef@V; sg=1.4826*np.nanmedian(np.abs(rr-np.nanmedian(rr,1,keepdims=True)),1,keepdims=True)
+   150	                    w=(np.isfinite(rr)&(rr>-3*sg)&(rr<5*sg)).astype(np.float32); del rr
+   151	                    coef=((Xz*w)@V.T)/np.maximum((w@(V.T**2)),1e-9); del w
+   152	            R[:,cc]=(X-coef@V+1).astype(np.float32)
+   153	            R[:,cc]/=np.nanmedian(R[:,cc],1)[:,None]
+   154	        return R,1.4826*np.nanmedian(np.abs(R-np.nanmedian(R,1)[:,None]),1)
+   155	    EBI=None
+   156	    if EBN:  # TS_EBINJ: eclipsing-binary injection into RAW fluxes (psf and aperture), same detrend/selection/search
+   157	        if gidx==0:
+   158	            rng=np.random.default_rng(1000+det); m0=mag(med); cand=np.where((cov>0.6)&np.isfinite(m0))[0]; pick=[]
+   159	            for lo in np.arange(16,23,0.5):  # stratified in magnitude
+   160	                cc=cand[(m0[cand]>=lo)&(m0[cand]<lo+0.5)]
+   161	                if len(cc): pick+=list(rng.choice(cc,min(len(cc),EBN//14),replace=False))
+   162	            pick=np.array(pick); n_=len(pick)
+   163	            Pq=np.exp(rng.uniform(np.log(0.25),np.log(30),n_)); Dq=np.exp(rng.uniform(np.log(1/24),np.log(8/24),n_)); Dq=np.minimum(Dq,0.25*Pq)
+   164	            EBP.update(ra=rra[pick],dec=rde[pick],P=Pq,D=Dq,t0=2461370+rng.uniform(0,1,n_)*Pq,dep=10**rng.uniform(np.log10(0.003),np.log10(0.6),n_),
+   165	                       sec=rng.uniform(0,1,n_),ing=rng.uniform(0.15,0.5,n_),res={})
+   166	            ii=pick; okm=np.ones(n_,bool)
+   167	        else:
+   168	            dd_,ii=tree.query(np.c_[EBP['ra']*cosd,EBP['dec']],distance_upper_bound=0.08/3600); okm=np.isfinite(dd_); ii=np.where(okm,ii,0)
+   169	        def ebmod(t):
+   170	            out=np.ones((len(ii),len(t)),np.float32)
+   171	            for k in range(len(ii)):
+   172	                P_,t0_,D_,a_=EBP['P'][k],EBP['t0'][k],EBP['D'][k],EBP['ing'][k]
+   173	                for ph0,dp in ((0.0,EBP['dep'][k]),(0.5,EBP['dep'][k]*EBP['sec'][k])):
+   174	                    x=np.abs(((t-t0_-ph0*P_+0.5*P_)%P_)-0.5*P_)/(D_/2)
+   175	                    out[k]*=(1-dp*np.clip((1-x)/a_,0,1)).astype(np.float32)
+   176	            return out
+   177	        Mi=ebmod(tt); nbr=len(br); brl=np.arange(nbr)
+   178	        Rpi,rpi=detrend(np.vstack([F[br],F[ii]*Mi]),brl); Rai,rai=detrend(np.vstack([A[br],A[ii]*Mi]),brl)
+   179	        Rpi,rpi,Rai,rai=Rpi[nbr:],rpi[nbr:],Rai[nbr:],rai[nbr:]
+   180	        ua=np.isfinite(rai)&((rai<rpi)|~np.isfinite(rpi)); Ri=np.where(ua[:,None],Rai,Rpi)
+   181	        ri=1.4826*np.nanmedian(np.abs(Ri-np.nanmedian(Ri,1)[:,None]),1)
+   182	        EBI=(ii,okm&(cov[ii]>0.6)&np.isfinite(ri)&(ri>0),Ri,ri,Mi); del Rpi,Rai
+   183	    Rp,rp=detrend(F); Ra,ra_=detrend(A); del A
+   184	    useap=np.isfinite(ra_)&((ra_<rp)|~np.isfinite(rp))
+   185	    R=np.where(useap[:,None],Ra,Rp); del Ra,Rp
+   186	    rms=1.4826*np.nanmedian(np.abs(R-np.nanmedian(R,1)[:,None]),1)
+   187	    use=np.where((cov>0.6)&np.isfinite(rms)&(rms>0))[0]
+   188	    mx=os.environ.get('TS_MAXSTARS')
+   189	    if mx: use=use[np.argsort(-med[use])][:int(mx)]
+   190	    dt=np.median(np.diff(tt)); span=tt.max()-tt.min(); nbk=len(np.unique(blocks[goodf]))
+   191	    # 1-h binned precision (within blocks)
+   192	    nb=max(1,int(round((1/24)/dt))) if dt<0.03 else 1
+   193	    gi={'group':str(g),'n_epochs':int(ne),'n_good':int(goodf.sum()),'span_d':float(span),'cadence_min':float(dt*1440),
+   194	        'n_blocks':int(nbk),'n_aper':int(useap.sum()),'n_ref':int(ns_),'n_lc':int(len(use)),'zp_mad':float(np.nanmedian(np.abs(zp-1)))}
+   195	    log('group',gi)
+   196	    # ---- search
+   197	    durs=np.array([0.5,1,2,3,4.5])/24
+   198	    dense=(goodf.sum()>=150)
+   199	    tg=tt[goodf]
+   200	    # single-event box scan for every star (running windows of k epochs; windows spanning a gap are skipped)
+   201	    def se_scan(Rs,rs,chunk=4000):
+   202	        if len(rs)>chunk:
+   203	            parts=[se_scan(Rs[a:a+chunk],rs[a:a+chunk]) for a in range(0,len(rs),chunk)]
+   204	            return {k:np.concatenate([q[k] for q in parts]) for k in (1,-1)}
+   205	        if SCAN2:  # v2 (p2p noise; rejected: flipped null explodes) / v3: one-sided baselines and noise from the upper (dips) or lower (flipped) tail
+   206	            Rf=Rs.astype(float); q=np.nanpercentile(Rf,[5,20,80,95],axis=1)
+   207	            if SCANV=='v2':
+   208	                rs=np.maximum(1.4826*np.nanmedian(np.abs(np.diff(Rf,axis=1)),1)/np.sqrt(2),1e-5); bh=np.nanpercentile(Rf,85,axis=1); bl=np.nanpercentile(Rf,15,axis=1); rsl=rs
+   209	            else:  # Gaussian-consistent: sigma=(P95-P80)/0.8035, base=P80-0.8416 sigma (mirror for flipped); unaffected while >=20% of points are out of eclipse
+   210	                rs=np.maximum((q[3]-q[2])/0.8035,1e-5); rsl=np.maximum((q[1]-q[0])/0.8035,1e-5); bh=q[2]-0.8416*rs; bl=q[1]+0.8416*rsl
+   211	            FZ={1:Rf/bh[:,None]-1,-1:Rf/bl[:,None]-1}; del Rf
+   212	        else: FZ={1:Rs.astype(float)-1}; FZ[-1]=FZ[1]; rsl=rs
+   213	        SG={1:rs,-1:rsl}; se={1:np.zeros((len(rs),4)),-1:np.zeros((len(rs),4))}; CW={}; CF={}
+   214	        for g_ in (1,-1):
+   215	            W=(np.isfinite(FZ[g_])/np.maximum(SG[g_],1e-6)[:,None]**2)
+   216	            CW[g_]=np.cumsum(np.c_[np.zeros(len(rs)),W],1); CF[g_]=np.cumsum(np.c_[np.zeros(len(rs)),W*np.where(np.isfinite(FZ[g_]),FZ[g_],0)],1)
+   217	        del FZ,W
+   218	        for D in durs[:3]:
+   219	            j0=np.arange(len(tg)); j1=np.searchsorted(tg,tg+D,side='left')  # window = epochs in [t_j, t_j+D)
+   220	            npts=j1-j0; okw=npts>=3
+   221	            for sgn in (1,-1):
+   222	                ws=CW[sgn][:,j1]-CW[sgn][:,j0]; valid=okw[None,:]&(ws>0)
+   223	                fs=CF[sgn][:,j1]-CF[sgn][:,j0]
+   224	                dep=np.where(valid,-fs/np.maximum(ws,1e-30),0); sg=dep*np.sqrt(ws)
+   225	                x=np.where(valid,sgn*sg,-np.inf); j=np.argmax(x,1); v=x[np.arange(len(rs)),j]
+   226	                B=se[sgn]; upd=v>B[:,0]
+   227	                tc=0.5*(tg[j]+tg[np.maximum(j1[j]-1,j)])
+   228	                B[upd]=np.c_[v[upd],sgn*dep[np.arange(len(rs)),j][upd],tc[upd],np.full(upd.sum(),D)]
+   229	        return se
+   230	    se=se_scan(R[use][:,goodf],rms[use])
+   231	    if EBI is not None:
+   232	        ii,oki,Ri,ri,Mi=EBI; SEI=se_scan(Ri[:,goodf],np.where(oki,ri,1.0)); sei=SEI[1]
+   233	        if os.environ.get('TS_EBLC'): EBLC[f'lc{gidx}']=Ri[:,goodf].astype(np.float32); EBLC[f't{gidx}']=tg.astype(np.float64); EBLC[f'fsnr{gidx}']=SEI[-1][:,0].astype(np.float32)
+   234	        ing=(Mi[:,goodf]<1-0.0001)
+   235	        lowi=Ri[:,goodf]<0.6; isoi=np.sum(lowi[:,1:-1]&~lowi[:,:-2]&~lowi[:,2:],1)/np.maximum(lowi.sum(1),1)
+   236	        # recovered dip must coincide with injected eclipse (primary or secondary)
+   237	        tcs=sei[:,2]; hit=np.array([bool(ing[k][np.argmin(np.abs(tg-tcs[k]))]) if tcs[k]>0 else False for k in range(len(ii))])
+   238	        EBP['res'][gidx]=dict(ok=oki.tolist(),mag=mag(med[ii]).tolist(),rms=ri.tolist(),se_snr=np.where(oki,sei[:,0],0).tolist(),se_dep=sei[:,1].tolist(),
+   239	            hit=hit.tolist(),n_in=ing.sum(1).tolist(),n_lo=lowi.sum(1).tolist(),iso=isoi.tolist(),span=[float(tg.min()),float(tg.max())])
+   240	        del EBI,Ri
+   241	    if os.environ.get('TS_INJ') and len(use)>50:
+   242	        rng=np.random.default_rng(det*100+gidx); ni=min(1500,len(use)); ii=rng.choice(use,ni,replace=False)
+   243	        dep_i=10**rng.uniform(-3.3,-1,ni); D_i=rng.choice([1/24,2/24],ni); P_i=rng.uniform(0.1,max(0.11,min(0.35,span/2)),ni); t0_i=tg.min()+rng.uniform(0,1,ni)*P_i
+   244	        if not dense: P_i=np.full(ni,np.inf); t0_i=rng.uniform(tg.min()+D_i/2,tg.max()-D_i/2)
+   245	        ph=np.where(np.isfinite(P_i)[:,None],((tg[None,:]-t0_i[:,None]+0.5*np.where(np.isfinite(P_i),P_i,1)[:,None])%np.where(np.isfinite(P_i),P_i,1)[:,None])-0.5*np.where(np.isfinite(P_i),P_i,1)[:,None],tg[None,:]-t0_i[:,None])
+   246	        Ri=R[ii][:,goodf]*(1-dep_i[:,None]*(np.abs(ph)<D_i[:,None]/2))
+   247	        sei=se_scan(Ri,rms[ii])[1]
+   248	        inj=dict(mag=mag(med[ii]).tolist(),rms=rms[ii].tolist(),dep=dep_i.tolist(),D=D_i.tolist(),P=P_i.tolist(),se_snr=sei[:,0].tolist(),
+   249	                 se_hit=[bool(np.any(np.abs((tc-t0_i[k]+0.5*P_i[k])%P_i[k]-0.5*P_i[k])<D_i[k]) if np.isfinite(P_i[k]) else abs(tc-t0_i[k])<D_i[k]) for k,tc in enumerate(sei[:,2])])
+   250	        if dense:
+   251	            SEGS=[(0.08,min(0.5,min(span/2,20.0)),np.array([0.5,1,1.5])/24)]
+   252	            BLS_G.update(R=Ri,t=tg,rms=rms[ii])
+   253	            with mp.Pool(int(os.environ.get('TS_WORKERS',os.cpu_count()))) as pool: ri=list(pool.imap(bls_idx,range(ni),chunksize=50))
+   254	            BLS_G.clear()
+   255	            inj['bls_snr']=[r['n']['snr'] if r else 0 for r in ri]; inj['bls_P']=[r['n']['P'] if r else 0 for r in ri]
+   256	        injall.append(inj)
+   257	    if dense:
+   258	        pmax=min(span/2,20.0)
+   259	        SEGS=[(0.08,min(0.5,pmax),np.array([0.5,1,1.5])/24)]+([(0.5,pmax,np.array([1,2,3,4.5])/24)] if pmax>0.5 else [])
+   260	        BLS_G.update(R=R[use][:,goodf],t=tg,rms=rms[use])  # inherited by the forked workers (no pickling of light curves)
+   261	        with mp.Pool(int(os.environ.get('TS_WORKERS',os.cpu_count()))) as pool: res=list(pool.imap(bls_idx,range(len(use)),chunksize=50))
+   262	        BLS_G.clear()
+   263	    else: res=[None]*len(use)
+   264	    SE=[{'n':dict(snr=se[1][k][0],dep=se[1][k][1],t0=se[1][k][2],D=se[1][k][3],P=np.nan),'f':dict(snr=se[-1][k][0],dep=se[-1][k][1],t0=se[-1][k][2],D=se[-1][k][3],P=np.nan)} for k in range(len(use))]
+   265	    def diag(i,ev,sgn):
+   266	        P,t0,D=ev['P'],ev['t0'],ev['D']
+   267	        if np.isfinite(P): intr=np.abs(((tg-t0+0.5*P)%P)-0.5*P)<D/2
+   268	        else: intr=np.abs(tg-t0)<D/2
+   269	        d={}
+   270	        if intr.sum()<2: return d
+   271	        dx=DX[i,goodf]; dy=DY[i,goodf]
+   272	        def sx(a):
+   273	            o_=np.isfinite(a)
+   274	            return (np.mean(a[intr&o_])-np.mean(a[~intr&o_]))/(np.std(a[~intr&o_])/np.sqrt(max((intr&o_).sum(),1))+1e-9) if (intr&o_).sum()>=2 and (~intr&o_).sum()>=5 else np.nan
+   275	        d['cen_sig']=float(np.hypot(sx(dx),sx(dy)))
+   276	        d['cen_shift_mas']=float(np.hypot(np.nanmean(dx[intr])-np.nanmean(dx[~intr]),np.nanmean(dy[intr])-np.nanmean(dy[~intr])))
+   277	        lf=lowfrac if sgn>0 else highfrac
+   278	        d['sys_frac']=float(np.nanmean(lf[intr])); d['sys_base']=float(np.nanmedian(lf))
+   279	        nbs=[]
+   280	        for j in tree.query_ball_point([rra[i]*cosd,rde[i]],3/3600):
+   281	            if j==i or not (rms[j]>0): continue
+   282	            fj=R[j,goodf]; ni=np.isfinite(fj[intr]).sum()
+   283	            if ni<2: continue
+   284	            dj=sgn*(np.nanmean(fj[~intr])-np.nanmean(fj[intr]))
+   285	            nbs.append([round(float(np.hypot((rra[j]-rra[i])*cosd,rde[j]-rde[i])*3600),2),round(float(mag(med[j])-mag(med[i])),2),float(dj),round(float(dj/(rms[j]/np.sqrt(ni))),1)])
+   286	        d['nbrs']=nbs
+   287	        return d
+   288	    lo_=np.zeros(goodf.sum()); hi_=np.zeros(goodf.sum()); nn_=np.zeros(goodf.sum())
+   289	    for a in range(0,len(use),4000):
+   290	        Z=(R[use[a:a+4000]][:,goodf]-1)/rms[use[a:a+4000],None]; lo_+=np.nansum(Z<-3,0); hi_+=np.nansum(Z>3,0); nn_+=np.isfinite(Z).sum(0)
+   291	    lowfrac=lo_/np.maximum(nn_,1); highfrac=hi_/np.maximum(nn_,1); del Z
+   292	    DIAG=float(os.environ.get('TS_DIAG_SNR','6'))
+   293	    for k,i in enumerate(use):
+   294	        r=res[k]; q=SE[k]
+   295	        nan=dict(snr=np.nan,P=np.nan,t0=np.nan,D=np.nan,dep=np.nan)
+   296	        n=r['n'] if r else nan; f_=r['f'] if r else nan
+   297	        srows.append([float(rra[i]),float(rde[i]),float(mag(med[i])),float(cov[i]),float(rms[i]),n['snr'],n['P'],n['t0'],n['D'],n['dep'],
+   298	                     f_['snr'],f_['P'],f_['t0'],f_['D'],f_['dep'],n.get('oddeven_sig',np.nan),n.get('sec_sig',np.nan),n.get('n_in',-1),n.get('n_tr',-1),
+   299	                     q['n']['snr'],q['n']['t0'],q['n']['D'],q['n']['dep'],q['f']['snr'],q['f']['t0'],q['f']['D'],q['f']['dep'],gidx,int(i),int(useap[i])])
+   300	        for ev,sgn,tag in ((n,1,'n'),(f_,-1,'f'),(q['n'],1,'se_n'),(q['f'],-1,'se_f')):
+   301	            if ev['snr']>=DIAG:
+   302	                dd=diag(i,ev,sgn); dd.update(kind=tag,group=gidx,i=int(i),ra=float(rra[i]),dec=float(rde[i]),mag=float(mag(med[i])),rms=float(rms[i]),**{k_:(float(v) if v==v else None) for k_,v in ev.items() if not isinstance(v,(list,dict))})
+   303	                dlist.append(dd)
+   304	    # keep light curves of the strongest events and the flipped-control top for inspection
+   305	    sn=np.array([max(r['n']['snr'] if r else 0,q['n']['snr']) for r,q in zip(res,SE)])
+   306	    top=list(np.argsort(-sn)[:150])
+   307	    KS=os.environ.get('TS_KEEP_SNR')   # optional: also keep every star whose single-event SNR >= this (times as BJD-2461000)
+   308	    if KS: top=sorted(set(top)|set(np.where(np.array([q['n']['snr'] for q in SE])>=float(KS))[0].tolist()))
+   309	    for k in top:
+   310	        i=use[k]; keep_lc[f'{g[0]}_{g[1]}_{i}']=np.c_[tg-(2461000 if KS else 0),R[i,goodf],DX[i,goodf],DY[i,goodf]].astype(np.float32)
+   311	    gi['bls']=bool(dense); summary['groups'].append(gi)
+   312	    # precision table
+   313	    m_=mag(med[use]); prec=[]
+   314	    for lo in np.arange(14,26,0.5):
+   315	        s=(m_>=lo)&(m_<lo+0.5)
+   316	        if s.sum()>=5:
+   317	            rb=np.nan
+   318	            if nb>1:
+   319	                Rg=R[use][s][:,goodf]; Rb=[]
+   320	                for bkk in np.unique(blocks[goodf]):
+   321	                    c_=np.where(blocks[goodf]==bkk)[0]; k_=len(c_)//nb
+   322	                    if k_>=3: Rb.append(np.nanmean(Rg[:,c_[:k_*nb]].reshape(len(Rg),k_,nb),2))
+   323	                if Rb:
+   324	                    Rb=np.concatenate(Rb,1); rb=float(np.nanmedian(1.4826*np.nanmedian(np.abs(Rb-np.nanmedian(Rb,1)[:,None]),1)))
+   325	            prec.append((float(lo+0.25),int(s.sum()),float(np.nanmedian(rms[use][s])),rb))
+   326	    gi['precision']=prec; gi['bin_n']=nb
+   327	json.dump(summary,open(f'{out}/summary.json','w'),indent=1)
+   328	np.savez_compressed(f'{out}/stars.npz',cols=np.array(srows,dtype=np.float64),names=np.array(COLNAMES))
+   329	json.dump(dlist,open(f'{out}/events.json','w'))
+   330	if injall: json.dump(injall,open(f'{out}/inj.json','w'))
+   331	if EBLC: np.savez_compressed(f'{out}/ebinj_lc.npz',**EBLC)
+   332	if EBN and EBP: json.dump({k:(v.tolist() if hasattr(v,'tolist') else v) for k,v in EBP.items()},open(f'{out}/ebinj.json','w'))
+   333	if os.environ.get('TS_ONLYINJ'): sys.exit(0)
+   334	np.savez_compressed(f'{out}/lc_top.npz',**keep_lc)
+   335	log('done stars',len(srows),'events',len(dlist))
+
+
+===== FILE: llm/facts/roman/rcat.py (43 lines) =====
+     1	"""Projected (column-subset) reads of public Roman L4 parquet catalogs over HTTP range requests."""
+     2	import io,os,sys,time
+     3	sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+     4	from httprange import get_range
+     5	import numpy as np,pyarrow.parquet as pq
+     6	BASE='https://stpubdata.s3.amazonaws.com/roman/public'
+     7	class RangeFile(io.RawIOBase):
+     8	    """Seekable read-only view of a remote object; every request is checked by httprange.get_range."""
+     9	    def __init__(s,url,tail=65536):
+    10	        s.url=url; s.pos=0; s.st={}
+    11	        b,s.size=get_range(url,suffix=tail,stats=s.st)
+    12	        s.tail=b; s.tail0=s.size-len(b)
+    13	    @property
+    14	    def nreq(s): return s.st.get('nreq',0)
+    15	    def _get(s,lo,hi): return get_range(s.url,lo,hi,size=s.size,stats=s.st)[0]
+    16	    def readable(s): return True
+    17	    def seekable(s): return True
+    18	    def tell(s): return s.pos
+    19	    def seek(s,o,wh=0):
+    20	        s.pos={0:o,1:s.pos+o,2:s.size+o}[wh]; return s.pos
+    21	    def read(s,n=-1):
+    22	        if n is None or n<0: n=s.size-s.pos
+    23	        lo,hi=s.pos,min(s.size,s.pos+n)
+    24	        if hi<=lo: return b''
+    25	        if lo>=s.tail0: b=s.tail[lo-s.tail0:hi-s.tail0]
+    26	        else: b=s._get(lo,hi-1)
+    27	        s.pos=hi; return b
+    28	    def readinto(s,buf):
+    29	        b=s.read(len(buf)); buf[:len(b)]=b; return len(b)
+    30	COLS=['ra_psf','dec_psf','psf_flux','psf_flux_err','aper04_flux','aper04_flux_err','psf_flags','image_flags','sharpness','psf_gof','x_psf','y_psf']
+    31	META=['roman.meta.exposure.start_time','roman.meta.exposure.exposure_time','roman.meta.exposure.engineering_quality',
+    32	      'roman.meta.exposure.data_problem','roman.meta.pointing.target_ra','roman.meta.pointing.target_dec','roman.meta.pointing.pa_v3']
+    33	def fetch(prog,name,cols=COLS):
+    34	    f=RangeFile(f'{BASE}/{prog}/L4/{name}')
+    35	    pf=pq.ParquetFile(f); m=pf.schema_arrow.metadata
+    36	    t=pf.read(columns=cols)
+    37	    d={c:np.asarray(t[c]) for c in cols}
+    38	    d['meta']={k.split('.')[-1] if 'pointing' not in k else 'p_'+k.split('.')[-1]:m[k.encode()].decode() for k in META if k.encode() in m}
+    39	    d['n']=name; d['nreq']=f.nreq
+    40	    return d
+    41	if __name__=='__main__':
+    42	    import sys,json
+    43	    t=time.time(); d=fetch(sys.argv[1],sys.argv[2]); print(len(d['psf_flux']),d['nreq'],d['meta'],round(time.time()-t,2))
