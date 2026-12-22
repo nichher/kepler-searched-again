@@ -1,0 +1,71 @@
+name: ctl-vet vetting of control rows on free runners (inputs and outputs encrypted)
+# Push to branch ctl-cpu that changes data/ctl/vet.conf (SHARDS, TAG). Each shard makes a throw-away RSA key, publishes the public half as an
+# artifact, waits for vd/<run>/<shard>/{in.enc,k.enc} on branch ctl-vetdrop (ciphertext only), vets with vetter v2.6.5, uploads encrypted results.
+on:
+  push:
+    branches: [ctl-cpu]
+    paths: [data/ctl/vet.conf]
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs: {shards: "${{ steps.m.outputs.shards }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: data/ctl/vet.conf, sparse-checkout-cone-mode: false}
+      - id: m
+        run: . data/ctl/vet.conf; [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 10 ] && echo "shards=$(seq 0 $((SHARDS - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+  vet:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy: {fail-fast: false, max-parallel: 10, matrix: {shard: "${{ fromJson(needs.setup.outputs.shards) }}"}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 765cb1a442e3ce0c95a56be3699015e41ba98ee3
+          path: vet
+          persist-credentials: false
+          sparse-checkout: |
+            tools/analysis
+            data/known
+      - name: Throw-away key
+        run: |
+          umask 077; mkdir -p "$RUNNER_TEMP/e" "$RUNNER_TEMP/pub"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/e/eph.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/e/eph.pem" -pubout -out "$RUNNER_TEMP/pub/eph_pub.pem"
+      - uses: actions/upload-artifact@v4
+        with: {name: "eph-${{ github.run_id }}-${{ matrix.shard }}", path: "${{ runner.temp }}/pub/eph_pub.pem", retention-days: 2}
+      - run: python3 -m pip install --quiet --break-system-packages numpy astropy scipy pandas matplotlib
+      - name: Wait for the input
+        timeout-minutes: 60
+        run: |
+          set -u; E=$RUNNER_TEMP/e; P=vd/$GITHUB_RUN_ID/${{ matrix.shard }}; umask 077
+          until git fetch -q --depth 1 origin ctl-vetdrop 2>/dev/null && git cat-file -e "FETCH_HEAD:$P/k.enc" 2>/dev/null; do sleep 30; done
+          git show "FETCH_HEAD:$P/k.enc" > "$E/k.enc"; git show "FETCH_HEAD:$P/in.enc" > "$E/in.enc"
+          openssl pkeyutl -decrypt -inkey "$E/eph.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$E/k.enc" -out "$E/k.txt"
+          openssl enc -d -aes-256-cbc -pbkdf2 -in "$E/in.enc" -out "$E/in.tgz" -pass "file:$E/k.txt"; tar xzf "$E/in.tgz" -C "$E"; rm -f "$E/k.txt" "$E/eph.pem"
+          echo "rows $(($(wc -l < "$E/in.csv") - 1))"
+      - name: Vet
+        timeout-minutes: 270
+        env: {VET_TRANSFORM: invert, OMP_NUM_THREADS: 1, OPENBLAS_NUM_THREADS: 1}
+        run: |
+          set -u; E=$RUNNER_TEMP/e; cd vet; mkdir -p "$E/lc" "$E/r"; n=$(nproc)
+          for i in 1 2 3 4 5; do python3 -c "import sys; sys.path.insert(0, 'tools/analysis'); import stellar_density as sd; sd.fetch_dr25_stellar('$E/lc/dr25_stellar.csv')" >/dev/null 2>&1 && break; sleep $((i * 20)); done
+          [ -s "$E/lc/dr25_stellar.csv" ] || { echo "::error::no stellar table"; exit 1; }
+          for i in $(seq 0 $((n - 1))); do awk -v n="$n" -v i="$i" 'NR == 1 || (NR - 2) % n == i' "$E/in.csv" > "$E/in$i.csv"
+            python3 tools/analysis/vet_periodic.py "$E/in$i.csv" --outdir "$E/o$i" --cache "$E/lc" --min-events 3 --known data/known/dr25_koi_ephem.csv --siblings "$E/sib.csv" > "$E/r/log$i" 2>&1 & done; wait
+          for i in $(seq 0 $((n - 1))); do for f in "$E/o$i"/*.csv; do [ -e "$f" ] && cp "$f" "$E/r/o$i-$(basename "$f")"; done; done; ls "$E/r" | wc -l
+      - name: Encrypt
+        if: always()
+        run: |
+          set -eu; umask 077; T=$RUNNER_TEMP; mkdir -p "$T/out"
+          [ "$(openssl pkey -pubin -in keys/cmb_pub.pem -outform DER | sha256sum | cut -c1-64)" = 891c848ca55eca43f1e59c2cc7ef9e59901ab8e519322aafcc98c115bd98d7c6 ]
+          tar czf "$T/d.tgz" -C "$T/e" r; openssl rand -hex 32 > "$T/k.txt"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$T/d.tgz" -out "$T/out/data.tgz.enc" -pass "file:$T/k.txt"
+          openssl pkeyutl -encrypt -pubin -inkey keys/cmb_pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$T/k.txt" -out "$T/out/k.bin.enc"; rm -f "$T/k.txt" "$T/d.tgz"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "vet-${{ github.run_id }}-${{ matrix.shard }}", path: "${{ runner.temp }}/out", retention-days: 30}
