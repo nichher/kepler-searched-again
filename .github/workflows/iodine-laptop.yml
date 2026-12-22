@@ -1,0 +1,65 @@
+name: iodine-c public HIRES nights (laptop runner)
+# Runs only on pushes to the branch iodine-laptop (never on pull requests). Public KOA frames; no secrets, read-only token.
+on:
+  push:
+    branches: [iodine-laptop]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 10
+    outputs:
+      batches: ${{ steps.p.outputs.batches }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - id: p
+        run: |
+          nproc; free -g | head -2; df -h "$RUNNER_TEMP" | tail -1; python3 --version
+          curl -sS -o /dev/null -m 30 -w 'KOA http %{http_code}\n' https://koa.ipac.caltech.edu/
+          echo "batches=$(python3 -c "import json;n=json.load(open('hires/run.json'));print(json.dumps([' '.join(n[i:i+3]) for i in range(0,len(n),3)]))")" >> "$GITHUB_OUTPUT"
+  nights:
+    needs: plan
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        batch: ${{ fromJson(needs.plan.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Python packages (own environment, kept between batches)
+        run: |
+          V=$HOME/.cache/iodine-venv
+          if [ ! -f "$V/ok" ]; then
+            rm -rf "$V"; python3 -m venv "$V.boot" || { python3 -m pip install --user --break-system-packages virtualenv && python3 -m virtualenv "$V.boot"; }
+            "$V.boot/bin/pip" install -q uv
+            "$V.boot/bin/uv" venv -q --python 3.13 "$V"
+            "$V.boot/bin/uv" pip install -q --python "$V/bin/python" pypeit==3.0.1 numpy==2.5.5 scipy==1.18.1 astropy==8.0.3 scikit-learn==1.10.0
+            touch "$V/ok"
+          fi
+          "$V/bin/python" --version
+      - name: Process the nights (each with one retry)
+        run: |
+          O=$RUNNER_TEMP/iodine; rm -rf "$O"; mkdir -p "$O/keep" "$O/logs"
+          export O P=$HOME/.cache/iodine-venv/bin/python OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
+          one() { for t in 1 2; do rm -rf "$O/$1"; if nice -n 19 "$P" hires/one_night.py "$1" "$O/$1" > "$O/logs/$1.$t.log" 2>&1; then
+              mkdir -p "$O/keep/$1"; cp "$O/$1"/result/* "$O/keep/$1/"; rm -rf "$O/$1"; echo "$1 ok after ${SECONDS}s"; return 0; fi
+              echo "$1 try $t failed"; tail -25 "$O/logs/$1.$t.log"; sleep 60; done; rm -rf "$O/$1"; return 1; }
+          export -f one
+          memjobs=$(awk '/MemAvailable/ { print int(($2/1024 - 2000) / 4000) }' /proc/meminfo); n=3; [ "$memjobs" -lt 3 ] && n=$memjobs; [ "$n" -lt 1 ] && n=1
+          echo "$n at a time"
+          printf '%s\n' ${{ matrix.batch }} | xargs -P "$n" -I{} bash -c 'one {}'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lap_${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/iodine/keep
+            ${{ runner.temp }}/iodine/logs
+          retention-days: 5
+      - if: always()
+        run: rm -rf "$RUNNER_TEMP/iodine"
