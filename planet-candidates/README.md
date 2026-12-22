@@ -58,7 +58,7 @@ python reproduce.py --lc-dir lightcurves --download
 
 This fetches the public light curves (about 60 MB), measures period, time and depth, and draws the figure. To predict a transit, add whole periods to `T0_BJD_TDB` in the table file. Times are Barycentric Julian Dates (TDB).
 
-In the table file, `depth_ppm` is the depth of the box model, `MES` is the detection strength in our search, and percentages in `*_68` columns are 68% ranges.
+In the table file, `depth_ppm` is the depth of the box model, `MES` is the detection strength in our search, and percentages in `*_68` columns are 68% ranges. `n_transits` is the number our search used; `reproduce.py` keeps some partly covered transits and prints slightly different counts.
 
 ## Found a mistake?
 
