@@ -47,10 +47,28 @@ jobs:
           gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
           g++ -O3 -march=native -std=c++17 -fopenmp -DFOLD_CPU -x c++ tools/kr_search.cu -x none build/kfold.o build/whiten.o -o build/kr_search -lfftw3 -lm
           ls build/mex build/mex_gapfill build/mex_kbonus | tr '\n' ' '
+      - name: Encrypted star list (LIST=drop), throw-away key
+        id: k
+        run: |
+          umask 077; . data/ctl/run.conf; [ "$LIST" = drop ] || exit 0; mkdir -p "$RUNNER_TEMP/e" "$RUNNER_TEMP/pub"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/e/eph.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/e/eph.pem" -pubout -out "$RUNNER_TEMP/pub/eph_pub.pem"; echo "drop=1" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.k.outputs.drop == '1'
+        with: {name: "eph-${{ github.run_id }}-${{ matrix.shard }}", path: "${{ runner.temp }}/pub/eph_pub.pem", retention-days: 2}
+      - name: Wait for the list
+        if: steps.k.outputs.drop == '1'
+        timeout-minutes: 60
+        run: |
+          set -u; E=$RUNNER_TEMP/e; P=vd/$GITHUB_RUN_ID/${{ matrix.shard }}; umask 077
+          until git fetch -q --depth 1 origin ctl-vetdrop 2>/dev/null && git cat-file -e "FETCH_HEAD:$P/k.enc" 2>/dev/null; do sleep 30; done
+          git show "FETCH_HEAD:$P/k.enc" > "$E/k.enc"; git show "FETCH_HEAD:$P/in.enc" > "$E/in.enc"
+          openssl pkeyutl -decrypt -inkey "$E/eph.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$E/k.enc" -out "$E/k.txt"
+          openssl enc -d -aes-256-cbc -pbkdf2 -in "$E/in.enc" -out "$E/in.tgz" -pass "file:$E/k.txt"; tar xzf "$E/in.tgz" -C "$E"; rm -f "$E/k.txt" "$E/eph.pem"
       - name: Search
         timeout-minutes: 335
         run: |
-          set -u; . data/ctl/run.conf; i=${{ matrix.shard }}
+          set -u; . data/ctl/run.conf; i=${{ matrix.shard }}; [ "$LIST" = drop ] && LIST=$RUNNER_TEMP/e/in.csv
           export KR_PASSES=6 KR_SES_PEAKS=0 CMB_PASSES=flip CMB_EXTRA_DURATIONS= CMB_FLIP_EXTRA= KR_GPU_LOCK_DIR=none
           [ "$SET" = lim ] && export KR_MIN_PERIOD=2 KR_MAX_PERIOD=64
           export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=$(( $(nproc) / WORKERS ))
