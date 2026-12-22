@@ -1,6 +1,6 @@
 #!/bin/bash
 # TESS FFI search of one shard of jobs on a CPU machine (free GitHub runner), run from the repo root after
-# build/kr_search_cpu is built. Job lines: "MODE TIC s1,s2,..." with MODE n (normal), f (flux flipped:
+# build/kr_search_cpu is built. Job lines: "MODE TIC s1,s2,..." with MODE n (normal), g (finished dump flipped), f (flux flipped:
 # false-alarm control), i:P:t0:depth:dur_h (injected box transit, BTJD t0) or p (pack: keep each band's binned
 # dump as $PACKDIR/TIC.bB.tgz, no search); sectors are QLP sectors.
 # Per job: download the QLP light curves from the public STScI S3 bucket, tools/tess/tess_dump.py, then
@@ -23,13 +23,16 @@ one() {   # $1 = job number, $2.. = job line
   # Unset: one search over everything, as before.
   local bands=${TESS_BANDS:-"0:0"} b=0 bd pmin pmax bmin bdur
   for bd in $bands; do b=$((b + 1)); IFS=: read -r pmin pmax bmin bdur <<< "$bd"
-    ( [ -n "$bmin" ] && export TESS_BIN_MIN=$bmin; [ -n "$bdur" ] && export TESS_DURATIONS=${bdur//\//,}
+    ( v=KR_ENV_BAND$b; [ -n "${!v:-}" ] && export ${!v}   # per-band settings
+      [ -n "$bmin" ] && export TESS_BIN_MIN=$bmin; [ -n "$bdur" ] && export TESS_DURATIONS=${bdur//\//,}
       [ "$pmin" != 0 ] && export KR_MIN_PERIOD=$pmin; [ "$pmax" != 0 ] && export KR_MAX_PERIOD=$pmax
       case $mode in
         f) export TESS_INVERT=1 ;;
         i:*) IFS=: read -r _ P E D H <<< "$mode"; export TESS_INJ="$P $E $D $H" ;;
       esac
       python3 -I $R/tools/tess/tess_dump.py $d/dump$b $tic $d/f/*.fits > $d/dump$b.txt 2>&1
+      # mode g: flip the finished dump (tools/tess/flip_dump.c), as the packed-dump control does
+      [ "$mode" = g ] && grep -q ' ok$' $d/dump$b.txt && { $R/build/flip_dump $d/dump$b || echo "star $tic fail flip" > $d/dump$b.txt; }
       if [ "$mode" = p ]; then   # pack only: keep the binned dump for a later (GPU) search, no search here
         if grep -q ' ok$' $d/dump$b.txt; then mkdir -p "$PACKDIR"
           tar czf "$PACKDIR/$tic.b$b.tgz" -C $d dump$b && echo "pack $tic ok bytes $(stat -c %s "$PACKDIR/$tic.b$b.tgz")" >> $d/res$b
