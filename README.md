@@ -5,12 +5,17 @@ against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target 
 search was not built to find.**
 
 [Results page](https://nichher.github.io/kepler-searched-again/) ·
+**[Planet candidates (22 Dec 2026)](planet-candidates/README.md)** ·
 [Signals and evidence](candidates/README.md) ·
 [Rules fixed before results](FREEZE.md) ·
 [Reproduce the top signal](https://nichher.github.io/kepler-searched-again/#reproduce)
 
 ![KIC 7287677: NASA candidate K04815.01 at 18.37 days and a new 24.25-day signal of interest on the same star](docs/media/hero.png)
 
+> **New (22 Dec 2026):** [seven planet candidates and one on hold](planet-candidates/README.md), each with the chance that it is not a planet
+> (8% for the best one, 49% for the weakest). None is confirmed. The odds come from searching 125,144 upside-down light curves. This
+> replaces the status of the same signals in the older text below.
+>
 > **Status (18 Dec 2026):** the top signal of interest is a 24.25-day, about Earth-sized
 > signal beside NASA candidate K04815.01 on KIC 7287677, in no NASA list. A false-alarm test on 17,856
 > noise-only stars (flipped or season-scrambled light curves) passed no signal under 50 days (a newer, larger check found noise passes at 36-46 days, so that result now holds only below about 30 days), so this one
