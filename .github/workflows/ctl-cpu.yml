@@ -1,0 +1,66 @@
+name: ctl-cpu inverted control searches on free runners (CPU; outputs encrypted)
+# Push to branch ctl-cpu that changes data/ctl/run.conf: LIST (star IDs), SET (lim: P 2-64 d | full), SHARDS, MINUTES, WORKERS.
+# scripts/combined_star.sh, inverted pass only (sign-flipped control data), CPU build of kr_search. No secrets, no spend.
+on:
+  push:
+    branches: [ctl-cpu]
+    paths: [data/ctl/run.conf]
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs: {shards: "${{ steps.m.outputs.shards }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: data/ctl/run.conf, sparse-checkout-cone-mode: false}
+      - id: m
+        run: . data/ctl/run.conf; [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 40 ] && echo "shards=$(seq 0 $((SHARDS - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+  shard:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJson(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal libfftw3-dev liblapack-dev libblas-dev bc time
+          python3 -m pip install --quiet --break-system-packages numpy astropy scipy pandas matplotlib
+      - name: Cache NASA code
+        uses: actions/cache@v4
+        with:
+          path: third_party/kepler-pipeline
+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+      - name: Build (mex, gap-fill and stitch shims, CPU kr_search)
+        run: |
+          scripts/get_nasa_code.sh > /dev/null
+          FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+          grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+          make mex gapfill-mex prefold-shims kbonus-mex build/whiten.o > build.log 2>&1 || { tail -30 build.log; exit 1; }
+          gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
+          g++ -O3 -march=native -std=c++17 -fopenmp -DFOLD_CPU -x c++ tools/kr_search.cu -x none build/kfold.o build/whiten.o -o build/kr_search -lfftw3 -lm
+          ls build/mex build/mex_gapfill build/mex_kbonus | tr '\n' ' '
+      - name: Search
+        timeout-minutes: 335
+        run: |
+          set -u; . data/ctl/run.conf; i=${{ matrix.shard }}
+          export KR_PASSES=6 KR_SES_PEAKS=0 CMB_PASSES=flip CMB_EXTRA_DURATIONS= CMB_FLIP_EXTRA= KR_GPU_LOCK_DIR=none
+          [ "$SET" = lim ] && export KR_MIN_PERIOD=2 KR_MAX_PERIOD=64
+          export KR_FAST_MEX=1 KR_GAPFILL_MEX=1 KR_GAPFILL_MODE=c OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=$(( $(nproc) / WORKERS ))
+          export SEARCH_TIMEOUT=10000 STOP_NEW=$(( $(date +%s) + MINUTES * 60 )) WORK_ROOT=$RUNNER_TEMP/w O=res/results/$STAGE/shard$i/live
+          mkdir -p "$O"
+          awk -v n="$SHARDS" -v i="$i" 'NF && (NR - 1) % n == i' "$LIST" | xargs -P "$WORKERS" -I{} bash -c 's=$(date +%s); bash scripts/combined_star.sh "$1" "$O" > /dev/null 2>&1; echo "star done rc $? $(( $(date +%s) - s )) s"' _ {}
+          echo "results $(ls "$O/stars" | wc -l)"
+      - name: Encrypt
+        if: always()
+        run: bash scripts/cmb_encrypt.sh /tmp/cmb_out res/results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "ctl-${{ github.run_id }}-${{ matrix.shard }}", path: /tmp/cmb_out, retention-days: 30}
