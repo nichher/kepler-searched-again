@@ -157,6 +157,9 @@ is fixed in [FREEZE.md](FREEZE.md), written before any pilot result.
   machines (see [Stretch goals](#stretch-goals-what-we-tried)). The background-stars runs, the NASA-code
   comparison and the vetter auto-improvement loop are described above.
 
+## Timing: Kepler-74 b runs early (preliminary)
+TESS sees Kepler-74 b 24, 34 and 43 minutes ahead of the Kepler schedule in 2021, 2022 and 2024. The cause is unknown. Times, limits and code: [`timing/kepler-74b`](timing/kepler-74b/README.md).
+
 ## Stretch goals: what we tried
 
 Beyond the main search we tried a number of side projects. Some worked, some did not; the main ones are listed
