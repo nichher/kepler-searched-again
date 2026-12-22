@@ -14,7 +14,7 @@ These are small, repeating dips in the light of eight stars that NASA's Kepler t
 | 11822200 | 41.05 | 1.2 | 34 | **49%** (21-82) | not run |
 | 7013575 | 3.046 | 0.7 | 322 | **46%** (40-52) | 50% |
 
-**On hold: KIC 5445873** (4.646 days, 1.5 times the size of Earth). Every third dip is about 2.5 times as deep as the rest (about 132 parts per million against 61 and 36), so the true orbit may be 13.94 days. We noticed this while preparing this page. The odds we had worked out assume 4.646 days, so we do not give any until this is settled. The star also probably has a close companion that Kepler cannot separate. If the planet orbits that companion, it is larger than listed.
+**On hold: KIC 5445873** (4.646 days, 1.5 times the size of Earth). Every third dip is about 2.5 times as deep as the rest (about 132 parts per million against 61 and 36), so the true orbit may be 13.94 days. We tested it: the data cannot tell the two orbits apart (likelihood ratio about 1), and neither simple answer fits well. In 1,478 trials, equal dips never came out this uneven by chance, yet at 13.94 days the dips in between should vanish and they do not (48 +- 13 parts per million). The odds we had worked out assume 4.646 days, so we give none. Kepler has no more data on this star; new space photometry of one deep and one shallow dip could settle it. The star also probably has a close companion that Kepler cannot separate. If the planet orbits that companion, it is larger than listed.
 
 The full numbers, with errors, are in [candidates.csv](candidates.csv).
 
