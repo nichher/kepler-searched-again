@@ -1,0 +1,42 @@
+name: foldspace pilot (free runners, method test; outputs encrypted)
+# Push to branch foldspace-run changing foldspace/run.conf. 8 shards. Logs carry only counts. No paid compute.
+on:
+  push:
+    branches: [foldspace-run]
+    paths: [foldspace/run.conf]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [t0, t1, k0, k1, k2, k3, k4]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: search
+        run: |
+          set -eu
+          sudo apt-get install -y -q --no-install-recommends python3-numpy python3-scipy python3-astropy > /dev/null
+          sudo mkdir -p /home/claude && sudo chown "$USER" /home/claude && cp -r foldspace /home/claude/foldspace && cd /home/claude/foldspace && gunzip data/b.txt.gz && mkdir -p data/lc
+          gcc -O3 -march=native -ffast-math -fno-finite-math-only -shared -fPIC -o src/lensc.so src/lensc.c -lm
+          gcc -O3 -march=native -ffast-math -shared -fPIC -o src/engine2.so src/engine2.c -lm
+          gcc -O3 -march=native -ffast-math -shared -fPIC -o src/fitc.so src/fitc.c -lm
+          s=${{ matrix.shard }}; i=${s:1}
+          case $s in t*) a="tess $((20 + i*500)) 500";; k*) a="kep $((6 + i*200)) 200";; esac
+          NP=$(nproc) timeout 6600 python3 src/run.py $a /tmp/res.jsonl > /tmp/log 2>&1 || true
+          echo "lines $(wc -l < /tmp/res.jsonl) errors $(grep -c '"err"' /tmp/res.jsonl || true) seconds $SECONDS"
+      - name: encrypt
+        if: always()
+        run: |
+          set -e; mkdir -p /tmp/o; cd /tmp/o; touch /tmp/res.jsonl; gzip -9 -c /tmp/res.jsonl > r.gz; openssl rand -hex 32 > k.bin
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in r.gz -out r.gz.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/foldspace/tess_pub.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in k.bin -out k.bin.enc
+          rm -f k.bin r.gz; ls -l
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "foldspace-${{ matrix.shard }}", path: "/tmp/o/*.enc", retention-days: 3}
