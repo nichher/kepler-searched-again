@@ -1,10 +1,11 @@
 """Fetch public Keck/HIRES raw frames from the Keck Observatory Archive, anonymously, one at a time with a pause. Restartable; prints counts only."""
-import os, sys, time, urllib.parse, urllib.request
+import os, shutil, sys, time, urllib.parse, urllib.request
 GET = 'https://koa.ipac.caltech.edu/cgi-bin/getKOA/nph-getKOA?return_mode=json&filehand='
 L = [l.split() for l in open(sys.argv[1])]; D = sys.argv[2]; os.makedirs(D, exist_ok=True); t0 = time.time(); new = size = bad = row = 0
 for i, (k, h) in enumerate(L):
     p = os.path.join(D, k + '.fits')
     if not os.path.exists(p):
+        if size > 9e9 or os.path.isdir('/mnt/c') and shutil.disk_usage('/mnt/c').free < 28e9: sys.exit(f'stopped at the disk limit ({new} fetched, {size / 1e9:.1f} GB)')
         for t in range(4):
             try:
                 time.sleep(0.5 if t == 0 else 20 * 2 ** t)
