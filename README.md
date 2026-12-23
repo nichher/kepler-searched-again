@@ -6,7 +6,7 @@ search was not built to find.**
 
 [Results page](https://nichher.github.io/kepler-searched-again/) ·
 **[Kepler planet candidates (22 Dec 2026)](planet-candidates/README.md)** · **[TESS planet candidates (23 Dec 2026)](tess-candidates/README.md)** ·
-[How the search works, and how far to trust it (5-page paper)](papers/methods/kepler_search_methods.pdf) ·
+[How the search works, and how far to trust it (6-page paper)](papers/methods/kepler_search_methods.pdf) ·
 [Signals and evidence](candidates/README.md) ·
 [Rules fixed before results](FREEZE.md) ·
 [Reproduce the top signal](https://nichher.github.io/kepler-searched-again/#reproduce)
