@@ -4,18 +4,26 @@ NASA's TESS telescope has watched the sky near the ecliptic poles for years. We 
 
 **They are candidates. None is confirmed as a planet.** Some may turn out to be brown dwarfs (objects between planets and stars) or other stars.
 
-*Status, 22 December 2026: not peer reviewed. Prepared with the help of an AI (Claude). Corrections are welcome.*
+*Status, 23 December 2026: not peer reviewed. Prepared with the help of an AI (Claude). Corrections are welcome.*
+
+> **Corrected on 23 December 2026 after an independent review of TIC 300240005.**
+> - **Transits:** 10 clean ones, plus 2 seen only in data with stray light (sectors 12 and 37). We had written 12.
+> - **Depth:** this page did not say which depth it gave. It is the depth at mid-transit, where the star's disk is brightest. We refitted four light curves in the same way and get 0.46 ± 0.04% (was 0.45 ± 0.07%). The planet's share of the star's disk, (Rp/R\*)², is smaller: 0.39 ± 0.035%. The reviewer's 0.384% is an average over the flat bottom. The table file now has both numbers.
+> - **Length:** 7.5 ± 0.3 hours from first to last contact (was 7.6 ± 0.4). **Size:** still 5.3 Earth radii, with a smaller error.
+> - **Position:** we had given no numbers. They are now [below](#where-the-dip-of-tic-300240005-comes-from) and in [centroids.csv](centroids.csv).
+> - **Neighbour in a list:** a star 76 arcseconds away is in a computer-made list of possible eclipsing stars. We had not said so. It is not the source.
+> - **The other five:** their depths are mid-transit depths too. Refits agree within the errors, but the depth of TIC 32089427 moved from 0.41% to 0.44%. No other size, period or date changed.
 
 | Star (TIC number) | Status | Orbit, days | Size, Earth = 1 | Dip | Length, hours | Transits seen | Heaviest it can be, Jupiter = 1 |
 |---|---|---|---|---|---|---|---|
-| 300240005 | **candidate** | 99.401 | 5.3 ± 0.5 | 0.45% | 7.6 | 12 | 23 |
+| 300240005 | **candidate** | 99.401 | 5.3 ± 0.4 | 0.46% | 7.5 | 10, and 2 in poor data | 23 |
 | 357127500 | **candidate** | 115.431 | 12.0 ± 0.7 | 1.6% | 9.2 | 7 | 15 |
 | 260003386 | **candidate** | 30.728 | 12.4 ± 0.9 | 0.25% | 12.1 | 34 | 25 |
-| 32089427 | **candidate, period uncertain** | 370.99 or 741.98 | 11.9 ± 0.7 | 0.41% | 22.5 | 3, and part of a 4th | 23 (or 12) |
+| 32089427 | **candidate, period uncertain** | 370.99 or 741.98 | 11.9 ± 0.7 | 0.44% | 22.5 | 3, and part of a 4th | 23 (or 12) |
 | 149253288 | weak | 80.678 | 11.5 ± 1.5 | 0.26% | 8.7 | 13 | 55 |
 | 229706495 | weak | 102.606 | 10.8 ± 0.7 | 1.1% | 8.8 | 8 | 64 |
 
-Jupiter is about 11 times as wide as Earth. The mass column uses Gaia DR4 velocities and positions together (see below). Objects above about 13 Jupiter masses are usually called brown dwarfs, and above about 80, stars.
+"Dip" is the depth at mid-transit. Jupiter is about 11 times as wide as Earth. The mass column uses Gaia DR4 velocities and positions together (see below). Objects above about 13 Jupiter masses are usually called brown dwarfs, and above about 80, stars.
 
 Positions, brightness, errors, star data and transit times are in [candidates.csv](candidates.csv).
 
@@ -26,8 +34,8 @@ Each panel stacks the transits of one star. Dots are averages of the data. The r
 ## Star by star
 
 **TIC 300240005, 99.40 days.** The smallest one, somewhat larger than Neptune, around a star cooler and smaller than the Sun.
-- For: 12 transits, none missing where the data are good. The dip comes from this star to within a few arcseconds. Its length fits a planet on a circular orbit. It is too small to be a star or a brown dwarf, unless another star's light hides part of the dip.
-- Against: the dip is shallow. Its depth differs between light curves (0.39% to 0.55%). Two of the 12 transits fall in poor data.
+- For: 10 clean transits, none missing where the data are good. The dip comes from this star, not from any neighbour that Gaia lists (numbers below). Its length fits a planet on a circular orbit. It is too small to be a star or a brown dwarf, unless another star's light hides part of the dip.
+- Against: the dip is shallow. The mid-transit depth runs from 0.42% to 0.49% between the four main light curves. A second, faint star too close for Gaia to separate could still be the source. Two more transits (sectors 12 and 37) fall in stray light and prove little.
 
 **TIC 357127500, 115.43 days.** About the size of Jupiter, around a star a little smaller than the Sun.
 - For: the clearest dip of all, with a flat bottom, on the star to within about 2 arcseconds. The mass limit is the tightest for a giant here.
@@ -48,6 +56,32 @@ Each panel stacks the transits of one star. Dots are averages of the data. The r
 **TIC 229706495, 102.61 days. Weak.**
 - For: 8 clear transits on the star.
 - Against: Gaia's velocities of this faint star jump around more than their errors allow (a 0.5% chance). That may be noise or a sign of a heavier companion. The velocities alone set no useful limit; the mass limit rests on Gaia's positions.
+
+## Where the dip of TIC 300240005 comes from
+
+For each transit we subtracted the pixels during the dip from the pixels around it. What is left is an image of the missing light. We then measured where it sits.
+
+| Transits | East, arcsec | North, arcsec | Do they agree with each other? |
+|---|---|---|---|
+| All 12 | +0.2 ± 0.8 | +0.9 ± 0.8 | yes, chi-squared 12.7 for 22 |
+| 10 clean | +0.2 ± 0.9 | +0.1 ± 0.9 | yes, chi-squared 8.4 for 18 |
+
+Zero is the star itself. One TESS pixel is 21 arcseconds.
+
+**Is the method right?** We ran it on two known false alarms, where a neighbour makes the dip. It pointed to the right neighbour both times: 0.5 arcseconds from it for TOI-2168 (neighbour 22.6 arcseconds away) and 2.2 arcseconds from it for TOI-916 (40 arcseconds away). So trust the position to about 2 arcseconds, not better.
+
+| Neighbour | Fainter by, magnitudes | Distance from the dip, in errors of 2.1 arcsec |
+|---|---|---|
+| 36.0 arcsec | 6.7 | 17 |
+| 54.3 arcsec, south-west | 2.5 | 26 |
+| 54.4 arcsec, north-east | 0.3 | 25 |
+| 76.4 arcsec | 0.0 (equal) | 35 |
+
+A second test compares how well each star explains the images. This star fits better than any of the four by at least 217 in chi-squared (about 15 sigma). The brighter neighbours show no matching dip of their own: the nearest bright one lost 0.06 ± 0.03% of its light, where it would need to lose about 1% to be the source. The star at 36 arcseconds is too faint anyway: even going fully dark it could not make this dip.
+
+**Depth against aperture.** The missing light levels off as the aperture grows, as it should for a dip on this star, while neighbours add steady light and make the dip look shallower: 0.44% in 1 pixel, 0.43% in 1.5, 0.39% in 2, 0.27% in 3 (averages over the dip, not corrected for the neighbours).
+
+**What this cannot rule out:** a star closer than about 1 to 2 arcseconds, which Gaia might not list. It could be the source, or hide part of the dip and make the planet look too small. Only sharp images or spectra can test that.
 
 ## On hold
 
@@ -122,10 +156,10 @@ So our checks throw away most real planets, and a missing star here means nothin
 
 ## Limits you should know
 
-- **What we cannot find:** small planets (the smallest one here, 5.3 Earth radii, only just passed our threshold), orbits below 30 days, planets with fewer than three transits in the data, and anything around fainter stars or away from the poles. Above 100 days, a trial recovered only 18 of 34 strong artificial planets, before the later checks.
+- **What we cannot find:** small planets (the smallest one here, about 5.3 Earth radii, only just passed our threshold), orbits below 30 days, planets with fewer than three transits in the data, and anything around fainter stars or away from the poles. Above 100 days, a trial recovered only 18 of 34 strong artificial planets, before the later checks.
 - **Two of the six came from a second pass.** After seeing the first results, we loosened one rule that had been rejecting known planets. TIC 357127500 and TIC 260003386 were found only then.
 - **New, as far as we can tell.** On 22 December 2026 we checked the TESS lists (TOI and CTOI), ExoFOP, the NASA Exoplanet Archive, the TESS mission's own detections at MAST, the variable-star index VSX, Gaia DR4 (at our periods and at twice our periods) and about 650 papers on arXiv. We found no earlier report of these signals. SIMBAD was offline, so we could not check it. Papers behind a paywall and private lists of other teams are not covered.
-- **Three of the stars are in another list.** TIC 357127500, 229706495 and 420175146 are among about 900,000 stars that Kostov et al. (2025) flagged by computer as possible eclipsing binaries and did not check. That list gives no periods. They are not in its checked catalogue.
+- **Three of the stars are in another list.** TIC 357127500, 229706495 and 420175146 are among about 900,000 stars that Kostov et al. (2025) flagged by computer as possible eclipsing binaries and did not check. That list gives no periods. They are not in its checked catalogue. TIC 300240005 is not in the list (checked by number and by position on 23 December 2026). Its neighbour TIC 300239996, 76 arcseconds away and equally bright, is.
 - **No follow-up yet.** As far as we know, nobody has taken spectra or sharp images of these stars to test the signals. An unseen companion star would make the planet larger than we say.
 - **Star sizes are estimates** from brightness, colour and Gaia distance.
 
@@ -136,9 +170,9 @@ pip install numpy astropy matplotlib
 python reproduce.py --lc-dir lightcurves --download
 ```
 
-This fetches the public QLP light curves (about 26 MB), fits period, time, depth and length, and draws the figure. Our table also uses TGLC light curves, our own from the TESS pixels, and a fuller transit model, so the numbers differ slightly. To predict a transit, add whole periods to `T0_BJD_TDB`. Times are Barycentric Julian Dates (TDB).
+This fetches the public QLP light curves (about 26 MB), fits period, time, depth and length, and draws the figure. Our table also uses TGLC light curves, our own from the TESS pixels, and a fuller transit model, so the numbers differ slightly. The program prints the average depth of a flat-bottomed dip. That is up to 15% less than the mid-transit depth in our table, because a star's disk is brighter in the middle. To predict a transit, add whole periods to `T0_BJD_TDB`. Times are Barycentric Julian Dates (TDB).
 
-In the table file, `n_transits` counts the transits good enough to time. The on-hold star 420175146 can be up to 26 minutes away from its predicted times.
+In the table file, `depth_ppm` is the depth at mid-transit, and `rp_over_rstar_squared_ppm` is the planet's share of the star's disk. Use the second one to work out a size. (It is usually the smaller of the two, but can be the larger one for a planet that crosses near the star's edge, such as TIC 149253288.) `n_transits` counts the transits good enough to time (for TIC 300240005, the clean ones). The on-hold star 420175146 can be up to 26 minutes away from its predicted times.
 
 ## Found a mistake?
 
