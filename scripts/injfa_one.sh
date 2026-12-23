@@ -54,6 +54,8 @@ with open(sys.argv[2], 'w', newline='') as fh:
         for d in kc.passes(lines.get(k, []), 6):
             if d['det']: w.writerow([k, d['ps'], d['P'], d['E'], d['dur']])
 PYS
+  # the star's own data span, for the coverage rule (file list only; a failure is logged and recorded as "span": null)
+  python3 "$HERE/injfa_rows.py" span "$VETDIR" "$KIC" > "$O/span.txt" 2>> "$O/err.txt" || rm -f "$O/span.txt"
   n=$(python3 "$HERE/injfa_rows.py" match "$VETDIR" "$O/cands.csv" "$O/spec.txt" "$O/vetin.csv" 2>> "$O/err.txt")
   if [ "${n:-0}" -gt 0 ]; then
     python3 "$HERE/injfa_vetcache.py" "$VETDIR" "$CACHE" "$KIC" "$O/spec.txt" >> "$O/err.txt" 2>&1
