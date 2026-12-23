@@ -1,0 +1,1 @@
+Pairs of Harvard plates (DASCH scans) exposed at the same moment by two cameras: is any short flash on both? The order of the pairs was fixed beforehand. Runs on our own computer; results are packed for checking before anything is said about them.
