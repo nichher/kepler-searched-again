@@ -31,7 +31,7 @@ search was not built to find.**
 
 | | |
 |---|---|
-| **Much cheaper** | ~$64-170 for all of DR25 on rented GPUs, against at least ~$36,000 for NASA's code unmodified under Octave (a lower bound) or ~$280-9,150 with a fast median-filter replacement (estimates below) |
+| **Much cheaper** | ~$64-170 for all of DR25 on rented GPUs, against at least ~$36,000 for NASA's code unmodified under Octave (a lower bound) or about $9,100 with its slowest parts replaced (estimates; see [the methods paper](papers/methods/kepler_search_methods.pdf)) |
 | **161 of 162** | confirmed planets recovered on the 10,000-star pilot (9,982 stars searched), judged by rules written before any result |
 | **Bit-identical** | gap filling matches NASA's code bit for bit; noise whitening to better than 1 part in 10^12 (Kepler-7) |
 | **11 bugs** | found in NASA's released search code, each with a test (table below) |
@@ -61,7 +61,7 @@ one rented GPU pod finishes **about 300 stars an hour**.
 |---|---|---|
 | 1 star | more than 6 CPU-hours, more than $0.18 (fast median filter: 167-5,489 s, $0.001-0.05) | ~12 s of pod time, ~$0.001 |
 | 100 stars (one pod) | more than 600 CPU-hours (more than ~22 hours on a 27-CPU pod, more than $18) | ~20 minutes, ~$0.08 |
-| 200,000 stars (all of DR25) | more than 1.2 million CPU-hours, more than ~$36,000 (fast median filter: ~$280-9,150) | ~670 pod-hours (~1.5 days on 20 pods), ~$170 (pilot rate: ~$64) |
+| 200,000 stars (all of DR25) | more than 1.2 million CPU-hours, more than ~$36,000 (slowest parts replaced: about $9,100) | ~670 pod-hours (~1.5 days on 20 pods), ~$170 (pilot rate: ~$64) |
 | 500,000 stars | more than 3 million CPU-hours, more than ~$90,000 (fast median filter: ~$700-23,000) | ~1,700 pod-hours (~3.5 days on 20 pods), ~$425 |
 
 About **2,000x faster** at the transit fold (the expensive step) and 20-100x at the other steps. Overall
