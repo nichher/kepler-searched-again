@@ -92,6 +92,9 @@ cmd_info() {
   api GET "instances?per_page=500" | jq -r '.instances[]? | "\(.label) \(.plan) \(.status) \(.region)"' | while read -r l p st r; do
     echo "$l $p $st $r monthly \$$(jq -r --arg p "$p" '[.plans[] | select(.id == $p)][0].monthly_cost // "?"' "$T/plans.json")"; done
   echo "(end of instance list)"
+  echo "== bare metal machines on the account now"
+  api GET "bare-metals?per_page=500" | jq -r '"count \(.bare_metals | length)", (.bare_metals[]? | "\(.label) \(.plan) \(.status) \(.region) \(.date_created)")' || echo "(bare metal list not readable)"
+  echo "== instance count (all cities)"; api GET "instances?per_page=500" | jq -r '"count \(.instances | length)  total \(.meta.total // "-")"'
   echo "== regions: which GPU (vcg-*) and big CPU plans are in stock now"
   : > "$T/instock.txt"
   for r in $(api GET "regions?per_page=500" | jq -r '.regions[].id'); do
