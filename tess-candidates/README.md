@@ -6,7 +6,7 @@ NASA's TESS telescope has watched the sky near the ecliptic poles for years. We 
 
 *Status, 23 December 2026: not peer reviewed. Prepared with the help of an AI (Claude). Corrections are welcome.*
 
-> **Corrected on 23 December 2026 after an independent review of TIC 300240005.**
+> **Corrected on 23 December 2026 after a second look at TIC 300240005 by a different AI assistant. No astronomer has reviewed it yet.**
 > - **Transits:** 10 clean ones, plus 2 seen only in data with stray light (sectors 12 and 37). We had written 12.
 > - **Depth:** this page did not say which depth it gave. It is the depth at mid-transit, where the star's disk is brightest. We refitted four light curves in the same way and get 0.46 ± 0.04% (was 0.45 ± 0.07%). The planet's share of the star's disk, (Rp/R\*)², is smaller: 0.39 ± 0.035%. The reviewer's 0.384% is an average over the flat bottom. The table file now has both numbers.
 > - **Length:** 7.5 ± 0.3 hours from first to last contact (was 7.6 ± 0.4). **Size:** still 5.3 Earth radii, with a smaller error.
