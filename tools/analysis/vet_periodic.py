@@ -119,6 +119,10 @@ windows there and no single window holding half its signal (ph05_n, ph05_nclip, 
 ph05-sparse); checks that could not be computed are named in warn (no-ph05, no-season, no-half); zero or
 non-finite noise gives no-data. Cutoffs: --phase05-min-frac, --phase05-min-sigma, --half-min-z,
 --season-max-p, --season-min-frac (defaults as v2.2); version and settings in metrics.csv column vet_cfg.
+v2.6.5 (fast-varying stars): a row with search MES >= 20 and >= 8 dips that fails the S/N test gets a second S/N after sine
+removal and AR whitening (snr_w; snr_w_drop1 without the strongest dip; snr_w_null = the rms it was calibrated with). Both
+>= --min-snr lift 'snr' / 'snr-clipped' (warning snr-whitened); every other test still applies. Rows it does not reach are
+unchanged. (Before this change the merge of #36 + #37 was sometimes called v2.6.5; its rows say v2.6.4.)
 """
 import argparse, csv, math, os, sys
 import numpy as np
@@ -256,6 +260,96 @@ def noise_per_window(res, oot, n, seg=None):
     means = v[:k * n].reshape(k, n).mean(1) if n > 1 else v
     red = 1.4826 * np.median(np.abs(means - np.median(means)))
     return max(white, red)
+
+
+WSNR_MIN_MES = 20.0     # whitened S/N fallback only for rows whose search MES is at least this ...
+WSNR_MIN_EVENTS = 8     # ... and with this many dips (3-5 dips: glitches in upside-down light curves passed)
+
+
+def remove_sines(t, y, use, nmax=60, amin=4.5):
+    """y (one quarter) minus up to nmax sinusoids, found and fitted on the cadences `use` only (never on the dips)"""
+    r = y.copy(); tt = t - t.mean(); span = np.ptp(t); L = 2 ** int(math.ceil(math.log2(8 * span / CAD)))
+    i = np.round((t - t.min()) / CAD).astype(int); fr = np.fft.rfftfreq(L, CAD)
+    ff = []; tu = tt[use]
+    if use.sum() < 200: return r
+    def fit(fs, target):
+        A = np.column_stack([np.ones(tu.size)] + [g(2 * np.pi * f * tu) for f in fs for g in (np.cos, np.sin)])
+        c = np.linalg.lstsq(A, target, rcond=None)[0]
+        return A @ c, c
+    for _ in range(nmax):
+        z = np.zeros(L); z[i[use]] = r[use] - np.mean(r[use]); p = np.abs(np.fft.rfft(z)); p[fr < 1.5 / span] = 0
+        j = int(np.argmax(p))
+        if p[j] < amin * np.sqrt(np.median(p ** 2) / math.log(2)): break
+        f = fr[j]; h = fr[1]                                # refine: 3 zooms on the Fourier power
+        for _z in range(3):
+            g = f + h * np.linspace(-1, 1, 5); g = g[g > 0]
+            pw = [np.abs(np.sum((r[use] - np.mean(r[use])) * np.exp(-2j * np.pi * q * tu))) for q in g]
+            f = g[int(np.argmax(pw))]; h /= 2.5
+        ff.append(f); m, c = fit([f], r[use])
+        r = r - (c[0] + c[1] * np.cos(2 * np.pi * f * tt) + c[2] * np.sin(2 * np.pi * f * tt))
+    if ff:                                                  # joint amplitudes at the end
+        m, c = fit(ff, y[use]); r = y - c[0]
+        for k, f in enumerate(ff): r = r - c[1 + 2 * k] * np.cos(2 * np.pi * f * tt) - c[2 + 2 * k] * np.sin(2 * np.pi * f * tt)
+    return r
+
+
+def _whiten(t, res0, qt, i, n, out, nar):
+    """sine-cleaned scaled series, noise per cadence, AR(nar) coefficients and good cadences; everything fitted on ~out"""
+    from scipy.linalg import solve_toeplitz
+    ok = np.isfinite(res0); res = res0.copy()
+    for q in np.unique(qt):
+        m = (qt == q) & ok
+        if m.sum() > 200: res[m] = remove_sines(t[m], res[m], ~out[m])
+    y = np.zeros(n); g = np.zeros(n, bool); oot = np.zeros(n, bool); s = np.full(n, 1.0)
+    for q in np.unique(qt):
+        m = (qt == q) & ok & ~out
+        if m.sum() < 5 * nar: ok = ok & (qt != q); continue
+        s[i[qt == q]] = max(1.4826 * np.median(np.abs(res[m] - np.median(res[m]))), 1e-12)
+    y[i[ok]] = res[ok] / s[i[ok]]; g[i[ok]] = True; oot[i[ok & ~out]] = True
+    if oot.sum() < 20 * nar: return None
+    L = 2 ** int(math.ceil(math.log2(2 * n))); yo = np.where(oot, np.clip(y, -5, 5), 0.0)
+    ac = lambda v: np.fft.irfft(np.abs(np.fft.rfft(v, L)) ** 2, L)[:nar + 1]
+    r = ac(yo) / np.maximum(ac(oot.astype(float)), 1.0); r[0] *= 1.0001
+    return y, s, solve_toeplitz(r[:-1], r[1:]), g
+
+
+def whitened_snr(t, res, qt, ph, epn, mask, P, dur, nar=96, nnull=8):
+    """(snr_w, snr_w_drop1, null_rms): S/N of the box after sine removal and AR whitening, for a star that varies within hours.
+    snr_w_drop1: without the strongest event. The error is the rms of the same box at up to nnull empty phases, and each empty
+    window is first cut out of the sine fit and the noise model exactly as the dip is: the sines are extrapolated across the
+    dip, so windows left in the fit are too quiet (review 2026-12-23: rms 2.0 at dip-free phases instead of 1)."""
+    from scipy.signal import lfilter
+    i = np.r_[0, np.cumsum(np.maximum(1, np.round(np.diff(t) / CAD))).astype(int)]; n = int(i[-1]) + 1
+    pp = np.zeros(n); pp[i] = ph; ev = np.full(n, -10 ** 9); ev[i] = epn
+    def z(w, sel, use):
+        y, s, a, _ = w; F = lambda v: lfilter(np.r_[1.0, -a], [1.0], v)
+        fb = F(np.where(sel & use, -1.0 / s, 0.0)); fy = F(np.where(use, y, 0.0)); p = np.sum(fb ** 2)
+        return float(np.sum(fb * fy) / math.sqrt(p)) if p > 0 else np.nan
+    w = _whiten(t, res, qt, i, n, mask, nar)
+    if w is None: return np.nan, np.nan, np.nan
+    g = w[3]; full = g & (np.abs(pp) < 0.5 * dur); base = z(w, full, g)
+    best, nb = -np.inf, None; y, s, a, _ = w; F = lambda v: lfilter(np.r_[1.0, -a], [1.0], v); fy = F(np.where(g, y, 0.0))
+    for e in np.unique(ev[full]):
+        m = np.flatnonzero(full & (ev == e)); lo, hi = m[0], min(n, m[-1] + nar + 1); b = np.zeros(hi - lo); b[m - lo] = -1.0 / s[m]; fb = F(b)
+        v = float(np.sum(fb * fy[lo:hi]) / math.sqrt(np.sum(fb ** 2)))
+        if v > best: best, nb = v, e
+    if nb is None: return np.nan, np.nan, np.nan
+    d1 = z(w, full & (ev != nb), g & ~(full & (ev == nb)))
+    k = min(nnull, int((P - 4 * dur) / (0.75 * dur)) + 1) if P > 4 * dur else 0
+    if k < 3: return np.nan, np.nan, np.nan
+    fs = np.linspace(2 * dur, P - 2 * dur, k); per = max(1, int(0.05 * P / dur)); nz = []
+    for b0 in range(int(math.ceil(k / per))):
+        grp = fs[b0::int(math.ceil(k / per))]                       # windows far apart share one refit (<= 10 % of the orbit cut)
+        d_ = [np.abs((ph - f + 0.5 * P) % P - 0.5 * P) for f in grp]
+        out = mask | np.any([x < dur for x in d_], axis=0)
+        wk = _whiten(t, res, qt, i, n, out, nar)
+        if wk is None: continue
+        tr = np.zeros(n, bool); tr[i] = mask
+        for x in d_:
+            xx = np.full(n, np.inf); xx[i] = x; v = z(wk, wk[3] & (xx < 0.5 * dur), wk[3] & ~tr)
+            if np.isfinite(v): nz.append(v)
+    c = max(1.0, math.sqrt(np.mean(np.square(nz)))) if len(nz) >= 3 else np.nan
+    return base / c, d1 / c, c
 
 
 NULL_PHASES = (0.2, 0.35, 0.65, 0.8)
@@ -622,7 +716,7 @@ def centroid_on_sky(lc, t, qt, mask, intr, oot, win, nin, res, depth_ref=None, f
     return out
 
 
-def vet(c, files, others=(), _lc=None, _sub=False):
+def vet(c, files, others=(), _lc=None, _sub=False, min_snr=7.0):
     P = float(c['period_d']); ep = float(c['epoch_mjd']); dur = float(c['duration_h']) / 24
     raw = _lc if _lc is not None else load_lc(files)
     lc = dict(raw)
@@ -761,6 +855,16 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     wr = 1 / e_raw[keep] ** 2
     # full precision here: the verdict applies its threshold to the raw value, the CSV writer rounds (review finding 6)
     out['snr_clip'] = float(np.sum(wr * d[keep]) / np.sum(wr) * math.sqrt(np.sum(wr)))
+    # strong search signal, weak box S/N: a fast-variable star; repeat the S/N with the star's own variation removed
+    try:
+        mes = float(c.get('mes') or np.nan)
+    except (TypeError, ValueError):
+        mes = np.nan
+    if not _sub and mes >= WSNR_MIN_MES and len(tr) >= WSNR_MIN_EVENTS and not (out['snr'] >= min_snr and out['snr_clip'] >= min_snr):
+        try:
+            out['snr_w'], out['snr_w_drop1'], out['snr_w_null'] = whitened_snr(t, res, qt, ph, epn, mask, P, dur)
+        except np.linalg.LinAlgError:                      # singular noise model: no rescue, the other tests still count
+            pass
     if _sub:
         # phase-0.5 box for the parent: the same clip as the transit, the snr on the unfloored errors (as
         # 'snr'), and the largest single event's share of the box's own sign (a brightening counts too)
@@ -1122,7 +1226,7 @@ def vet(c, files, others=(), _lc=None, _sub=False):
     return out, dict(ph=ph, res=res, phase=phase, tr=tr, depth=depth, dur=dur, P=P, sec=best, odd=odd)
 
 
-VERSION = '2.6.4'
+VERSION = '2.6.5'
 
 
 def welch_dof(e1, n1, e2, n2):
@@ -1336,7 +1440,9 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     g = lambda k: o.get(k, np.nan)
     s2 = g('null_chi2red'); scale = max(1.0, s2) if np.isfinite(s2) else 1.0
     if not np.isfinite(g('null_chi2red')): warn.append('no-null-calibration')   # scale fell back to 1 (MAI-2 review 5)
-    if not g('snr') >= min_snr: f.append('snr')
+    w_ok = g('snr_w') >= min_snr and g('snr_w_drop1') >= min_snr      # NaN (not computed) = no rescue
+    if w_ok: warn.append('snr-whitened')
+    if not g('snr') >= min_snr and not w_ok: f.append('snr')
     if o['n_tr'] < min_events: f.append('few-transits')
     # odd/even (v2.6, MAI-2 review 2): 'emp' judges the Welch t of the per-class scatter by its p-value (odd_even_p_emp
     # < the 3-sigma two-sided tail); v2.5 rows without it keep odd_even_sig_emp >= 3; where the per-class value is not
@@ -1403,7 +1509,8 @@ def verdict(o, min_events, min_snr=7.0, cuts=None):
     sc = g('snr_clip')
     if not np.isfinite(sc):
         (warn if cu.get('legacy') else f).append('no-snr-clip')
-    elif not sc >= min_snr: f.append('snr-clipped')
+    elif not sc >= min_snr:
+        if not w_ok: f.append('snr-clipped')
     elif cu.get('snr_mode', SNR_MODE) == 'cal' and not sc / math.sqrt(scale) >= min_snr: f.append('snr-calibrated')
     if cu.get('kbonus'):
         # KBonus background sources: the SAP aperture is mostly the bright neighbour, so the SAP/PSF depth ratio
@@ -1635,7 +1742,7 @@ def main():
             others = known.get(str(int(c['kic'])), ())
             if sibs:
                 others = tuple(others) + sibling_others(sibs, c)
-            o, p = vet(c, fetch(int(c['kic']), a.cache), others)
+            o, p = vet(c, fetch(int(c['kic']), a.cache), others, min_snr=a.min_snr)
             if stellar is not None:
                 o.update(density_columns(stellar.get(int(float(c['kic']))), o.get('period_d', np.nan), o.get('duration_h', np.nan), o.get('depth_ppm', np.nan)))
             verdict(o, a.min_events, a.min_snr, cuts)

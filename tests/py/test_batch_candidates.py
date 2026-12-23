@@ -13,7 +13,7 @@ AN = os.path.join(ROOT, 'tools', 'analysis')
 
 
 def run(*cmd):
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(cmd, check=True, env=dict(os.environ, KR_NO_LISTING='1'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def rows(path):

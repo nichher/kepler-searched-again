@@ -216,9 +216,10 @@ cands = []; at_known = 0
 for k in stars:
     if status.get(k, ['missing'])[0] != 'ok': continue
     known = tces.get(k, []) + kois.get(k, [])
+    span = kc.lazy_span(k)                                   # v2.6.5: coverage over the quarters this star has
     for d in kc.passes(lines.get(k, []), a.passes):
         if not d['det']: continue
-        if any(kc.match(t, d) for t in known): at_known += 1; continue    # same signal, its harmonic, or same period
+        if any(kc.match(t, d, span) for t in known): at_known += 1; continue    # same signal, its harmonic, or same period
                                                                           # at another phase (e.g. a secondary eclipse)
         robust = d['nev'] >= 3 and d['mes_wo'] >= 7.1 and (math.isnan(d['mes_unmasked']) or d['mes_unmasked'] >= 7.1)
         cands.append(dict(kic=k, pass_=d['ps'], period_d=d['P'], epoch_mjd=d['E'], duration_h=d['dur'], mes=d['mes'], events=d['nev'],

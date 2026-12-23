@@ -44,6 +44,15 @@ def _get(url, tries=6):
         time.sleep(min(60, 2 ** i) + 0.1 * i)
 
 
+def list_files(kic):
+    """names of a star's long-cadence light-curve files in the archive (listing only, no download)"""
+    kp = f'{kic:09d}'; pre = f'kepler/public/lightcurves/{kp[:4]}/{kp}/'
+    xml = _get(f'{S3}/?list-type=2&prefix={pre}', tries=3).decode()
+    if '<IsTruncated>false</IsTruncated>' not in xml:
+        raise IOError(f'S3 listing for {kic} truncated or malformed')
+    return sorted(set(re.findall(rf'<Key>{re.escape(pre)}(kplr{kp}-\d+_llc\.fits)</Key>', xml)))
+
+
 def fetch(kic, cache):
     """All long-cadence FITS of a star. The cache is trusted only when a manifest written after a complete,
     untruncated S3 listing and full download says so; downloads go to a per-process temp name and are
