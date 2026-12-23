@@ -16,7 +16,13 @@ timeout 600 cloud-init status --wait > /dev/null 2>&1 || true
 systemctl stop unattended-upgrades apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
 for i in $(seq 1 60); do fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock > /dev/null 2>&1 || break; sleep 5; done
 for a in 1 2 3 4; do apt-get update -q > /root/apt.log 2>&1 && break; sleep $((15 * a)); done
-apt-get install -y -q --no-install-recommends build-essential pciutils wget ca-certificates >> /root/apt.log 2>&1 || { phase "done apt-failed"; exit 1; }
+# a failed install is tried again (run 51267179288 lost its stage to one failure 7 s into setup)
+for a in 1 2 3 4 5; do
+  apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends build-essential pciutils wget ca-certificates >> /root/apt.log 2>&1 && break
+  tail -5 /root/apt.log
+  [ $a = 5 ] && { phase "done apt-failed"; exit 1; }
+  sleep $((20 * a)); dpkg --configure -a >> /root/apt.log 2>&1; apt-get update -q >> /root/apt.log 2>&1
+done
 lspci | grep -i nvidia
 if ! nvidia-smi > /dev/null 2>&1; then
   phase driver

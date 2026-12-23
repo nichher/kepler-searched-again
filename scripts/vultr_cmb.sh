@@ -275,7 +275,7 @@ poll_() {   # until the run is done or the wrap-up time; a timeline of result co
     else
       miss=0; read -r n s phase <<< "$ph"; echo "$(date +%s) $n $s $phase" >> "$D/timeline.txt"
       [ "$phase" != "$last" ] && { echo "$(date -u +%T) phase: $phase"; timeout 60 ssh "${SSHO[@]}" "root@$VM_IP" "tail -n 8 /root/vm.log" 2> /dev/null | sed 's/^/  vm: /'; last=$phase; }
-      case "$phase" in done*) echo "VM finished: $phase ($n results)"; return 0;; esac
+      case "$phase" in done*) echo "VM finished: $phase ($n results)"; [ "${n:-0}" -gt 0 ] || { echo "::error::the VM finished without any result"; return 1; }; return 0;; esac
       if [ $(( $(date +%s) - lastpull )) -ge 300 ] && [ "${n:-0}" -gt 0 ]; then pull "$D"; lastpull=$(date +%s); fi
     fi
     sleep 60
