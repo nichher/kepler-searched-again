@@ -1,6 +1,6 @@
-name: iodine-c v3 on the laptop
+name: iodine-c on the laptop, why some velocities follow the Earth
 # Runs only on pushes to the branch iodine-pilot (never on pull requests). Public archive spectra; no secrets, read-only token.
-# Results per star leave the machine only encrypted.
+# Works on the nights that the second batch left in ~/iodine-pilot2 (nothing there is changed). Results per star leave the machine only encrypted.
 on:
   push:
     branches: [iodine-pilot]
@@ -8,55 +8,47 @@ permissions:
   contents: read
 concurrency: iodine-pilot
 env:
-  COMMIT: 1ae9236a4ce86ef39a27a36758281764a28318b0
+  COMMIT: ec7914b01d634d6a307945d2103286256ed2b2cf
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        host: [laptop]
-    runs-on: [self-hosted, "${{ matrix.host }}"]
-    timeout-minutes: 90
-    steps:
-      - name: Install and test the frozen code
-        run: |
-          D=$HOME/.cache/iodine-v3-src; rm -rf "$D"; git clone -q -b v3-tools https://github.com/nichher/iodine-c "$D"; cd "$D"; git checkout -q "$COMMIT"
-          V=$HOME/.cache/iodine-v3-venv
-          if [ "$(cat "$V/ok" 2>/dev/null)" != "$COMMIT" ]; then
-            rm -rf "$V"; python3 -m virtualenv -q "$V"; "$V/bin/pip" install -q . ; echo "$COMMIT" > "$V/ok"
-          fi
-          make -s all PY="$V/bin/python" 2>&1 | grep -i error || true
-          nice make -s check-sync PY="$V/bin/python" BACKENDS=cpu | tail -3
-          nice make -s test PY="$V/bin/python" > "$RUNNER_TEMP/t.log" 2>&1; r=$?; tail -12 "$RUNNER_TEMP/t.log"; exit $r
-        shell: bash {0}
-  pilot:
-    needs: check
-    if: ${{ !cancelled() }}
+  bary:
     runs-on: [self-hosted, laptop]
-    timeout-minutes: 2000
+    timeout-minutes: 720
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - name: Only go on if the laptop's own test passed
-        run: test "$(cat "$HOME/.cache/iodine-v3-venv/ok")" = "$COMMIT"
+      - name: Install and test the code (own folders, the frozen ones stay)
+        run: |
+          D=$HOME/.cache/iodine-bary-src; V=$HOME/.cache/iodine-bary-venv
+          if [ "$(cat "$V/ok" 2>/dev/null)" != "$COMMIT" ]; then
+            rm -rf "$D" "$V"; git clone -q https://github.com/nichher/iodine-c "$D" && cd "$D" && git checkout -q "$COMMIT" || exit 1
+            python3 -m virtualenv -q "$V" && "$V/bin/pip" install -q . || exit 1
+            make -s all PY="$V/bin/python" 2>&1 | grep -i error
+            nice make -s check-sync PY="$V/bin/python" BACKENDS=cpu | tail -3
+            nice make -s test PY="$V/bin/python" > "$RUNNER_TEMP/t.log" 2>&1; r=$?; tail -4 "$RUNNER_TEMP/t.log"; rm -f "$RUNNER_TEMP/t.log"; [ $r = 0 ] || exit $r
+            echo "$COMMIT" > "$V/ok"
+          fi
+        shell: bash {0}
       - name: Run (restartable; prints counts only)
         run: |
-          O=$HOME/iodine-pilot2; mkdir -p "$O"; df -h /mnt/c | tail -1
+          O=$HOME/iodine-bary; umask 077; mkdir -p "$O"; df -h /mnt/c | tail -1; free -g | sed -n 2p
+          [ "$(df -BG --output=avail /mnt/c | tail -1 | tr -dc 0-9)" -ge 16 ] || { echo "less than 16 GB free on the Windows drive: not started"; exit 1; }
+          nice "$HOME/.cache/iodine-bary-venv/bin/python" -W ignore pilot/bary.py pilot/stars2.txt "$HOME/iodine-pilot2" "$HOME/.cache/iodine-c-pilot" "$O" --gb 4.5 --jobs 8 2> "$O/errors.log" & P=$!
           # stop by itself if the Windows drive gets short of space
-          ( while sleep 60; do f=$(df -BG --output=avail /mnt/c | tail -1 | tr -dc 0-9); if [ "$f" -lt 14 ]; then echo "stopped: $f GB free on the Windows drive"; pkill -f "iodine-c batch pilot/stars2.txt"; break; fi; done ) & W=$!
-          nice "$HOME/.cache/iodine-v3-venv/bin/iodine-c" batch pilot/stars2.txt --nights all --radius 60 --jobs 10 --memory 8 --raw "$HOME/.cache/iodine-raw" --max-raw-gb 2 --cache "$HOME/.cache/iodine-c-pilot" --out "$O" --quiet > "$O/screen.log" 2>&1; r=$?; kill $W 2>/dev/null
-          echo "exit $r"; grep -c -i -E "star [0-9]+ of [0-9]+: *done" "$O/screen.log"; wc -l < "$O/batch.csv"; exit $r
+          ( while sleep 60; do f=$(df -BG --output=avail /mnt/c | tail -1 | tr -dc 0-9); if [ "$f" -lt 14 ]; then echo "stopped: $f GB free on the Windows drive"; kill $P; break; fi; done ) & W=$!
+          wait $P; r=$?; kill $W 2>/dev/null; echo "exit $r"; exit $r
         shell: bash {0}
       - name: Encrypt
         if: always()
         run: |
-          cd "$HOME"; find iodine-pilot2 -type f \( -name '*.csv' -o -name '*.html' -o -name '*.log' -o -name '*.json' -o -name '*.txt' \) -size -20M -print0 | tar cz --null -T - | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out "$RUNNER_TEMP/pilot.tgz.cms" "$GITHUB_WORKSPACE/pilot/cert.pem"
-          ls -l "$RUNNER_TEMP/pilot.tgz.cms" | cut -d' ' -f5; df -h /mnt/c | tail -1; du -sh iodine-pilot2
+          set -o pipefail; cd "$HOME"
+          find iodine-bary -type f \( -name '*.npz' -o -name '*.json' -o -name '*.txt' -o -name '*.log' \) -not -name '*.tmp.npz' -not -path '*/t2/template.npz' -print0 | tar c --null -T - | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out "$RUNNER_TEMP/bary.tar.cms" "$GITHUB_WORKSPACE/pilot/cert.pem"
+          ls -l "$RUNNER_TEMP/bary.tar.cms" | cut -d' ' -f5; df -h /mnt/c | tail -1; du -sh iodine-bary
+        shell: bash
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pilot2
-          path: ${{ runner.temp }}/pilot.tgz.cms
+          name: bary
+          path: ${{ runner.temp }}/bary.tar.cms
           retention-days: 14
       - if: always()
-        run: rm -f "$RUNNER_TEMP/pilot.tgz.cms" "$RUNNER_TEMP/t.log"
+        run: rm -f "$RUNNER_TEMP/bary.tar.cms" "$RUNNER_TEMP/t.log"
