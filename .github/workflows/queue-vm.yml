@@ -1,0 +1,65 @@
+name: Private jobs on one rented CPU machine (free credit; inputs and outputs encrypted)
+# Only a push to the branch queue-vm that changes queue-vm.conf starts it; ACTION=off rents nothing. Read-only token. The log shows counts and costs only.
+on:
+  push:
+    branches: [queue-vm]
+    paths: [queue-vm.conf]
+permissions:
+  contents: read
+  actions: read
+concurrency: {group: queue-vm, cancel-in-progress: false}
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Gates (stage cap, queue cap, credit, monthly fees)
+        env: {VULTR_API_KEY: "${{ secrets.VULTR_API_KEY }}"}
+        run: bash queue_vm.sh gate
+      - name: Stock in Chicago
+        env: {VULTR_API_KEY: "${{ secrets.VULTR_API_KEY }}"}
+        run: bash queue_vm.sh settings
+      - name: Create the machine (fresh ssh key; starts the watchdog)
+        timeout-minutes: 25
+        env: {VULTR_API_KEY: "${{ secrets.VULTR_API_KEY }}"}
+        run: bash queue_vm.sh create
+      - name: Throw-away key, made on the machine
+        run: bash queue_vm.sh key
+      - uses: actions/upload-artifact@v4
+        with: {name: "queue-eph-${{ github.run_id }}", path: "${{ runner.temp }}/eph_pub.pem", retention-days: 2}
+      - name: Hand over the encrypted inputs, start
+        id: feed
+        timeout-minutes: 75
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: bash queue_vm.sh feed
+      - name: Wait
+        timeout-minutes: 300
+        run: bash queue_vm.sh poll
+      - name: Fetch encrypted results
+        if: always() && steps.feed.outcome == 'success'
+        timeout-minutes: 15
+        run: bash queue_vm.sh fetch
+      - name: Destroy the machine and its ssh key, prove none is left
+        if: always()
+        timeout-minutes: 12
+        env: {VULTR_API_KEY: "${{ secrets.VULTR_API_KEY }}"}
+        run: bash queue_vm.sh destroy
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "queue-out-${{ github.run_id }}", path: out, retention-days: 30, if-no-files-found: warn}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "queue-state-${{ github.run_id }}", path: state, retention-days: 14, if-no-files-found: warn}
+  check:
+    needs: stage
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Independent check - no machine of this run is left
+        env: {VULTR_API_KEY: "${{ secrets.VULTR_API_KEY }}"}
+        run: bash queue_vm.sh check
