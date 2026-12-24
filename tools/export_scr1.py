@@ -70,6 +70,10 @@ if os.environ.get('KR_SCRAMBLE') == '1':
     qtr, _sc = scramble(c_start, qtr, {'flux': flux, 'sig': sig, 'qual': qual, 'present': present})
     flux, sig, qual, present = _sc['flux'], _sc['sig'], _sc['qual'], _sc['present']
     print('season scramble: NASA DR25 ordering #1, whole quarters end to end')
+    if os.environ.get('KR_TSRC'):     # per slot: the time (BKJD) at which its light was really taken, nan in gaps
+        from scr1_blocks import source_index
+        _t = mid[source_index(c_start, n)].copy(); _t[~(present & np.isfinite(flux))] = np.nan
+        _t.astype('<f8').tofile(os.environ['KR_TSRC'])
 half = 29.4243814 / 1440 / 2
 bkjd2mjd = 2454833.0 - 2400000.5
 cadgap = ~present
