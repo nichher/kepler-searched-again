@@ -6,9 +6,10 @@ cond='$c=(Get-Counter "\Processor Information(_Total)\% Processor Performance").
 temp(){ timeout 40 $PSH -NoProfile -Command '[int](((Get-Counter "\Thermal Zone Information(*)\Temperature").CounterSamples.CookedValue | Measure-Object -Maximum).Maximum-273)' 2>/dev/null | tr -dc '0-9'; }
 export OMP_NUM_THREADS=6
 # heat guard: pause this job's own search programs at $HOT C or more, go on at 80 or less; keeps a list of readings
-plugged(){ [ "$(timeout 40 $PSH -NoProfile -Command '(Get-CimInstance -Namespace root/wmi BatteryStatus|select -First 1).PowerOnline' 2>/dev/null | tr -dc 'A-Za-z')" = True ]; }
+bat(){ timeout 40 $PSH -NoProfile -Command '$b=Get-CimInstance Win32_Battery|select -First 1; "$($b.BatteryStatus)"' 2>/dev/null | tr -dc '0-9'; }
+plugged(){ b=$(bat); [ "$b" != 1 ] && [ -n "$b" ]; }
 # only on mains power: wait up to 20 min, else leave
-rm -f $WK/unplugged; for i in $(seq 1 41); do plugged && break; [ $i = 1 ] && echo "on battery: waiting"; [ $i = 41 ] && { echo "NOT RUN: laptop on battery"; exit 0; }; sleep 30; done; echo "on mains power"
+rm -f $WK/unplugged; for i in $(seq 1 25); do plugged && break; [ $i = 1 ] && echo "on battery (status $b): waiting"; [ $i = 25 ] && { echo "NOT RUN: laptop on battery"; exit 0; }; sleep 30; done; echo "on mains power (status $b)"
 guard(){ local st=run n=0 mx=0; while :; do t=$(temp); t=${t:-0}; echo $t >> $WK/temps; n=$((n+1)); if [ $((n%4)) = 0 ] && ! plugged; then echo "STOPPED: laptop now on battery"; touch $WK/unplugged; pkill -CONT -f "^$WK/(krs_cpu|krs_gpu|endure)( |$)"; pkill -f "^$WK/(krs_cpu|krs_gpu|endure)( |$)"; fi; if [ $st = run ] && [ $t -ge $HOT ]; then pkill -STOP -f "^$WK/(krs_cpu|krs_gpu|endure)( |$)"; st=stop; echo "   heat pause at $t C"; elif [ $st = stop ] && [ $t -le 80 ]; then pkill -CONT -f "^$WK/(krs_cpu|krs_gpu|endure)( |$)"; st=run; echo "   goes on at $t C"; fi; sleep 12; done; }
 heat(){ awk '{s+=$1;if($1>m)m=$1}END{printf "   heat in this step: mean %.0f C, highest %d C, %d readings\n",s/NR,m,NR}' $WK/temps; : > $WK/temps; }
 now(){ date +%s.%N; }; el(){ printf %.0f "$(echo "$(now)-$1"|bc)"; }
