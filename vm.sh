@@ -10,7 +10,7 @@ unseal() {   # unseal KEYFILE CIPHERTEXT -> unpacked here; the key was wrapped f
   openssl pkeyutl -decrypt -inkey e/eph.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$1" -out e/k.txt && openssl enc -d -aes-256-cbc -pbkdf2 -in "$2" -pass file:e/k.txt | tar xzf -; local r=$?; rm -f e/k.txt; return $r; }
 case "$1" in
 setup) export DEBIAN_FRONTEND=noninteractive; cloud-init status --wait > /dev/null 2>&1; apt-get -o DPkg::Lock::Timeout=300 update -qq; apt-get -o DPkg::Lock::Timeout=300 install -y -qq build-essential python3-venv python3-dev > /dev/null
-  python3 -m venv v && v/bin/pip install -q numpy scipy astropy barycorrpy numba setuptools wheel pytest && v/bin/pip install -q --no-build-isolation batman-package && touch SETUP_OK;;
+  python3 -m venv v && v/bin/pip install -q numpy scipy astropy barycorrpy jplephem numba setuptools wheel pytest && v/bin/pip install -q --no-build-isolation batman-package && touch SETUP_OK;;
 open) cat in/in.enc.* > in/in.enc && [ "$(sha256sum < in/in.enc | cut -c1-64)" = "$(cat in/in.sha256)" ] && unseal in/k.enc in/in.enc || exit 1
   if [ -f in/state.enc ]; then unseal in/state.k.enc in/state.enc || exit 1; fi; rm -rf in e/eph.pem; [ -d job ];;
 run) for i in $(seq 90); do [ -f SETUP_OK ] && break; sleep 10; done; [ -f SETUP_OK ] || { say "setup failed"; touch DONE; exit 1; }
