@@ -1,0 +1,77 @@
+name: noise light curves on free runners (inputs and outputs encrypted)
+# Push to branch drift-noise that changes data/drift/run.conf: STAGE, SHARDS, MINUTES. NASA's inverted / scrambled control data
+# only. No secrets, no spend, read-only token. The input bundle comes encrypted to a throw-away key made on the runner.
+on:
+  push:
+    branches: [drift-noise]
+    paths: [data/drift/run.conf]
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs: {shards: "${{ steps.m.outputs.shards }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, sparse-checkout: data/drift/run.conf, sparse-checkout-cone-mode: false}
+      - id: m
+        run: . data/drift/run.conf; [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 20 ] && echo "shards=$(seq 0 $((SHARDS - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+  shard:
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Throw-away key
+        run: |
+          umask 077; mkdir -p "$RUNNER_TEMP/e" "$RUNNER_TEMP/pub"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/e/eph.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/e/eph.pem" -pubout -out "$RUNNER_TEMP/pub/eph_pub.pem"
+      - uses: actions/upload-artifact@v4
+        with: {name: "eph-${{ github.run_id }}-${{ matrix.shard }}", path: "${{ runner.temp }}/pub/eph_pub.pem", retention-days: 2}
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential octave octave-dev octave-statistics octave-signal libfftw3-dev liblapack-dev libblas-dev bc time > /dev/null
+          python3 -m pip install --quiet --break-system-packages numpy astropy scipy pandas numba
+      - name: Cache NASA code
+        uses: actions/cache@v4
+        with:
+          path: third_party/kepler-pipeline
+          key: nasa-kepler-pipeline-${{ hashFiles('scripts/get_nasa_code.sh') }}
+      - name: Build
+        run: |
+          scripts/get_nasa_code.sh > /dev/null
+          FO="third_party/kepler-pipeline/source-code/matlab/common/mfiles/wavelet/@waveletClass/private/fill_outliers.m"
+          grep -q 'noiseEstimationByQuarterEnabled, fittedTrend)' "$FO" || sed -i '0,/    noiseEstimationByQuarterEnabled)/s//    noiseEstimationByQuarterEnabled, fittedTrend)/' "$FO"
+          make mex gapfill-mex prefold-shims kbonus-mex build/whiten.o > build.log 2>&1 || { tail -30 build.log; exit 1; }
+          gcc -O3 -march=native -fopenmp -c src/kfold.c -o build/kfold.o
+          g++ -O3 -march=native -std=c++17 -fopenmp -DFOLD_CPU -x c++ tools/kr_search.cu -x none build/kfold.o build/whiten.o -o build/kr_search -lfftw3 -lm
+      - name: Wait for the bundle
+        timeout-minutes: 60
+        run: |
+          set -u; E=$RUNNER_TEMP/e; P=vd/$GITHUB_RUN_ID/${{ matrix.shard }}; umask 077
+          until git fetch -q --depth 1 origin drift-drop 2>/dev/null && git cat-file -e "FETCH_HEAD:$P/k.enc" 2>/dev/null; do sleep 20; done
+          git show "FETCH_HEAD:$P/k.enc" > "$E/k.enc"; git show "FETCH_HEAD:$P/in.enc" > "$E/in.enc"
+          openssl pkeyutl -decrypt -inkey "$E/eph.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$E/k.enc" -out "$E/k.txt"
+          mkdir -p "$E/b"; openssl enc -d -aes-256-cbc -pbkdf2 -in "$E/in.enc" -out "$E/in.tgz" -pass "file:$E/k.txt"; tar xzf "$E/in.tgz" -C "$E/b"; rm -f "$E/k.txt" "$E/eph.pem" "$E/in.tgz"
+      - name: Work
+        timeout-minutes: 270
+        run: |
+          set -u; . data/drift/run.conf; umask 077; mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/w"
+          export WORK_ROOT=$RUNNER_TEMP/w BUNDLE=$RUNNER_TEMP/e/b OUT=$RUNNER_TEMP/out REPO=$PWD STOP_NEW=$(( $(date +%s) + MINUTES * 60 ))
+          nproc=$(nproc); seq 0 $((nproc - 1)) | xargs -P "$nproc" -I{} bash -c 'python3 "$BUNDLE/job.py" "$1" "$2" > "$OUT/log.$1.txt" 2>&1; true' _ "$(( ${{ matrix.shard }} * nproc ))+{}" "$(( SHARDS * nproc ))"
+          ls "$OUT" | wc -l
+      - name: Encrypt
+        if: always()
+        run: |
+          mkdir -p /tmp/res; tar cz -C "$RUNNER_TEMP/out" . | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out "/tmp/res/r${{ matrix.shard }}.cms" keys/drift_cert.pem
+          rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/e"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "res-${{ github.run_id }}-${{ matrix.shard }}", path: /tmp/res, retention-days: 7}
