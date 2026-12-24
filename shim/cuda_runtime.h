@@ -21,6 +21,7 @@
 #define cudaFuncSetAttribute(...) ((void)0)
 #define cudaDeviceProp hipDeviceProp_t
 #define cudaGetDeviceProperties (void)hipGetDeviceProperties
+#define cudaDeviceSynchronize hipDeviceSynchronize
 // directed rounding: one step outward from the nearest value is never tighter than CUDA's
 static __device__ inline float kr_step(float x, bool up) {
   if (x == 0.0f) return up ? __int_as_float(1) : __int_as_float((int)0x80000001);
