@@ -219,11 +219,11 @@ cmd_feed() {   # ciphertext from the branch queue-drop (and the state of an earl
     gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$n/zip" > "$T/s.zip" && unzip -q -o "$T/s.zip" -d "$T/s" && cp "$T/s/state.enc" "$T/drop/" && rm -rf "$T/s" "$T/s.zip" || die "state of run $STATE_RUN not there"
   fi
   timeout 1500 scp -q "${SSHO[@]}" "$T"/drop/* "root@$VM_IP:/root/in/" && VT=1200 vm "bash /root/vm.sh open" || die "the VM could not open the inputs"
-  vm "nohup bash /root/vm.sh run '$STAGE' $(( KILL_AT - 25 * 60 )) > /root/run.log 2>&1 < /dev/null & exit 0"; echo "started"
+  vm "nohup bash /root/vm.sh run '$STAGE' $(( KILL_AT - (${WRAP_MIN:-20} + ${LAST_MIN:-5}) * 60 )) > /root/run.log 2>&1 < /dev/null & exit 0"; echo "started"
 }
 pull() { mkdir -p out state; VT=900 vm "bash /root/vm.sh pack" && timeout 900 scp -q "${SSHO[@]}" "root@$VM_IP:/root/res/out.*" out/ && timeout 900 scp -q "${SSHO[@]}" "root@$VM_IP:/root/res/state.*" state/ && cp state/state.k.enc out/; }
 cmd_poll() {
-  local wrap=$(( KILL_AT - 20 * 60 )) x last="" miss=0 lp; lp=$(date +%s)
+  conf; local wrap=$(( KILL_AT - ${WRAP_MIN:-20} * 60 )) x last="" miss=0 lp; lp=$(date +%s)
   while [ "$(date +%s)" -lt "$wrap" ]; do
     x=$(vm 'tail -n 1 /root/status.txt; [ -f /root/DONE ] && echo finished; true' 2>/dev/null) || { miss=$((miss + 1)); echo "$(date -u +%T) no answer over ssh ($miss)"; [ "$miss" -ge 8 ] && { echo "::error::the machine does not answer"; return 1; }; sleep 60; continue; }
     miss=0; [ "$x" = "$last" ] || { echo "$(date -u +%T) $x"; last=$x; }
