@@ -8,6 +8,7 @@ import numpy as np
 RANGE = {1: (1105, 2743), 2: (2965, 7318), 3: (7404, 11773), 4: (11914, 16310), 5: (16373, 21006), 6: (21069, 25466),
          7: (25509, 29883), 8: (30657, 33935), 9: (34237, 39004), 10: (39049, 43621), 11: (43667, 48420), 12: (48473, 52516),
          13: (52551, 56971), 14: (57024, 61780), 15: (61886, 66665), 16: (66712, 70914), 17: (70976, 72531)}
+SHIFT = int(os.environ.get('KR_SCR1_SHIFT', '12'))
 ORDER = [13, 14, 15, 16, 9, 10, 11, 12, 5, 6, 7, 8, 1, 2, 3, 4]
 
 
@@ -29,10 +30,10 @@ def source_index(c_start, n):
         parts.append(np.arange(a, b + 1) - c_start)
     p = np.concatenate(parts)
     if how == 'after':
-        # NASA's own SCR1 epochs (first signals, coverage > 0.8) put Q9-Q12 and Q5-Q8 12 cadences earlier than plain
-        # end-to-end laying, Q13-Q16 and Q1-Q4 at 0: move 12 empty cadences from behind Q16 to before Q1.
+        # NASA's own SCR1 epochs (166 first signals, coverage >= 0.6) put Q9-Q12 and Q5-Q8 SHIFT cadences later than
+        # plain end-to-end laying, Q13-Q16 and Q1-Q4 at 0: SHIFT empty cadences move from behind Q8 to behind Q16.
         k16 = sum(len(x) for x in parts[:4]); k1 = sum(len(x) for x in parts[:12])
-        p = np.concatenate([p[:k16 - 12], p[k16:k1], p[k16 - 12:k16], p[k1:]])
+        p = np.concatenate([p[:k16], p[k1 - SHIFT:k1], p[k16:k1 - SHIFT], p[k1:]])
     src[RANGE[1][0] - c_start:RANGE[1][0] - c_start + p.size] = p
     return src
 
