@@ -225,7 +225,7 @@ pull() { mkdir -p out state; VT=900 vm "bash /root/vm.sh pack" && timeout 900 sc
 cmd_poll() {
   local wrap=$(( KILL_AT - 20 * 60 )) x last="" miss=0 lp; lp=$(date +%s)
   while [ "$(date +%s)" -lt "$wrap" ]; do
-    x=$(vm 'tail -n 1 /root/status.txt; [ -f /root/DONE ] && echo finished' 2>/dev/null) || { miss=$((miss + 1)); [ "$miss" -ge 8 ] && break; sleep 60; continue; }
+    x=$(vm 'tail -n 1 /root/status.txt; [ -f /root/DONE ] && echo finished; true' 2>/dev/null) || { miss=$((miss + 1)); echo "$(date -u +%T) no answer over ssh ($miss)"; [ "$miss" -ge 8 ] && { echo "::error::the machine does not answer"; return 1; }; sleep 60; continue; }
     miss=0; [ "$x" = "$last" ] || { echo "$(date -u +%T) $x"; last=$x; }
     case "$x" in *finished) return 0;; esac
     [ $(( $(date +%s) - lp )) -ge 2700 ] && { pull || echo "a copy in between failed"; lp=$(date +%s); }
