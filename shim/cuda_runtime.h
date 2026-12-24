@@ -32,4 +32,3 @@ static __device__ inline int kr_rmax(int v) { for (int s = 16; s; s >>= 1) { int
 static __device__ inline int kr_rmin(int v) { for (int s = 16; s; s >>= 1) { int o = __shfl_xor(v, s, 32); v = v < o ? v : o; } return v; }
 #define __reduce_max_sync(m, v) kr_rmax(v)
 #define __reduce_min_sync(m, v) kr_rmin(v)
-#define __ldcg(p) (*(p))
