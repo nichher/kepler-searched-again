@@ -15,5 +15,5 @@ open) cat in/in.enc.* > in/in.enc && [ "$(sha256sum < in/in.enc | cut -c1-64)" =
   if [ -f in/state.enc ]; then unseal in/state.k.enc in/state.enc || exit 1; fi; rm -rf in e/eph.pem; [ -d job ];;
 run) for i in $(seq 90); do [ -f SETUP_OK ] && break; sleep 10; done; [ -f SETUP_OK ] || { say "setup failed"; touch DONE; exit 1; }
   export PATH="$R/v/bin:$PATH" STOP_AT=$3; mkdir -p out work; say "started"; bash job/lanes.sh "$2"; say "stage ended with code $?"; touch DONE;;
-pack) cp -f status.txt out/ 2>/dev/null; mkdir -p out work; seal out out && seal state work;;
+pack) cp -f status.txt out/ 2>/dev/null; mkdir -p out work; seal out out && seal state work out $([ -d job/stars ] && echo job/stars);;      # the stored inputs go on in the state, so they are handed over once
 esac
