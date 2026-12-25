@@ -364,6 +364,34 @@ cmd_steady() {   # after create: watch the new VM until ssh has worked for STEAD
   die "VM never became steady"
 }
 
+cmd_diag() {   # find the step after which the VM goes silent; then reboot it by the API and read the journal of the lost boot
+  local O=res/scroll c n=0; mkdir -p "$O"
+  s() { timeout "${2:-400}" ssh -n "${SSHO[@]}" "root@$VM_IP" "$1" 2>&1; }
+  alive() { local i; for i in 1 2 3; do timeout 25 ssh -n "${SSHO[@]}" "root@$VM_IP" true 2>/dev/null && return 0; sleep 10; done; return 1; }
+  s 'systemctl list-units --type=service --state=running --no-legend | cut -c1-80; dpkg -l | grep -iE "fail2ban|needrestart|firewall" ; cat /etc/netplan/*.yaml; iptables -S | head -40; nproc; free -m' | tee "$O/before.txt"
+  while read -r c; do
+    n=$((n + 1)); echo "== $(date -u +%T) step $n: $c"
+    s "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1; $c" 500 > "$O/step$n.txt"; echo "exit $?"; tail -3 "$O/step$n.txt" | cut -c1-200
+    sleep 20
+    if ! alive; then echo "LOST after step $n"; break; fi
+  done <<'STEPS'
+sleep 100; echo slept
+apt-get update -q
+apt-get install -y -q --no-install-recommends python3 git curl ca-certificates
+apt-get install -y -q --no-install-recommends binutils libomp-dev
+apt-get install -y -q --no-install-recommends clang libclang-rt-18-dev
+apt-get install -y -q --no-install-recommends linux-tools-generic
+apt-get install -y -q linux-tools-$(uname -r)
+timeout 60 bash -c 'for i in $(seq 16); do (while :; do :; done) & done; wait'; echo load done
+STEPS
+  api GET "instances/$VM_ID" | jq -r '"api: \(.instance.status)/\(.instance.power_status)/\(.instance.server_status) ip \(.instance.main_ip)"'
+  if ! alive; then
+    ping -c 3 -W 3 "$VM_IP" | tail -2; echo "reboot by the API"; api POST "instances/$VM_ID/reboot" '{}' > /dev/null
+    for n in $(seq 20); do sleep 15; alive && { echo "back after reboot"; break; }; done
+  fi
+  s 'last -x | head; journalctl --list-boots --no-pager; journalctl -b -1 -n 250 --no-pager' > "$O/journal_lost_boot.txt"; tail -60 "$O/journal_lost_boot.txt" | cut -c1-220
+}
+
 cmd_watchdog() {
   local id=$1 at=$2
   while [ "$(date +%s)" -lt "$at" ]; do sleep 20; done
@@ -373,7 +401,7 @@ cmd_watchdog() {
 }
 
 case "${1:-}" in
-  info|gate|settings|create|steady|start|poll|fetch|destroy|check) "cmd_$1";;
+  info|gate|settings|create|steady|diag|start|poll|fetch|destroy|check) "cmd_$1";;
   watchdog) shift; cmd_watchdog "$@";;
   *) die "usage: $0 info|settings|create|start|poll|fetch|destroy|check|watchdog";;
 esac
