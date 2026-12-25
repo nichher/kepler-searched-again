@@ -36,14 +36,17 @@ GO
   vm 'setsid nohup bash /root/go.sh > /root/vm_all.log 2>&1 < /dev/null & disown; echo started';;
 poll)
   [ -n "${VM_IP:-}" ] || exit 0
-  seen=0; miss=0
+  seen=0; miss=0; lastpull=0
   while [ "$(date +%s)" -lt $(( KILL_AT - 600 )) ]; do
-    if pull; then miss=0; n=$(wc -l < "$O/STATUS.txt" 2>/dev/null || echo 0)
-      [ "$n" -gt "$seen" ] && { tail -n +$((seen + 1)) "$O/STATUS.txt"; seen=$n; }
-    else miss=$((miss + 1)); tcp=closed; timeout 8 bash -c "exec 3<>/dev/tcp/$VM_IP/22" 2>/dev/null && tcp=open
-      echo "$(date -u +%T) no results over ssh ($miss, tcp/22 $tcp, $(vm true 2>&1 | tail -1 | head -c 100))"; [ "$miss" -ge 12 ] && exit 1; fi
-    vm 'test -f /root/vm_done' 2>/dev/null && { echo "script ended"; break; }
-    sleep 90
+    # a light look every 15 s, so that the moment of a loss is known; results every 90 s
+    if now=$(TMO=25 vm 'echo "$(cut -d. -f1 /proc/uptime)s load $(cut -d" " -f1 /proc/loadavg), $(ps -eo comm --sort=-pcpu | sed -n 2p), $(tail -qn1 /root/results/STATUS.txt)"; test -f /root/vm_done && echo VM_DONE' 2>/dev/null); [ -n "$now" ]; then
+      miss=0; last="$(date -u +%T) up $now"
+      if [ $(( $(date +%s) - lastpull )) -ge 90 ]; then pull || echo "$(date -u +%T) pull failed"; lastpull=$(date +%s)
+        n=$(wc -l < "$O/STATUS.txt" 2>/dev/null || echo 0); [ "$n" -gt "$seen" ] && { tail -n +$((seen + 1)) "$O/STATUS.txt"; seen=$n; }; fi
+      case "$now" in *VM_DONE*) pull; echo "script ended"; break;; esac
+    else miss=$((miss + 1)); [ "$miss" = 1 ] && echo "last sign of life: $last"
+      echo "$(date -u +%T) no answer ($miss)"; [ "$miss" -ge 8 ] && exit 1; fi
+    sleep 15
   done;;
 fetch)
   [ -n "${VM_IP:-}" ] || exit 0

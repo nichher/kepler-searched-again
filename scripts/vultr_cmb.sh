@@ -392,6 +392,17 @@ STEPS
   s 'last -x | head; journalctl --list-boots --no-pager; journalctl -b -1 -n 250 --no-pager' > "$O/journal_lost_boot.txt"; tail -60 "$O/journal_lost_boot.txt" | cut -c1-220
 }
 
+cmd_onlost() {   # the poll lost the VM: state by the API, reboot, then the evidence of the lost boot
+  local O=res/scroll i; mkdir -p "$O"
+  api GET "instances/$VM_ID" | jq -r '"api: \(.instance.status)/\(.instance.power_status)/\(.instance.server_status) ip \(.instance.main_ip)"'
+  echo "$(date -u +%T) reboot by the API"; api POST "instances/$VM_ID/reboot" '{}' > /dev/null || true
+  for i in $(seq 24); do sleep 15
+    timeout 25 ssh -n "${SSHO[@]}" "root@$VM_IP" 'last -x | head -5; journalctl --list-boots --no-pager; journalctl -b -1 -n 500 --no-pager' > "$O/journal_lost_boot.txt" 2>/dev/null && { echo "$(date -u +%T) back after the reboot"; break; }
+  done
+  timeout 120 ssh -n "${SSHO[@]}" "root@$VM_IP" 'cd /root/results && tar czf - .' 2>/dev/null | tar xzf - -C "$O" || true
+  cat "$O/STATUS.txt"; cat "$O/network_trouble.txt" 2>/dev/null | head -60; tail -90 "$O/journal_lost_boot.txt" | cut -c1-200
+}
+
 cmd_watchdog() {
   local id=$1 at=$2
   while [ "$(date +%s)" -lt "$at" ]; do sleep 20; done
@@ -401,7 +412,7 @@ cmd_watchdog() {
 }
 
 case "${1:-}" in
-  info|gate|settings|create|steady|diag|start|poll|fetch|destroy|check) "cmd_$1";;
+  info|gate|settings|create|steady|diag|onlost|start|poll|fetch|destroy|check) "cmd_$1";;
   watchdog) shift; cmd_watchdog "$@";;
   *) die "usage: $0 info|settings|create|start|poll|fetch|destroy|check|watchdog";;
 esac
