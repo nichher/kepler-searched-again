@@ -14,8 +14,17 @@ start)
   timeout 300 scp -q "${SSHO[@]}" "$T/b.tgz" "root@$VM_IP:/root/b.tgz" || { echo "upload failed"; exit 1; }
   left=$(( KILL_AT - $(date +%s) - 900 )); h=$(awk -v s="$left" 'BEGIN { printf "%.2f", s / 3600 }')
   echo "time limit for the script: $h h"
-  # cloud-init may still hold the package lock on a new machine
-  vm "timeout 50 cloud-init status --wait >/dev/null 2>&1; echo 'DPkg::Lock::Timeout \"900\";' > /etc/apt/apt.conf.d/99lock; cd /root && tar xzf b.tgz && (LIMIT_HOURS=$h setsid nohup bash laptop/vm_all.sh > /root/vm_all.log 2>&1 < /dev/null; echo \$? > /root/vm_done) > /dev/null 2>&1 < /dev/null & sleep 2; echo started";;
+  # cloud-init may still hold the package lock on a new machine: the launcher waits for it, detached from ssh
+  cat > "$T/go.sh" <<GO
+#!/bin/bash
+cd /root
+timeout 600 cloud-init status --wait
+echo 'DPkg::Lock::Timeout "900";' > /etc/apt/apt.conf.d/99lock
+tar xzf b.tgz && LIMIT_HOURS=$h bash laptop/vm_all.sh
+echo \$? > /root/vm_done
+GO
+  timeout 60 scp -q "${SSHO[@]}" "$T/go.sh" "root@$VM_IP:/root/go.sh" || { echo "upload failed"; exit 1; }
+  vm 'setsid nohup bash /root/go.sh > /root/vm_all.log 2>&1 < /dev/null & disown; echo started';;
 poll)
   [ -n "${VM_IP:-}" ] || exit 0
   seen=0; miss=0
