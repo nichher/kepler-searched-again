@@ -15,7 +15,7 @@ start)
   left=$(( KILL_AT - $(date +%s) - 900 )); h=$(awk -v s="$left" 'BEGIN { printf "%.2f", s / 3600 }')
   echo "time limit for the script: $h h"
   # cloud-init may still hold the package lock on a new machine
-  vm "timeout 50 cloud-init status --wait >/dev/null 2>&1; cd /root && tar xzf b.tgz && (LIMIT_HOURS=$h setsid nohup bash laptop/vm_all.sh > /root/vm_all.log 2>&1 < /dev/null; echo \$? > /root/vm_done) > /dev/null 2>&1 < /dev/null & sleep 2; echo started";;
+  vm "timeout 50 cloud-init status --wait >/dev/null 2>&1; echo 'DPkg::Lock::Timeout \"900\";' > /etc/apt/apt.conf.d/99lock; cd /root && tar xzf b.tgz && (LIMIT_HOURS=$h setsid nohup bash laptop/vm_all.sh > /root/vm_all.log 2>&1 < /dev/null; echo \$? > /root/vm_done) > /dev/null 2>&1 < /dev/null & sleep 2; echo started";;
 poll)
   [ -n "${VM_IP:-}" ] || exit 0
   seen=0; miss=0
