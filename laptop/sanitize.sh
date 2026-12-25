@@ -8,17 +8,22 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 work="${1:-$HOME/ng_bench}"
 jobs="${JOBS:-4}" threads="${THREADS:-8}"
+command -v clang >/dev/null || { echo "Missing. Run once:  sudo apt-get install -y clang libomp-dev" >&2; exit 1; }
+llvm="$(clang -dumpversion | cut -d. -f1)"
+# Package names differ between releases (libclang-rt-18-dev on 24.04), so look for the files.
 missing=()
-for p in clang libomp-dev libclang-rt-dev; do
-    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
-done
+compgen -G "$(clang -print-resource-dir)/lib/*/libclang_rt.tsan*.a" >/dev/null || missing+=("libclang-rt-$llvm-dev")
+archer="$(find "/usr/lib/llvm-$llvm/lib" -name 'libarcher.so*' 2>/dev/null | sort -V | tail -1)"
+[[ -n "$archer" ]] || missing+=("libomp-$llvm-dev")
 if (( ${#missing[@]} )); then
     echo "Missing. Run once:  sudo apt-get install -y ${missing[*]}" >&2; exit 1
 fi
 volume="$work/0211.zarr"
-[[ -f "$volume/0/.zarray" ]] || { echo "no data: run bench.py once first" >&2; exit 1; }
-archer="$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu -name 'libarcher.so*' 2>/dev/null | sort -V | tail -1)"
-[[ -n "$archer" ]] || { echo "libarcher.so not found in libomp-dev" >&2; exit 1; }
+if [[ ! -f "$volume/0/.zarray" ]]; then   # 107 MB: one chunk layer of PHerc0211
+    python3 -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import bench
+bench.LAYERS = [('xy', 0, 50)]; bench.fetch(Path(sys.argv[2]))" "$here" "$work"
+fi
+[[ -f "$work/crop.zarr/0/.zarray" ]] || python3 "$here/ci/crop.py" "$work/crop.zarr"
 export TSAN_OPTIONS="ignore_noninstrumented_modules=1 halt_on_error=0 exitcode=66"
 export ASAN_OPTIONS="detect_leaks=1 exitcode=67" UBSAN_OPTIONS="print_stacktrace=1 halt_on_error=1"
 
@@ -93,6 +98,11 @@ for kind in ${KINDS:-tsan asan}; do
         echo "grids: $(find "$work/san_out" -name '*.grid' -size +0 | wc -l)" | tee -a "$log"
         rm -rf "$work/san_out"
     done
+    echo "== $kind: small crop, all three directions, budget 1 MiB" | tee -a "$log"
+    OMP_NUM_THREADS=$threads "${fixed[@]}" "$tool" generate -i "$work/crop.zarr" -o "$work/san_out" --sparse-volume 24 \
+        --prune-min-length-px 20 --preview-every 4 --chunk-budget-mib 1 >> "$log" 2>&1 || status=1
+    echo "grids: $(find "$work/san_out" -name '*.grid' -size +0 | wc -l)" | tee -a "$log"
+    rm -rf "$work/san_out"
     echo "$kind reports: $(grep -cE 'WARNING: ThreadSanitizer|ERROR: (Address|Leak)Sanitizer|runtime error:' "$log" || true) (log: $log)"
 done
 (( status == 0 )) && echo "SANITIZERS CLEAN" || { echo "SANITIZERS FOUND SOMETHING, or a run failed: see the logs" >&2; exit 1; }

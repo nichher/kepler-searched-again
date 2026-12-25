@@ -93,9 +93,9 @@ judge
 if step fetch_PHerc0332 20 python3 "$here/fetch_volume.py" "$P0332.zarr" "$work/0332.zarr"; then
     step whole_PHerc0332 45 python3 "$here/bench.py" --work "$work/whole" --old "$old" --new "$new" ${fast:+--fast "$fast"} \
         --whole "$work/0332.zarr" --threads "$threads" --reps 2 --budgets 512,2000
-    step published_PHerc0332 25 bash -c "'$new' generate -i '$work/0332.zarr' -o '$work/grids/0332' \
+    step published_PHerc0332 25 bash -c "'${fast:-$new}' generate -i '$work/0332.zarr' -o '$work/grids/0332' \
         --prune-min-length-px 20 --chunk-budget-mib 2000 > /dev/null && \
-        python3 '$here/check_published.py' '$work/grids/0332' '$P0332.normal-grids' 25"
+        python3 '$here/check_published.py' '$work/grids/0332' '$P0332.normal-grids'"
     rm -rf "$work/0332.zarr" "$work/grids/0332"
 fi
 

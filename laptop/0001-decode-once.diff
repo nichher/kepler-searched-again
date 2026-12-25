@@ -5,6 +5,8 @@ slices decoded the whole chunk layer again: 152 decodes of each PHerc0211 chunk
 at the default 512 MiB. The layer is now decoded once and held as one bit per
 voxel, only where there is surface. When that does not fit the budget, the
 layer is read in several passes. Workers draw their own slices from the bits.
+Freed blocks go back to the system at once (mallopt, as in VC3D): otherwise
+glibc kept them per thread and the peak grew with the thread count.
 
 Every .grid file is identical. In the metrics, max_slices_per_pass and
 max_held_bytes replace chunk_size_target and estimated_batch_bytes, and the
@@ -13,16 +15,20 @@ user and are removed.
 
 --- a/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
 +++ b/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
-@@ -21,8 +21,6 @@
+@@ -21,9 +21,10 @@
  #include <unordered_map>
  #include <bit>
  
 -#include "vc/core/util/AnonymousPages.hpp"
 -
  #include <omp.h>
++#if defined(__GLIBC__)
++#  include <malloc.h>
++#endif
  
  namespace {
-@@ -68,10 +66,10 @@
+ // On-disk GridStore format is big-endian; byte-swap on little-endian hosts
+@@ -68,10 +69,10 @@ struct DirectionMetrics {
      size_t totalSize = 0;
      size_t totalSegments = 0;
      size_t totalBuckets = 0;
@@ -35,7 +41,7 @@ user and are removed.
      size_t thinningCalls = 0;
      std::unordered_map<std::string, double> timingTotals;
      std::unordered_map<std::string, size_t> timingCounts;
-@@ -92,7 +90,6 @@
+@@ -92,7 +93,6 @@ struct RunMetrics {
      int ioThreads = 0;
      int numParts = 1;
      int partId = 0;
@@ -43,7 +49,7 @@ user and are removed.
      size_t totalSlicesAllDirs = 0;
      size_t totalProcessedAllDirs = 0;
      size_t totalSkippedAllDirs = 0;
-@@ -107,10 +104,7 @@
+@@ -107,10 +107,7 @@ struct RunMetrics {
      std::vector<DirectionMetrics> directions;
  };
  
@@ -54,7 +60,7 @@ user and are removed.
      size_t sliceIndex = 0;
      fs::path outPath;
      fs::path tmpPath;
-@@ -137,62 +131,7 @@
+@@ -137,62 +134,7 @@ struct ThreadSliceStats {
  struct ThreadScratch {
      vcr::thinning::Traces traces;
      vcr::thinning::Scratch thinning;
@@ -118,7 +124,7 @@ user and are removed.
  };
  
  static const char* direction_name(SliceDirection dir) {
-@@ -229,7 +168,6 @@
+@@ -229,7 +171,6 @@ static void write_metrics_json(const fs::path& path, const RunMetrics& metrics)
      out["io_threads"] = metrics.ioThreads;
      out["num_parts"] = metrics.numParts;
      out["part_id"] = metrics.partId;
@@ -126,7 +132,7 @@ user and are removed.
      {
          Json arr = Json::array();
          for (auto v : metrics.levelShape) arr.push_back(static_cast<int64_t>(v));
-@@ -257,10 +195,10 @@
+@@ -257,10 +198,10 @@ static void write_metrics_json(const fs::path& path, const RunMetrics& metrics)
          d["total_size"] = dir.totalSize;
          d["total_segments"] = dir.totalSegments;
          d["total_buckets"] = dir.totalBuckets;
@@ -139,7 +145,7 @@ user and are removed.
          d["timings"] = Json::object();
          for (const auto& [name, total] : dir.timingTotals) {
              Json t;
-@@ -460,7 +398,8 @@
+@@ -460,7 +401,8 @@ static void print_usage() {
                << "  --num-parts         Total shard count for distributed runs (default: 1)\n"
                << "  --part-id           This shard's index in [0, num-parts) (default: 0)\n"
                << "  --sparse-volume     Process every N-th slice, 1 = all (default: 1)\n"
@@ -149,7 +155,19 @@ user and are removed.
                << "  --io-threads        OMP team size for the chunk-read loop, 0 = OMP default (default: 0)\n"
                << "  --threshold         Voxels >= this uint8 value are surface; 1 = any non-zero voxel (default: 1)\n"
                << "  --preview-every     Write preview image every N written slices, 0 disables (default: 100)\n"
-@@ -538,7 +477,7 @@
+@@ -481,6 +423,11 @@ static void print_usage() {
+ }
+ 
+ int main(int argc, char* argv[]) {
++#if defined(__GLIBC__)
++    // Give freed chunk layers and slice images back at once. By default glibc
++    // raises this limit and keeps them in the arena of each thread.
++    ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
++#endif
+     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+     std::setvbuf(stderr, nullptr, _IOLBF, 0);
+ 
+@@ -538,7 +485,7 @@ int main(int argc, char* argv[]) {
              ("num-parts", po::value<int>()->default_value(1), "Total shard count (split source chunks per direction)")
              ("part-id", po::value<int>()->default_value(0), "Index of this shard in [0, num-parts)")
              ("sparse-volume", po::value<int>()->default_value(1), "Process every N-th slice (1 = all slices)")
@@ -158,7 +176,7 @@ user and are removed.
              ("io-threads", po::value<int>()->default_value(0), "OMP team size for the chunk-read loop (0 = OMP default; raise above core count when IO-bound)")
              ("threshold", po::value<int>()->default_value(1), "Voxels >= this uint8 value count as surface (1 = any non-zero voxel, the default; e.g. 51 = p >= 0.2 on an 8-bit probability map)")
              ("preview-every", po::value<int>()->default_value(100), "Write preview image every N written slices, 0 disables")
-@@ -1312,20 +1251,6 @@
+@@ -1312,20 +1259,6 @@ void run_generate(const po::variables_map& vm) {
      int num_threads = omp_get_max_threads();
      if (num_threads == 0) num_threads = 1;
  
@@ -179,7 +197,7 @@ user and are removed.
      struct DirectionShardPlan {
          SliceDirection dir;
          std::vector<vc::core::util::NormalGridSampledChunkPlan> chunkPlans;
-@@ -1374,7 +1299,6 @@
+@@ -1374,7 +1307,6 @@ void run_generate(const po::variables_map& vm) {
      run_metrics.ioThreads = io_threads;
      run_metrics.numParts = num_parts;
      run_metrics.partId = part_id;
@@ -187,7 +205,7 @@ user and are removed.
      run_metrics.levelShape = shape;
      run_metrics.totalSlicesAllDirs = 0;
      run_metrics.totalUnsampledAllDirs = 0;
-@@ -1383,11 +1307,6 @@
+@@ -1383,11 +1315,6 @@ void run_generate(const po::variables_map& vm) {
          run_metrics.totalUnsampledAllDirs += (dp.shardSliceTotal - dp.shardSampledTotal);
      }
  
@@ -199,7 +217,7 @@ user and are removed.
      // Run-level rate state. We report the rate over the most recent reporting
      // interval (not cumulative since start), so the displayed rate and ETA
      // track the steady-state speed instead of being skewed by an early burst
-@@ -1405,16 +1324,7 @@
+@@ -1405,16 +1332,7 @@ void run_generate(const po::variables_map& vm) {
          const size_t num_slices = dir_plan.shardSliceTotal;
          dir_metrics.numSlices = num_slices;
  
@@ -217,7 +235,7 @@ user and are removed.
          const auto& sampled_chunk_plans = dir_plan.chunkPlans;
          const size_t sampled_slices_total = dir_plan.shardSampledTotal;
          dir_metrics.sampledSlices = sampled_slices_total;
-@@ -1438,25 +1348,20 @@
+@@ -1438,25 +1356,20 @@ void run_generate(const po::variables_map& vm) {
          const cv::Size slice_size = vc::core::util::normalGridSliceSize(
              shape,
              to_normal_grid_direction(dir));
@@ -247,7 +265,7 @@ user and are removed.
                    << std::endl;
  
          size_t chunk_index = 0;
-@@ -1467,132 +1372,92 @@
+@@ -1467,132 +1380,92 @@ void run_generate(const po::variables_map& vm) {
                        << " (sourceChunkIndex=" << source_chunk_plan.sourceChunkIndex
                        << ", " << source_chunk_plan.sampledSlices.size() << " sampled slices)"
                        << std::endl;
@@ -289,7 +307,6 @@ user and are removed.
 -                            log_slice_existing(dir_metrics.direction, task.sliceIndex, p);
 -                        }
 -                        continue;
--                    }
 +            const size_t layer_slices = source_chunk_plan.sampledSlices.size();
 +            std::vector<SliceTask> tasks;
 +            std::vector<int> local_slices;
@@ -306,7 +323,14 @@ user and are removed.
 +                char preview_filename[256];
 +                snprintf(preview_filename, sizeof(preview_filename), "%06zu.jpg", sampled.sliceIndex);
 +                task.previewPath = output_fs_path / (dir_metrics.direction + "_img") / preview_filename;
- 
++
++                if (fs::exists(task.outPath)) {
++                    if (debug_per_slice) {
++                        const auto p = take_progress(
++                            slice_done_counter, start_time, slice_progress_total);
++                        log_slice_existing(dir_metrics.direction, task.sliceIndex, p);
+                     }
+-
 -                    task.kind = SliceTaskKind::Process;
 -                    auto& assembled = assembled_slices.emplace_back();
 -                    assembled.task = task;
@@ -316,12 +340,6 @@ user and are removed.
 -                    assembled.binaryBuffer = AnonMmap(slice_bytes);
 -                    assembled.binarySlice = cv::Mat(slice_size, CV_8U,
 -                                                    assembled.binaryBuffer.data());
-+                if (fs::exists(task.outPath)) {
-+                    if (debug_per_slice) {
-+                        const auto p = take_progress(
-+                            slice_done_counter, start_time, slice_progress_total);
-+                        log_slice_existing(dir_metrics.direction, task.sliceIndex, p);
-+                    }
 +                    continue;
                  }
 -                const double prep_seconds = seconds_since(prep_start);
@@ -452,7 +470,7 @@ user and are removed.
                          std::ofstream ofs(task.outPath);
                          ++local_stats.emptyBinary;
                          ++local_stats.processed;
-@@ -1601,7 +1466,7 @@
+@@ -1601,7 +1474,7 @@ void run_generate(const po::variables_map& vm) {
                                  slice_done_counter, start_time, slice_progress_total);
                              log_slice_empty_binary(dir_metrics.direction,
                                  task.sliceIndex, tid, p,
@@ -461,7 +479,7 @@ user and are removed.
                          }
                          continue;
                      }
-@@ -1609,10 +1474,11 @@
+@@ -1609,10 +1482,11 @@ void run_generate(const po::variables_map& vm) {
                      scratch.traces.clear();
                      const auto thinning_start = std::chrono::steady_clock::now();
                      vcr::thinning::Stats thinning_stats;
@@ -477,7 +495,7 @@ user and are removed.
                      const double thinning_seconds = seconds_since(thinning_start);
                      record_timing(local_stats, "thinning", thinning_seconds);
                      local_stats.thinningStats.accumulate(thinning_stats);
-@@ -1632,7 +1498,7 @@
+@@ -1632,7 +1506,7 @@ void run_generate(const po::variables_map& vm) {
                      }
  
                      vc::core::util::GridStore grid_store(
@@ -486,7 +504,7 @@ user and are removed.
                          grid_step);
  
                      const auto populate_start = std::chrono::steady_clock::now();
-@@ -1651,7 +1517,12 @@
+@@ -1651,7 +1525,12 @@ void run_generate(const po::variables_map& vm) {
                      const size_t written_index = written_counter.fetch_add(1, std::memory_order_relaxed) + 1;
                      if (preview_every > 0 && (written_index % static_cast<size_t>(preview_every)) == 0) {
                          const auto preview_start = std::chrono::steady_clock::now();
@@ -500,7 +518,7 @@ user and are removed.
                          record_timing(local_stats, "preview_image", seconds_since(preview_start));
                          ++local_stats.previewWrites;
                      }
-@@ -1673,10 +1544,7 @@
+@@ -1673,10 +1552,7 @@ void run_generate(const po::variables_map& vm) {
                      }
                  }
  
@@ -542,7 +560,7 @@ user and are removed.
  #include <cstddef>
  #include <cstdint>
  #include <limits>
-@@ -21,12 +20,6 @@
+@@ -21,12 +20,6 @@ namespace vc::core::util {
  
  enum class NormalGridSliceDirection { XY, XZ, YZ };
  
@@ -555,7 +573,7 @@ user and are removed.
  struct NormalGridSampledSlice {
      size_t sliceIndex = 0;
      size_t localSliceIndex = 0;
-@@ -116,279 +109,223 @@
+@@ -116,279 +109,223 @@ inline std::vector<NormalGridSampledChunkPlan> planNormalGridSampledChunks(
      return plans;
  }
  
@@ -616,6 +634,21 @@ user and are removed.
 -};
 -
 -namespace detail {
+-
+-template <NormalGridSliceDirection Dir>
+-inline void distributeChunk(
+-    const std::byte* chunkBytes,
+-    const std::array<int, 3>& chunkShape,           // ZYX
+-    int validD, int validH, int validW,
+-    int rowOffset, int colOffset,
+-    std::span<const int> sliceForLocal,             // size = sourceSliceAxisLen, -1 for none
+-    std::span<BinarySliceTarget> targets,
+-    std::span<std::atomic<uint8_t>> anyFlags,
+-    uint8_t threshold)
+-{
+-    const int H = chunkShape[1];
+-    const int W = chunkShape[2];
+-    const auto* chunk = reinterpret_cast<const uint8_t*>(chunkBytes);
 +// One chunk layer along the slice axis, decoded once and kept as one bit per
 +// voxel (voxel >= threshold). Holding bits instead of full slices lets a memory
 +// budget cover many more slices, so a chunk is rarely decoded twice.
@@ -652,21 +685,6 @@ user and are removed.
 +                "volume with fill_value=0 and retry.");
 +        }
  
--template <NormalGridSliceDirection Dir>
--inline void distributeChunk(
--    const std::byte* chunkBytes,
--    const std::array<int, 3>& chunkShape,           // ZYX
--    int validD, int validH, int validW,
--    int rowOffset, int colOffset,
--    std::span<const int> sliceForLocal,             // size = sourceSliceAxisLen, -1 for none
--    std::span<BinarySliceTarget> targets,
--    std::span<std::atomic<uint8_t>> anyFlags,
--    uint8_t threshold)
--{
--    const int H = chunkShape[1];
--    const int W = chunkShape[2];
--    const auto* chunk = reinterpret_cast<const uint8_t*>(chunkBytes);
--
 -    for (int lz = 0; lz < validD; ++lz) {
 -        for (int ly = 0; ly < validH; ++ly) {
 -            const uint8_t* row = chunk + (lz * H + ly) * W;
@@ -757,14 +775,11 @@ user and are removed.
                  }
              }
          }
-+        if (failure) std::rethrow_exception(failure);
-     }
+-    }
 -}
- 
+-
 -}  // namespace detail
-+    size_t sliceCount() const { return sliceCount_; }
-+    size_t bytes() const { return bytes_; }
- 
+-
 -// Walk the chunk grid of one chunk-aligned slab along the slice axis,
 -// decode each chunk through the native reader (absent chunks are background), and distribute voxels into the caller-provided binary slice
 -// batch. Each target's cv::Mat is pre-allocated zero CV_8U at the slice
@@ -808,17 +823,16 @@ user and are removed.
 -            "); vc_gen_normalgrids requires fill_value=0 so that missing or "
 -            "all-fill chunks can be treated as background. Re-export the "
 -            "volume with fill_value=0 and retry.");
--    }
--
++        if (failure) std::rethrow_exception(failure);
+     }
+ 
 -    const int sliceAxis = static_cast<int>(normalGridSliceAxis(direction));
 -    const int sourceSliceAxisLen = sourceChunkShape[sliceAxis];
 -    if (sourceSliceAxisLen <= 0) {
 -        throw std::runtime_error("source chunk slice-axis length must be > 0");
-+    // Whether a slice holds no surface.
-+    bool empty(size_t slice) const
-+    {
-+        return std::ranges::none_of(blocks_, [&](const Block& block) { return block.occupied[slice] != 0; });
-     }
+-    }
++    size_t sliceCount() const { return sliceCount_; }
++    size_t bytes() const { return bytes_; }
  
 -    int axisA = 0;
 -    int axisB = 0;
@@ -826,14 +840,18 @@ user and are removed.
 -    case NormalGridSliceDirection::XY: axisA = 1; axisB = 2; break;
 -    case NormalGridSliceDirection::XZ: axisA = 0; axisB = 2; break;
 -    case NormalGridSliceDirection::YZ: axisA = 0; axisB = 1; break;
--    }
++    // Whether a slice holds no surface.
++    bool empty(size_t slice) const
++    {
++        return std::ranges::none_of(blocks_, [&](const Block& block) { return block.occupied[slice] != 0; });
+     }
 -    const int chunkSizeA = sourceChunkShape[axisA];
 -    const int chunkSizeB = sourceChunkShape[axisB];
 -    const int volA = volumeShape[axisA];
 -    const int volB = volumeShape[axisB];
 -    const int Ca = (volA + chunkSizeA - 1) / chunkSizeA;
 -    const int Cb = (volB + chunkSizeB - 1) / chunkSizeB;
--
+ 
 -    // local-slice -> target slot
 -    std::vector<int> sliceForLocal(static_cast<size_t>(sourceSliceAxisLen), -1);
 -    for (size_t i = 0; i < targets.size(); ++i) {
@@ -1055,7 +1073,7 @@ user and are removed.
  #  include <unistd.h>
  #endif
  
-@@ -31,35 +17,4 @@
+@@ -31,35 +17,4 @@ int pid()
  #endif
  }
  
