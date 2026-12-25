@@ -343,6 +343,27 @@ cmd_check() {   # independent of the bench job's state
   [ -z "$left" ] || { echo "::error::instances labelled ${PREFIX}* still listed (or list unreadable): $left"; exit 1; }
 }
 
+cmd_steady() {   # after create: watch the new VM until ssh has worked for STEADY_S in a row (some CPU plans go silent a minute after boot)
+  [ -n "${VM_IP:-}" ] || die "no VM"
+  local t0 ok=0 bad=0 out st tcp i=0 rebooted=0
+  t0=$(date +%s)
+  while [ $(( $(date +%s) - t0 )) -lt "${STEADY_MAX:-1500}" ]; do
+    i=$((i + 1))
+    if out=$(timeout 25 ssh "${SSHO[@]}" "root@$VM_IP" 'echo "up $(cut -d. -f1 /proc/uptime)s boot $(cut -c1-8 /proc/sys/kernel/random/boot_id) cloud-init: $(cloud-init status 2>&1 | head -1); ufw: $(ufw status 2>/dev/null | head -1); fail2ban: $(systemctl is-active fail2ban)"' 2>&1); then
+      [ "$bad" -gt 0 ] && ok=0; bad=0; [ "$ok" = 0 ] && ok=$(date +%s)
+    else bad=$((bad + 1)); ok=0; out="NO SSH ($(echo "$out" | tail -1 | head -c 120))"; fi
+    if [ $((i % 3)) = 1 ] || [ "$bad" -gt 0 ]; then
+      tcp=closed; timeout 8 bash -c "exec 3<>/dev/tcp/$VM_IP/22" 2>/dev/null && tcp=open
+      st=$(api GET "instances/$VM_ID" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status) ip \(.instance.main_ip)"' || true)
+      echo "$(date -u +%T) $st tcp/22 $tcp | $out"
+    fi
+    [ "$ok" != 0 ] && [ $(( $(date +%s) - ok )) -ge "${STEADY_S:-240}" ] && { echo "steady: ssh worked for ${STEADY_S:-240} s in a row"; return 0; }
+    if [ "$bad" -ge 12 ] && [ "$rebooted" = 0 ]; then echo "silent for $bad tries: one reboot"; api POST "instances/$VM_ID/reboot" '{}' > /dev/null || true; rebooted=1; fi
+    sleep 15
+  done
+  die "VM never became steady"
+}
+
 cmd_watchdog() {
   local id=$1 at=$2
   while [ "$(date +%s)" -lt "$at" ]; do sleep 20; done
@@ -352,7 +373,7 @@ cmd_watchdog() {
 }
 
 case "${1:-}" in
-  info|gate|settings|create|start|poll|fetch|destroy|check) "cmd_$1";;
+  info|gate|settings|create|steady|start|poll|fetch|destroy|check) "cmd_$1";;
   watchdog) shift; cmd_watchdog "$@";;
   *) die "usage: $0 info|settings|create|start|poll|fetch|destroy|check|watchdog";;
 esac
