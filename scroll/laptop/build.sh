@@ -21,6 +21,7 @@ if (( ${#missing[@]} )) && [[ "${INSTALL:-0}" == 1 && $EUID == 0 ]]; then
     apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${missing[@]}"
     missing=()
 fi
+unset INSTALL   # autoconf (libbacktrace inside villa) would take it for the install program
 if (( ${#missing[@]} )); then
     echo "Missing packages. Run this once, then start again:" >&2
     echo "  sudo apt-get update && sudo apt-get install -y --no-install-recommends ${missing[*]}" >&2
