@@ -20,6 +20,15 @@ start)
 cd /root
 timeout 600 cloud-init status --wait
 echo 'DPkg::Lock::Timeout "900";' > /etc/apt/apt.conf.d/99lock
+# apt must not restart network services on its own (run 51752034104: the VM went silent while packages were installed)
+export NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
+systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null
+mkdir -p results
+( bad=0; while sleep 30; do   # network watch: log what is wrong and mend it
+    if timeout 10 bash -c 'exec 3<>/dev/tcp/archive.ubuntu.com/80' 2>/dev/null; then bad=0; else bad=\$((bad + 1))
+      { date -u; ip -br addr; ip route; ufw status | head -5; uptime; free -m; systemctl --failed --no-legend; dmesg | tail -5; } >> results/network_trouble.txt 2>&1
+      [ \$bad = 4 ] && { netplan apply; systemctl restart systemd-networkd ssh; } >> results/network_trouble.txt 2>&1
+      [ \$bad = 12 ] && journalctl -n 300 --no-pager > results/journal.txt; fi; done ) &
 tar xzf b.tgz && LIMIT_HOURS=$h bash laptop/vm_all.sh
 echo \$? > /root/vm_done
 GO
@@ -31,7 +40,8 @@ poll)
   while [ "$(date +%s)" -lt $(( KILL_AT - 600 )) ]; do
     if pull; then miss=0; n=$(wc -l < "$O/STATUS.txt" 2>/dev/null || echo 0)
       [ "$n" -gt "$seen" ] && { tail -n +$((seen + 1)) "$O/STATUS.txt"; seen=$n; }
-    else miss=$((miss + 1)); echo "$(date -u +%T) no results over ssh ($miss)"; [ "$miss" -ge 10 ] && exit 1; fi
+    else miss=$((miss + 1)); tcp=closed; timeout 8 bash -c "exec 3<>/dev/tcp/$VM_IP/22" 2>/dev/null && tcp=open
+      echo "$(date -u +%T) no results over ssh ($miss, tcp/22 $tcp, $(vm true 2>&1 | tail -1 | head -c 100))"; [ "$miss" -ge 12 ] && exit 1; fi
     vm 'test -f /root/vm_done' 2>/dev/null && { echo "script ended"; break; }
     sleep 90
   done;;
