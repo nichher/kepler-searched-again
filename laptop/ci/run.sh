@@ -25,7 +25,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
     keg="$(cd "$b/opt/opencv" && pwd -P)"
     header="$(find "$keg/include" -path '*/opencv2/core/mat.hpp' | head -1)"
     [[ -n "$header" ]] || { echo "no opencv2/core/mat.hpp in $keg; it holds:" >&2; ls "$keg" "$keg/include" >&2; exit 1; }
-    cv=(-I"${header%/opencv2/core/mat.hpp}" -L"$keg/lib")
+    cv=(-I"${header%/opencv2/core/mat.hpp}" -I"$b/include" -L"$keg/lib")
     echo "OpenCV: $keg" >> "$report/machine.txt"
     export PKG_CONFIG_PATH="$b/lib/pkgconfig:$b/opt/sqlite/lib/pkgconfig"
     args=(-DCMAKE_C_COMPILER="$b/opt/llvm/bin/clang" -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$b;$b/opt/opencv;$b/opt/sqlite"
