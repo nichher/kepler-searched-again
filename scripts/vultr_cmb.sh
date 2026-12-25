@@ -209,7 +209,8 @@ cmd_create() {
   setenv VM_ID "$id"; setenv VM_START "$(date +%s)"
   setenv KILL_AT $(( VM_START + WATCHDOG_MIN * 60 ))
   # watchdog: survives this step (GitHub ends a job's processes only when the job ends); destroys at KILL_AT regardless
-  setsid nohup bash scripts/vultr_cmb.sh watchdog "$id" "$KILL_AT" > "$T/watchdog.log" 2>&1 < /dev/null &
+  # the key is un-exported above, so it is handed to this one child explicitly (without it the watchdog died at once)
+  VULTR_API_KEY="$VULTR_API_KEY" setsid nohup bash scripts/vultr_cmb.sh watchdog "$id" "$KILL_AT" > "$T/watchdog.log" 2>&1 < /dev/null &
   echo "instance $id ($LABEL) created: $PLAN in $REGION, \$$(printf '%.3f' "$PRICE")/h; watchdog destroys it at $(date -u -d "@$KILL_AT" +%T)Z"
   for i in $(seq 1 75); do
     read -r st ip < <(api GET "instances/$id" | jq -r '"\(.instance.status)/\(.instance.power_status)/\(.instance.server_status) \(.instance.main_ip)"')
