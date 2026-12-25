@@ -1,0 +1,125 @@
+--- a/foundation/vc_tomography/src/cpu/backproject.cpp
++++ b/foundation/vc_tomography/src/cpu/backproject.cpp
+@@ -15,40 +15,100 @@
+ namespace cpu {
+ 
+ namespace {
++// The same sums as backproject_k, block by block of kBackprojectTile^2 pixels with the angles outside the pixels: a row
++// of pixels reads neighbouring samples of one sinogram row, so the inner loop runs in vector registers and rows that
++// miss the detector are skipped. Every sample is computed by backproject_k's own expressions, in the same order per pixel.
+ template <int K>
+-void backproject_k(const float* sino, const std::vector<float>& cs, const std::vector<float>& sn, float* slice,
+-                   int n_angles, int n_det, int ny, int nx, const BackprojectParams& p, float c, float r) {
+-    auto pixel = [&](int iy, int ix) {
+-        const float y = static_cast<float>(iy + p.y0) - c, x = static_cast<float>(ix + p.x0) - c;
+-        float acc = 0.f;
+-        if (p.clip_outer_circle && x * x + y * y > r * r) {
+-        } else if (p.fan) {   // a diverging beam (BackprojectParams::fan)
+-            for (int a = 0; a < n_angles; ++a) {
+-                const float t = x * cs[a] + y * sn[a] + p.rot_center;
+-                const float g = p.fan[interp_core::fan_column(t, p.n_fan)];
+-                acc += interp_core::sample_row<K>(sino + static_cast<std::size_t>(a) * n_det, n_det, (t + g * (x * sn[a] - y * cs[a])) * p.u_scale);
++void backproject_block(const float* sino, const std::vector<float>& cs, const std::vector<float>& sn, float* slice, int n_angles, int n_det,
++                       int nx, const BackprojectParams& p, float c, float r, float fan_max, int y0, int y1, int x0, int x1) {
++    constexpr int B = kBackprojectTile;
++    alignas(64) float acc[B * B] = {}, xs[B];
++    const int w = x1 - x0, T = interp_core::tap_count<K>(), L = interp_core::tap_lo<K>();
++    for (int i = 0; i < w; ++i) xs[i] = static_cast<float>(x0 + i + p.x0) - c;
++    for (int a = 0; a < n_angles; ++a) {
++        const float* row = sino + static_cast<std::size_t>(a) * n_det;
++        const float ca = cs[a], sa = sn[a];
++        for (int iy = y0; iy < y1; ++iy) {
++            const float y = static_cast<float>(iy + p.y0) - c;
++            float* out = acc + (iy - y0) * B;
++            const float e0 = xs[0] * ca + y * sa + p.rot_center, e1 = xs[w - 1] * ca + y * sa + p.rot_center;
++            const float reach = fan_max * (std::fabs(xs[0]) + std::fabs(xs[w - 1]) + std::fabs(y)) + 0.01f;
++            const float lo = (std::min(e0, e1) - reach) * p.u_scale, hi = (std::max(e0, e1) + reach) * p.u_scale;
++            if (hi < interp_core::reach_lo<K>() || lo >= static_cast<float>(n_det) + interp_core::reach_hi<K>()) continue;   // off the detector
++            if (lo + L >= 1.f && hi + L + T <= static_cast<float>(n_det) - 1.f) {   // every tap on the detector
++                // (u >= 0 here: the conversion to int is the floor)
++                int js[B];
++                float f[B];
++                if (p.fan) {
++                    const float* fan = p.fan;
++                    const int last = p.n_fan - 1;
++                    const float rot = p.rot_center, us = p.u_scale;
++#pragma omp simd
++                    for (int i = 0; i < w; ++i) {
++                        const float t = xs[i] * ca + y * sa + rot;
++                        const int m = std::min(static_cast<int>(t + 0.5f), last);
++                        const float u = (t + fan[m] * (xs[i] * sa - y * ca)) * us;
++                        js[i] = static_cast<int>(u);
++                        f[i] = u - static_cast<float>(js[i]);
++                    }
++                } else {
++                    const float rot = p.rot_center, us = p.u_scale;
++#pragma omp simd
++                    for (int i = 0; i < w; ++i) {
++                        const float u = (xs[i] * ca + y * sa + rot) * us;
++                        js[i] = static_cast<int>(u);
++                        f[i] = u - static_cast<float>(js[i]);
++                    }
++                }
++                if constexpr (K == interp_core::BSpline3) {   // combine_taps<BSpline3>, spelled out for the vector unit
++                    const float *v0 = row - 1, *v1 = row, *v2 = row + 1, *v3 = row + 2;
++#pragma omp simd
++                    for (int i = 0; i < w; ++i) {
++                        const float q = f[i], k0 = interp_core::bspline3_outer(q + 1.f), k1 = interp_core::bspline3_inner(q), k2 = interp_core::bspline3_inner(1.f - q), k3 = interp_core::bspline3_outer(2.f - q);
++                        const float k2s = q > 0.f ? k2 : 1.f / 6.f;
++                        const int j = js[i];
++                        out[i] += v3[j] * k3 + (v2[j] * k2s + (v1[j] * k1 + v0[j] * k0));
++                    }
++                } else {
++                    for (int i = 0; i < w; ++i) out[i] += interp_core::combine_taps<K>(row + js[i] + L, f[i]);
++                }
++            } else {
++                for (int i = 0; i < w; ++i) {
++                    const float x = xs[i], t = x * ca + y * sa + p.rot_center;
++                    const float u = p.fan ? (t + p.fan[interp_core::fan_column(t, p.n_fan)] * (x * sa - y * ca)) * p.u_scale : t * p.u_scale;
++                    out[i] += interp_core::sample_row<K>(row, n_det, u);
++                }
+             }
+-        } else {
+-            for (int a = 0; a < n_angles; ++a)
+-                acc += interp_core::sample_row<K>(sino + static_cast<std::size_t>(a) * n_det, n_det,
+-                                                  (x * cs[a] + y * sn[a] + p.rot_center) * p.u_scale);
+         }
+-        slice[static_cast<std::size_t>(iy) * nx + ix] = acc * p.scale;
+-    };
++    }
++    for (int iy = y0; iy < y1; ++iy) {
++        const float y = static_cast<float>(iy + p.y0) - c;
++        for (int i = 0; i < w; ++i) slice[static_cast<std::size_t>(iy) * nx + x0 + i] = p.clip_outer_circle && xs[i] * xs[i] + y * y > r * r ? 0.f : acc[(iy - y0) * B + i] * p.scale;
++    }
++}
++
++template <int K>
++void backproject_k(const float* sino, const std::vector<float>& cs, const std::vector<float>& sn, float* slice,
++                   int n_angles, int n_det, int ny, int nx, const BackprojectParams& p, float c, float r) {
++    float fan_max = 0.f;
++    if (p.fan) for (int m = 0; m < p.n_fan; ++m) fan_max = std::max(fan_max, std::fabs(p.fan[m]));
+     if (p.tiles) {   // the listed tiles; the rest of the slice is 0
+         const BackprojectTiles t(ny, nx, p.x0, p.y0);
+         std::fill(slice, slice + static_cast<std::size_t>(ny) * nx, 0.f);
+ #pragma omp parallel for schedule(dynamic, 1)
+         for (int i = 0; i < p.n_tiles; ++i) {
+             const int tx = p.tiles[i] % t.ntx, ty = p.tiles[i] / t.ntx;
+-            for (int iy = t.y_lo(ty); iy < t.y_hi(ty); ++iy)
+-                for (int ix = t.x_lo(tx); ix < t.x_hi(tx); ++ix) pixel(iy, ix);
++            backproject_block<K>(sino, cs, sn, slice, n_angles, n_det, nx, p, c, r, fan_max, t.y_lo(ty), t.y_hi(ty), t.x_lo(tx), t.x_hi(tx));
+         }
+         return;
+     }
+-#pragma omp parallel for schedule(dynamic, 4)
+-    for (int iy = 0; iy < ny; ++iy)
+-        for (int ix = 0; ix < nx; ++ix) pixel(iy, ix);
++    constexpr int B = kBackprojectTile;
++    const int by = (ny + B - 1) / B, bx = (nx + B - 1) / B;
++#pragma omp parallel for schedule(dynamic, 1)
++    for (int i = 0; i < by * bx; ++i) {
++        const int y0 = i / bx * B, x0 = i % bx * B;
++        backproject_block<K>(sino, cs, sn, slice, n_angles, n_det, nx, p, c, r, fan_max, y0, std::min(ny, y0 + B), x0, std::min(nx, x0 + B));
++    }
+ }
+ // backproject_k transposed: each angle's row (one thread each: no two threads add into one row) gathers what every
+ // computed pixel spreads onto the taps it reads, at the position backproject_k computes for it, by the same expressions

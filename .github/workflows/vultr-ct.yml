@@ -1,0 +1,67 @@
+name: Vesuvius Challenge tests C, D, E on one CPU machine (Vultr credit, always destroyed)
+on:
+  push:
+    branches: [vultr-ct]
+    paths: [vultr-ct.conf]
+permissions:
+  contents: read
+concurrency: {group: vultr-ct, cancel-in-progress: false}
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    env: {SHARD_I: 0}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Rules unchanged since the freeze
+        run: cd ct && sha256sum -c RULES_CDE.sha256
+      - name: Spend gate, plans in stock
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: bash scripts/vultr_ct_cmb.sh gate && bash scripts/vultr_ct_cmb.sh settings
+      - name: Create the VM (fresh ssh key; starts the watchdog)
+        timeout-minutes: 35
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: bash scripts/vultr_ct_cmb.sh create
+      - name: Wait until the machine stays reachable
+        timeout-minutes: 28
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: bash scripts/vultr_ct_cmb.sh steady
+      - name: Diagnosis (only with DIAG_ONLY)
+        timeout-minutes: 40
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: source vultr-ct.conf; [ -z "${DIAG_ONLY:-}" ] || bash scripts/vultr_ct_cmb.sh diag
+      - name: Start
+        timeout-minutes: 10
+        run: source vultr-ct.conf; [ -n "${DIAG_ONLY:-}" ] && { echo 'diagnosis only'; exit 0; }; bash scripts/vultr_ct.sh start
+      - name: Watch, copying the results every 90 s
+        id: poll
+        run: source vultr-ct.conf; [ -n "${DIAG_ONLY:-}" ] || bash scripts/vultr_ct.sh poll
+      - name: The machine was lost - find out why
+        if: failure() && steps.poll.outcome == 'failure'
+        timeout-minutes: 12
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: bash scripts/vultr_ct_cmb.sh onlost
+      - name: Fetch
+        if: always()
+        timeout-minutes: 8
+        run: bash scripts/vultr_ct.sh fetch
+      - name: Destroy the VM and the ssh key, prove none is left
+        if: always()
+        timeout-minutes: 10
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: cat "$RUNNER_TEMP/watchdog.log" 2>/dev/null; bash scripts/vultr_ct_cmb.sh destroy
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'ct-${{ github.run_id }}', path: res/ct, retention-days: 60, if-no-files-found: warn}
+  check:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Independent check - no machine of this run is left
+        env: {VULTR_API_KEY: '${{ secrets.VULTR_API_KEY }}'}
+        run: bash scripts/vultr_ct_cmb.sh check
