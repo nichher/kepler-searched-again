@@ -17,17 +17,27 @@ for v in old new fast; do
     fi
 done
 args=(); cxx=g++; threads="$(getconf _NPROCESSORS_ONLN)"
-omp=(-fopenmp); omplib=()
+omp=(-fopenmp); omplib=(); cv=()
 if [[ "$(uname -s)" == Darwin ]]; then
     b="$(brew --prefix)"; cxx="$b/opt/llvm/bin/clang++"
     omp=(-fopenmp -I"$b/opt/libomp/include"); omplib=(-L"$b/opt/libomp/lib")
+    # Homebrew's OpenCV keeps its headers in include/opencv5 (or opencv4): look, don't guess.
+    keg="$(cd "$b/opt/opencv" && pwd -P)"
+    header="$(find "$keg/include" -path '*/opencv2/core/mat.hpp' | head -1)"
+    [[ -n "$header" ]] || { echo "no opencv2/core/mat.hpp in $keg; it holds:" >&2; ls "$keg" "$keg/include" >&2; exit 1; }
+    cv=(-I"${header%/opencv2/core/mat.hpp}" -L"$keg/lib")
+    echo "OpenCV: $keg" >> "$report/machine.txt"
     export PKG_CONFIG_PATH="$b/lib/pkgconfig:$b/opt/sqlite/lib/pkgconfig"
-    args=(-DCMAKE_C_COMPILER="$b/opt/llvm/bin/clang" -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$b;$b/opt/sqlite"
+    args=(-DCMAKE_C_COMPILER="$b/opt/llvm/bin/clang" -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$b;$b/opt/opencv;$b/opt/sqlite"
           -DOpenMP_C_FLAGS=-fopenmp -DOpenMP_CXX_FLAGS=-fopenmp -DOpenMP_C_LIB_NAMES=omp -DOpenMP_CXX_LIB_NAMES=omp
           -DOpenMP_C_INCLUDE_DIR="$b/opt/libomp/include" -DOpenMP_CXX_INCLUDE_DIR="$b/opt/libomp/include"
           -DOpenMP_omp_LIBRARY="$b/opt/libomp/lib/libomp.dylib")
 fi
 "$cxx" --version | head -1 >> "$report/machine.txt"
+
+if [[ "$(uname -s)" != Darwin ]]; then
+    read -r -a cv <<< "$(pkg-config --cflags opencv4) $(pkg-config --libs-only-L opencv4)"
+fi
 
 # 1. Thinning, original against changed, in one program.
 o="$work/fuzz"; mkdir -p "$o"; objs=()
@@ -55,9 +65,9 @@ mkdir -p "$o/layer/real/vc_reader"; cp -r "$here/layer/"* "$o/layer/"
 cp "$work/new/vc_reader/include/vc_reader/thinning.hpp" "$work/new/vc_reader/include/vc_reader/distance_transform.hpp" "$o/layer/real/vc_reader/"
 cp "$work/new/volume-cartographer/core/include/vc/core/util/NormalGridGenerate.hpp" "$o/layer/new.hpp"
 src="$work/new/vc_reader/src/cpp"
-"$cxx" -std=c++23 -O2 "${omp[@]}" -I"$o/layer" -I"$o/layer/stub" -I"$o/layer/real" $(pkg-config --cflags opencv4) \
+"$cxx" -std=c++23 -O2 "${omp[@]}" -I"$o/layer" -I"$o/layer/stub" -I"$o/layer/real" ${cv[@]+"${cv[@]}"} \
     "$o/layer/fuzz.cpp" "$src"/thinning/{trace,distance,history}.cpp "$src/distance/manhattan.cpp" \
-    -o "$o/fuzz_layer" ${omplib[@]+"${omplib[@]}"} $(pkg-config --libs-only-L opencv4) -lopencv_core
+    -o "$o/fuzz_layer" ${omplib[@]+"${omplib[@]}"} -lopencv_core
 "$o/fuzz_layer" "${LAYER_SEED:-900000}" "$(( ${LAYER_SEED:-900000} + 600 ))" | tail -2 | tee "$report/fuzz_layer.txt"
 
 # 3. The real tool: unit tests, then all three directions of a real crop.
