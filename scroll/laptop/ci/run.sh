@@ -4,18 +4,8 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; laptop="$(dirname "$here")"
 work="$1"; mkdir -p "$work/report"; work="$(cd "$work" && pwd)"; report="$work/report"
-commit=54e1f07ad8097953035351f4b1db834ee1d59c99
 { uname -a; date -u; } > "$report/machine.txt"
-for v in old new fast; do
-    if [[ ! -d "$work/$v" ]]; then
-        git init -q "$work/$v"; git -C "$work/$v" remote add origin https://github.com/ScrollPrize/villa.git
-        git -C "$work/$v" fetch -q --depth 1 --filter=blob:none origin "$commit"
-        git -C "$work/$v" sparse-checkout set volume-cartographer vc_reader vc_object_store
-        git -C "$work/$v" checkout -q FETCH_HEAD
-        [[ $v == old ]] || git -C "$work/$v" apply "$laptop/0001-decode-once.diff" "$laptop/0002-thin-occupied-part.diff"
-        [[ $v == fast ]] && git -C "$work/$v" apply "$laptop/0003-faster-thinning.diff"
-    fi
-done
+bash "$here/sources.sh" "$work" old new fast
 args=(); cxx=g++; threads="$(getconf _NPROCESSORS_ONLN)"
 omp=(-fopenmp); omplib=(); cv=()
 if [[ "$(uname -s)" == Darwin ]]; then
