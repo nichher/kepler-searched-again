@@ -21,8 +21,12 @@ omp=(-fopenmp); omplib=(); cv=()
 if [[ "$(uname -s)" == Darwin ]]; then
     b="$(brew --prefix)"; cxx="$b/opt/llvm/bin/clang++"
     omp=(-fopenmp -I"$b/opt/libomp/include"); omplib=(-L"$b/opt/libomp/lib")
-    # Homebrew's OpenCV by its own path: pkg-config gave no include directory there.
-    cv=(-I"$b/opt/opencv/include/opencv4" -L"$b/opt/opencv/lib")
+    # Homebrew's OpenCV keeps its headers in include/opencv5 (or opencv4): look, don't guess.
+    keg="$(cd "$b/opt/opencv" && pwd -P)"
+    header="$(find "$keg/include" -path '*/opencv2/core/mat.hpp' | head -1)"
+    [[ -n "$header" ]] || { echo "no opencv2/core/mat.hpp in $keg; it holds:" >&2; ls "$keg" "$keg/include" >&2; exit 1; }
+    cv=(-I"${header%/opencv2/core/mat.hpp}" -L"$keg/lib")
+    echo "OpenCV: $keg" >> "$report/machine.txt"
     export PKG_CONFIG_PATH="$b/lib/pkgconfig:$b/opt/sqlite/lib/pkgconfig"
     args=(-DCMAKE_C_COMPILER="$b/opt/llvm/bin/clang" -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_PREFIX_PATH="$b;$b/opt/opencv;$b/opt/sqlite"
           -DOpenMP_C_FLAGS=-fopenmp -DOpenMP_CXX_FLAGS=-fopenmp -DOpenMP_C_LIB_NAMES=omp -DOpenMP_CXX_LIB_NAMES=omp
@@ -34,8 +38,6 @@ fi
 if [[ "$(uname -s)" != Darwin ]]; then
     read -r -a cv <<< "$(pkg-config --cflags opencv4) $(pkg-config --libs-only-L opencv4)"
 fi
-[[ -n "$(find $(printf '%s\n' ${cv[@]+"${cv[@]}"} | sed -n 's/^-I//p') /usr/include/opencv4 -path '*opencv2/core/mat.hpp' 2>/dev/null | head -1)" ]] ||
-    { echo "OpenCV headers not found: ${cv[*]-}" >&2; exit 1; }
 
 # 1. Thinning, original against changed, in one program.
 o="$work/fuzz"; mkdir -p "$o"; objs=()
