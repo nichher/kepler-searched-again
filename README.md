@@ -1,0 +1,3 @@
+# sheet-check
+Measures whether published spiral fits of Herculaneum scrolls stay on one papyrus sheet. Rules: `RULES_SHEET.md` (hash in `SHA256`). `python test_sheet.py` is a self-test on invented data; `python job.py run PHerc1545 out` runs one scroll; `python job.py summary in out` prints the verdict.
+Data credit: Vesuvius Challenge open data (scans, PHerc. 0139 segments); J. and A. Gilman, spiral-tracks-four-scrolls; C. Rodrigues, eligible-scroll-spiral-fits; Y. Nader, PHerc. 1447 surfaces; broekzak, herculex_sheets (HerculeX by A. Betka). All CC BY-NC 4.0 or as stated by the authors; nothing is redistributed here.
