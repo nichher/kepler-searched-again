@@ -14,4 +14,5 @@ time cmake --build build --parallel 4 --target $target
 [ -f "$H/variants/$n/post.sh" ] && source "$H/variants/$n/post.sh"
 mkdir -p "tools/$n"; for p in $target; do cp "build/bin/$p" "tools/$n/"; done
 for p in $target; do ldd "build/bin/$p"; done | awk -v b="$RUNNER_TEMP/" 'index($3, b) == 1 {print $3}' | sort -u | xargs -I{} cp -L {} "tools/$n/"
+find "tools/$n" -type f -exec strip --strip-debug {} +
 ccache -s | head -8; ls -la "tools/$n"; tar -czf "tools-$n.tar.gz" tools
