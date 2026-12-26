@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nichher <161067355+nichher@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:33:24 -0800
+Subject: [PATCH 2/3] vc_gen_normalgrids: thin only the occupied part of a
+ slice
+
+Distance transform, seed detection and tracing run on the chunks that hold
+surface plus a margin of one background pixel, which keeps every distance and
+every trace the same. Smaller buffers also let more workers fit the budget.
+---
+ .../apps/src/vc_gen_normalgrids.cpp           | 26 +++++++++---
+ .../vc/core/util/NormalGridGenerate.hpp       | 18 +++++++--
+ .../core/test/test_normal_grid_generate.cpp   | 40 ++++++++++++++++++-
+ 3 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/volume-cartographer/apps/src/vc_gen_normalgrids.cpp b/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
+index 4599a6c..8757dda 100644
+--- a/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
++++ b/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
+@@ -1446,13 +1446,22 @@ void run_generate(const po::variables_map& vm) {
+                                  seconds_since(start_time));
+                 }
+ 
++                std::vector<cv::Rect> parts(pass_size);
++                size_t max_part_bytes = 1;
++                for (size_t i = 0; i < pass_size; ++i) {
++                    parts[i] = layer.occupied(i);
++                    max_part_bytes = std::max(
++                        max_part_bytes,
++                        static_cast<size_t>(parts[i].width) * static_cast<size_t>(parts[i].height));
++                }
++
+                 std::vector<ThreadSliceStats> thread_stats(static_cast<size_t>(num_threads));
+ 
+                 // Each worker has a slice image and a distance map. Cap the team so
+                 // that each kind stays within the budget, and free them with the
+-                // pass.
++                // pass: later passes may use fewer workers on larger slices.
+                 const int slice_team_threads = static_cast<int>(std::clamp<size_t>(
+-                    std::min(pass_size, chunk_budget_bytes / dir_metrics.bytesPerSlice),
++                    std::min(pass_size, chunk_budget_bytes / max_part_bytes),
+                     1, static_cast<size_t>(num_threads)));
+ 
+                 std::vector<ThreadScratch> thread_scratch(static_cast<size_t>(slice_team_threads));
+@@ -1464,8 +1473,9 @@ void run_generate(const po::variables_map& vm) {
+                     ThreadSliceStats& local_stats = thread_stats[static_cast<size_t>(tid)];
+                     ThreadScratch& scratch = thread_scratch[static_cast<size_t>(tid)];
+                     const SliceTask& task = tasks[pass_start + i];
++                    const cv::Rect& part = parts[i];
+ 
+-                    if (layer.empty(i)) {
++                    if (part.empty()) {
+                         std::ofstream ofs(task.outPath);
+                         ++local_stats.emptyBinary;
+                         ++local_stats.processed;
+@@ -1483,10 +1493,16 @@ void run_generate(const po::variables_map& vm) {
+                     const auto thinning_start = std::chrono::steady_clock::now();
+                     vcr::thinning::Stats thinning_stats;
+                     // The image doubles as the visited map.
+-                    layer.draw(i, whole_slice, scratch.image);
+-                    vcr::thinning::trace(scratch.image.data(), slice_size.height, slice_size.width,
++                    layer.draw(i, part, scratch.image);
++                    vcr::thinning::trace(scratch.image.data(), part.height, part.width,
+                         scratch.image.data(), &scratch.traces, scratch.thinning,
+                         &thinning_stats, prune_params);
++                    for (auto& trace : scratch.traces) {
++                        for (auto& point : trace) {
++                            point.x += part.x;
++                            point.y += part.y;
++                        }
++                    }
+                     const double thinning_seconds = seconds_since(thinning_start);
+                     record_timing(local_stats, "thinning", thinning_seconds);
+                     local_stats.thinningStats.accumulate(thinning_stats);
+diff --git a/volume-cartographer/core/include/vc/core/util/NormalGridGenerate.hpp b/volume-cartographer/core/include/vc/core/util/NormalGridGenerate.hpp
+index 46b644d..8a143b7 100644
+--- a/volume-cartographer/core/include/vc/core/util/NormalGridGenerate.hpp
++++ b/volume-cartographer/core/include/vc/core/util/NormalGridGenerate.hpp
+@@ -157,6 +157,7 @@ public:
+                 throw std::runtime_error("BinaryChunkLayer: local slice out of range");
+             }
+         }
++        size_ = cv::Size(static_cast<int>(extent(colAxis)), static_cast<int>(extent(rowAxis)));
+         const int chunkRows = static_cast<int>((extent(rowAxis) + chunk(rowAxis) - 1) / chunk(rowAxis));
+         const int chunkCols = static_cast<int>((extent(colAxis) + chunk(colAxis) - 1) / chunk(colAxis));
+         const std::array<size_t, 3> stride = {chunk(1) * chunk(2), chunk(2), 1};
+@@ -220,14 +221,22 @@ public:
+     size_t sliceCount() const { return sliceCount_; }
+     size_t bytes() const { return bytes_; }
+ 
+-    // Whether a slice holds no surface.
+-    bool empty(size_t slice) const
++    // The part of a slice that holds surface, in whole chunks, plus a margin of
++    // one background pixel where the slice goes on. The margin keeps distances
++    // and traces inside the part equal to those of the full slice.
++    cv::Rect occupied(size_t slice) const
+     {
+-        return std::ranges::none_of(blocks_, [&](const Block& block) { return block.occupied[slice] != 0; });
++        cv::Rect part;
++        for (const auto& block : blocks_) {
++            if (block.occupied[slice]) part |= block.rect;
++        }
++        if (part.empty()) return {};
++        return cv::Rect(part.x - 1, part.y - 1, part.width + 2, part.height + 2) &
++               cv::Rect(0, 0, size_.width, size_.height);
+     }
+ 
+     // Writes `part` of a slice as contiguous rows: 255 surface, 0 background.
+-    // `part` must contain all surface of the slice.
++    // `part` must contain occupied(slice).
+     void draw(size_t slice, const cv::Rect& part, std::vector<uint8_t>& image) const
+     {
+         static const auto expand = [] {
+@@ -323,6 +332,7 @@ private:
+         }
+     }
+ 
++    cv::Size size_;
+     std::vector<Block> blocks_;
+     size_t sliceCount_ = 0;
+     size_t bytes_ = 0;
+diff --git a/volume-cartographer/core/test/test_normal_grid_generate.cpp b/volume-cartographer/core/test/test_normal_grid_generate.cpp
+index 06b5ae8..8e0b361 100644
+--- a/volume-cartographer/core/test/test_normal_grid_generate.cpp
++++ b/volume-cartographer/core/test/test_normal_grid_generate.cpp
+@@ -4,8 +4,10 @@
+ #include <array>
+ #include <filesystem>
+ #include <fstream>
++#include <numeric>
+ #include <random>
+ #include <opencv2/core.hpp>
++#include <vc_reader/thinning.hpp>
+ #include "vc_reader/zarr_write.hpp"
+ 
+ using namespace vc::core::util;
+@@ -61,7 +63,7 @@ TEST_CASE("Native normal-grid assembly covers sparse edges and parallel read err
+     // A corrupt chunk is noted and skipped: it reads as fill.
+     auto reopened = vcr::zarr::openArray(path.string(), {});
+     const BinaryChunkLayer broken(reopened, NormalGridSliceDirection::XY, 1, first, kNoLimit, 2);
+-    CHECK(broken.empty(0));
++    CHECK(broken.occupied(0).empty());
+     CHECK(reopened.array->stats().corrupt == 1);
+     writer.setFillValue(1);
+     auto nonzero = vcr::zarr::openArray(path.string(), {});
+@@ -124,3 +126,39 @@ TEST_CASE("Any memory budget yields the slices of the volume")
+         }
+     }
+ }
++
++TEST_CASE("Tracing the occupied part equals tracing the full slice")
++{
++    // Surface up to every edge of the middle chunk, and to the volume edge.
++    for (const std::int64_t column : {1, 2}) {
++        TempDirectory root;
++        const auto path = root.path / "volume";
++        auto writer = createArray(path, {16, 48, 48}, {16, 16, 16});
++        std::vector<std::uint8_t> bytes(16 * 16 * 16);
++        std::mt19937 random(11);
++        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = random() % 5 != 0;
++        writer.writeChunk({0, 1, column}, bytes.data(), bytes.size());
++        auto source = vcr::zarr::openArray(path.string(), {});
++        std::vector<int> slices(16);
++        std::iota(slices.begin(), slices.end(), 0);
++        const BinaryChunkLayer layer(source, NormalGridSliceDirection::XY, 0, slices, kNoLimit);
++        for (size_t slice = 0; slice < slices.size(); ++slice) {
++            const auto traces = [&](const cv::Rect& part) {
++                std::vector<std::uint8_t> image;
++                layer.draw(slice, part, image);
++                vcr::thinning::Traces result;
++                vcr::thinning::Scratch scratch;
++                vcr::thinning::trace(image.data(), part.height, part.width, image.data(), &result, scratch);
++                for (auto& trace : result)
++                    for (auto& point : trace) { point.x += part.x; point.y += part.y; }
++                return result;
++            };
++            const cv::Rect part = layer.occupied(slice);
++            // The chunk and one pixel around it, as far as the slice goes.
++            CHECK(part == cv::Rect(static_cast<int>(column) * 16 - 1, 15, column == 1 ? 18 : 17, 18));
++            const auto cropped = traces(part);
++            CHECK_FALSE(cropped.empty());
++            CHECK(cropped == traces(cv::Rect(0, 0, 48, 48)));
++        }
++    }
++}

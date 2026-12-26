@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nichher <161067355+nichher@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:33:24 -0800
+Subject: [PATCH 3/3] vc_reader thinning: same traces, about half the time
+
+Row distances are counted per run of foreground, seeds are tested in blocks
+without branches, walks skip the bounds tests away from the border, and visited
+pixels take one bit each. A trace that pruning would drop is no longer stored.
+Traces, images and counters are unchanged.
+---
+ vc_reader/src/cpp/distance/manhattan.cpp      |  40 +++--
+ vc_reader/src/cpp/thinning/distance.cpp       |  39 ++++-
+ vc_reader/src/cpp/thinning/trace.cpp          | 150 +++++++++++-------
+ vc_reader/tests/cpp/test_native_thinning.cpp  |  27 ++++
+ .../apps/src/vc_gen_normalgrids.cpp           |   5 +-
+ 5 files changed, 176 insertions(+), 85 deletions(-)
+
+diff --git a/vc_reader/src/cpp/distance/manhattan.cpp b/vc_reader/src/cpp/distance/manhattan.cpp
+index ff6f9cd..05e8d50 100644
+--- a/vc_reader/src/cpp/distance/manhattan.cpp
++++ b/vc_reader/src/cpp/distance/manhattan.cpp
+@@ -1,4 +1,6 @@
+ #include "common.hpp"
++#include <bit>
++#include <cstring>
+ namespace vcr::distance {
+ namespace {
+ // min(value, neighbour + 1) where 255 + 1 never wins: a branch-free, vectorizable saturating step.
+@@ -6,6 +8,27 @@ inline std::uint8_t step(std::uint8_t value, std::uint8_t neighbour) {
+     const auto next=std::uint8_t(neighbour+(neighbour!=255));
+     return value<next ? value : next;
+ }
++// First index from i on whose byte differs from the bytes of skip (all 0 or all 255), or extent.
++// Eight equal bytes cost one comparison.
++inline std::size_t skipBytes(const std::uint8_t* f, std::size_t i, std::size_t extent, std::uint64_t skip) {
++    for(std::uint64_t word;i+8<=extent;i+=8) {
++        std::memcpy(&word,f+i,8);
++        if(word^=skip) return i+std::size_t(std::endian::native==std::endian::big ? std::countl_zero(word) : std::countr_zero(word))/8;
++    }
++    while(i<extent && f[i]==std::uint8_t(skip)) ++i;
++    return i;
++}
++// detail::line for a row of 0/255, one run [a,b) of foreground at a time. A zero resets both scans,
++// so runs do not affect each other: the forward scan counts up from the left end, the backward scan
++// from the right end until it no longer lowers a value. An end at the row border starts at 255.
++void rowRuns(std::uint8_t* f, std::size_t extent) {
++    for(std::size_t a=0;(a=skipBytes(f,a,extent,0))<extent;) {
++        const auto b=skipBytes(f,a,extent,~std::uint64_t(0));
++        if(a) for(std::size_t q=a,v=1;q<b && v<255;++q,++v) f[q]=std::uint8_t(v);
++        if(b<extent) for(std::size_t q=b,v=1;q-->a && v<f[q];++v) f[q]=std::uint8_t(v);
++        a=b;
++    }
++}
+ }
+ void manhattan(const std::uint8_t* input, std::uint8_t* output, const std::vector<std::size_t>& shape) {
+     const auto n=detail::validate(input,output,shape);
+@@ -15,22 +38,7 @@ void manhattan(const std::uint8_t* input, std::uint8_t* output, const std::vecto
+     for (std::size_t a=shape.size();a-->0;) {
+         const auto extent=shape[a];
+         if (stride==1) {
+-            // detail::line on groups of rows, interleaved: independent chains instead of one
+-            // serial dependency per row; each row's arithmetic is unchanged.
+-            constexpr std::size_t group=16;
+-            std::size_t i=0;
+-            for(;i+group*extent<=n;i+=group*extent) {
+-                std::uint8_t previous[group];
+-                std::fill_n(previous,group,std::uint8_t(255));
+-                for(std::size_t q=0;q<extent;++q) for(std::size_t r=0;r<group;++r) {
+-                    auto& v=output[i+r*extent+q]; previous[r]=v<previous[r]+1 ? v : std::uint8_t(previous[r]+1); v=previous[r];
+-                }
+-                std::fill_n(previous,group,std::uint8_t(255));
+-                for(std::size_t q=extent;q-->0;) for(std::size_t r=0;r<group;++r) {
+-                    auto& v=output[i+r*extent+q]; previous[r]=v<previous[r]+1 ? v : std::uint8_t(previous[r]+1); v=previous[r];
+-                }
+-            }
+-            for(;i<n;i+=extent) detail::line(output+i,extent,1);
++            for(std::size_t i=0;i<n;i+=extent) rowRuns(output+i,extent);
+         } else {
+             for(std::size_t base=0;base<n;base+=extent*stride) {
+                 for(std::size_t q=1;q<extent;++q) {
+diff --git a/vc_reader/src/cpp/thinning/distance.cpp b/vc_reader/src/cpp/thinning/distance.cpp
+index bd6c4b4..b32e54f 100644
+--- a/vc_reader/src/cpp/thinning/distance.cpp
++++ b/vc_reader/src/cpp/thinning/distance.cpp
+@@ -1,5 +1,6 @@
+ #include "common.hpp"
+ #include <vc_reader/distance_transform.hpp>
++#include <cstring>
+ namespace vcr::thinning::detail {
+ void prepare(const std::uint8_t* input, int rows, int cols, std::size_t stride, Scratch& scratch, Stats& stats) {
+     const auto start = std::chrono::steady_clock::now();
+@@ -14,14 +15,40 @@ void prepare(const std::uint8_t* input, int rows, int cols, std::size_t stride,
+     stats.distanceTransformSeconds = elapsed(start);
+     const auto seedStart = std::chrono::steady_clock::now();
+     scratch.seedPoints.clear();
+-    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
++    // A seed is a foreground pixel with no larger value among its neighbours inside the image.
++    const auto edge = [&](int x, int y) {
+         const auto v = d[std::size_t(y) * cols + x];
+-        if (!v) continue;
+-        bool maximum = true;
+-        for (int yy = std::max(0, y-1); yy <= std::min(rows-1, y+1) && maximum; ++yy)
++        if (!v) return;
++        for (int yy = std::max(0, y-1); yy <= std::min(rows-1, y+1); ++yy)
+             for (int xx = std::max(0, x-1); xx <= std::min(cols-1, x+1); ++xx)
+-                if (d[std::size_t(yy)*cols+xx] > v) { maximum = false; break; }
+-        if (maximum) scratch.seedPoints.push_back({x,y});
++                if (d[std::size_t(yy)*cols+xx] > v) return;
++        scratch.seedPoints.push_back({x,y});
++    };
++    // Away from the left and right edge the same test runs on blocks of a row without branches.
++    // A missing row above or below is replaced by the row itself, which cannot exceed its own maximum.
++    constexpr int block = 256;
++    std::uint8_t isSeed[block] = {};
++    for (int y = 0; y < rows; ++y) {
++        const auto* row = d + std::size_t(y) * cols;
++        const auto* above = y ? row - cols : row;
++        const auto* below = y + 1 < rows ? row + cols : row;
++        edge(0, y);
++        for (int start = 1, count; (count = std::min(block, cols - 1 - start)) > 0; start += count) {
++            for (int i = 0; i < count; ++i) {
++                const int x = start + i;
++                const auto side = std::max(row[x-1], row[x+1]);
++                const auto up = std::max({above[x-1], above[x], above[x+1]});
++                const auto down = std::max({below[x-1], below[x], below[x+1]});
++                isSeed[i] = (row[x] != 0) & (std::max({side, up, down}) <= row[x]);
++            }
++            for (int i = 0; i < count; i += 8) {
++                std::uint64_t any;
++                std::memcpy(&any, isSeed + i, 8);
++                if (!any) continue;
++                for (int k = i; k < std::min(i + 8, count); ++k) if (isSeed[k]) scratch.seedPoints.push_back({start + k, y});
++            }
++        }
++        if (cols > 1) edge(cols - 1, y);
+     }
+     stats.seedCount = scratch.seedPoints.size();
+     stats.seedDetectionSeconds = elapsed(seedStart);
+diff --git a/vc_reader/src/cpp/thinning/trace.cpp b/vc_reader/src/cpp/thinning/trace.cpp
+index 9a336ec..c38b067 100644
+--- a/vc_reader/src/cpp/thinning/trace.cpp
++++ b/vc_reader/src/cpp/thinning/trace.cpp
+@@ -24,17 +24,29 @@ struct TraceResult {
+     uint64_t candidateEvaluations = 0;
+ };
+ 
++// Visited pixels, one bit each: the walks read this map at scattered places, and at
++// an eighth of the image size far more of it stays in the processor cache.
++inline void mark(std::uint8_t* visited, std::size_t pixel) {
++    visited[pixel >> 3] |= std::uint8_t(1u << (pixel & 7));
++}
++inline bool marked(const std::uint8_t* visited, std::size_t pixel) {
++    return visited[pixel >> 3] >> (pixel & 7) & 1;
++}
++
+ template <bool StorePoints>
+ static TraceResult tracePath(
+     const Point& startPoint,
+     const detail::View& distTransform,
+-    detail::View& visited,
+-    std::uint8_t* outputImage,
++    std::uint8_t* visited,
++    std::uint8_t* visitImage,
+     PointHistory history,
+     const Point& seedPoint,
+     std::vector<Point>* tracedPoints)
+ {
+     const auto& table=detail::penalties().values;
++    std::array<std::ptrdiff_t,8> neighborOffsets;
++    for (size_t ni = 0; ni < kNeighborDx.size(); ++ni)
++        neighborOffsets[ni] = std::ptrdiff_t(kNeighborDy[ni]) * distTransform.cols + kNeighborDx[ni];
+     Point currentPoint = startPoint;
+     std::uint64_t visitIndex = 0;
+     TraceResult result;
+@@ -45,11 +57,10 @@ static TraceResult tracePath(
+ 
+     while (true) {
+         if (currentPoint != seedPoint) {
+-            auto* visitedRow = visited.ptr<uint8_t>(currentPoint.y);
+-            if (outputImage != nullptr) {
+-                visitedRow[currentPoint.x] = static_cast<uint8_t>(std::min<std::uint64_t>(visitIndex + 1, 255));
+-            } else {
+-                visitedRow[currentPoint.x] = 1;
++            const auto pixel = std::size_t(currentPoint.y) * distTransform.cols + currentPoint.x;
++            mark(visited, pixel);
++            if (visitImage != nullptr) {
++                visitImage[pixel] = static_cast<uint8_t>(std::min<std::uint64_t>(visitIndex + 1, 255));
+             }
+         }
+ 
+@@ -70,7 +81,21 @@ static TraceResult tracePath(
+         float maxDist = -std::numeric_limits<float>::max();
+         Point nextPoint{-1, -1};
+ 
+-        for (size_t ni = 0; ni < kNeighborDx.size(); ++ni) {
++        if (currentPoint.x > 0 && currentPoint.x < distTransform.cols - 1 &&
++            currentPoint.y > 0 && currentPoint.y < distTransform.rows - 1) {
++            // All eight neighbours exist: same candidates, order and arithmetic, without the bounds tests.
++            const auto* centre = distTransform.ptr<uint8_t>(currentPoint.y) + currentPoint.x;
++            size_t best = 0;
++            for (size_t ni = 0; ni < kNeighborDx.size(); ++ni) {
++                const float effectiveDist = static_cast<float>(centre[neighborOffsets[ni]]) + scores[ni];
++                if (effectiveDist > maxDist) {
++                    maxDist = effectiveDist;
++                    best = ni;
++                }
++            }
++            result.candidateEvaluations += kNeighborDx.size();
++            nextPoint = Point{currentPoint.x + kNeighborDx[best], currentPoint.y + kNeighborDy[best]};
++        } else for (size_t ni = 0; ni < kNeighborDx.size(); ++ni) {
+             const int nx = currentPoint.x + kNeighborDx[ni];
+             const int ny = currentPoint.y + kNeighborDy[ni];
+             if (nx < 0 || nx >= distTransform.cols || ny < 0 || ny >= distTransform.rows) {
+@@ -92,10 +117,9 @@ static TraceResult tracePath(
+             break;
+         }
+ 
+-        const auto* distRow = distTransform.ptr<uint8_t>(nextPoint.y);
+-        const auto* visitedRow = visited.ptr<uint8_t>(nextPoint.y);
+-        if (distRow[nextPoint.x] == 0 ||
+-            (visitedRow[nextPoint.x] != 0 && nextPoint != seedPoint)) {
++        const auto next = std::size_t(nextPoint.y) * distTransform.cols + nextPoint.x;
++        if (distTransform.data[next] == 0 ||
++            (marked(visited, next) && nextPoint != seedPoint)) {
+             break;
+         }
+ 
+@@ -105,6 +129,21 @@ static TraceResult tracePath(
+     return result;
+ }
+ 
++// The pruning rule: at least two points and a polyline length of minLengthPx or more.
++bool keeps(const std::vector<Point>& trace, PruneParams params)
++{
++    if (trace.size() < 2) {
++        return false;
++    }
++    double length = 0.0;
++    for (size_t k = 1; k < trace.size(); ++k) {
++        const double dx = double(trace[k].x) - trace[k - 1].x;
++        const double dy = double(trace[k].y) - trace[k - 1].y;
++        length += std::sqrt(dx * dx + dy * dy);
++    }
++    return !(length < params.minLengthPx);
++}
++
+ } // namespace
+ 
+ void trace(const std::uint8_t* input, std::size_t rows, std::size_t cols,
+@@ -133,9 +172,12 @@ void trace(const std::uint8_t* input, std::size_t rows, std::size_t cols,
+     Stats localStats;
+     detail::prepare(input, int(rows), int(cols), stride, scratch, localStats);
+     detail::View distTransform{scratch.distance.data(), int(rows), int(cols)};
+-    if (!outputImage) scratch.visited.resize(n);
+-    detail::View visited{outputImage ? outputImage : scratch.visited.data(), int(rows), int(cols)};
+-    std::fill_n(visited.data, n, std::uint8_t(0));
++    scratch.visited.assign((n + 7) / 8, 0);
++    auto* visited = scratch.visited.data();
++    // A requested image takes the visit indices; it is only written, never read. With
++    // pruning it is redrawn from the kept traces below, so the walks leave it alone.
++    auto* visitImage = pruneParams.minLengthPx > 0.0 ? nullptr : outputImage;
++    if (visitImage != nullptr) std::fill_n(visitImage, n, std::uint8_t(0));
+ 
+     if (traces != nullptr) {
+         traces->clear();
+@@ -145,45 +187,48 @@ void trace(const std::uint8_t* input, std::size_t rows, std::size_t cols,
+     const auto traceStart = std::chrono::steady_clock::now();
+ 
+     for (const auto& seed : scratch.seedPoints) {
+-        auto* visitedRow = visited.ptr<uint8_t>(seed.y);
+-        if (visitedRow[seed.x] != 0) {
++        const auto pixel = std::size_t(seed.y) * cols + seed.x;
++        if (marked(visited, pixel)) {
+             continue;
+         }
+-        visitedRow[seed.x] = 1;
++        mark(visited, pixel);
++        if (visitImage != nullptr) visitImage[pixel] = 1;
+ 
+         PointHistory initialHistory;
+ 
+         if (traces != nullptr) {
+             const auto firstResult = tracePath<true>(
+-                seed, distTransform, visited, outputImage, initialHistory, seed, &scratch.firstPath);
++                seed, distTransform, visited, visitImage, initialHistory, seed, &scratch.firstPath);
+             localStats.traceSteps += firstResult.steps;
+             localStats.candidateEvaluations += firstResult.candidateEvaluations;
+ 
++            // A first walk that stops at the seed has written nothing, so the second walk,
++            // which then starts from the same state, would repeat it.
++            const bool stopped = firstResult.steps == 1;
+             PointHistory secondHistory;
+             if (firstResult.hasSecondPoint) {
+                 secondHistory.push_back(firstResult.secondPoint);
+             }
+-            const auto secondResult = tracePath<true>(
+-                seed, distTransform, visited, outputImage, secondHistory, seed, &scratch.secondPath);
++            auto& fullTrace = scratch.secondPath;
++            if (stopped) fullTrace.assign(1, seed);
++            const auto secondResult = stopped ? firstResult : tracePath<true>(
++                seed, distTransform, visited, visitImage, secondHistory, seed, &fullTrace);
+             localStats.traceSteps += secondResult.steps;
+             localStats.candidateEvaluations += secondResult.candidateEvaluations;
+ 
+-            // Build fullTrace directly inside traces' next slot to skip
+-            // the fullTrace→traces move/copy step entirely.
+-            auto& dst = traces->emplace_back();
+-            dst.reserve(scratch.secondPath.size() + scratch.firstPath.size() - (scratch.firstPath.empty() ? 0 : 1));
+-            dst.insert(dst.end(), scratch.secondPath.rbegin(), scratch.secondPath.rend());
+-            if (!scratch.firstPath.empty()) {
+-                dst.insert(dst.end(), scratch.firstPath.begin() + 1, scratch.firstPath.end());
+-            }
+-            if (dst.empty()) {
+-                traces->pop_back();
++            // Both walks start with the seed, so neither is empty. A trace that pruning
++            // would drop is counted here and never stored.
++            std::reverse(fullTrace.begin(), fullTrace.end());
++            fullTrace.insert(fullTrace.end(), scratch.firstPath.begin() + 1, scratch.firstPath.end());
++            ++localStats.traceCount;
++            if (pruneParams.minLengthPx > 0.0 && !keeps(fullTrace, pruneParams)) {
++                ++localStats.tracesPruned;
+             } else {
+-                ++localStats.traceCount;
++                traces->push_back(fullTrace);
+             }
+         } else {
+             const auto firstResult = tracePath<false>(
+-                seed, distTransform, visited, outputImage, initialHistory, seed, nullptr);
++                seed, distTransform, visited, visitImage, initialHistory, seed, nullptr);
+             localStats.traceSteps += firstResult.steps;
+             localStats.candidateEvaluations += firstResult.candidateEvaluations;
+ 
+@@ -191,8 +236,8 @@ void trace(const std::uint8_t* input, std::size_t rows, std::size_t cols,
+             if (firstResult.hasSecondPoint) {
+                 secondHistory.push_back(firstResult.secondPoint);
+             }
+-            const auto secondResult = tracePath<false>(
+-                seed, distTransform, visited, outputImage, secondHistory, seed, nullptr);
++            const auto secondResult = firstResult.steps == 1 ? firstResult : tracePath<false>(
++                seed, distTransform, visited, visitImage, secondHistory, seed, nullptr);
+             localStats.traceSteps += secondResult.steps;
+             localStats.candidateEvaluations += secondResult.candidateEvaluations;
+         }
+@@ -202,21 +247,16 @@ void trace(const std::uint8_t* input, std::size_t rows, std::size_t cols,
+         std::chrono::steady_clock::now() - traceStart).count();
+ 
+     if (traces != nullptr) {
+-        if (pruneParams.minLengthPx > 0.0) {
+-            prune(*traces, pruneParams, &localStats);
+-
+-            if (outputImage != nullptr) {
+-                // Re-rasterise from kept traces. The visit-index encoding is
+-                // sacrificed when pruning is enabled in image+trace mode.
+-                std::fill_n(outputImage, n, std::uint8_t(0));
+-                for (const auto& trace : *traces) {
+-                    for (const auto& p : trace) {
+-                        outputImage[std::size_t(p.y) * cols + p.x] = 255;
+-                    }
++        localStats.tracesKept += traces->size();
++        if (pruneParams.minLengthPx > 0.0 && outputImage != nullptr) {
++            // Re-rasterise from kept traces. The visit-index encoding is
++            // sacrificed when pruning is enabled in image+trace mode.
++            std::fill_n(outputImage, n, std::uint8_t(0));
++            for (const auto& trace : *traces) {
++                for (const auto& p : trace) {
++                    outputImage[std::size_t(p.y) * cols + p.x] = 255;
+                 }
+             }
+-        } else {
+-            localStats.tracesKept += traces->size();
+         }
+     }
+ 
+@@ -236,19 +276,7 @@ void prune(std::vector<std::vector<Point>>& traces,
+     for (size_t i = 0; i < traces.size(); ++i) {
+         auto& trace = traces[i];
+ 
+-        if (trace.size() < 2) {
+-            ++pruned;
+-            continue;
+-        }
+-
+-        double length = 0.0;
+-        for (size_t k = 1; k < trace.size(); ++k) {
+-            const double dx = double(trace[k].x) - trace[k - 1].x;
+-            const double dy = double(trace[k].y) - trace[k - 1].y;
+-            length += std::sqrt(dx * dx + dy * dy);
+-        }
+-
+-        if (length < params.minLengthPx) {
++        if (!keeps(trace, params)) {
+             ++pruned;
+             continue;
+         }
+diff --git a/vc_reader/tests/cpp/test_native_thinning.cpp b/vc_reader/tests/cpp/test_native_thinning.cpp
+index 6ca21d4..da1b714 100644
+--- a/vc_reader/tests/cpp/test_native_thinning.cpp
++++ b/vc_reader/tests/cpp/test_native_thinning.cpp
+@@ -110,6 +110,33 @@ void verify(bool gpu) {
+ #endif
+         trace(input.data(),h,w,out.data(),&paths,scratch,nullptr,{100000});CHECK(paths.empty());CHECK(std::all_of(out.begin(),out.begin()+n,[](auto v){return v==0;}));
+     }
++    // Rows longer than a machine word and than a seed block, bands of every thickness, runs that start
++    // at a border or exceed 255: distance against plain scans, then traces, images and counters
++    // against fixed results.
++    std::uint64_t digest=1469598103934665603ull;
++    const auto mix=[&](std::uint64_t v){digest=(digest^v)*1099511628211ull;};
++    for(int trial=0;trial<24;++trial) {
++        const std::size_t h=1+random()%60,w=trial%4?200+random()%500:1+random()%20,n=h*w;
++        const unsigned period=3+random()%40,thick=1+random()%period,slope=random()%5;
++        std::vector<std::uint8_t> mask(n),out(n),ref(n);
++        for(std::size_t y=0;y<h;++y)for(std::size_t x=0;x<w;++x)mask[y*w+x]=((x+slope*y)%period<thick)!=(random()%97==0)?255:0;
++        if(trial%3==0)for(std::size_t y=0;y<h/2;++y)std::fill_n(mask.begin()+y*w,w-w/8,std::uint8_t(1+random()%255));
++        for(std::size_t i=0;i<n;++i)ref[i]=mask[i]?255:0;
++        const auto relax=[&](std::size_t i,std::size_t j){ref[i]=std::uint8_t(std::min<unsigned>(ref[i],ref[j]+(ref[j]!=255)));};
++        for(std::size_t i=1;i<n;++i)if(i%w)relax(i,i-1);
++        for(std::size_t i=n-1;i-->0;)if((i+1)%w)relax(i,i+1);
++        for(std::size_t i=w;i<n;++i)relax(i,i-w);
++        for(std::size_t i=n-w;i-->0;)relax(i,i+w);
++        vcr::distance::manhattan(mask.data(),out.data(),{h,w});CHECK(out==ref);
++        for(double length:{0.,6.}) {
++            Scratch scratch;Traces paths;Stats stats;
++            trace(mask.data(),h,w,out.data(),&paths,scratch,&stats,{length});
++            for(auto v:out)mix(v);
++            for(const auto& path:paths){mix(path.size());for(auto p:path){mix(std::uint64_t(p.x));mix(std::uint64_t(p.y));}}
++            for(auto v:{stats.seedCount,stats.traceCount,stats.traceSteps,stats.candidateEvaluations,stats.tracesPruned,stats.tracesKept})mix(v);
++        }
++    }
++    CHECK(digest==3455085804887864465ull);
+     Traces paths{{{0,0}},{{0,0},{3,4}},{{0,0},{1,0}}};Stats stats;
+     prune(paths,{5},&stats);CHECK(paths.size()==1 && stats.tracesPruned==2 && stats.tracesKept==1);
+     Stats sum;sum.accumulate(stats);sum.accumulate(stats);CHECK(sum.tracesPruned==4);
+diff --git a/volume-cartographer/apps/src/vc_gen_normalgrids.cpp b/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
+index 8757dda..670792e 100644
+--- a/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
++++ b/volume-cartographer/apps/src/vc_gen_normalgrids.cpp
+@@ -1457,8 +1457,9 @@ void run_generate(const po::variables_map& vm) {
+ 
+                 std::vector<ThreadSliceStats> thread_stats(static_cast<size_t>(num_threads));
+ 
+-                // Each worker has a slice image and a distance map. Cap the team so
+-                // that each kind stays within the budget, and free them with the
++                // Each worker has a slice image, a distance map and a bit map of visited
++                // pixels (an eighth of an image). Cap the team so that each kind stays
++                // within the budget, and free them with the
+                 // pass: later passes may use fewer workers on larger slices.
+                 const int slice_team_threads = static_cast<int>(std::clamp<size_t>(
+                     std::min(pass_size, chunk_budget_bytes / max_part_bytes),

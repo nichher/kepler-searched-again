@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nichher <161067355+nichher@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:33:24 -0800
+Subject: [PATCH] vc_reader: skip undoing the byte shuffle of one-byte Blosc
+ items
+
+It changes nothing, but c-blosc2 before 3.5.0 spends more time on it than on zstd.
+Such frames are decoded from a copy whose shuffle bit is cleared.
+---
+ vc_reader/src/cpp/decoder_context.cpp             |  9 +++++++++
+ vc_reader/src/cpp/decoder_context.hpp             |  3 +++
+ .../tests/cpp/test_native_channel_decode.cpp      | 15 +++++++++++++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/vc_reader/src/cpp/decoder_context.cpp b/vc_reader/src/cpp/decoder_context.cpp
+index a71220b..5c31c2e 100644
+--- a/vc_reader/src/cpp/decoder_context.cpp
++++ b/vc_reader/src/cpp/decoder_context.cpp
+@@ -20,6 +20,15 @@ ZSTD_DCtx* DecoderContexts::zstdContext() {
+ }
+ int DecoderContexts::decodeBlosc(const void* src,std::size_t n,void* dst,std::size_t size) {
+     if(n>INT_MAX||size>INT_MAX)throw std::runtime_error("Blosc chunk exceeds int32 range");
++    // Shuffling one-byte items changes nothing, yet c-blosc2 before 3.5.0 spends more
++    // time undoing it than on zstd. Decode a copy marked as not shuffled. Only for
++    // plain Blosc frames: the other low flag bits stand for other layouts.
++    const auto* bytes=static_cast<const std::uint8_t*>(src);
++    if(n>=BLOSC_MIN_HEADER_LENGTH&&bytes[3]==1&&(bytes[2]&0x0f)==BLOSC_DOSHUFFLE) {
++        frame.assign(bytes,bytes+n);
++        frame[2]&=static_cast<std::uint8_t>(~BLOSC_DOSHUFFLE);
++        src=frame.data();
++    }
+     return blosc2_decompress_ctx(static_cast<blosc2_context*>(bloscContext()),src,
+         static_cast<int32_t>(n),dst,static_cast<int32_t>(size));
+ }
+diff --git a/vc_reader/src/cpp/decoder_context.hpp b/vc_reader/src/cpp/decoder_context.hpp
+index e16cc57..ef08550 100644
+--- a/vc_reader/src/cpp/decoder_context.hpp
++++ b/vc_reader/src/cpp/decoder_context.hpp
+@@ -3,7 +3,9 @@
+ #include "scratch_pool.hpp"
+ #include <zstd.h>
+ #include <climits>
++#include <cstdint>
+ #include <stdexcept>
++#include <vector>
+ 
+ namespace vcr {
+ // Lazy contexts live in the existing scratch lease. No process-global codec
+@@ -11,6 +13,7 @@ namespace vcr {
+ struct DecoderContexts {
+     void* blosc=nullptr;
+     ZSTD_DCtx* zstd=nullptr;
++    std::vector<std::uint8_t> frame;
+     DecoderContexts()=default;
+     DecoderContexts(const DecoderContexts&)=delete;
+     ~DecoderContexts();
+diff --git a/vc_reader/tests/cpp/test_native_channel_decode.cpp b/vc_reader/tests/cpp/test_native_channel_decode.cpp
+index a5f4811..3c4271e 100644
+--- a/vc_reader/tests/cpp/test_native_channel_decode.cpp
++++ b/vc_reader/tests/cpp/test_native_channel_decode.cpp
+@@ -75,6 +75,21 @@ int main()
+                 require(rejected, "reject corrupted Blosc input");
+             }
+         }
++        // One-byte items: every codec and shuffle mode gives the plain bytes back, also with a
++        // short last block, and the stored frame is not written to.
++        for (const char* cname : {"zstd", "lz4", "zlib", "blosclz"})
++            for (int shuffle : {BLOSC_NOSHUFFLE, BLOSC_SHUFFLE, BLOSC_BITSHUFFLE})
++                for (int level : {0, 1, 5})
++                    for (std::size_t size : {std::size_t(1), std::size_t(100), std::size_t(32768), plain.size()}) {
++                        vcr::EncodeOptions options;
++                        options.cname = cname; options.level = level; options.shuffle = shuffle;
++                        const auto stored = vcr::encode(vcr::Codec::Blosc, options, plain.data(), size, 1, {1,size});
++                        const auto before = stored;
++                        std::vector<std::uint8_t> whole(size);
++                        vcr::decode(vcr::Codec::Blosc, stored.data(), stored.size(), whole.data(), size);
++                        require(std::equal(whole.begin(), whole.end(), plain.begin()), "one-byte Blosc items");
++                        require(stored == before, "stored Blosc frame unchanged");
++                    }
+         vcr::EncodeOptions memcpyOptions; memcpyOptions.level = 0;
+         check({vcr::Codec::Blosc}, memcpyOptions, true);
+         check({vcr::Codec::Zstd}, {}, false);

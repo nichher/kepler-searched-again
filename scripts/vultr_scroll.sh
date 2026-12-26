@@ -10,7 +10,7 @@ pull() { TMO=200 vm 'cd /root/results 2>/dev/null && tar czf - .' > "$T/r.tgz" 2
 case "${1:-}" in
 start)
   [ -n "${VM_IP:-}" ] || { echo "no VM"; exit 1; }
-  tar czf "$T/b.tgz" -C scroll laptop
+  tar czf "$T/b.tgz" -C scroll laptop patches story
   timeout 300 scp -q "${SSHO[@]}" "$T/b.tgz" "root@$VM_IP:/root/b.tgz" || { echo "upload failed"; exit 1; }
   left=$(( KILL_AT - $(date +%s) - 900 )); h=$(awk -v s="$left" 'BEGIN { printf "%.2f", s / 3600 }')
   echo "time limit for the script: $h h"
@@ -29,7 +29,7 @@ mkdir -p results
       { date -u; ip -br addr; ip route; ufw status | head -5; uptime; free -m; systemctl --failed --no-legend; dmesg | tail -5; } >> results/network_trouble.txt 2>&1
       [ \$bad = 4 ] && { netplan apply; systemctl restart systemd-networkd ssh; } >> results/network_trouble.txt 2>&1
       [ \$bad = 12 ] && journalctl -n 300 --no-pager > results/journal.txt; fi; done ) &
-tar xzf b.tgz && LIMIT_HOURS=$h bash laptop/vm_all.sh
+tar xzf b.tgz && LIMIT_HOURS=$h bash story/vm_story.sh
 echo \$? > /root/vm_done
 GO
   timeout 60 scp -q "${SSHO[@]}" "$T/go.sh" "root@$VM_IP:/root/go.sh" || { echo "upload failed"; exit 1; }
