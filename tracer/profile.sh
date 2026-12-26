@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # profile.sh PROGRAM SEEDNUMBER GENERATIONS
 set -uo pipefail; n=$1; i=$2; g=$3; mkdir -p out/p
-P=$(ls /usr/lib/linux-tools*/perf /usr/lib/linux-azure-tools*/perf 2>/dev/null | tail -1); export LD_LIBRARY_PATH="$PWD/tools/$n" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+P=$(find /usr/lib /usr/bin -name perf \( -type f -o -type l \) 2>/dev/null | grep -v bash | sort | head -1); echo "perf: $P"; export LD_LIBRARY_PATH="$PWD/tools/$n" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 S=$(python3 -c "import json;print(*json.load(open('d/seeds.json'))[$i])"); echo "{\"mode\":\"seed\",\"normal_grid_path\":\"$PWD/d/g\",\"generations\":$g,\"thread_limit\":1,\"voxelsize\":$UM,\"cache_size\":1000000000,\"min_area_cm\":0}" > p.json
 c="tools/$n/vc_grow_seg_from_seed -v d/v.zarr -t out/p -p p.json --rng-seed 1 --seed $S"
 "$P" stat -d -- $c > out/log 2> out/stat.txt; cat out/stat.txt
