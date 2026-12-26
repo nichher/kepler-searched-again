@@ -1,0 +1,99 @@
+diff --git a/volume-cartographer/core/src/GridStore.cpp b/volume-cartographer/core/src/GridStore.cpp
+index 05309cb..081938a 100644
+--- a/volume-cartographer/core/src/GridStore.cpp
++++ b/volume-cartographer/core/src/GridStore.cpp
+@@ -70,6 +70,7 @@ public:
+ 
+     struct SegCacheEntry {
+         std::shared_ptr<LineSegList> seglist;
++        std::shared_ptr<std::vector<cv::Point>> points;  // seglist->get(), once it was asked for
+         size_t decoded_bytes = 0;
+         uint64_t generation = 0;
+     };
+@@ -158,26 +159,37 @@ public:
+                     return;
+                 }
+             }
++            std::unique_lock<std::mutex> bucket_lock(bucket_mutex_);
+             for (int y = range.startY; y <= range.endY; ++y) {
+                 for (int x = range.startX; x <= range.endX; ++x) {
+-                    int index = y * grid_size_.width + x;
+-                    auto bucket_ptr = get_bucket_offsets(index);
+-                    if (bucket_ptr && !bucket_ptr->empty()) {
+-                        scratch.ids.insert(
+-                            scratch.ids.end(),
+-                            bucket_ptr->begin(),
+-                            bucket_ptr->end());
+-                    }
++                    append_bucket_offsets(y * grid_size_.width + x, scratch.ids, bucket_lock);
+                 }
+             }
++            bucket_lock.unlock();
+             std::sort(scratch.ids.begin(), scratch.ids.end());
+             scratch.ids.erase(
+                 std::unique(scratch.ids.begin(), scratch.ids.end()),
+                 scratch.ids.end());
+ 
+-            scratch.results.reserve(scratch.ids.size());
+-            for (size_t offset : scratch.ids) {
+-                scratch.results.push_back(get_points_from_offset(offset));
++            // Paths that are decoded already are taken in one pass under one
++            // lock; the others one by one, as before.
++            scratch.results.resize(scratch.ids.size());
++            size_t missing = scratch.ids.size();
++            {
++                std::lock_guard<std::mutex> lock(seglist_mutex_);
++                for (size_t i = 0; i < scratch.ids.size(); ++i) {
++                    const auto it = seglist_cache_.find(scratch.ids[i]);
++                    if (it == seglist_cache_.end() || !it->second.points) continue;
++                    it->second.generation = ++seglist_generation_counter_;
++                    scratch.results[i] = it->second.points;
++                    --missing;
++                }
++            }
++            decoded_path_hits_.fetch_add(scratch.ids.size() - missing, std::memory_order_relaxed);
++            for (size_t i = 0; missing > 0 && i < scratch.ids.size(); ++i) {
++                if (scratch.results[i]) continue;
++                scratch.results[i] = get_points_from_offset(scratch.ids[i]);
++                --missing;
+             }
+         } else {
+             for (int y = range.startY; y <= range.endY; ++y) {
+@@ -730,7 +742,7 @@ private:
+             return it->second.seglist;
+         }
+ 
+-        seglist_cache_.emplace(offset, SegCacheEntry{seglist, seglist->decoded_cache_bytes(), ++seglist_generation_counter_});
++        seglist_cache_.emplace(offset, SegCacheEntry{seglist, nullptr, seglist->decoded_cache_bytes(), ++seglist_generation_counter_});
+         evict_seglist_cache_locked(offset);
+         return seglist;
+     }
+@@ -747,6 +759,7 @@ private:
+                 seglist_cache_bytes_.fetch_add(decoded_bytes - it->second.decoded_bytes, std::memory_order_relaxed);
+                 it->second.decoded_bytes = decoded_bytes;
+             }
++            it->second.points = points;
+             it->second.generation = ++seglist_generation_counter_;
+             evict_seglist_cache_locked(offset);
+         }
+@@ -802,6 +815,20 @@ private:
+         }
+     }
+ 
++    // Appends the path offsets of a bucket. `lock` holds bucket_mutex_, also on
++    // return; it is let go while a bucket is read for the first time.
++    void append_bucket_offsets(int index, std::vector<size_t>& ids, std::unique_lock<std::mutex>& lock) const {
++        std::shared_ptr<std::vector<size_t>> bucket;
++        if (const auto it = grid_offsets_.find(index); it != grid_offsets_.end()) {
++            bucket = it->second;
++        } else {
++            lock.unlock();
++            bucket = get_bucket_offsets(index);
++            lock.lock();
++        }
++        if (bucket) ids.insert(ids.end(), bucket->begin(), bucket->end());
++    }
++
+     std::shared_ptr<std::vector<size_t>> get_bucket_offsets(int index) const {
+         // Acquire lock to check for existence
+         bucket_mutex_.lock();
