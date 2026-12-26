@@ -1,0 +1,166 @@
+# Patch 4 (Blosc byte shuffle) on real segments: vc_render_tifxyz unchanged against patched,
+# which c-blosc2 versions have the slow step, and whether the Python readers have it too.
+# Put this in .github/workflows/ with the laptop/ folder beside it (LAPTOP below).
+# Public runners, no secrets. Artifacts hold tables and the two built programs, no images.
+name: ng-render
+on:
+  push:
+    branches: [scroll-check]
+    paths: ['laptop/0004*', '.github/workflows/ng-render.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  LAPTOP: laptop
+  COMMIT: 54e1f07ad8097953035351f4b1db834ee1d59c99
+  HEADER: '| Where | Version | As stored, GB/s | Bit cleared, GB/s | Gain | Bytes |\n|---|---|---|---|---|---|'
+  PACKAGES: >-
+    build-essential cmake ninja-build pkg-config qt6-base-dev libboost-program-options-dev libceres-dev
+    libsuitesparse-dev libopencv-dev libopencv-contrib-dev libblosc-dev libblosc2-dev libzstd-dev
+    libcurl4-openssl-dev libconcurrentqueue-dev nlohmann-json3-dev libavahi-client-dev libsqlite3-dev libssl-dev
+    liblz4-dev libtiff-dev libpng-dev libjpeg-dev zlib1g-dev libopenblas-dev liblapack-dev liblapacke-dev
+    libomp-dev gfortran python3-numpy python3-pil
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $PACKAGES
+      - name: villa at the base commit
+        run: |
+          git init -q "$RUNNER_TEMP/villa"; cd "$RUNNER_TEMP/villa"
+          git remote add origin https://github.com/ScrollPrize/villa.git
+          git fetch -q --depth 1 --filter=blob:none origin "$COMMIT"
+          git sparse-checkout set volume-cartographer vc_reader vc_object_store vesuvius/src/vc3d_fiber_format spiral-fitting
+          git checkout -q FETCH_HEAD
+      - name: The renderer, unchanged and patched (villa's own Release build)
+        run: |
+          cd "$RUNNER_TEMP"
+          cmake -S villa/volume-cartographer -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLA_VENDOR=OpenBLAS \
+            -DVC_BUILD_APPS=ON -DVC_BUILD_FLATBOI=OFF -DVC_BUILD_PYTHON=OFF -DVC_TESTING=OFF -DVC_READER_ENABLE_CUDA=OFF
+          keep() {
+            mkdir -p "tools/$1"/{bin,core,reader}
+            cp build/bin/vc_render_tifxyz "tools/$1/bin/"; cp -P build/core/*.so* "tools/$1/core/"; cp -P build/reader/*.so* "tools/$1/reader/"
+            readelf -d "tools/$1/bin/vc_render_tifxyz" | grep -i runpath
+            ldd "tools/$1/bin/vc_render_tifxyz" > ldd.txt
+            grep "libvc_reader_native.so => $RUNNER_TEMP/tools/$1/" ldd.txt     # its own copy, not the build folder's
+            if grep -E "$RUNNER_TEMP/build/|not found" ldd.txt; then exit 1; fi
+          }
+          cmake --build build --parallel 4 --target vc_render_tifxyz; keep old
+          git -C villa apply "$GITHUB_WORKSPACE/$LAPTOP/0004-blosc-byte-shuffle.diff"
+          cmake --build build --parallel 4 --target vc_render_tifxyz; keep new
+          if cmp -s tools/old/reader/libvc_reader_native.so tools/new/reader/libvc_reader_native.so; then echo "the patch changed nothing"; exit 1; fi
+          tar -czf tools.tar.gz tools; ls -la tools.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: ${{ runner.temp }}/tools.tar.gz
+          retention-days: 3
+  render:
+    needs: build
+    name: render ${{ matrix.case }}
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [PHerc0211, PHerc0343, PHerc0172, PHerc1447, Scroll1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $PACKAGES
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools
+          path: ${{ runner.temp }}
+      - name: Real segment, real stores
+        run: |
+          cd "$RUNNER_TEMP"; tar -xzf tools.tar.gz; mkdir -p result
+          for s in $(python3 "$GITHUB_WORKSPACE/$LAPTOP/ci/render/case.py" list | awk '$1 == "${{ matrix.case }}" {print $2}'); do
+            python3 "$GITHUB_WORKSPACE/$LAPTOP/ci/render/case.py" "${{ matrix.case }}" "$s" "cases/$s" 65
+          done
+          du -sm cases/*; df -h .
+      - name: Unchanged against patched, 1, 33 and 65 layers
+        run: |
+          cd "$RUNNER_TEMP"; lscpu | grep 'Model name'; dpkg-query -W libblosc2-2t64
+          python3 "$GITHUB_WORKSPACE/$LAPTOP/ci/render/bench_render.py" --old tools/old --new tools/new --out result --remote-check cases/*
+      - name: Table
+        if: always()
+        run: cat "$RUNNER_TEMP/result/render.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/result/render.md
+            ${{ runner.temp }}/result/render.json
+  verdict:
+    needs: render
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: render-*
+          path: ${{ runner.temp }}/all
+      - run: python3 "$LAPTOP/ci/render/verdict.py" "$RUNNER_TEMP/all" | tee -a "$GITHUB_STEP_SUMMARY"
+  codec-linux:
+    name: blosc2 of ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:24.04", "ubuntu:25.10", "ubuntu:26.04", "debian:13"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode real chunks
+        run: |
+          bash "$LAPTOP/ci/render/chunks.sh" "$RUNNER_TEMP/chunks"
+          docker run --rm -v "$PWD/$LAPTOP/ci/render:/s:ro" -v "$RUNNER_TEMP/chunks:/c:ro" -e LABEL="${{ matrix.image }}" "${{ matrix.image }}" bash -ec '
+            (apt-get update -q && apt-get install -y -q --no-install-recommends gcc libc6-dev libblosc2-dev) >/dev/null 2>&1
+            gcc -O2 /s/codec.c -o /tmp/codec -lblosc2; /tmp/codec /c/*' | tee "$RUNNER_TEMP/row"
+          { echo -e "$HEADER"; cat "$RUNNER_TEMP/row"; } >> "$GITHUB_STEP_SUMMARY"
+  codec-homebrew:
+    name: blosc2 of Homebrew
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode real chunks
+        run: |
+          bash "$LAPTOP/ci/render/chunks.sh" "$RUNNER_TEMP/chunks"
+          brew install c-blosc2 >/dev/null; b="$(brew --prefix c-blosc2)"
+          clang -O2 -I"$b/include" "$LAPTOP/ci/render/codec.c" -o codec -L"$b/lib" -lblosc2 -Wl,-rpath,"$b/lib"
+          LABEL="Homebrew, arm64" ./codec "$RUNNER_TEMP"/chunks/* > row
+          { echo -e "$HEADER"; cat row; } | tee -a "$GITHUB_STEP_SUMMARY"
+  codec-versions:
+    name: blosc2 by version, conda, Python readers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Released versions, built from source
+        run: |
+          bash "$LAPTOP/ci/render/chunks.sh" "$RUNNER_TEMP/chunks"; echo -e "$HEADER" > "$RUNNER_TEMP/rows"
+          for v in 2.13.1 2.17.1 2.23.0 3.0.0 3.1.3 3.1.5 3.2.0 3.2.3 3.3.0 3.3.5 3.4.1 3.5.0 3.6.0 3.6.2 3.7.0 3.8.0 3.9.0 3.10.1; do
+            LABEL="built from source" bash "$LAPTOP/ci/render/codec_source.sh" "$v" "$RUNNER_TEMP/src" "$RUNNER_TEMP"/chunks/* | tee -a "$RUNNER_TEMP/rows"
+          done
+      - name: conda-forge
+        if: always()
+        run: |
+          "$CONDA/bin/conda" create -q -y -p "$RUNNER_TEMP/conda" -c conda-forge --override-channels c-blosc2 >/dev/null
+          gcc -O2 -I"$RUNNER_TEMP/conda/include" "$LAPTOP/ci/render/codec.c" -o codec_conda -L"$RUNNER_TEMP/conda/lib" -lblosc2 -Wl,-rpath,"$RUNNER_TEMP/conda/lib"
+          LABEL="conda-forge" ./codec_conda "$RUNNER_TEMP"/chunks/* | tee -a "$RUNNER_TEMP/rows"
+      - name: Python readers
+        if: always()
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" install -q numpy zarr numcodecs tensorstore
+          "$RUNNER_TEMP/venv/bin/python" "$LAPTOP/ci/render/codec_python.py" "$RUNNER_TEMP"/chunks/* | tee -a "$RUNNER_TEMP/rows"
+      - name: Table
+        if: always()
+        run: cat "$RUNNER_TEMP/rows" >> "$GITHUB_STEP_SUMMARY"
