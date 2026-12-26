@@ -1,0 +1,84 @@
+# Patches traced with the real tracer (vc_grow_seg_from_seed) from normal grids: first why an earlier try failed,
+# then the 8 fixed seeds of PHerc0332 with the grids the team published. Public runners and public data, no secrets.
+name: ng-story
+on:
+  push:
+    branches: [scroll-check]
+    paths: ['.github/workflows/ng-story.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  COMMIT: 54e1f07ad8097953035351f4b1db834ee1d59c99
+  PACKAGES: >-
+    build-essential cmake ninja-build pkg-config qt6-base-dev libboost-program-options-dev libceres-dev
+    libsuitesparse-dev libopencv-dev libopencv-contrib-dev libblosc-dev libblosc2-dev libzstd-dev
+    libcurl4-openssl-dev libconcurrentqueue-dev nlohmann-json3-dev libavahi-client-dev libsqlite3-dev libssl-dev
+    liblz4-dev libtiff-dev libpng-dev libjpeg-dev zlib1g-dev libopenblas-dev liblapack-dev liblapacke-dev
+    libomp-dev gfortran python3-numpy python3-pil
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $PACKAGES
+      - name: Unchanged tools and the patched grid tool
+        run: |
+          cd "$RUNNER_TEMP"; git init -q villa; cd villa
+          git remote add origin https://github.com/ScrollPrize/villa.git
+          git fetch -q --depth 1 --filter=blob:none origin "$COMMIT"
+          git sparse-checkout set volume-cartographer vc_reader vc_object_store vesuvius/src/vc3d_fiber_format spiral-fitting
+          git checkout -q FETCH_HEAD; cd ..
+          cmake -S villa/volume-cartographer -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLA_VENDOR=OpenBLAS \
+            -DVC_BUILD_APPS=ON -DVC_BUILD_FLATBOI=OFF -DVC_BUILD_PYTHON=OFF -DVC_TESTING=OFF -DVC_READER_ENABLE_CUDA=OFF
+          keep() { # NAME PROGRAMS...: the programs and every library that the build made
+            local n="$1" p; shift; mkdir -p "tools/$n"; for p in "$@"; do cp "build/bin/$p" "tools/$n/"; done
+            for p in "$@"; do ldd "build/bin/$p"; done | awk -v b="$RUNNER_TEMP/build/" 'index($3, b) == 1 {print $3}' | sort -u | xargs -I{} cp -L {} "tools/$n/"; }
+          cmake --build build --parallel 4 --target vc_gen_normalgrids vc_grow_seg_from_seed vc_render_tifxyz
+          keep old vc_gen_normalgrids vc_grow_seg_from_seed vc_render_tifxyz
+          for d in 0001-decode-once 0002-thin-occupied-part 0003-faster-thinning; do git -C villa apply "$GITHUB_WORKSPACE/laptop/$d.diff"; done
+          cmake --build build --parallel 4 --target vc_gen_normalgrids; keep new vc_gen_normalgrids
+          rm -rf build
+          for v in old new; do for p in tools/$v/vc_*; do echo "$p"; if LD_LIBRARY_PATH="$PWD/tools/$v" ldd "$p" | grep "not found"; then exit 1; fi; done; done
+          if cmp tools/old/vc_gen_normalgrids tools/new/vc_gen_normalgrids; then exit 1; fi
+          ls -la tools/*; tar -czf tools.tar.gz tools
+      - uses: actions/upload-artifact@v4
+        with: {name: story-tools, path: "${{ runner.temp }}/tools.tar.gz", retention-days: 7}
+  why:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      P: PHerc0332/representations/predictions/surfaces/20251211183505-surface-20260413222639-surface-m7-L2-th0.2
+      CT: PHerc0332/volumes/20251211183505-2.399um-0.2m-78keV-masked.zarr
+      B: https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $PACKAGES
+      - uses: actions/download-artifact@v4
+        with: {name: story-tools, path: "${{ runner.temp }}"}
+      - name: Data
+        run: |
+          cd "$RUNNER_TEMP"; tar -xzf tools.tar.gz; echo "GROW=$PWD/tools/old/vc_grow_seg_from_seed" >> "$GITHUB_ENV"; echo "LD_LIBRARY_PATH=$PWD/tools/old" >> "$GITHUB_ENV"
+          python3 "$GITHUB_WORKSPACE/laptop/fetch_volume.py" "$P.zarr" v.zarr
+          python3 "$GITHUB_WORKSPACE/laptop/ci/story/fetch.py" "$P.normal-grids" published; df -h .; free -g
+      - name: The failure as it was, level 0 only
+        run: |
+          cd "$RUNNER_TEMP"; mkdir hide; for l in 1 2 3 4 5; do mv v.zarr/$l hide/; done
+          python3 "$GITHUB_WORKSPACE/laptop/ci/story/grow.py" "$PWD/v.zarr" 9.596 5 before "3169 1821 4701" published="$PWD/published" || true
+          cat before/logs/*.log; mv hide/* v.zarr/
+      - name: The 8 seeds
+        run: |
+          cd "$RUNNER_TEMP"
+          python3 "$GITHUB_WORKSPACE/laptop/ci/story/grow.py" "$PWD/v.zarr" 9.596 100 result "3169 1821 4701;2786 2595 4898;480 1056 5472;1440 1632 2976;3552 1248 5664;2976 3168 2976;2976 864 2400;1824 3360 5280" published="$PWD/published" || true
+          tail -n 15 result/logs/0_published.log
+      - name: Rendered from the CT
+        run: |
+          cd "$RUNNER_TEMP"; python3 -c "import json;r=[x['runs']['published'] for x in json.load(open('result/patches.json'))];print(max((x for x in r if 'path' in x),key=lambda x:x['points'])['path'])" > best; s=$(cat best)
+          time tools/old/vc_render_tifxyz -v "$B/$CT" -g 2 --scale 1 --scale-segmentation 4 -s "$s" -n 9 --tif-output result/render --cache-gb 6 2>&1 | tail -n 30; ls -la result/render | head; du -sh result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: why, path: "${{ runner.temp }}/result", retention-days: 5}

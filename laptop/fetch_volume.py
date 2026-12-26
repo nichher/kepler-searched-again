@@ -3,7 +3,7 @@
 
     python3 fetch_volume.py PHerc0332/representations/.../NAME.zarr DEST.zarr [workers]
 """
-import concurrent.futures as cf, re, sys, time, urllib.parse, urllib.request
+import concurrent.futures as cf, json, re, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 BUCKET = 'https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/'
@@ -48,6 +48,9 @@ def main():
 
     start = time.time()
     keys = list(listing(source + '/0/')) + [(f'{source}/{n}', None) for n in ('.zattrs', '.zgroup')]
+    # .zattrs names all levels, and the tracer stops when one of them has no .zarray
+    levels = json.loads(urllib.request.urlopen(f'{BUCKET}{source}/.zattrs', timeout=60).read())['multiscales'][0]['datasets']
+    keys += [(f"{source}/{d['path']}/.zarray", None) for d in levels if d['path'] != '0']
     with cf.ThreadPoolExecutor(workers) as pool:
         total = sum(pool.map(get, keys))
     print(f'{len(keys)} files, {total / 1e9:.2f} GB new, {time.time() - start:.0f} s -> {dest}')
