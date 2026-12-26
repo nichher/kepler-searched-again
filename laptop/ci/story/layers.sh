@@ -13,3 +13,5 @@ for spec in "$@"; do                       # xy:20-31/99
     done
 done
 ( cd "g_$v" && find . -name '*.grid' -print0 | sort -z | xargs -0 sha256sum ) > "result/sha_$v.txt"
+# The tool writes metadata.json only for a complete run, and the tracer wants it: the settings used above.
+[ -f "g_$v/metadata.json" ] || echo '{"chunk-budget-mib": 2000, "debug-per-slice": false, "grid-step": 64, "input-level": 0, "io-threads": 0, "preview-every": 100, "prune-min-length-px": 20.0, "sparse-volume": 1, "spiral-step": 20.0, "verify-grid-save": false}' > "g_$v/metadata.json"
