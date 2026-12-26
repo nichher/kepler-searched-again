@@ -10,7 +10,7 @@ S = json.load(open(D / 'seeds.json')); ids = [int(i) for i in sel.split(',')] if
 def one(i, k, r, c=0):
     n, _, e = V[k].partition('@'); env = dict(os.environ, OMP_NUM_THREADS=str(th), OPENBLAS_NUM_THREADS='1', LD_LIBRARY_PATH=str(T / n)); par_ = dict(mode='seed', normal_grid_path=str(D / 'g'), generations=gens, thread_limit=th, voxelsize=um, cache_size=1000000000, min_area_cm=0)
     for x in filter(None, e.split(',')):
-        a, _, b = x.partition('='); (par_.__setitem__(a[2:], json.loads(b)) if a.startswith('p.') else env.__setitem__(a, b))
+        a, _, b = x.partition('='); (par_.__setitem__(a[2:], float(b) if b[:1].isdigit() else b) if a.startswith('p.') else env.__setitem__(a, b))
     d = out / f'p/{i}_{k}_{r}_{c}'; d.mkdir(parents=True); pj = d.with_suffix('.json'); pj.write_text(json.dumps(par_)); lg = out / f'log/{i}_{k}_{r}_{c}.log'; t = time.time()
     with open(lg, 'w') as f: p = subprocess.Popen([str(T / n / 'vc_grow_seg_from_seed'), '-v', str(D / 'v.zarr'), '-t', str(d), '-p', str(pj), '--rng-seed', '1', '--seed', *map(str, S[i])], stdout=f, stderr=f, env=env); _, code, ru = os.wait4(p.pid, 0)
     q = dict(seed=i, v=k, rep=r, code=code, sec=round(time.time() - t, 2), cpu=round(ru.ru_utime + ru.ru_stime, 2), rss=round(ru.ru_maxrss / 1e6, 2)); F = sorted(d.rglob('x.tif'))
