@@ -56,3 +56,24 @@ the own ink, p 0.0099; change of T -2.1 +- 1.9 um; and the average ink profile a
 12. **Even TRANSFER would be a statement about the network's ink**, not yet about ink: the network has seen the scan around the point and may paint through. It would need a second scan.
 13. C: same rules. The program ran on 1 of 16 cores (a setting of my helper file reached it); now it gets all, a test guards it, and the measured geometry is saved with the results. The
     known shift of 15 slices is used as the start and checked again by the wide search.
+
+---
+# Part 3: changes before the third and last run (ct3), 26 Dec 2026
+
+**Seen when these were written:** ct2 as a whole. E: BLUR, no copy. D: off face 2.6% [1.3, 3.9] on 12 blocks. C: STOP. The rebuild matched the published volume at 0.888 in the median (limit 0.90),
+0.966 for detail above 40 um; it lay 15.5 slices off at slice 5,662; registration otherwise smooth (left over 0.07 voxel). No half-angle volume has ever been made; nothing about noise was seen.
+
+14. **Why the match fell short.** Not the half voxel: moving the published volume itself by half a voxel and back with the same interpolation costs less than 0.0001 of the match, and coarse detail,
+    which interpolation does not touch, was off too. The likely cause is the geometry. The tool measured that a turn climbs 0.27% more rows than recorded. The published volume has 7,057
+    slices, which is what the RECORDED heights give (7,065 with the measured ones), and 0.27% of 5,662 slices is 15.2, the offset found. So the published volume was built with the
+    recorded pitch: up to 1.5 rows of error at the detector's edges. The tool does it better than the published volume, and therefore differently.
+15. **New step before the gate:** a small box is rebuilt in five settings (and a sixth, the tool's own imitation of the ESRF workflow, only for comparison: it cannot be halved): measured geometry;
+    recorded pitch; recorded poses (detector map and axis kept); the same with parallel rays; the same with the ESRF's backprojector. The one with the best median match is used; within 0.003 the
+    earlier in this list. The choice looks at the match with the published volume only. For each, agreement and power ratio per size of detail are given: a wrong filter would show as a wrong
+    power ratio at full agreement, a wrong geometry as lost agreement.
+16. **The gate stays as frozen** (0.95 PASS; 0.90 and 0.97 above 40 um SIMILAR; else STOP), on the full slab with cubes of 64. Only the way there changed: the shift field may now also have a slope in height.
+17. The noise number is made with the chosen setting. The halves with the measured geometry are added on the small box, to show whether the noise share depends on the geometry; not deciding.
+18. Left out: flattened shell and ink table (not usable anyway), third height. The second height runs only if time is left.
+19. This is the last try. A second STOP means: no noise number from us, and that is reported.
+20. First in the run, and not part of test C: the unchanged program against the one with the faster CPU loop (0005-ct-backprojection.diff) on this real scan. Pass = every slice the same
+    bytes. Times are reported whatever they are.

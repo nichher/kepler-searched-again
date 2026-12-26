@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Tests C, D and E on one fresh Ubuntu 24.04 machine, as root, without a login anywhere. LIMIT_HOURS=4.8 bash ct/vm_ct.sh
-# Two lanes at once: D and E (4 processes) and C. Every result file is written as soon as it exists; /root/results is
+# Third run: proof of the faster loop, then test C, on one fresh Ubuntu 24.04 machine, as root, without a login anywhere. LIMIT_HOURS=4.8 bash ct/vm_ct.sh
+# Every result file is written as soon as it exists; /root/results is
 # copied away every 90 s by the launcher, so a machine that disappears leaves the finished part. Scans stay in /root/ctwork.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; R=/root/results; W=/root/ctwork; mkdir -p "$R/logs" "$W"; limit="${LIMIT_HOURS:-4.5}"; start=$(date +%s); end=$(( start + $(awk "BEGIN{print int($limit*3600)}") ))
-export CT_WORK=$W CT_OUT=$R CT_PROJ=/root/proj CT_TOOL=/root/build/vc_tomography_reconstruct CT_END=$end PYTHONDONTWRITEBYTECODE=1
+export CT_WORK=$W CT_OUT=$R CT_PROJ=/root/proj CT_TOOL=/root/tool_new CT_END=$end PYTHONDONTWRITEBYTECODE=1
 VILLA=54e1f07ad8097953035351f4b1db834ee1d59c99
 say() { echo "$(date -u +%FT%TZ) $*" | tee -a "$R/STATUS.txt"; }
 step() { # NAME MINUTES command...
@@ -20,22 +20,21 @@ step packages 15 bash -c "apt-get update -q && apt-get install -y -q --no-instal
 step python 8 bash -c "python3 -m venv /root/v && /root/v/bin/pip install -q --only-binary=:all: -r '$here/requirements.txt'" || exit 1
 P=/root/v/bin/python; cd "$here"
 build() { set -e; mkdir -p /root/villa; cd /root/villa; [ -d .git ] || git init -q; git remote add origin https://github.com/ScrollPrize/villa.git 2>/dev/null || true; git sparse-checkout set foundation/vc_tomography vc_reader; git fetch -q --depth 1 --filter=blob:none origin "$1"; git checkout -q FETCH_HEAD
-    git apply --check "$2/fast_cpu_backprojection.diff" 2>/dev/null && git apply "$2/fast_cpu_backprojection.diff"; grep -q backproject_block foundation/vc_tomography/src/cpu/backproject.cpp; cmake -S foundation/vc_tomography -B /root/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVC_TOMOGRAPHY_CUDA=OFF -DVC_TOMOGRAPHY_PYTHON=OFF -DVC_TOMOGRAPHY_OPENJPH=OFF -DBUILD_TESTING=OFF; ninja -C /root/build vc_tomography_reconstruct; }
+    cmake -S foundation/vc_tomography -B /root/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVC_TOMOGRAPHY_CUDA=OFF -DVC_TOMOGRAPHY_PYTHON=OFF -DVC_TOMOGRAPHY_OPENJPH=OFF -DBUILD_TESTING=OFF; ninja -C /root/build vc_tomography_reconstruct; [ -z "$(git status --porcelain --untracked-files=no)" ]; cp /root/build/vc_tomography_reconstruct /root/tool_old
+    git apply "$2/0005-ct-backprojection.diff"; grep -q backproject_block foundation/vc_tomography/src/cpu/backproject.cpp; ninja -C /root/build vc_tomography_reconstruct; cp /root/build/vc_tomography_reconstruct /root/tool_new; ! cmp -s /root/tool_old /root/tool_new; }
 export -f build
-lane_de() { export OMP_NUM_THREADS=1; step selftest_de 25 "$P" test_de.py || { say "D/E stop: self-test"; return; }; step select 10 "$P" de_run.py select || return; step blocks_de 200 nice -n 10 "$P" de_run.py run 4; step final_de 3 "$P" de_run.py final; }
-lane_c() {
-    step selftest_cores 3 "$P" test_cores.py || { say "C stop: the tool would not get the cores"; return; }
-    OMP_NUM_THREADS=4 step selftest_c 10 "$P" test_c.py || { say "C stop: self-test"; return; }
-    step build 40 bash -c "build $VILLA '$here'" || { say "C stop: no build"; return; }
-    step tooltest 15 "$P" test_tool.py "$CT_TOOL" /root || { say "C stop: tool self-test"; return; }
-    step prep 30 "$P" c_run.py prep || return
-    wait "$mirror"; if [ "$(tail -n1 "$R/logs/mirror.log" | cut -c1-3)" != all ]; then rm -rf /root/proj; export CT_PROJ="https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0500P2/projections/20250720125517"; say "copy of the frames not complete: the tool streams them"; fi
-    say "frames: $(tail -n1 "$R/logs/mirror.log")"
-    step slab 110 "$P" c_run.py slab; [ -f "$R/C_slab.json" ] && grep -q '"verdict": "\(PASS\|SIMILAR\)"' "$R/C_slab.json" || { say "C stop: rebuild not confirmed against the published volume, so no ink number"; return; }
-    step final_1 3 "$P" c_run.py final
-    for n in 2 3; do step slab$n 50 "$P" c_run.py slab $n; step final_$n 3 "$P" c_run.py final; done
-    step shell 90 "$P" c_run.py shell; step ink 15 "$P" c_run.py ink; step final_c 3 "$P" c_run.py final; }
 "$P" mirror.py /root/proj > "$R/logs/mirror.log" 2>&1 & mirror=$!
-lane_de & de=$!
-lane_c; wait "$de"
-say "both lanes ended"
+cp "$here/prior_C_prep.json" "$R/C_prep.json"; mkdir -p "$W"
+main() {
+    step selftest_cores 3 "$P" test_cores.py || { say "STOP: the tool would not get the cores"; return; }
+    OMP_NUM_THREADS=4 step selftest_c 10 "$P" test_c.py || { say "STOP: self-test"; return; }
+    step build 40 bash -c "build $VILLA '$here'" || { say "STOP: no build"; return; }
+    step tooltest 15 "$P" test_tool.py "$CT_TOOL" /root || { say "STOP: tool self-test"; return; }
+    wait "$mirror"; say "frames: $(tail -n1 "$R/logs/mirror.log")"; [ "$(tail -n1 "$R/logs/mirror.log" | cut -c1-3)" = all ] || { say "STOP: frames not complete"; return; }
+    step proof 50 "$P" proof.py /root/tool_old /root/tool_new
+    step variants 35 "$P" c_run.py variants || return
+    step slab 60 "$P" c_run.py slab; grep -q '"verdict": "\(PASS\|SIMILAR\)"' "$R/C_slab.json" 2>/dev/null || { say "C stop: rebuild not confirmed against the published volume: no noise number"; return; }
+    step final_1 3 "$P" c_run.py final; step measured 10 "$P" c_run.py measured
+    if (( $(date +%s) - start < 5400 )); then step slab2 25 "$P" c_run.py slab 2; else say "second height left out: time"; fi; step final_c 3 "$P" c_run.py final; }
+main
+say "ended"

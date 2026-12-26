@@ -28,8 +28,8 @@ def coarse(big, small, R):
     c = sf.irfftn(FF * np.conj(sf.rfftn(t, s, workers=WORKERS)), s, workers=WORKERS)[W_]; b = lambda x: sf.irfftn(sf.rfftn(x, s, workers=WORKERS) * K, s, workers=WORKERS)[W_]; v = np.maximum(b(f * f) - b(f) ** 2 / t.size, 1e-3 * float((t * t).sum())); c = c / np.sqrt(v * float((t * t).sum())); i = np.unravel_index(c.argmax(), c.shape); return np.array(i) - np.array(R), float(c[i])
 
 def fit_shift(P, D, order=1):
-    """D ~ a + B (P - mean); robust. order 0: constant. Axes along which the points spread under 150 voxels get no slope."""
-    m = P.mean(0); s = np.ptp(P, axis=0) >= 150; cols = [np.ones(len(P))] + ([(P[:, a] - m[a]) for a in range(3) if s[a]] if order and len(P) >= 15 else []); X = np.stack(cols, 1); k = np.ones(len(P), bool)
+    """D ~ a + B (P - mean); robust. order 0: constant. Axes along which the points spread under 40 voxels get no slope."""
+    m = P.mean(0); s = np.ptp(P, axis=0) >= 40; cols = [np.ones(len(P))] + ([(P[:, a] - m[a]) for a in range(3) if s[a]] if order and len(P) >= 15 else []); X = np.stack(cols, 1); k = np.ones(len(P), bool)
     for _ in range(6): B = np.linalg.lstsq(X[k], D[k], rcond=None)[0]; r = np.linalg.norm(D - X @ B, axis=1); k = r < max(.3, 3 * np.median(r[k]))
     M = np.zeros((4, 3)); M[0] = B[0]; j = 1
     if len(cols) > 1:

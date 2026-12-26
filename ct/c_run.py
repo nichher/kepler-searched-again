@@ -1,4 +1,4 @@
-"""Test C driver.  python c_run.py prep | slab [1|2|3] | shell | ink | final   (folders by environment: CT_WORK, CT_OUT, CT_PROJ, CT_TOOL)"""
+"""Test C driver.  python c_run.py variants | slab [1|2|3] | measured | final   (folders by environment: CT_WORK, CT_OUT, CT_PROJ, CT_TOOL)"""
 import os
 for v in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'): os.environ.setdefault(v, '1')
 import sys, json, time, glob, shutil, subprocess, resource
@@ -12,22 +12,30 @@ log = A.log
 def put(name, d):
     p = f'{O}/{name}'; json.dump(d, open(p + '.tmp', 'w'), indent=1, default=lambda v: v.tolist() if hasattr(v, 'tolist') else str(v)); os.replace(p + '.tmp', p)
 
+def ship_calibration():
+    os.makedirs(W + '/cal', exist_ok=True)
+    if not os.path.exists(W + '/cal/geometry.json'): shutil.copy(MEASURED, W + '/cal/geometry.json')
+
 def keep_calibration():
     """the measured geometry goes into the results at once, so that no later run pays for it again; a geometry shipped with the job is used first"""
     if os.path.exists(W + '/cal/geometry.json') and not os.path.exists(O + '/calibration/geometry.json'):
         os.makedirs(O + '/calibration', exist_ok=True); shutil.copy(W + '/cal/geometry.json', O + '/calibration/geometry.json')
         for f in glob.glob(W + '/cal/**/*.json', recursive=True): shutil.copy(f, O + '/calibration/' + os.path.relpath(f, W + '/cal').replace('/', '_'))
 
-def tool(tag, h0, h1, roi, sets=(), u8=False, heights=False, chunk=76):
+SETTING = json.load(open(O + '/C_setting.json'))['sets'] if os.path.exists(O + '/C_setting.json') else {}   # chosen by `variants`, by the match with the published volume alone
+MEASURED = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'geometry_measured.json')
+
+def tool(tag, h0, h1, roi, sets=(), u8=False, heights=False, chunk=76, limit=7200):
     """one run of vc_tomography_reconstruct on the CPU; returns (array, view height of its first slice, lo)"""
-    import tifffile
-    cmd = [TOOL, PROJ, '--device', 'cpu', '--cache_dir', W + '/cal', '--out_root', W + '/rec', '--tag', tag, '--overwrite', '--heights' if heights else '--z', str(h0), str(h1), '--chunk', str(chunk), '--format', 'tiff', '--roi', *map(str, roi),
+    import tifffile; sets = dict(SETTING, **dict(sets)); bare = sets.get('mode') == 'legacy_reference'
+    cmd = [TOOL, PROJ, '--device', 'cpu', '--cache_dir', W + '/cal', '--out_root', W + '/rec', '--tag', tag, '--overwrite', '--heights' if heights else '--z', str(h0), str(h1), '--chunk', str(chunk), '--format', 'tiff', '--roi', *map(str, roi)]
+    if not bare: cmd += [
            '--set', 'filters=' + dict(sets).get('filters', 'paganin(delta_beta=1000)+unsharp(sigma=1.2,coeff=4)'), '--set', 'sharpness_weighting=off']
-    for k, v in dict(dict(grid_size=SHAPE[1]), **dict(sets)).items():
+    for k, v in dict({} if bare else dict(grid_size=SHAPE[1]), **dict(sets)).items():
         if k != 'filters': cmd += ['--set', f'{k}={v}']
     cmd += ['--uint8_only', '--u8_window', str(LO), str(HI), '--reference_volume', W + '/mask.zarr', '--reference_scale', '1'] if u8 else ['--bbox', *map(str, roi)]
     t = time.time(); shutil.rmtree(f'{W}/rec/{tag}', ignore_errors=True); env = {k: v for k, v in os.environ.items() if not k.endswith('_NUM_THREADS')}; env['OMP_NUM_THREADS'] = str(os.cpu_count()); u0 = resource.getrusage(resource.RUSAGE_CHILDREN)   # a_run.py sets one thread for this process: the tool must not inherit that (first run: 1 core of 16)
-    with open(f'{O}/logs/tool_{tag}.log', 'w') as f: r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=max(60, min(7200, END - time.time())), env=env)
+    with open(f'{O}/logs/tool_{tag}.log', 'w') as f: r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=max(60, min(limit, END - time.time())), env=env)
     u1 = resource.getrusage(resource.RUSAGE_CHILDREN); tool.cores = (u1.ru_utime + u1.ru_stime - u0.ru_utime - u0.ru_stime) / max(time.time() - t, 1e-3); keep_calibration()
     if r.returncode: raise RuntimeError(f'{tag}: the tool ended with {r.returncode}: ' + open(f'{O}/logs/tool_{tag}.log').read()[-1500:])
     m = json.load(open(f'{W}/rec/{tag}/manifest.json')); F = sorted(glob.glob(f'{W}/rec/{tag}/{"uint8" if u8 else "float32"}/z*')); V = np.stack([tifffile.imread(p) for p in F]); shutil.rmtree(f'{W}/rec/{tag}'); log(tag, V.shape, '%.0f s, %.1f cores busy' % (time.time() - t, tool.cores))
@@ -80,12 +88,15 @@ def register(V, o, pub, po, cen, n, R):
     f, info = C.fit_shift(np.array(P, float), np.array(D), 1); info['match'] = np.quantile(Q, [.1, .5, .9]).round(4).tolist(); return f, info
 
 def resample(V, o, f, lo, hi):
-    g = np.stack(np.meshgrid(*[np.arange(a, b, dtype=np.float32) for a, b in zip(lo, hi)], indexing='ij'), -1); q = g + f(g.reshape(-1, 3)).reshape(g.shape) - np.asarray(o, np.float32); return nd.map_coordinates(V, np.moveaxis(q, -1, 0), order=3, mode='nearest', output=np.float32)
+    """V at the published grid's voxels [lo, hi) (cubic; a half voxel costs under 0.0001 of the match on the published volume itself)"""
+    g = np.stack(np.meshgrid(*[np.arange(a, b, dtype=np.float32) for a, b in zip(lo, hi)], indexing='ij'), -1); q = g + f(g.reshape(-1, 3)).reshape(g.shape) - np.asarray(o, np.float32); a = np.maximum(np.floor(q.min((0, 1, 2))).astype(int) - 8, 0); b = np.minimum(np.ceil(q.max((0, 1, 2))).astype(int) + 9, V.shape)
+    if (q.min((0, 1, 2)) < 0).any() or (q.max((0, 1, 2)) > np.array(V.shape) - 1).any(): raise ValueError('outside')
+    return nd.map_coordinates(V[tuple(slice(u, v) for u, v in zip(a, b))], np.moveaxis(q - a.astype(np.float32), -1, 0), order=3, mode='nearest', output=np.float32)
 
 # ------------------------------------------------------------------ one slab, whole pictures: is the rebuild right? noise per detail size
 def slab(num=1):
     num = int(num); NAME = 'C_slab.json' if num == 1 else f'C_slab{num}.json'
-    J = json.load(open(O + '/C_prep.json')); J = J['slab'] if num == 1 else J['more_slabs'][num - 2]; z0, z1 = J['z']; roi = J['roi']; B = Box(S.PUB, 0); pub = B.read((z0, roi[2], roi[0]), (z1, roi[3], roi[1])); po = np.array([z0, roi[2], roi[0]]); lohi = lambda n: cubes(po, po + pub.shape, n, 60) + n // 2; d0 = np.array([15, 0, 0]); r = {}   # the tool's grid starts 15 slices off the published one (found by the wide search of the first run, checked again here)
+    J = json.load(open(O + '/C_prep.json')); J = J['slab'] if num == 1 else J['more_slabs'][num - 2]; z0, z1 = J['z']; roi = J['roi']; B = Box(S.PUB, 0); pub = B.read((z0, roi[2], roi[0]), (z1, roi[3], roi[1])); po = np.array([z0, roi[2], roi[0]]); lohi = lambda n: np.array([v for k in range(0, 128 - n + 1, 32 if n == 64 else 40) for v in cubes(po + [k, 0, 0], po + np.array([k + n, *pub.shape[1:]]), n, 60)]) + n // 2; d0 = np.array(json.load(open(O + '/C_setting.json'))['offset']); r = dict(setting=json.load(open(O + '/C_setting.json'))['name'])   # start from the place found for the chosen setting; checked again here
     for turn in (0, 1):   # whole-voxel place of the tool's grid in the published one (a wide search first, scan only)
         a0, a1 = z0 - 12 + d0[0], z1 + 12 + d0[0]; ALL, h0, lo = tool(f's{num}_all', a0, a1, roi); r['tool_first_slice'] = lo
         if turn: o = np.array([a0, roi[2], roi[0]]) - d0; break
@@ -101,7 +112,7 @@ def slab(num=1):
         step = -np.round(np.median([e[0] for e in est], 0)).astype(int); o = np.array([a0, roi[2], roi[0]]) - d0 - step; d0 = d0 + step
         if abs(step[0]) <= 3: break
     r['offset'] = d0.tolist(); V = dict(ALL=ALL)
-    if num == 1: q = np.load(W + '/shell.npy') + np.round(d0 / 4).astype(int); L4 = np.zeros(tuple(-(-s // 4) for s in SHAPE), bool); q = q[((q >= 0) & (q < L4.shape)).all(1)]; L4[tuple(q.T)] = True; shutil.rmtree(W + '/mask.zarr/1/', ignore_errors=True); level_meta(W + '/mask.zarr', 1, L4.shape); write_level(W + '/mask.zarr', L4)
+    if num == 1 and os.path.exists(W + '/shell.npy'): q = np.load(W + '/shell.npy') + np.round(d0 / 4).astype(int); L4 = np.zeros(tuple(-(-s // 4) for s in SHAPE), bool); q = q[((q >= 0) & (q < L4.shape)).all(1)]; L4[tuple(q.T)] = True; shutil.rmtree(W + '/mask.zarr/1/', ignore_errors=True); level_meta(W + '/mask.zarr', 1, L4.shape); write_level(W + '/mask.zarr', L4)
     f, info = register(ALL, o, pub, po, lohi(48), 48, 8); r['registration'] = info; log('registration', info);
     q = []; low = []; g = lambda a: nd.gaussian_filter(a.astype(np.float32), 40 / 9.362 / 2.355)
     for c in lohi(64):
@@ -111,7 +122,7 @@ def slab(num=1):
         except Exception: continue
         q.append(C.ncc(m[6:-6, 6:-6, 6:-6], s[6:-6, 6:-6, 6:-6].astype(np.float32))); low.append(C.ncc(g(m)[8:-8, 8:-8, 8:-8], g(s)[8:-8, 8:-8, 8:-8]))
     r['against_published'] = dict(cubes=len(q), ncc_q10_q50=np.quantile(q, [.1, .5]).round(4).tolist() if q else None, ncc_over_40um_q50=float(np.median(low)) if q else None); md, lw = (np.median(q), np.median(low)) if len(q) >= 20 else (0, 0)
-    r['verdict'] = 'PASS' if md >= .95 else 'SIMILAR' if md >= .90 and lw >= .97 else 'STOP'; put(NAME, r); log('rebuild against published', r['against_published'], r['verdict'])
+    r['verdict'] = 'PASS' if md >= .95 else 'SIMILAR' if md >= .90 and lw >= .97 else 'STOP'; r['bands_against_published'] = spectrum(match(ALL, o, f, pub, po, 64, 96)[2]); put(NAME, r); log('rebuild against published', r['against_published'], r['verdict'], r['bands_against_published'])
     if r['verdict'] == 'STOP': raise SystemExit(3)
     for k in (0, 1): V[f'H{k}'] = tool(f's{num}_h{k}', h0, h0 + len(ALL), roi, dict(angle_subset=f'{k}/2'), heights=True, chunk=152)[0]
     M = (V['H0'] + V['H1']) / 2; r['halves_mean_against_all'] = C.ncc(M, ALL); log('mean of halves against all', r['halves_mean_against_all'])
@@ -121,6 +132,70 @@ def slab(num=1):
     # is the noise that of counting rays? a quarter of the angles must then have twice the noise power of a half; streaks from too few angles have more
     Q = [tool(f's1_q{k}', h0, h0 + len(ALL), roi, dict(angle_subset=f'{k}/4'), heights=True, chunk=152)[0] for k in (0, 2)]; r['quarters_mean_against_half'] = C.ncc((Q[0] + Q[1]) / 2, V['H0']); r['quarter_noise_over_half_noise'] = noise_ratio(Q, [V['H0'], V['H1']], o, pub, po); put(NAME, r); log('quarters', r['quarters_mean_against_half']); del Q
     P1 = dict(filters='paganin(delta_beta=100)+unsharp(sigma=1.2,coeff=4)'); D = [tool(f's1_db100_h{k}', h0, h0 + len(ALL), roi, dict(P1, angle_subset=f'{k}/2'), heights=True, chunk=152)[0] for k in (0, 1)]; G = C.refilter(ALL, db=100); k = (slice(16, -16),) * 3; r['filter_afterwards_against_rebuilt'] = dict(delta_beta_100=C.ncc(((D[0] + D[1]) / 2)[k], G[k])); t = {}; fsc(dict(ALL=ALL, H0=D[0], H1=D[1]), o, pub, po, f, t, fine=False); r['fsc_rebuilt_with_delta_beta_100'] = {a: t['fsc'].get(a) for a in ('all_directions', 'crossing_um', 'noise_power', 'power')}; r['done'] = True; put(NAME, r)
+
+VARIANTS = (   # frozen order (DEVIATIONS_CDE.md part 3). What the published volume's own record says: nabu, GHBP, recorded heights (its 7,057 slices fit them), slit map, no beam divergence known
+    ('measured', {}, 16), ('recorded_pitch', dict(geometry='pitch'), 0), ('recorded_poses', dict(geometry='poses'), 0), ('recorded_poses_parallel', dict(geometry='poses', beam_divergence='false'), 0),
+    ('recorded_poses_ghbp', dict(geometry='poses', beam_divergence='false', backprojector='ghbp'), 0), ('legacy', dict(mode='legacy_reference'), 0))   # 'legacy' cannot be halved: shown, never chosen
+
+def geometries():
+    """the measured geometry with the recorded pitch ('pitch'); and with every measured pose correction but the detector map and the axis column put to zero ('poses')"""
+    for name in ('pitch', 'poses'):
+        g = json.load(open(MEASURED)); p = g['parameters']; s = p['scans'][0]; s['axial_scale'] = 0.0
+        if name == 'poses': p['roll'] = 0.0; p['stage'] = dict(height_once=[0.0, 0.0], axis_twice=[0.0, 0.0]); s['axis_slope'] = 0.0; s['stretch_height'] = {k: 0.0 for k in s['stretch_height']}; g['row_time']['seconds_per_row'] = 0.0; g['row_time']['frames_per_row'] = 0.0
+        json.dump(g, open(f'{W}/geometry_{name}.json', 'w'))
+
+def resolve(sets): return {k: (f'{W}/geometry_{v}.json' if k == 'geometry' else v) for k, v in sets.items()}
+
+def place(V, a0, roi, d0, B, n=40, RR=(40, 6, 6)):
+    """whole-voxel offset d with V[p + d - (a0, y0, x0)] ~ published[p]"""
+    est = []; q = np.array(V.shape) // 2
+    for dy in (-(V.shape[1] // 4), 0, V.shape[1] // 4):
+        for dx in (-(V.shape[2] // 4), 0, V.shape[2] // 4):
+            a = q + [0, dy, dx] - n // 2; g = np.array([a0, roi[2], roi[0]]) + a - d0; big = B.read(g - RR, g + n + np.array(RR)); big = np.where(big == 0, big[big > 0].mean() if (big > 0).any() else 0, big); est.append(C.coarse(big, V[tuple(slice(v, v + n) for v in a)], RR))
+    good = [e for e in est if e[1] > .4]
+    if len(good) < 3: raise RuntimeError('nowhere near the published volume: %s' % [round(e[1], 2) for e in est])
+    return np.array(d0) - np.round(np.median([e[0] for e in good], 0)).astype(int)
+
+def match(V, o, f, pub, po, n, step, edge=6):
+    g = lambda a: nd.gaussian_filter(a.astype(np.float32), 40 / 9.362 / 2.355); q, low = [], []; F = C.FSC(n); e = (slice(edge, -edge),) * 3; e2 = (slice(8, -8),) * 3
+    for c in cubes(po, po + np.array(pub.shape), n, step):
+        s = pub[tuple(slice(v, v + n) for v in c - po)].astype(np.float32)
+        if (s == 0).mean() > .02: continue
+        try: m = resample(V, o, f, c, c + n)
+        except ValueError: continue
+        q.append(C.ncc(m[e], s[e])); low.append(C.ncc(g(m)[e2], g(s)[e2])); F.add('p', F.ft(m), F.ft(s))
+    return q, low, F
+
+def spectrum(F):
+    """per band of detail: agreement (no filter can change it) and how much stronger the rebuild is there than the published volume, against detail over 75 um"""
+    v = np.array(F.sum['p']).sum(0)[0]; k = np.arange(F.m + 1); d = np.where(k > 0, 2 * F.m * 9.362 / np.maximum(k, 1), 1e9); o = {}; ref = (d >= 75) & (d < 400); r0 = v[0][ref].sum() / v[1][ref].sum()
+    for nm, a, b in (('over_75um', 75, 400), ('75-40um', 40, 75), ('40-25um', 25, 40), ('25-19um', 18.7, 25)): q = (d >= a) & (d < b); o[nm] = dict(agreement=float(v[2][q].sum() / np.sqrt(v[0][q].sum() * v[1][q].sum())), power_ratio=float(v[0][q].sum() / v[1][q].sum() / r0))
+    return o
+
+def variants():
+    """a small box rebuilt in several settings; the one that matches the published volume best is used from here on. Scan against scan only"""
+    global SETTING
+    SETTING = {}; ship_calibration(); geometries(); J = json.load(open(O + '/C_prep.json'))['slab']; x0, x1, y0, y1 = J['roi']; cx, cy = (x0 + x1) // 2, (y0 + y1) // 2; roi = [cx - 224, cx + 224, cy - 192, cy + 192]; z0 = J['z'][0] + 40; n = 48; B = Box(S.PUB, 0); po = np.array([z0, roi[2] + 8, roi[0] + 8]); pub = B.read(po, (z0 + n, roi[3] - 8, roi[1] - 8)); R = {}
+    for name, sets, off in VARIANTS:
+        try:
+            d = np.array([off, 0, 0])
+            for turn in (0, 1):
+                a0 = z0 - 6 + d[0]; V, h0, lo = tool(f'v_{name}', a0, a0 + n + 12, roi, resolve(sets), limit=600); o0 = np.array([a0, roi[2], roi[0]]); d2 = place(V, a0, roi, d, B); near = abs(d2[0] - d[0]) <= 2; d = d2
+                if near: break
+            o = o0 - d; f, info = register(V, o, pub, po, cubes(po, po + np.array(pub.shape), 32, 24) + 16, 32, 3); q, low, F = match(V, o, f, pub, po, 40 if n >= 40 else n, 32); R[name] = dict(offset=d.tolist(), registration=info, cubes=len(q), match_q10_q50=np.quantile(q, [.1, .5]).round(4).tolist(), over_40um=float(np.median(low)), bands=spectrum(F), lo=lo)
+        except Exception as e: R[name] = dict(failed=repr(e)[-400:])
+        put('C_variants.json', R); log('variant', name, R[name].get('match_q10_q50'), R[name].get('over_40um'), R[name].get('offset'), R[name].get('failed', '')[-200:])
+    ok = [(R[a]['match_q10_q50'][1], a, s) for a, s, _ in VARIANTS if 'match_q10_q50' in R.get(a, {}) and a != 'legacy']
+    if not ok: raise SystemExit('no variant could be compared')
+    top = max(v[0] for v in ok); v, name, sets = next(x for x in ok if x[0] >= top - .003); put('C_setting.json', dict(name=name, sets=resolve(sets), offset=R[name]['offset'], match_small_box=v)); log('chosen', name, v)
+
+def measured():
+    """the same halves with the tool's own measured geometry, small box: does the noise share depend on the geometry?"""
+    global SETTING
+    if json.load(open(O + '/C_setting.json'))['name'] == 'measured' or 'offset' not in json.load(open(O + '/C_variants.json')).get('measured', {}): return
+    SETTING = {}; J = json.load(open(O + '/C_prep.json'))['slab']; x0, x1, y0, y1 = J['roi']; cx, cy = (x0 + x1) // 2, (y0 + y1) // 2; roi = [cx - 224, cx + 224, cy - 192, cy + 192]; a0 = J['z'][0] + 34 + json.load(open(O + '/C_variants.json'))['measured']['offset'][0]; H = [tool(f'm_h{k}', a0, a0 + 60, roi, dict(angle_subset=f'{k}/2'), chunk=60)[0] for k in (0, 1)]; F = C.FSC(56); r = {}
+    for c in cubes((2, 0, 0), H[0].shape, 56, 48): s = tuple(slice(v, v + 56) for v in c); F.add('papyrus', F.ft(H[0][s]), F.ft(H[1][s]))
+    v = np.array(F.sum['papyrus']).mean(0)[0]; d = [None] + (2 * F.m * 9.362 / np.arange(1, F.m + 1)).round(2).tolist(); r = dict(cubes=len(F.sum['papyrus']), bands=bands(dict(detail_um=d, power=dict(papyrus=((v[0] + v[1] + 2 * v[2]) / 4).tolist()), noise_power=dict(papyrus=((v[0] + v[1] - 2 * v[2]) / 4).tolist())))); put('C_measured_geometry.json', r); log('measured geometry', {k: round(b['noise_share'], 4) for k, b in r['bands'].items()})
 
 def papyrus_cubes(shape, o, pub, po, n):
     for c in cubes(o + [4, 0, 0], o + np.array(shape), n, 64):
@@ -252,4 +327,4 @@ def plots(f, k):
         a.axhline(0, color='k', lw=.5); a.set_xlabel('depth through the sheet (um)'); a.set_ylabel('ink minus bare (grey levels)'); a.legend(frameon=False); fig.tight_layout(); fig.savefig(O + '/C_profile.png', dpi=130); plt.close(fig)
 
 if __name__ == '__main__':
-    os.makedirs(O + '/logs', exist_ok=True); os.makedirs(W + '/rec', exist_ok=True); dict(prep=prep, slab=slab, shell=shell, ink=ink, final=final)[sys.argv[1]](*sys.argv[2:])
+    os.makedirs(O + '/logs', exist_ok=True); os.makedirs(W + '/rec', exist_ok=True); dict(prep=prep, slab=slab, shell=shell, ink=ink, final=final, variants=variants, measured=measured)[sys.argv[1]](*sys.argv[2:])
