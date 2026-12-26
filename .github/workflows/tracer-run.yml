@@ -1,0 +1,44 @@
+# tracer/RUN: one line per job: NAME SCROLL "programs from builds" "arguments of run.py after OUT" ; tracer/PROFILE: programs to profile
+name: tracer-run
+on:
+  push:
+    branches: [tracer-speed]
+    paths: ['tracer/RUN']
+permissions: {contents: read, actions: read}
+defaults: {run: {shell: bash}}
+env:
+  PACKAGES: "libboost-program-options-dev libceres-dev libsuitesparse-dev libopencv-dev libopencv-contrib-dev libblosc-dev libblosc2-dev libzstd-dev libcurl4-openssl-dev libavahi-client-dev libsqlite3-dev libssl-dev liblz4-dev libtiff-dev libopenblas-dev liblapacke-dev libomp-dev gfortran qt6-base-dev libtcmalloc-minimal4t64 libjemalloc2 libmimalloc2.0 linux-tools-azure"
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    outputs: {j: "${{ steps.a.outputs.j }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - id: a
+        run: |
+          echo "j=$(python3 -c '
+          import json,shlex
+          K=("name","scroll","tools","args")
+          print(json.dumps([dict(zip(K,shlex.split(l))) for l in open("tracer/RUN") if l.strip() and l[0]!="#"]))')" >> "$GITHUB_OUTPUT"
+  run:
+    needs: list
+    name: ${{ matrix.j.name }}
+    strategy: {fail-fast: false, matrix: {j: "${{ fromJSON(needs.list.outputs.j) }}"}}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env: {GH_TOKEN: "${{ github.token }}", TOOLS: "/home/runner/work/_temp/tools"}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends $PACKAGES > /dev/null; pip install -q numpy pillow scipy blosc2
+      - uses: actions/cache/restore@v4
+        with: {path: "${{ runner.temp }}/d", key: "data-${{ matrix.j.scroll }}-1", fail-on-cache-miss: true}
+      - run: |
+          cd "$RUNNER_TEMP"; lscpu | grep 'Model name'; sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          for t in ${{ matrix.j.tools }}; do id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tools-$t&per_page=5" --jq '[.artifacts[]|select(.expired==false)][0].id'); gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > z.zip; unzip -qo z.zip; tar -xzf tools-$t.tar.gz; done; ls tools
+          find d -type f -print0 | xargs -0 -P 4 -n 200 cat > /dev/null
+          UM=9.596; [ "${{ matrix.j.scroll }}" = PHercParis4 ] && UM=9.6; export UM
+          a='${{ matrix.j.args }}'
+          if [[ "$a" == PROFILE* ]]; then bash "$GITHUB_WORKSPACE/tracer/profile.sh" ${a#PROFILE}; else python3 "$GITHUB_WORKSPACE/tracer/run.py" d $UM out $a; cat out/table.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "out-${{ matrix.j.name }}", path: "${{ runner.temp }}/out", retention-days: 14}
