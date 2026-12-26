@@ -1,3 +1,2 @@
-T=$(ninja -C build -t targets all | grep -oE '^(test_gridstore|test_growpatch[a-z_]*|test_normal_grid_volume|test_normal_grid_stream|test_remote_grid_file|test_grow_seg_store_mode|test_merger_sheet_lock)\b' | sort -u | tr '\n' ' '); echo "tests: $T"
-cmake --build build --parallel 4 --target $T
-ctest --test-dir build --no-tests=error --output-on-failure -R 'gridstore|grow|normal_grid|remote_grid|merger_sheet' | tee ctest.txt || true
+cmake --build build --parallel 4 --target vc_gen_normalgrids test_gridstore test_gridstore_branches test_gridstore_malformed test_remote_grid_file test_normal_grid_volume test_normal_grid_generate test_growth_config test_growth_helpers test_growpatch_straight_loss test_growpatch_direction_field test_merger_sheet_lock test_grow_seg_store_mode test_growpatch_sparse_guidance
+ctest --test-dir build --no-tests=error --output-on-failure -R 'gridstore|test_grow|normal_grid_(volume|generate|threshold)|remote_grid|merger_sheet' | tee ctest.txt || true
