@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests C, D and E on one fresh Ubuntu 24.04 machine, as root, without a login anywhere. LIMIT_HOURS=4.8 bash ct/vm_ct.sh
-# Two lanes at once: D and E (3 processes) and C. Every result file is written as soon as it exists; /root/results is
+# Two lanes at once: D and E (4 processes) and C. Every result file is written as soon as it exists; /root/results is
 # copied away every 90 s by the launcher, so a machine that disappears leaves the finished part. Scans stay in /root/ctwork.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; R=/root/results; W=/root/ctwork; mkdir -p "$R/logs" "$W"; limit="${LIMIT_HOURS:-4.5}"; start=$(date +%s); end=$(( start + $(awk "BEGIN{print int($limit*3600)}") ))
@@ -22,8 +22,9 @@ P=/root/v/bin/python; cd "$here"
 build() { set -e; mkdir -p /root/villa; cd /root/villa; [ -d .git ] || git init -q; git remote add origin https://github.com/ScrollPrize/villa.git 2>/dev/null || true; git sparse-checkout set foundation/vc_tomography vc_reader; git fetch -q --depth 1 --filter=blob:none origin "$1"; git checkout -q FETCH_HEAD
     git apply --check "$2/fast_cpu_backprojection.diff" 2>/dev/null && git apply "$2/fast_cpu_backprojection.diff"; grep -q backproject_block foundation/vc_tomography/src/cpu/backproject.cpp; cmake -S foundation/vc_tomography -B /root/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVC_TOMOGRAPHY_CUDA=OFF -DVC_TOMOGRAPHY_PYTHON=OFF -DVC_TOMOGRAPHY_OPENJPH=OFF -DBUILD_TESTING=OFF; ninja -C /root/build vc_tomography_reconstruct; }
 export -f build
-lane_de() { export OMP_NUM_THREADS=1; step selftest_de 10 "$P" test_de.py || { say "D/E stop: self-test"; return; }; step select 10 "$P" de_run.py select || return; step blocks_de 200 nice -n 5 "$P" de_run.py run 3; step final_de 3 "$P" de_run.py final; }
+lane_de() { export OMP_NUM_THREADS=1; step selftest_de 25 "$P" test_de.py || { say "D/E stop: self-test"; return; }; step select 10 "$P" de_run.py select || return; step blocks_de 200 nice -n 10 "$P" de_run.py run 4; step final_de 3 "$P" de_run.py final; }
 lane_c() {
+    step selftest_cores 3 "$P" test_cores.py || { say "C stop: the tool would not get the cores"; return; }
     OMP_NUM_THREADS=4 step selftest_c 10 "$P" test_c.py || { say "C stop: self-test"; return; }
     step build 40 bash -c "build $VILLA '$here'" || { say "C stop: no build"; return; }
     step tooltest 15 "$P" test_tool.py "$CT_TOOL" /root || { say "C stop: tool self-test"; return; }

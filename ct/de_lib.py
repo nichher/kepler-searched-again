@@ -98,6 +98,50 @@ def scalars(t, back):
          np.where(back['ok'], back['slab'], nan), t['C'][:, (ZF >= -20) & (ZF <= 10)].mean(1)]
     return np.stack(c, 1).astype(np.float64)
 
+BINS = ((30, 50), (50, 70), (70, 100), (100, 150))   # gap in um; under 30 um blur cannot be told from contact
+CP = [f'{a}_{lo}' for lo, _ in BINS for a in ('own', 'next', 'back', 'air_own', 'air')] + ['far']; ZB = np.arange(-48, 254.1, 4.8)
+def copy_columns(t, inkp, P, n, pool_g, rng):
+    """per gap bin: ink on the own face; ink at the next sheet's back; ink as far behind the own face (blur without a next sheet's back there); and, on rays whose gap is at least
+    45 um longer, ink at the same distance in free air. pool_g: gaps of the block, from which the air rays borrow their distance. 'far': ink at the next written face (shared lines)"""
+    Ib = rays(inkp, P, -n, UM1, ZB); m = len(P); X = np.full((m, len(CP)), np.nan); ok = t['ok'] & t['gap']; g = t['g']
+    def at(I, z, c):   # mean of I over [c - 5, c + 20] um, linear, per ray
+        q = c[:, None] + np.arange(-5, 20.1, 5.)[None]; f = np.clip((q - z[0]) / 4.8, 0, len(z) - 1.001); i = f.astype(int); f = f - i; k = np.arange(len(c))[:, None]; return (I[k, i] * (1 - f) + I[k, i + 1] * f).mean(1)
+    for b, (lo, hi) in enumerate(BINS):
+        j = 5 * b; k = np.flatnonzero(ok & (g >= lo) & (g < hi)); X[k, j] = t['ink0'][k]; X[k, j + 1] = at(t['I'][k], ZF, g[k]); X[k, j + 2] = at(Ib[k], ZB, g[k]); pg = pool_g[(pool_g >= lo) & (pool_g < hi)]
+        if len(pg) < 50: continue
+        w = np.flatnonzero(ok & (g >= lo + 45)); d = pg[rng.integers(0, len(pg), len(w))]; q = g[w] >= d + 45; w, d = w[q], d[q]; X[w, j + 3] = t['ink0'][w]; X[w, j + 4] = at(t['I'][w], ZF, d)
+    k = np.flatnonzero(t['ok']); c = t['pitch'][k]; X[k, -1] = at(t['I'][k], ZF, np.clip(c - 15, 0, 480)); return X
+
+PIX, LAG = 25., 48     # correlation map: 25 um pixels, lags to 1.2 mm
+def lag_maps(own, others, uv, comp):
+    """slope of each other quantity on the ink of the own face, as a function of the shift along the winding (first axis) and in height; sums, so that blocks can be added.
+    own, others[k]: one value per point (NaN = none)"""
+    from scipy import fft as sf
+    n = 2 * LAG + 1; A = np.zeros((len(others), 2, n, n)); V = np.zeros(2)
+    for c in np.unique(comp):
+        k = np.flatnonzero(comp == c); i = ((uv[k] - uv[k].min(0)) / PIX).astype(int); sh = i.max(0) + 1; ix = i[:, 0] * sh[1] + i[:, 1]; s = [sf.next_fast_len(max(int(v), LAG + 1) + LAG + 1, True) for v in sh]
+        def grid(v): m = np.isfinite(v); w = np.bincount(ix[m], minlength=sh[0] * sh[1]).reshape(sh); g = np.bincount(ix[m], v[m], sh[0] * sh[1]).reshape(sh); return np.where(w > 0, g / np.maximum(w, 1), 0), w > 0
+        a, ma = grid(own[k]); a = np.where(ma, a - a[ma].mean(), 0); V += [(a ** 2).sum(), ma.sum()]; FA, FM = np.conj(sf.rfft2(a, s)), np.conj(sf.rfft2(ma.astype(float), s)); take = lambda x: np.roll(sf.irfft2(x, s), (LAG, LAG), (0, 1))[:n, :n]
+        for q, v in enumerate(others):
+            b, mb = grid(v[k])
+            if mb.sum() < 50: continue
+            b = np.where(mb, b - b[mb].mean(), 0); A[q, 0] += take(FA * sf.rfft2(b, s)); A[q, 1] += take(FM * sf.rfft2(mb.astype(float), s))
+    return A, V
+
+def map_numbers(A, V):
+    """slope map, place of its peak, widths at half height above the shelf at 0.7 to 1.2 mm along / in height"""
+    B = A[0] / np.maximum(A[1], 1) / (V[0] / max(V[1], 1)); B = np.where(A[1] > A[1].max() * .02, B, np.nan); L = LAG; c = B[L - 12:L + 13, L - 12:L + 13]
+    if not np.isfinite(c).any(): return None
+    i = np.unravel_index(np.nanargmax(c), c.shape); far = lambda x: float(np.nanmean(np.r_[x[:21], x[-21:]])); al, he = B[:, L], B[L]
+    def width(x, base):
+        h = (x[L] + base) / 2; o = 0
+        for d in (1, -1):
+            j = L
+            while 0 < j < 2 * L and x[j] > h: j += d
+            o += abs(j - L) - .5
+        return o * PIX
+    return dict(zero=float(B[L, L]), peak=float(np.nanmax(c)), peak_at_um=[float((i[0] - 12) * PIX), float((i[1] - 12) * PIX)], shelf_along=far(al), shelf_height=far(he), width_along_um=width(al, far(al)), width_height_um=width(he, far(he)))
+
 def back_table(sur0, P, n):
     """the slab behind (the sheet that lies behind the written sheet): control, ink cannot press on it through its own sheet"""
     S = rays(sur0, P, -n, UM0, ZF) > .5; z0 = int(np.argmin(np.abs(ZF))); out = first_run(~S, np.full(len(P), z0 + 1), 2); ent = np.where(out >= 0, first_run(S, np.maximum(out, 0), 2), -1); ex = np.where(ent >= 0, first_run(~S, np.maximum(ent, 0), 3), -1)
@@ -111,6 +155,15 @@ def status(inkmax, P, comp):
         if len(i) < 20 or not len(b): s[i] = 0; continue
         d = cKDTree(P[i]).query(P[b])[0] * UM1; s[b[(d >= 150) & (d <= 1000)]] = 2
     return s
+
+def moved1(s, uv, trees, rng, ax):
+    """false map: the ink pattern moved along the winding only (ax 0: same height, text lines stay on themselves) or in height only (ax 1), wrapping, 0.4 mm or more; also turned over along that axis at random"""
+    out = np.zeros_like(s)
+    for k, q, lo, L, T in trees:
+        w = q.copy()
+        if rng.random() < .5: w[:, ax] = L[ax] - w[:, ax]
+        h = min(400., L[ax] / 3); w[:, ax] = (w[:, ax] + rng.uniform(h, max(h + 1, L[ax] - h))) % L[ax]; d, j = T.query(w); r = s[k][j]; r[d > 40] = 0; out[k] = r
+    return out
 
 def moved(s, uv, comp, rng):
     """false map: the ink pattern of each piece of sheet moved inside that piece (wrapping), by 0.5 mm or more"""
@@ -137,23 +190,32 @@ def pooled(S, N, minn=30):
         d = S[0, k, c] / N[0, k, c] - S[1, k, c] / N[1, k, c]; w = N[0, k, c] * N[1, k, c] / (N[0, k, c] + N[1, k, c]); w = w / w.sum(); D[c] = w @ d; E[c] = np.sqrt((w ** 2) @ (d - D[c]) ** 2 * K[c] / (K[c] - 1))
     return D, E, K
 
-def block(ct0, sur0, ink, seed=0, nnull=100, keep=8, cell_um=1000, log=print):
+def block(ct0, sur0, ink, seed=0, nnull=100, keep=8, cell_um=1000, log=print, do_d=True):
     """everything for one block; ct0, sur0 on the fine grid, ink on the coarse grid (uint8)"""
     sur1 = pool2(sur0 > 0, 'max'); ct1 = pool2(ct0, 'mean'); t0 = otsu(ct0[ct0 > 0]) if (ct0 > 0).any() else 0; r = dict(threshold=t0, papyrus_share=float((ct0 > 0).mean()), slab_share=float(sur1.mean())); P, n = faces(sur1, keep, seed); o = orient(ct0, P, n)
     if o is None: r['skip'] = 'no clear sheet direction'; return r, None
     r['step_outer'], r['step_inner'] = o['step_outer'], o['step_inner']; r['oriented'] = o['step_inner'] - o['step_outer'] >= 2; m = ink >= 128; r['ink_share'] = float(m.mean())
     k = o['near'] & (np.sign(o['c']) == o['sign']) if r['oriented'] else np.ones(len(P), bool); PA, nA = P[k], n[k]   # hole test: outer face only
-    r['D'] = test_d(m, sur1, ct1, PA, nA, t0); rng = np.random.default_rng(seed + 7); sh = int(1000 / UM1); r['D_shift'] = [test_d(m, sur1, ct1, PA, nA, t0, roll=tuple(int(v) for v in s), detail=False) for s in np.round(sh * (lambda v: v / np.linalg.norm(v, axis=1)[:, None])(rng.normal(size=(6, 3)))).astype(int)]; test_d.key = test_d.dist = None; log('D', r['D'] and {k: r['D'].get(k) for k in ('off_face', 'hole', 'length_width')})
+    if not do_d: r['D'] = None
+    else: r['D'] = test_d(m, sur1, ct1, PA, nA, t0)
+    rng = np.random.default_rng(seed + 7); sh = int(1000 / UM1); r['D_shift'] = [] if not do_d else [test_d(m, sur1, ct1, PA, nA, t0, roll=tuple(int(v) for v in s), detail=False) for s in np.round(sh * (lambda v: v / np.linalg.norm(v, axis=1)[:, None])(rng.normal(size=(6, 3)))).astype(int)]; test_d.key = test_d.dist = None; log('D', r['D'] and {k: r['D'].get(k) for k in ('off_face', 'hole', 'length_width')})
     if not r['oriented']: r['skip'] = 'face direction not clear'; return r, None
     P, n = PA, nA; lab, _ = nd.label(sur1, np.ones((3, 3, 3))); comp = lab[tuple(P.T)]; del lab
     a = np.bincount(comp); k = a[comp] * keep * (UM1 * 1e-3) ** 2 >= 1; P, n, comp = P[k], n[k], comp[k]; r['points'], r['pieces'] = len(P), len(np.unique(comp))
     if len(P) < 1000: r['skip'] = 'too little written face'; return r, None
-    n0 = o['n0'] * o['sign']; e1 = np.cross(n0, [1, 0, 0] if abs(n0[0]) < .9 else [0, 1, 0]); e1 /= np.linalg.norm(e1); uv = np.stack([P @ e1, P @ np.cross(n0, e1)], 1) * UM1; X, Q, IM = [], [], []; sf = (sur0 > 0).astype(np.float32) if sur0.size < 3e7 else (sur0 > 0).view(np.uint8)
+    n0 = o['n0'] * o['sign']; e1 = np.cross(n0, [1, 0, 0]); r['axis_clear'] = float(np.linalg.norm(e1))      # along the winding = square to the normal and to the scroll's long axis z
+    if r['axis_clear'] < .5: r['skip'] = 'sheet square to the scroll axis'; return r, None
+    e1 /= np.linalg.norm(e1); uv = np.stack([P @ e1, P @ np.cross(n0, e1)], 1) * UM1; X, Q, IM, Y = [], [], [], []; sf = (sur0 > 0).view(np.uint8); rg = np.random.default_rng([seed, 77]); q = np.sort(rg.permutation(len(P))[:CH]); t = ray_table(ct0, sf, ink, P[q], n[q], t0); pool_g = t['g'][t['ok'] & t['gap']]
     for i in range(0, len(P), CH):
-        q = slice(i, i + CH); t = ray_table(ct0, sf, ink, P[q], n[q], t0); X.append(scalars(t, back_table(sf, P[q], n[q]))); IM.append(t['inkmax']); g = (t['ok'] & t['gap'] & (t['g'] >= 30))[:, None]; Q.append(np.where(g, np.c_[t['Cv'], t['Iv']], np.nan).astype(np.float32)); al = t['al']; Q[-1] = np.c_[t['C'], t['I'], Q[-1]].astype(np.float32)
-    X, Q, IM = np.concatenate(X), np.concatenate(Q), np.concatenate(IM); s = status(IM, P, comp); r['n_ink'], r['n_bare'] = int((s == 1).sum()), int((s == 2).sum()); r['ray_ok'] = float(np.isfinite(X[:, 0]).mean()); r['gapped'] = float(np.nanmean(X[:, 1])); r['median'] = {c: float(np.nanmedian(X[:, i])) for i, c in enumerate(NAMES)}
-    cell = comp.astype(np.int64) * 10000 + np.floor((uv - uv.min(0)) / cell_um).astype(int) @ np.array([50, 1]); S, N = cells(X, s, cell); SQ, NQ = cells(Q, s, cell); null = []
-    for i in range(nnull):
-        s2 = moved(s, uv, comp, np.random.default_rng([seed, i])); a, b = cells(X, s2, cell); null.append((a, b))
-    keepc = (N[:, :, 5] >= 1).all(0); D, E, K = pooled(S, N); r['E'] = {c: [float(D[i]), float(E[i]), int(K[i])] for i, c in enumerate(NAMES)}; log('E', r['n_ink'], r['n_bare'], {c: SHOW(v, 2) for c, v in r['E'].items() if c in ('T', 'gap', 'ink_next')})
-    return r, dict(S=S, N=N, SQ=SQ[:, keepc].astype(np.float32), NQ=NQ[:, keepc].astype(np.float32), nS=np.stack([a for a, _ in null]) if null else np.zeros((0,) + S.shape), nN=np.stack([b for _, b in null]) if null else np.zeros((0,) + S.shape))
+        q = slice(i, i + CH); t = ray_table(ct0, sf, ink, P[q], n[q], t0); X.append(scalars(t, back_table(sf, P[q], n[q]))); Y.append(copy_columns(t, ink, P[q], n[q], pool_g, rg)); IM.append(t['inkmax']); g = (t['ok'] & t['gap'] & (t['g'] >= 30))[:, None]; Q.append(np.where(g, np.c_[t['Cv'], t['Iv']], np.nan).astype(np.float32)); al = t['al']; Q[-1] = np.c_[t['C'], t['I'], Q[-1]].astype(np.float32)
+    X, Q, IM, Y = np.concatenate(X), np.concatenate(Q), np.concatenate(IM), np.concatenate(Y); s = status(IM, P, comp); r['n_ink'], r['n_bare'] = int((s == 1).sum()), int((s == 2).sum()); r['ray_ok'] = float(np.isfinite(X[:, 0]).mean()); r['gapped'] = float(np.nanmean(X[:, 1])); r['median'] = {c: float(np.nanmedian(X[:, i])) for i, c in enumerate(NAMES)}; r['gap_bins'] = [int(np.isfinite(Y[:, 5 * b]).sum()) for b in range(4)]
+    cell = comp.astype(np.int64) * 10000 + np.floor((uv - uv.min(0)) / cell_um).astype(int) @ np.array([50, 1]); A, V = lag_maps(X[:, 5], [X[:, 5], X[:, 6], Y[:, -1]], uv, comp); X = np.c_[X, Y]; S, N = cells(X, s, cell); SQ, NQ = cells(Q, s, cell); del Q; trees = []
+    for c in np.unique(comp): k = np.flatnonzero(comp == c); lo = uv[k].min(0); trees.append((k, uv[k] - lo, lo, np.ptp(uv[k], 0) + 1e-6, cKDTree(uv[k] - lo)))
+    nul = {}
+    for kind in ('any', 'along', 'height'):   # 'any' = the moves of the frozen rules
+        H = []
+        for i in range(nnull):
+            g = np.random.default_rng([seed, i] if kind == 'any' else [seed, i, 1 + (kind == 'height')]); s2 = moved(s, uv, comp, g) if kind == 'any' else moved1(s, uv, trees, g, int(kind == 'height')); k = s2 > 0; a, b = np.zeros_like(S), np.zeros_like(N); u, ci = np.unique(cell, return_inverse=True); a0, b0 = cells(X[k], s2[k], ci[k]); w = np.unique(ci[k]); a[:, w], b[:, w] = a0, b0; H.append((a, b))
+        nul['S_' + kind] = np.stack([a for a, _ in H]).astype(np.float32); nul['N_' + kind] = np.stack([b for _, b in H]).astype(np.int32)
+    keepc = (N[:, :, 5] >= 1).all(0); D, E, K = pooled(S, N); r['E'] = {c: [float(D[i]), float(E[i]), int(K[i])] for i, c in enumerate(NAMES + CP)}; log('E', r['n_ink'], r['n_bare'], {c: SHOW(v, 2) for c, v in r['E'].items() if c in ('T', 'gap', 'ink_next')})
+    return r, dict(S=S, N=N, SQ=SQ[:, keepc].astype(np.float32), NQ=NQ[:, keepc].astype(np.float32), A=A, V=V, **nul)

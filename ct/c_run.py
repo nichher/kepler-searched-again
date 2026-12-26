@@ -1,7 +1,7 @@
 """Test C driver.  python c_run.py prep | slab [1|2|3] | shell | ink | final   (folders by environment: CT_WORK, CT_OUT, CT_PROJ, CT_TOOL)"""
 import os
 for v in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'): os.environ.setdefault(v, '1')
-import sys, json, time, glob, shutil, subprocess
+import sys, json, time, glob, shutil, subprocess, resource
 import numpy as np
 from scipy import ndimage as nd
 import zio, a_lib as L, a_run as A, sheet as S, c_lib as C
@@ -12,6 +12,12 @@ log = A.log
 def put(name, d):
     p = f'{O}/{name}'; json.dump(d, open(p + '.tmp', 'w'), indent=1, default=lambda v: v.tolist() if hasattr(v, 'tolist') else str(v)); os.replace(p + '.tmp', p)
 
+def keep_calibration():
+    """the measured geometry goes into the results at once, so that no later run pays for it again; a geometry shipped with the job is used first"""
+    if os.path.exists(W + '/cal/geometry.json') and not os.path.exists(O + '/calibration/geometry.json'):
+        os.makedirs(O + '/calibration', exist_ok=True); shutil.copy(W + '/cal/geometry.json', O + '/calibration/geometry.json')
+        for f in glob.glob(W + '/cal/**/*.json', recursive=True): shutil.copy(f, O + '/calibration/' + os.path.relpath(f, W + '/cal').replace('/', '_'))
+
 def tool(tag, h0, h1, roi, sets=(), u8=False, heights=False, chunk=76):
     """one run of vc_tomography_reconstruct on the CPU; returns (array, view height of its first slice, lo)"""
     import tifffile
@@ -20,10 +26,11 @@ def tool(tag, h0, h1, roi, sets=(), u8=False, heights=False, chunk=76):
     for k, v in dict(dict(grid_size=SHAPE[1]), **dict(sets)).items():
         if k != 'filters': cmd += ['--set', f'{k}={v}']
     cmd += ['--uint8_only', '--u8_window', str(LO), str(HI), '--reference_volume', W + '/mask.zarr', '--reference_scale', '1'] if u8 else ['--bbox', *map(str, roi)]
-    t = time.time(); shutil.rmtree(f'{W}/rec/{tag}', ignore_errors=True)
-    with open(f'{O}/logs/tool_{tag}.log', 'w') as f: r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=max(60, min(7200, END - time.time())))
+    t = time.time(); shutil.rmtree(f'{W}/rec/{tag}', ignore_errors=True); env = {k: v for k, v in os.environ.items() if not k.endswith('_NUM_THREADS')}; env['OMP_NUM_THREADS'] = str(os.cpu_count()); u0 = resource.getrusage(resource.RUSAGE_CHILDREN)   # a_run.py sets one thread for this process: the tool must not inherit that (first run: 1 core of 16)
+    with open(f'{O}/logs/tool_{tag}.log', 'w') as f: r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=max(60, min(7200, END - time.time())), env=env)
+    u1 = resource.getrusage(resource.RUSAGE_CHILDREN); tool.cores = (u1.ru_utime + u1.ru_stime - u0.ru_utime - u0.ru_stime) / max(time.time() - t, 1e-3); keep_calibration()
     if r.returncode: raise RuntimeError(f'{tag}: the tool ended with {r.returncode}: ' + open(f'{O}/logs/tool_{tag}.log').read()[-1500:])
-    m = json.load(open(f'{W}/rec/{tag}/manifest.json')); F = sorted(glob.glob(f'{W}/rec/{tag}/{"uint8" if u8 else "float32"}/z*')); V = np.stack([tifffile.imread(p) for p in F]); shutil.rmtree(f'{W}/rec/{tag}'); log(tag, V.shape, '%.0f s' % (time.time() - t))
+    m = json.load(open(f'{W}/rec/{tag}/manifest.json')); F = sorted(glob.glob(f'{W}/rec/{tag}/{"uint8" if u8 else "float32"}/z*')); V = np.stack([tifffile.imread(p) for p in F]); shutil.rmtree(f'{W}/rec/{tag}'); log(tag, V.shape, '%.0f s, %.1f cores busy' % (time.time() - t, tool.cores))
     return V, m['view_heights'][0], m['view_heights'][0] - m['z'][0]
 
 def write_group(Z):
@@ -78,23 +85,23 @@ def resample(V, o, f, lo, hi):
 # ------------------------------------------------------------------ one slab, whole pictures: is the rebuild right? noise per detail size
 def slab(num=1):
     num = int(num); NAME = 'C_slab.json' if num == 1 else f'C_slab{num}.json'
-    J = json.load(open(O + '/C_prep.json')); J = J['slab'] if num == 1 else J['more_slabs'][num - 2]; z0, z1 = J['z']; roi = J['roi']; B = Box(S.PUB, 0); pub = B.read((z0, roi[2], roi[0]), (z1, roi[3], roi[1])); po = np.array([z0, roi[2], roi[0]]); lohi = lambda n: cubes(po, po + pub.shape, n, 60) + n // 2; d0 = np.zeros(3, int); r = {}
+    J = json.load(open(O + '/C_prep.json')); J = J['slab'] if num == 1 else J['more_slabs'][num - 2]; z0, z1 = J['z']; roi = J['roi']; B = Box(S.PUB, 0); pub = B.read((z0, roi[2], roi[0]), (z1, roi[3], roi[1])); po = np.array([z0, roi[2], roi[0]]); lohi = lambda n: cubes(po, po + pub.shape, n, 60) + n // 2; d0 = np.array([15, 0, 0]); r = {}   # the tool's grid starts 15 slices off the published one (found by the wide search of the first run, checked again here)
     for turn in (0, 1):   # whole-voxel place of the tool's grid in the published one (a wide search first, scan only)
         a0, a1 = z0 - 12 + d0[0], z1 + 12 + d0[0]; ALL, h0, lo = tool(f's{num}_all', a0, a1, roi); r['tool_first_slice'] = lo
-        if turn: break
+        if turn: o = np.array([a0, roi[2], roi[0]]) - d0; break
         q = np.array(ALL.shape) // 2; RR = (120, 12, 12); est = []
         for dy in (-(ALL.shape[1] // 4), 0, ALL.shape[1] // 4):
             for dx in (-(ALL.shape[2] // 4), 0, ALL.shape[2] // 4):
                 a = q + [0, dy, dx] - 32
                 if (a < 12).any() or (a[1:] + 76 > ALL.shape[1:]).any(): continue
-                g = np.array([a0, roi[2], roi[0]]) + a; big = B.read(g - RR, g + 64 + np.array(RR)); big = np.where(big == 0, big[big > 0].mean() if (big > 0).any() else 0, big)
+                g = np.array([a0, roi[2], roi[0]]) + a; g = g - d0; big = B.read(g - RR, g + 64 + np.array(RR)); big = np.where(big == 0, big[big > 0].mean() if (big > 0).any() else 0, big)
                 if (big > 0).mean() > .5: est.append(C.coarse(big, ALL[tuple(slice(v, v + 64) for v in a)], RR))
         est = [e for e in est if e[1] > .4]; r['coarse'] = [[e[0].tolist(), round(e[1], 3)] for e in est]; log('coarse place', r['coarse'])
         if len(est) < 3: r['verdict'] = 'STOP'; r['why'] = 'the rebuilt slab is nowhere near the published one'; put(NAME, r); raise SystemExit(3)
-        d0 = -np.median([e[0] for e in est], 0).astype(int); r['offset'] = d0.tolist()
-        if abs(d0[0]) <= 3: d0[0] = 0; break
-    r['offset'] = d0.tolist(); o = np.array([z0 - 12, roi[2] - d0[1], roi[0] - d0[2]]); V = dict(ALL=ALL)
-    if num == 1 and np.abs(d0).max() > 3: q = np.load(W + '/shell.npy') + np.round(d0 / 4).astype(int); L4 = np.zeros(tuple(-(-s // 4) for s in SHAPE), bool); q = q[((q >= 0) & (q < L4.shape)).all(1)]; L4[tuple(q.T)] = True; shutil.rmtree(W + '/mask.zarr/1/', ignore_errors=True); level_meta(W + '/mask.zarr', 1, L4.shape); write_level(W + '/mask.zarr', L4)
+        step = -np.round(np.median([e[0] for e in est], 0)).astype(int); o = np.array([a0, roi[2], roi[0]]) - d0 - step; d0 = d0 + step
+        if abs(step[0]) <= 3: break
+    r['offset'] = d0.tolist(); V = dict(ALL=ALL)
+    if num == 1: q = np.load(W + '/shell.npy') + np.round(d0 / 4).astype(int); L4 = np.zeros(tuple(-(-s // 4) for s in SHAPE), bool); q = q[((q >= 0) & (q < L4.shape)).all(1)]; L4[tuple(q.T)] = True; shutil.rmtree(W + '/mask.zarr/1/', ignore_errors=True); level_meta(W + '/mask.zarr', 1, L4.shape); write_level(W + '/mask.zarr', L4)
     f, info = register(ALL, o, pub, po, lohi(48), 48, 8); r['registration'] = info; log('registration', info);
     q = []; low = []; g = lambda a: nd.gaussian_filter(a.astype(np.float32), 40 / 9.362 / 2.355)
     for c in lohi(64):

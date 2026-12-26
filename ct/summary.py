@@ -19,4 +19,8 @@ if d:
     if d.get('D'): [print('-', k, f3(v)) for k, v in d['D'].items()]
     print('\n## E: second witness on the next sheet\n')
     if d.get('E'):
-        e = d['E']; print('- verdict:', e['verdict'], '| blocks', e['blocks'], '| second bump share and error', f3(e['second_bump_share']), '\n\n| number | ink minus bare | error | cells | p (moved maps) |\n| :-- | --: | --: | --: | --: |'); [print(f"| {k} | {f3(v['ink_minus_bare'])} | {f3(v['error'])} | {v['cells']} | {f3(v['p'])} |") for k, v in e['table'].items()]
+        e = d['E']; c = e['copy']; print('- verdict:', e['verdict'], '| blocks', e['blocks'], '| old share (not deciding)', f3(e['second_bump_share_frozen']), '| old numbers of the first run came out again:', d.get('same_as_first_run'), '\n- tests:', c['tests'], '\n- dent:', e['dent'], '\n\n| share of the own ink | value | error | p along | p height | left when moved along | in height |\n| :-- | --: | --: | --: | --: | --: | --: |')
+        for k, v in c['shares'].items(): print('|', k, '|', ' | '.join(f3(v[a]) for a in ('share', 'error', 'p_along', 'p_height', 'when_moved_along', 'when_moved_in_height')), '|')
+        print('\n| gap from (um) | at the next back | in free air, same distance | as far behind | ink rays |\n| :-- | --: | --: | --: | --: |'); [print('|', k, '|', ' | '.join(f3(v[a]) for a in ('next', 'air', 'behind', 'rays')), '|') for k, v in c['by_gap_um'].items()]
+        print('\n- shift maps:'); [print('  -', k, {a: (b if isinstance(b, list) else round(b, 4)) for a, b in v.items()}) for k, v in e['maps'].items() if v]
+        print('\n| number | ink minus bare | error | cells | p any | p along | p height |\n| :-- | --: | --: | --: | --: | --: | --: |'); [print(f"| {k} | {f3(v['ink_minus_bare'])} | {f3(v['error'])} | {v['cells']} | {f3(v['p'])} | {f3(v['p_along'])} | {f3(v['p_height'])} |") for k, v in e['table'].items() if '_' not in k or k.split('_')[-1] in ('own', 'next', 'behind')]
