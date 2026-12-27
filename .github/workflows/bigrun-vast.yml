@@ -6,12 +6,12 @@ name: Big background-star run on Vast.ai (spends money in bench mode; docs/bigru
 # results to branch pilot-results (results/$STAGE/) and destroys every machine it rented.
 on:
   push:
-    branches: [bigrun-launch]
+    branches: [b03-real]
     paths: [bigrun-vast.conf]
 permissions:
   contents: read           # results go to this run's artifact; nothing is pushed (rented machines never see any token)
 concurrency:                 # runs may overlap: each run labels its machines kr<run id>-... and cleans up only those
-  group: bigrun-vast-${{ github.run_id }}
+  group: b03r-vast-${{ github.run_id }}
   cancel-in-progress: false
 jobs:
   vast:
@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 360     # keep equal to JOB_TIMEOUT_MIN below
     env:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
-      KLAB: br${{ github.run_id }}
+      KLAB: kb${{ github.run_id }}
       JOB_TIMEOUT_MIN: 360
     steps:
       - name: Job start time (for the job deadline)
@@ -57,7 +57,7 @@ jobs:
           for g in $GPUS; do echo $g; done | sort -u | while read -r g; do
             echo "== $g (interruptible)"
             timeout 90 vastai search offers "num_gpus=1 gpu_name=$g cpu_cores_effective>=$MIN_CPU cuda_vers>=12.6 reliability>0.97 inet_down>=${MIN_INET:-200} disk_space>=40 verified=true rentable=true ${EXTRA_Q:-}" --type=bid --storage 40 -o 'min_bid' --raw \
-              | jq -r --argjson gbh "${KB_GB_PER_H:-0}" '[.[] | select((.geolocation // "") | test("China|Hong Kong") | not)] | sort_by((.min_bid // 9) + (.storage_cost // 0) * 40 / 730 + (.inet_down_cost // 0) * $gbh) | .[0:6][]
+              | jq -r --argjson gbh "${KB_GB_PER_H:-0}" '[.[] | select((.geolocation // "") | test("China|Hong Kong") | not)] | sort_by((.min_bid // 9) + (.storage_cost // 0) * 40 / 730 + (.inet_down_cost // 0) * $gbh) | .[0:5][]
                 | "  min_bid $\(.min_bid * 1000 | round / 1000)/h  on-demand $\(.dph_total * 1000 | round / 1000)/h  dl $\(.inet_down_cost // 0)/GB  \(.cpu_cores_effective | floor) CPUs  \(.inet_down | floor) Mb/s  rel \(.reliability2 // .reliability | . * 1000 | round / 1000)  \(.geolocation)"' || true
           done
       - name: Spend gate (before ANY paid step; scripts/bigrun_gate.sh)
@@ -178,16 +178,20 @@ jobs:
           echo "destroy requests for: ${ids:-none listed}" | tee "$D/cleanup1.txt"
           for id in $ids; do ( timeout 60 vastai destroy instance "$id" -y >/dev/null 2>&1 || timeout 60 vastai destroy instance "$id" >/dev/null 2>&1 ) & done
           wait
+      # Artifacts of this public repo are public: star-level results are uploaded ENCRYPTED only (scripts/cmb_encrypt.sh,
+      # keys/cmb_pub.pem, private key held locally; decrypt with the local cmb_collect.sh). plain/ keeps only gate,
+      # missing-list, cleanup and cost records plus a manifest of star IDs and status words (no search output).
+      - name: Encrypt results (nothing star-level leaves this runner in plaintext)
+        if: always()
+        timeout-minutes: 6
+        run: bash scripts/cmb_encrypt.sh /tmp/cmb_out res/results res/ledger.csv /tmp/bench_*.log
       - name: Keep results as an artifact (the only copy off the runner; before the blocking confirmation)
         if: always()
         timeout-minutes: 10
         uses: actions/upload-artifact@v4
         with:
           name: bigrun-vast-${{ github.run_id }}
-          path: |
-            res/results
-            res/ledger.csv
-            /tmp/bench_*.log
+          path: /tmp/cmb_out
           retention-days: 90
           if-no-files-found: warn
       - name: Clean up 2/2 - confirm every rented machine is gone (loud), remove the SSH key
