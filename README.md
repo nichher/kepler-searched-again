@@ -1,5 +1,7 @@
 # Kepler, searched again
 
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25770416-blue)](https://doi.org/10.5281/zenodo.25770416)
+
 **NASA's Kepler planet search (TPS, the code behind DR25), rebuilt for cheap rented GPUs, checked
 against NASA's own code, and rerun on about 180,000 of Kepler's ~200,000 target stars to look for what the original
 search was not built to find.**
